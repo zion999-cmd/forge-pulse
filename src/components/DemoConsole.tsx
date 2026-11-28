@@ -94,7 +94,7 @@ export function DemoConsole() {
                       <Dot tone={offline ? 'danger' : paused ? 'muted' : 'ok'} />
                       <span className="text-[12px] text-slate-300">{rt.config.shortName}</span>
                       <span className="text-[10px] text-muted">
-                        {rt.config.kind === 'press' ? '下压动作' : '焊弧起止'}
+                        {rt.config.kind === 'press' ? '下压动作' : rt.config.kind === 'welder' ? '焊弧起止' : '无规则（仅采集）'}
                       </span>
                     </div>
                     <button
@@ -176,7 +176,11 @@ export function DemoConsole() {
                   <span className="text-[11.5px] text-slate-300">
                     {rt.config.shortName}
                     <span className="ml-1.5 text-[10px] text-muted">
-                      {rt.config.kind === 'press' ? '缺失“到底”信号 / 超限下压' : '超限焊弧时长'}
+                      {rt.config.kind === 'press'
+                        ? '缺失“到底”信号 / 超限下压'
+                        : rt.config.kind === 'welder'
+                          ? '超限焊弧时长'
+                          : '无规则（仅采集）'}
                     </span>
                   </span>
                   <Icon name="alert" size={12} className="text-amber-400" />

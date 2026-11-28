@@ -33,15 +33,24 @@ const repo = new Repository(db)
  */
 let configs
 if (plantConfigPath) {
-  const loaded = loadPlant(plantConfigPath, Date.now())
+  let loaded
+  try {
+    loaded = loadPlant(plantConfigPath, Date.now())
+  } catch (err) {
+    // R02：生产配置编译失败必须阻断启动，不得"记录问题后继续运行"
+    console.error(`[forge-pulse] 配置加载失败，拒绝启动：${String(err instanceof Error ? err.message : err)}`)
+    db.close()
+    process.exit(1)
+  }
   const plantRepo = new PlantRepository(db)
   plantRepo.applyPlantConfig(loaded.plant, Date.now())
   configs = loaded.equipment
   repo.upsertEquipment(configs, Date.now())
-  const unimplemented = loaded.compiled.filter((c) => !c.ruleImplemented).map((c) => c.config.id)
   console.log(
     `[forge-pulse] 已加载配置 ${loaded.plant.configVersion}（${plantConfigPath}）：设备 ${configs.length} 台` +
-      (unimplemented.length ? `；仅采集（无规则）：${unimplemented.join(',')}` : ''),
+      (loaded.intentionalUnruled.length
+        ? `；声明为仅采集（无规则）：${loaded.intentionalUnruled.join(',')}`
+        : ''),
   )
 } else {
   configs = seedConfigs()

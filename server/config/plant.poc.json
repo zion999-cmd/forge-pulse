@@ -22,10 +22,17 @@
   ],
   "lines": [
     {
-      "lineId": "line-a",
+      "lineId": "line-1",
       "workshopId": "ws-main",
-      "code": "A",
+      "code": "L1",
       "name": "冲压线 A",
+      "status": "active"
+    },
+    {
+      "lineId": "line-2",
+      "workshopId": "ws-main",
+      "code": "L2",
+      "name": "焊接单元 B",
       "status": "active"
     }
   ],
@@ -77,34 +84,34 @@
     {
       "assignmentId": "asg-press01-poc",
       "equipmentId": "press01",
-      "lineId": "line-a",
+      "lineId": "line-1",
       "effectiveFrom": 1767225600000,
       "effectiveTo": null,
-      "note": "POC 初始归属"
+      "note": "POC 初始归属（按设备实际产线）"
     },
     {
       "assignmentId": "asg-press02-poc",
       "equipmentId": "press02",
-      "lineId": "line-a",
+      "lineId": "line-1",
       "effectiveFrom": 1767225600000,
       "effectiveTo": null,
-      "note": "POC 初始归属"
+      "note": "POC 初始归属（按设备实际产线）"
     },
     {
       "assignmentId": "asg-press03-poc",
       "equipmentId": "press03",
-      "lineId": "line-a",
+      "lineId": "line-1",
       "effectiveFrom": 1767225600000,
       "effectiveTo": null,
-      "note": "POC 初始归属"
+      "note": "POC 初始归属（按设备实际产线）"
     },
     {
       "assignmentId": "asg-welder01-poc",
       "equipmentId": "welder01",
-      "lineId": "line-a",
+      "lineId": "line-2",
       "effectiveFrom": 1767225600000,
       "effectiveTo": null,
-      "note": "POC 初始归属"
+      "note": "POC 初始归属（按设备实际产线）"
     }
   ],
   "collectors": [

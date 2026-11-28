@@ -3,7 +3,7 @@ import { openDatabase } from '../db/database'
 import { PlantRepository } from '../db/plantRepository'
 import { ConfigStore } from './store'
 import { checkPlantConfig, loadPlantConfig } from '../domain/plant'
-import { validatePlantConfig } from '../../../src/models/domain/plantConfig'
+import { compilePlant, validatePlantConfig } from '../../../src/models/domain/plantConfig'
 
 /**
  * 配置命令行（P004 §10 的最小闭环，不含管理 UI）
@@ -40,11 +40,20 @@ try {
     case 'activate': {
       if (!arg) throw new Error('缺少配置文件路径')
       const plant = loadPlantConfig(arg)
-      const issues = validatePlantConfig(plant)
+      // R02：校验 + 编译错误（含规则构造失败）共同决定能否生效
+      const compiled = compilePlant(plant, { at: Date.now() })
+      const issues = [...validatePlantConfig(plant), ...compiled.issues]
       const record = store.saveDraft({ kind: 'plant', version: plant.configVersion, payload: plant, issues })
       if (record.status === 'rejected') {
         console.error('配置校验未通过，拒绝生效：')
         for (const i of record.issues.filter((x) => x.severity === 'error')) console.error(`  [${i.code}] ${i.message}`)
+        process.exitCode = 1
+        break
+      }
+      const errors = issues.filter((i) => i.severity === 'error')
+      if (errors.length > 0) {
+        console.error(`编译/校验存在 ${errors.length} 项错误，拒绝生效：`)
+        for (const e of errors) console.error(`  [${e.code}] ${e.message}`)
         process.exitCode = 1
         break
       }

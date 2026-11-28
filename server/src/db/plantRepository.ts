@@ -1,5 +1,5 @@
 import type { SqlDatabase } from './database'
-import type { PlantConfig } from '../../../src/models/domain/plantConfig'
+import { legacyKindOf, type PlantConfig } from '../../../src/models/domain/plantConfig'
 
 /**
  * P004 产品级实体的持久化（资源层级 / 采集资源 / 规则编排 / OEE 基础）。
@@ -57,7 +57,8 @@ export class PlantRepository {
              equipment_type_id=excluded.equipment_type_id, status=excluded.status, updated_at_ms=excluded.updated_at_ms`,
           [
             e.equipmentId,
-            plant.equipmentTypes.find((t) => t.equipmentTypeId === e.equipmentTypeId)?.category === 'welder' ? 'welder' : 'press',
+            // R04：未知类别落为 unclassified，绝不推断为 press/welder
+            legacyKindOf(plant.equipmentTypes.find((t) => t.equipmentTypeId === e.equipmentTypeId)?.category),
             e.code,
             e.name,
             '',

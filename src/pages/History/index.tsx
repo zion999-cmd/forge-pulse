@@ -379,7 +379,11 @@ export function HistoryPage() {
                       <td className="table-cell">
                         <div className="text-[11.5px] text-slate-200">{row.runtime.config.shortName}</div>
                         <div className="text-[10px] text-muted">
-                          {row.runtime.config.kind === 'press' ? '下压段耗时' : '焊弧持续时间'}
+                          {row.runtime.config.kind === 'press'
+                            ? '下压段耗时'
+                            : row.runtime.config.kind === 'welder'
+                              ? '焊弧持续时间'
+                              : '未定义指标'}
                           {row.anomalies > 0 && <span className="ml-1 text-amber-400">· 异常 {row.anomalies}</span>}
                         </div>
                       </td>
@@ -495,7 +499,9 @@ export function HistoryPage() {
                 {slice(cycles).map((c) => (
                   <tr key={c.id} data-testid="cycle-row" className="transition hover:bg-white/[0.02]">
                     <td className="table-cell">{equipmentName(c.equipmentId)}</td>
-                    <td className="table-cell text-[10.5px] text-muted">{c.kind === 'press' ? '压力机' : '对焊机'}</td>
+                    <td className="table-cell text-[10.5px] text-muted">
+                      {c.kind === 'press' ? '压力机' : '对焊机'}
+                    </td>
                     <td className="table-cell mono text-slate-400">#{c.seq}</td>
                     <td className="table-cell mono">{formatDateTime(c.startAt)}</td>
                     <td className="table-cell mono">{formatTime(c.endAt)}</td>

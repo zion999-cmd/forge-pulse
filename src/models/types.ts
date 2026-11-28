@@ -16,7 +16,16 @@ export type DataQuality = 'good' | 'uncertain' | 'bad'
 /** 触发边沿 */
 export type Edge = 'rising' | 'falling' | 'both'
 
-export type EquipmentKind = 'press' | 'welder'
+/**
+ * 运行时/展示用的设备类别。
+ * - `press` / `welder`：存在对应规则实现的既有类别；
+ * - `unclassified`：产品模型中存在、但**没有**对应规则实现的设备类型（P004.1 R04）。
+ *   权威身份是 `equipment_type_id`，此字段仅为旧 Dashboard/图表适配，禁止据此推断工艺。
+ */
+export type EquipmentKind = 'press' | 'welder' | 'unclassified'
+
+/** 仅用于确有专用算法的类别（周期只能来自有规则的设备） */
+export type LegacyEquipmentKind = 'press' | 'welder'
 
 /** 采集点在动作识别中承担的角色 */
 export type SignalRole = 'cycle-start' | 'cycle-end' | 'arc-detect' | 'aux'
@@ -151,6 +160,8 @@ export interface EquipmentConfig {
   code: string
   line: string
   description: string
+  /** 产品级身份（P004.1 R04）：设备类型权威 ID；`kind` 仅作兼容展示 */
+  equipmentTypeId?: string
   modbus: ModbusChannelConfig
   points: SignalPointConfig[]
   rule: RuleConfig
@@ -262,7 +273,7 @@ export interface CycleSegment {
 export interface CycleRecord {
   id: string
   equipmentId: string
-  kind: EquipmentKind
+  kind: LegacyEquipmentKind
   seq: number
   startAt: number
   endAt: number
@@ -291,7 +302,7 @@ export interface CycleRecord {
 export interface MetricDefinition {
   key: string
   label: string
-  equipmentKind: EquipmentKind
+  equipmentKind: LegacyEquipmentKind
   unit: 'ms' | 'count'
   formula: string
   version: string

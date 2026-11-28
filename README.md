@@ -225,6 +225,7 @@ npm run verify:p002      # 契约 → 规则 → 持久化 → 查询（25 项�
 npm run verify:p003      # Modbus TCP 采集中继：模拟从站 → 采集端 → 持久化 → API/SSE（12 项）
 npm run verify:p003.1    # 可靠性修复回归：逐条确认/队列损坏/快照语义/跨缺口/SSE（15 项）
 npm run verify:p004      # 领域模型与配置体系：多工厂/共享端点/多源/扩点位/规则版本/迁移（12 项）
+npm run verify:p004.1    # 审查修复回归：产线归属/配置激活门槛/异步边界/设备类型身份（9 项）
 npm run config:examples  # 由代码夹具重新生成 server/config/plant.*.json
 npm run config -- validate server/config/plant.multi.json   # 配置校验
 npm run config -- activate server/config/plant.multi.json   # 生效（旧版本自动归档）
@@ -282,4 +283,6 @@ Modbus TCP 模拟从站(7 DI)  →  采集端(轮询/去抖/队列)  →  POST /
 6. 后端已具备契约、持久化、查询与 Modbus 采集（对模拟从站）；**PostgreSQL 生产驱动尚未实现**（P005）。
 7. 后端 API 无认证，仅监听 `127.0.0.1`；生产前需网关鉴权（P005/P007）。
 8. 跨通信缺口的周期会被降级为 `incomplete/bad`（`CYCLE_SPANS_GAP`），缺口期间的动作为不可观测、不做推断。
-9. 正式设备配置在 `server/config/plant.*.json`（`PLANT_CONFIG` 指定）；未指定时仍用 POC 演示配置。PostgreSQL 未实现（P005）。
+9. 正式设备配置在 `server/config/plant.*.json`（`PLANT_CONFIG` 指定）；未指定时仍用 POC 演示配置。配置编译错误会**阻断启动**（不会带错误运行）。
+10. 未知设备类型（如输送机）以 `unclassified` 采集，不套用压力机/焊机规则，也不产生周期。
+11. PostgreSQL 未实现（P005）；异步边界方案见 `docs/architecture/pg-async-boundary.md`。

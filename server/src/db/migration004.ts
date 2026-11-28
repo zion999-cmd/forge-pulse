@@ -15,8 +15,29 @@ import type { EquipmentConfig } from '../../../src/models/types'
  *   - 不以"清库重建"作为迁移结果。
  */
 
+export interface MigrationOptions {
+  now?: number
+  /**
+   * 迁移后写入的工厂/车间身份。
+   * 默认值与 POC 的正式配置（server/config/plant.poc.json）保持一致，
+   * 避免"迁移一套 ID、配置另一套 ID"导致同一实体重复或冲突。
+   * 真实部署可显式覆盖（例如指定客户既有工厂编码）。
+   */
+  factory?: { id: string; code: string; name: string; timezone: string }
+  workshop?: { id: string; code: string; name: string }
+}
+
+const DEFAULT_MIGRATION_RESOURCES = {
+  factory: { id: 'factory-yuxiang', code: 'YX', name: '宇翔钢圈厂', timezone: 'Asia/Shanghai' },
+  workshop: { id: 'ws-main', code: 'MAIN', name: '主车间' },
+}
+
 export interface MigrationReport {
   applied: string[]
+  /** 从配置推导出的产线（lineId → name） */
+  lines: { lineId: string; name: string; equipmentIds: string[] }[]
+  /** 是否重建了 equipment 表（放宽 kind 约束以支持 unclassified） */
+  equipmentTableRebuilt: boolean
   skipped: string[]
   columnsAdded: { table: string; column: string }[]
   entityCounts: Record<string, number>
@@ -89,12 +110,25 @@ export function migrateToP004(
   db: SqlDatabase,
   schemaSql: string,
   configs: EquipmentConfig[],
-  now = Date.now(),
+  optionsOrNow: MigrationOptions | number = Date.now(),
 ): MigrationReport {
+  const options: MigrationOptions = typeof optionsOrNow === 'number' ? { now: optionsOrNow } : optionsOrNow
+  const now = options.now ?? Date.now()
+  const factory = options.factory ?? DEFAULT_MIGRATION_RESOURCES.factory
+  const workshop = options.workshop ?? DEFAULT_MIGRATION_RESOURCES.workshop
   const before = snapshotFacts(db)
   const columnsAdded: { table: string; column: string }[] = []
   const applied: string[] = []
   const skipped: string[] = []
+
+  // R01：产线来自配置声明（不在事务内，返回值也要用）
+  const lineNames = [...new Set(configs.map((c) => (c.line ?? '').trim()).filter(Boolean))].sort()
+  const lineIdByName = new Map<string, string>()
+  lineNames.forEach((name, index) => lineIdByName.set(name, `line-${index + 1}`))
+  let rebuilt = false
+
+  // 0) 先放宽 equipment.kind 约束（必须在事务外：PRAGMA foreign_keys 在事务内无效）
+  rebuilt = ensureEquipmentKindAllowsUnclassified(db)
 
   db.transaction(() => {
     // 1) 补列
@@ -116,25 +150,26 @@ export function migrateToP004(
     db.exec(schemaSql)
     applied.push('schema:create-missing-tables')
 
-    // 3) 回填资源层级（POC 单一工厂/车间/产线）
-    const factoryId = 'factory-yuxiang'
-    const workshopId = 'workshop-main'
-    const lineId = 'line-a'
+    // 3) 回填资源层级：工厂/车间来自迁移选项，产线来自配置声明（R01）
+    const factoryId = factory.id
+    const workshopId = workshop.id
     db.run(
       `INSERT INTO factory (factory_id, code, name, status, timezone, metadata, created_at_ms, updated_at_ms)
        VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(factory_id) DO NOTHING`,
-      [factoryId, 'YX', '宇翔钢圈厂', 'active', 'Asia/Shanghai', '{}', now, now],
+      [factoryId, factory.code, factory.name, 'active', factory.timezone, '{}', now, now],
     )
     db.run(
       `INSERT INTO workshop (workshop_id, factory_id, code, name, status, created_at_ms, updated_at_ms)
        VALUES (?,?,?,?,?,?,?) ON CONFLICT(workshop_id) DO NOTHING`,
-      [workshopId, factoryId, 'MAIN', '主车间', 'active', now, now],
+      [workshopId, factoryId, workshop.code, workshop.name, 'active', now, now],
     )
-    db.run(
-      `INSERT INTO production_line (line_id, workshop_id, code, name, status, metadata, created_at_ms, updated_at_ms)
-       VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(line_id) DO NOTHING`,
-      [lineId, workshopId, 'A', '冲压线 A', 'active', '{}', now, now],
-    )
+    lineNames.forEach((name, index) => {
+      db.run(
+        `INSERT INTO production_line (line_id, workshop_id, code, name, status, metadata, created_at_ms, updated_at_ms)
+         VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(line_id) DO UPDATE SET name = excluded.name`,
+        [lineIdByName.get(name)!, workshopId, `L${index + 1}`, name, 'active', '{}', now, now],
+      )
+    })
 
     // 设备类型（按 kind 建立）
     const typeByKind: Record<string, { id: string; code: string; name: string; category: string }> = {
@@ -167,11 +202,15 @@ export function migrateToP004(
         config.id,
       ])
 
-      // 归属（POC：全部落在 line-a，从最早事件起生效）
+      // 归属：按设备自己声明的产线回填（R01），不再统一塞到 line-a
+      const equipmentLineId = lineIdByName.get((config.line ?? '').trim())
+      if (!equipmentLineId) {
+        throw new Error(`设备 ${config.id} 未声明产线（config.line），无法迁移归属性`)
+      }
       db.run(
         `INSERT INTO equipment_assignment (assignment_id, equipment_id, line_id, effective_from_ms, effective_to_ms, note)
-         VALUES (?,?,?,?,?,?) ON CONFLICT(assignment_id) DO NOTHING`,
-        [`asg-${config.id}-a`, config.id, lineId, earliest, null, 'POC 初始归属（迁移回填）'],
+         VALUES (?,?,?,?,?,?) ON CONFLICT(assignment_id) DO UPDATE SET line_id = excluded.line_id`,
+        [`asg-${config.id}-initial`, config.id, equipmentLineId, earliest, null, '迁移回填（按配置声明的产线）'],
       )
 
       // 端点（POC 假设一设备一端点，历史事实不变；产品模型允许共享）
@@ -321,9 +360,17 @@ export function migrateToP004(
 
   const count = (table: string) => Number(db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM ${table}`)?.c ?? 0)
 
+  const lines = lineNames.map((name) => ({
+    lineId: lineIdByName.get(name)!,
+    name,
+    equipmentIds: configs.filter((c) => (c.line ?? '').trim() === name).map((c) => c.id),
+  }))
+
   return {
     applied,
     skipped,
+    lines,
+    equipmentTableRebuilt: rebuilt,
     columnsAdded,
     entityCounts: {
       factory: count('factory'),
@@ -346,4 +393,58 @@ export function migrateToP004(
     factsAfter: after,
     preserved,
   }
+}
+
+/**
+ * 旧库的 `equipment.kind` CHECK 只允许 press/welder。
+ * 产品模型允许"未分类设备"（R04），因此迁移时若发现约束未放宽则重建该表。
+ *
+ * 重建过程关闭外键检查并在同一事务内完成，重建后执行 foreign_key_check；
+ * 事实表（signal_event 等）不参与重建，仅其 REFERENCES equipment 的文本继续有效。
+ */
+function ensureEquipmentKindAllowsUnclassified(db: SqlDatabase): boolean {
+  const row = db.get<{ sql: string }>(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'equipment'",
+  )
+  if (!row?.sql) return false
+  if (row.sql.includes('unclassified')) return false
+
+  const cols = new Set(db.all<{ name: string }>('PRAGMA table_info(equipment)').map((c) => c.name))
+  const hasStatus = cols.has('status')
+
+  db.exec('PRAGMA foreign_keys = OFF')
+  try {
+    db.transaction(() => {
+      db.exec(`CREATE TABLE equipment_p4 (
+        equipment_id      TEXT PRIMARY KEY,
+        kind              TEXT NOT NULL CHECK (kind IN ('press', 'welder', 'unclassified')),
+        code              TEXT NOT NULL UNIQUE,
+        name              TEXT NOT NULL,
+        line              TEXT NOT NULL,
+        rule_version      TEXT NOT NULL,
+        modbus_host       TEXT NOT NULL,
+        modbus_port       INTEGER NOT NULL,
+        modbus_unit_id    INTEGER NOT NULL,
+        poll_interval_ms  INTEGER NOT NULL,
+        created_at_ms     INTEGER NOT NULL,
+        updated_at_ms     INTEGER NOT NULL,
+        equipment_type_id TEXT${hasStatus ? ",\n        status            TEXT NOT NULL DEFAULT 'active'" : ''}
+      )`)
+      db.exec(`INSERT INTO equipment_p4 (
+        equipment_id, kind, code, name, line, rule_version, modbus_host, modbus_port,
+        modbus_unit_id, poll_interval_ms, created_at_ms, updated_at_ms${hasStatus ? ', status' : ''})
+        SELECT equipment_id, kind, code, name, line, rule_version, modbus_host, modbus_port,
+        modbus_unit_id, poll_interval_ms, created_at_ms, updated_at_ms${hasStatus ? ', status' : ''}
+        FROM equipment`)
+      db.exec('DROP TABLE equipment')
+      db.exec('ALTER TABLE equipment_p4 RENAME TO equipment')
+    })
+    const violations = db.all('PRAGMA foreign_key_check')
+    if (violations.length > 0) {
+      throw new Error(`equipment 表重建后存在外键违规：${JSON.stringify(violations).slice(0, 200)}`)
+    }
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON')
+  }
+  return true
 }

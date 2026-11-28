@@ -16,7 +16,8 @@
 | P002 | 事件契约 / 持久化模型 / 后端架构定型 | **已完成**：架构定型 + 最小验证 25/25 | `docs/handoffs/P002.md`、`docs/p002-verification.md`、`docs/architecture/*` |
 | P003 | Modbus TCP 采集端 / 模拟从站 / 摄入闭环 | **已完成**：12/12 集成验证 + 真 TCP 端到端 smoke | `docs/handoffs/P003.md`、`docs/p003-verification.md`、`docs/p003-e2e-evidence.md` |
 | P003.1 | 可靠性修复（F01–F05） | **已完成**：15/15 新增用例，三套回归全绿 | `docs/handoffs/P003.1.md`、`docs/p003-1-verification.md` |
-| P004 | 产品领域模型 / 配置体系 / 规则架构 | **已完成**：V1–V10 + C1 + S1 = 12/12，四套回归全绿 | `docs/handoffs/P004.md`、`docs/p004-verification.md`、`docs/architecture/domain-model.md` |
+| P004 | 产品领域模型 / 配置体系 / 规则架构 | **已完成**：V1–V10 + C1 + S1 = 12/12 | `docs/handoffs/P004.md`、`docs/p004-verification.md`、`docs/architecture/domain-model.md` |
+| P004.1 | 独立审查修复（R01–R04） | **已完成**：9/9 新增回归；R01/R02/R04 已修，R03 方案 + 过渡桥验证 | `docs/handoffs/P004.1.md`、`docs/p004-1-verification.md`、`docs/architecture/pg-async-boundary.md` |
 
 > P000 的「P001 待独立核验」已于 2026-11-28 在干净克隆完成，结论见 `docs/handoffs/P001.md` §2。
 
@@ -34,6 +35,7 @@
 | 采集链路验证 `npm run verify:p003` | ✅ **12/12**（`docs/p003-verification.md`） |
 | 可靠性修复验证 `npm run verify:p003.1` | ✅ **15/15**（`docs/p003-1-verification.md`） |
 | 领域模型验证 `npm run verify:p004` | ✅ **12/12**（`docs/p004-verification.md`） |
+| 审查修复验证 `npm run verify:p004.1` | ✅ **9/9**（`docs/p004-1-verification.md`） |
 | 配置 CLI `npm run config` | ✅ validate / activate / list / rollback 手工验证通过 |
 | 服务端类型检查 `npm run typecheck:server` | ✅ 通过 |
 | 后端服务 `npm run server` | 可用（`http://127.0.0.1:8090`；设置 `INGEST_TOKEN` 后开放写入） |
@@ -76,6 +78,9 @@
 
 ## 6. 下一步（P005 范围，`docs/proposals/P00x.md`）
 
+> R03 已确定演进方案：**异步原生化**（`SqlDatabase` → Promise），过渡期可用已验证的 worker 同步门面；
+> 详见 `docs/architecture/pg-async-boundary.md`。
+
 1. **PostgreSQL 驱动**：实现现有 `SqlDatabase` 接口，方言差异（BOOLEAN/BIGINT/JSONB/事务）实测；连接配置化，禁止静默回退 SQLite。
 2. **在真实 PG 上复跑**：P002 25 + P003 12 + P003.1 15 + P004 12 作为验收门槛；P003.1→P004 迁移在 PG 重放。
 3. **故障演练**：DB 不可用、连接中断、提交失败、确认丢失、采集端重启。
@@ -96,6 +101,9 @@
 | `docs/architecture/acquisition-model.md` | 采集器/端点/通道/逻辑点/绑定（共享端点、多端点） |
 | `docs/architecture/rule-architecture.md` | 设备类型 → 规则实现 → 版本 → 角色绑定 → 派生 |
 | `docs/architecture/oee-domain-model.md` | OEE 基础模型与数据质量要求（仅结构） |
+| `docs/architecture/pg-async-boundary.md` | PostgreSQL 异步边界方案（R03）：方案对比、改造清单、方言差异、P005 门槛 |
+| `docs/p004-1-verification.md` | P004.1 审查修复验证（R01–R04，9 项） |
+| `docs/handoffs/P004.1.md` | P004.1 执行交接（逐项修复方式与证据） |
 | `docs/p004-verification.md` | P004 架构验证记录（V1–V10 + C1 + S1） |
 | `docs/handoffs/P004.md` | P004 执行交接（决策、V1–V10、风险、P005 入口） |
 | `docs/architecture/backend-design.md` | 代码审查结论、路线 A/B/A′ 选型、可靠性矩阵、P003–P007 计划 |
@@ -128,6 +136,7 @@
 | 2026-11-28 | P003 实施完成：Modbus TCP 模拟从站、采集端、`POST /api/v1/ingest`、SSE 增量推送；12/12 集成验证通过，端到端真值误差 +3~+4ms |
 | 2026-11-28 | P003.1 修复完成：逐条确认（F01）、队列损坏隔离与打捞（F02）、快照语义（F03）、跨缺口周期降级（F04）、SSE 先订阅后补齐（F05）；15/15 新用例 + 三套回归全绿 |
 | 2026-11-28 | P004 完成：资源层级/采集资源/规则编排/OEE 基础模型 + 配置校验与生命周期 + P003.1→P004 幂等迁移；V1–V10 12/12，四套既有回归全绿；PostgreSQL 驱动顺延 P005（`P00x.md` 范围） |
+| 2026-11-28 | P004.1 审查修复：R01 产线按配置声明回填、R02 编译错误阻断生产配置、R03 异步边界方案 + worker 过渡桥验证、R04 设备类型身份（unclassified 不落 press）；9/9 新增用例，五套回归全绿 |
 
 ---
 

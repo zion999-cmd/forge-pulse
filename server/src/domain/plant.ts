@@ -25,7 +25,19 @@ export interface LoadedPlant {
   plant: PlantConfig
   compiled: CompiledEquipment[]
   equipment: EquipmentConfig[]
+  /** 「有意无规则」的设备（产品模型允许，只采集） */
+  intentionalUnruled: string[]
   issues: ValidationIssue[]
+}
+
+export class PlantConfigError extends Error {
+  constructor(
+    message: string,
+    readonly issues: ValidationIssue[],
+  ) {
+    super(message)
+    this.name = 'PlantConfigError'
+  }
 }
 
 export function loadPlantConfig(path: string): PlantConfig {
@@ -40,14 +52,35 @@ export function loadPlantConfig(path: string): PlantConfig {
   return raw
 }
 
-export function loadPlant(path: string, at = Date.now()): LoadedPlant {
+/**
+ * 加载并编译生产配置。
+ *
+ * `strict=true`（默认）：出现任何 error 级问题（校验失败或规则编译失败）即抛错，
+ * **不允许**带着编译错误继续作为生产配置运行（P004.1 R02）。
+ *
+ * 有意声明的"无规则设备"（类型没有任何规则模板）只产生 warning，
+ * 会出现在 `intentionalUnruled` 中，属于合法配置。
+ */
+export function loadPlant(path: string, at = Date.now(), options: { strict?: boolean } = {}): LoadedPlant {
   const plant = loadPlantConfig(path)
   const compiled = compilePlant(plant, { at })
+  const issues = [...validatePlantConfig(plant), ...compiled.issues]
+  const errors = issues.filter((i) => i.severity === 'error')
+  const intentionalUnruled = compiled.equipment.filter((c) => !c.ruleImplemented).map((c) => c.config.id)
+
+  if (options.strict !== false && errors.length > 0) {
+    throw new PlantConfigError(
+      `配置不可用于生产（${errors.length} 项错误）：\n- ${errors.map((e) => `[${e.code}] ${e.message}`).join('\n- ')}`,
+      issues,
+    )
+  }
+
   return {
     plant,
     compiled: compiled.equipment,
     equipment: compiled.equipment.map((c) => c.config),
-    issues: [...validatePlantConfig(plant), ...compiled.issues],
+    intentionalUnruled,
+    issues,
   }
 }
 

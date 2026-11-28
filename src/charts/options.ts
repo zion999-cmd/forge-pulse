@@ -97,7 +97,8 @@ export function activityRatioOption(runtimes: EquipmentRuntime[]): EChartsCoreOp
       formatter: (p: unknown) => {
         const item = p as { name: string; value: number; dataIndex: number }
         const rt = runtimes[item.dataIndex]
-        const label = rt.config.kind === 'press' ? '下压 + 到底时长' : '焊弧有效时长'
+        const label =
+          rt.config.kind === 'press' ? '下压 + 到底时长' : rt.config.kind === 'welder' ? '焊弧有效时长' : '无工艺指标（规则未配置）'
         return `${item.name}<br/><b>${(item.value * 100).toFixed(1)}%</b><br/>口径：${label} / 观测窗口`
       },
     },
@@ -167,7 +168,12 @@ export function cycleDurationOption(runtime: EquipmentRuntime): EChartsCoreOptio
     },
     series: [
       {
-        name: runtime.config.kind === 'press' ? '下压段耗时' : '焊弧持续时间',
+        name:
+          runtime.config.kind === 'press'
+            ? '下压段耗时'
+            : runtime.config.kind === 'welder'
+              ? '焊弧持续时间'
+              : '未定义指标',
         type: 'line',
         smooth: false,
         symbol: 'circle',
@@ -204,7 +210,7 @@ export function historyMetricOption(runtimes: EquipmentRuntime[], cycles: CycleR
       .filter((c) => c.equipmentId === r.config.id)
       .sort((a, b) => a.startAt - b.startAt)
     return {
-      name: `${r.config.shortName} · ${r.config.kind === 'press' ? '下压段' : '焊弧'}`,
+      name: `${r.config.shortName} · ${r.config.kind === 'press' ? '下压段' : r.config.kind === 'welder' ? '焊弧' : '无规则'}`,
       type: 'line' as const,
       smooth: true,
       symbol: 'none',

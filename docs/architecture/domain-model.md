@@ -67,7 +67,7 @@
 | --- | --- |
 | 运行时模型 | 新配置**编译成**既有 `EquipmentConfig`（`compilePlant`），因此 `derive.ts`、ingest、API 不需要第二套实现 |
 | 默认配置 | 未设置 `PLANT_CONFIG` 时仍用 `src/mock/equipmentConfig.ts`（POC 演示默认）；正式环境用 `server/config/plant.*.json` |
-| 旧的 `equipment.kind` 列 | 保留为兼容列（DB 约束仅 press/welder）；**类型以 `equipment_type_id` 为准**，`kind` 仅供旧读路径 |
+| 旧的 `equipment.kind` 列 | 保留为兼容列；**类型以 `equipment_type_id` 为准**。P004.1 起 `kind` 只允许 `press`/`welder`/`unclassified`，未知类型不再被写成 `press`（见 §7） |
 | 旧的 `signal_point` 通道列 | 保留（兼容 P002/P003 路径）；P004 起以 `acquisition_channel` + `signal_binding` 为准，迁移已双写回填 |
 | 规则版本字符串 | 旧 `rule_definition.rule_version` 表保留（历史 `cycle_record.rule_version` 外键依赖），新模型用 `rule_template` + `rule_version_def`，迁移时同 ID 回填 |
 
@@ -89,11 +89,24 @@
 
 ---
 
+## 7. 旧类别适配（P004.1 R04）
+
+```ts
+// src/models/domain/plantConfig.ts
+legacyKindOf(category) // 'press' → press；'welder' → welder；其余 → 'unclassified'
+```
+
+- 权威身份：`EquipmentConfig.equipmentTypeId` + DB `equipment.equipment_type_id`；
+- `EquipmentConfig.kind` 仅为旧 Dashboard/图表适配字段，`unclassified` 不允许被渲染成压力机或焊机
+  （图表显示"未定义指标"，卡片显示"未分类设备"并跳转采集诊断）；
+- `CycleRecord.kind` 收窄为 `press | welder`：**周期只能来自有规则的设备**，未分类设备不产生周期；
+- 旧库的 `equipment.kind` CHECK 由迁移重建放宽（`migrateToP004` 的 `equipmentTableRebuilt`），重建后执行 `foreign_key_check`。
+
 ## 5. 领域模型落地清单
 
 | 提案要求 | 实现位置 |
 | --- | --- |
-| 工厂/车间/产线/设备/归属 | `src/models/domain/resources.ts` + `factory` / `workshop` / `production_line` / `equipment_assignment` |
+| 工厂/车间/产线/设备/归属 | `src/models/domain/resources.ts` + `factory` / `workshop` / `production_line` / `equipment_assignment`（迁移时产线**按设备声明的 linea 名称推导**，见 P004.1 R01） |
 | 采集器/端点/通道/逻辑点/绑定 | `src/models/domain/acquisition.ts` + `collector` / `acquisition_endpoint` / `acquisition_channel` / `signal_binding` |
 | 设备类型 + 规则实现注册 | `src/models/domain/rules.ts`、`ruleRegistry.ts` + `equipment_type` / `rule_template` |
 | 规则版本 + 设备绑定 + 角色绑定 + 阶段定义 | `src/models/domain/rules.ts` + `rule_version_def` / `equipment_rule_binding` / `signal_role_binding` / `process_phase_definition` |

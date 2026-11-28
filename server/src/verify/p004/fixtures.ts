@@ -39,7 +39,9 @@ const WELDER_RULE_V1 = {
 export function buildPocPlant(): PlantConfig {
   const factoryId = 'factory-yuxiang'
   const workshopId = 'ws-main'
-  const lineId = 'line-a'
+  // 与迁移推导规则一致：按产线名称排序生成 line-1 / line-2
+  const pressLineId = 'line-1'
+  const welderLineId = 'line-2'
   const points = DEFAULT_EQUIPMENT.flatMap((e) =>
     e.points.map((p) => ({
       pointId: p.id,
@@ -61,7 +63,10 @@ export function buildPocPlant(): PlantConfig {
       { factoryId, code: 'YX', name: '宇翔钢圈厂', status: 'active', timezone: 'Asia/Shanghai' },
     ],
     workshops: [{ workshopId, factoryId, code: 'MAIN', name: '主车间', status: 'active' }],
-    lines: [{ lineId, workshopId, code: 'A', name: '冲压线 A', status: 'active' }],
+    lines: [
+      { lineId: pressLineId, workshopId, code: 'L1', name: '冲压线 A', status: 'active' },
+      { lineId: welderLineId, workshopId, code: 'L2', name: '焊接单元 B', status: 'active' },
+    ],
     equipmentTypes: [
       { equipmentTypeId: 'type-hydraulic-press', code: 'hydraulic-press', name: '液压压力机', category: 'press' },
       { equipmentTypeId: 'type-butt-welder', code: 'butt-welder', name: '对焊机', category: 'welder' },
@@ -76,10 +81,10 @@ export function buildPocPlant(): PlantConfig {
     assignments: DEFAULT_EQUIPMENT.map((e) => ({
       assignmentId: `asg-${e.id}-poc`,
       equipmentId: e.id,
-      lineId,
+      lineId: e.kind === 'welder' ? welderLineId : pressLineId,
       effectiveFrom: T0,
       effectiveTo: null,
-      note: 'POC 初始归属',
+      note: 'POC 初始归属（按设备实际产线）',
     })),
     collectors: [
       { collectorId: 'collector-poc', name: 'POC 采集器', status: 'active', configVersion: 'poc-v1' },

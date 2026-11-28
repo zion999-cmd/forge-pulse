@@ -339,6 +339,23 @@ export function assertValidPlantConfig(plant: PlantConfig): void {
 /* 编译：配置包 → 现有运行时设备模型                                     */
 /* ------------------------------------------------------------------ */
 
+/**
+ * 显式旧类别适配（P004.1 R04）
+ *
+ * 产品级身份是 `equipmentTypeId`；`kind` 只是为了旧 Dashboard/图表能渲染。
+ * 未知类别**不得**被推断为 press（或 welder），必须落为 `unclassified`。
+ */
+export function legacyKindOf(category: string | undefined): 'press' | 'welder' | 'unclassified' {
+  switch (category) {
+    case 'press':
+      return 'press'
+    case 'welder':
+      return 'welder'
+    default:
+      return 'unclassified'
+  }
+}
+
 export interface CompiledEquipment {
   config: EquipmentConfig
   equipmentTypeId: string
@@ -417,6 +434,13 @@ export function compilePlant(plant: PlantConfig, options: { at: number }): Compi
     const ruleDef = ruleVersion ? plant.ruleDefinitions.find((d) => d.ruleId === ruleVersion.ruleId) : undefined
     const impl = ruleDef ? getRuleImplementation(ruleDef.implementationKey) : undefined
 
+    /**
+     * R02：区分「有意声明的无规则设备」与「意外编译失败」。
+     * - 该设备类型没有任何规则模板 → 只采集（warning，属声明式意图）
+     * - 该类型有规则模板/版本，却编译不出规则 → error（配置错误，必须阻断）
+     */
+    const typeHasRuleTemplate = plant.ruleDefinitions.some((rd) => rd.equipmentTypeId === equipment.equipmentTypeId)
+
     const rolePointIds: Record<string, string> = {}
     if (ruleVersion) {
       for (const rb of plant.roleBindings.filter(
@@ -450,7 +474,17 @@ export function compilePlant(plant: PlantConfig, options: { at: number }): Compi
             : `规则实现 ${ruleDef.implementationKey} 未注册`,
         equipmentTypeCode: type?.code,
       }
-      issues.push(warn('compile.rule_unconfigured', `设备 ${equipment.equipmentId} 无可用规则：${rule.reason}`, equipment.equipmentId))
+      if (typeHasRuleTemplate) {
+        issues.push(
+          err(
+            'compile.rule_binding_missing',
+            `设备 ${equipment.equipmentId} 的类型已声明规则实现，但缺少可用的规则绑定/版本：${rule.reason}`,
+            equipment.equipmentId,
+          ),
+        )
+      } else {
+        issues.push(warn('compile.rule_not_configured', `设备 ${equipment.equipmentId} 未声明规则实现，将只采集原始事件`, equipment.equipmentId))
+      }
     } else {
       const built = impl.build({
         ruleVersionId: ruleVersion.ruleVersionId,
@@ -487,12 +521,13 @@ export function compilePlant(plant: PlantConfig, options: { at: number }): Compi
       endpointIds,
       config: {
         id: equipment.equipmentId,
-        kind: type?.category === 'welder' ? 'welder' : 'press',
+        kind: legacyKindOf(type?.category),
         name: equipment.name,
         shortName: equipment.name,
         code: equipment.code,
         line: line?.name ?? '未分配产线',
         description: `${type?.name ?? '未知类型'}（${type?.code ?? '-'}）`,
+        equipmentTypeId: equipment.equipmentTypeId,
         modbus: {
           host: primary?.host ?? '127.0.0.1',
           port: primary?.port ?? 502,

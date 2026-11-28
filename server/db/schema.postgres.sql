@@ -13,7 +13,7 @@
 
 CREATE TABLE IF NOT EXISTS equipment (
   equipment_id   TEXT PRIMARY KEY,
-  kind           TEXT NOT NULL CHECK (kind IN ('press', 'welder')),
+  kind           TEXT NOT NULL CHECK (kind IN ('press', 'welder', 'unclassified')),
   code           TEXT NOT NULL UNIQUE,
   name           TEXT NOT NULL,
   line           TEXT NOT NULL,

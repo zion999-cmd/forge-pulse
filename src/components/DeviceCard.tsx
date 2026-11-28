@@ -10,8 +10,15 @@ export function DeviceCard({ runtime, now }: { runtime: EquipmentRuntime; now: n
   const offline = state.commStatus === 'offline'
   const active = state.phase !== 'idle' && state.phase !== 'unknown'
   const duration = state.phaseSince ? now - state.phaseSince : 0
-  const href = config.kind === 'press' ? `/press/${config.id}` : `/welder/${config.id}`
+  // 未分类设备（产品模型中的新类型）没有专属详情页：跳到采集诊断，避免误导为压力机/焊机
+  const href =
+    config.kind === 'press'
+      ? `/press/${config.id}`
+      : config.kind === 'welder'
+        ? `/welder/${config.id}`
+        : '/diagnostics'
   const isPress = config.kind === 'press'
+  const isWelder = config.kind === 'welder'
 
   return (
     <Link
@@ -29,10 +36,14 @@ export function DeviceCard({ runtime, now }: { runtime: EquipmentRuntime; now: n
         <div className="flex items-start gap-2.5">
           <span
             className={`mt-0.5 grid h-8 w-8 place-items-center rounded-lg border ${
-              isPress ? 'border-blue-500/25 bg-blue-500/10 text-blue-400' : 'border-amber-500/25 bg-amber-500/10 text-amber-400'
+              isPress
+                ? 'border-blue-500/25 bg-blue-500/10 text-blue-400'
+                : isWelder
+                  ? 'border-amber-500/25 bg-amber-500/10 text-amber-400'
+                  : 'border-slate-500/25 bg-slate-500/10 text-slate-400'
             }`}
           >
-            <Icon name={isPress ? 'press' : 'welder'} size={16} />
+            <Icon name={isPress ? 'press' : isWelder ? 'welder' : 'cpu'} size={16} />
           </span>
           <div>
             <div className="flex items-center gap-1.5">
@@ -49,7 +60,7 @@ export function DeviceCard({ runtime, now }: { runtime: EquipmentRuntime; now: n
 
       <div className="mt-3 grid grid-cols-[1fr_auto] items-end gap-2 px-4">
         <div>
-          <div className="label">{isPress ? '当前动作' : '焊弧状态'}</div>
+          <div className="label">{isPress ? '当前动作' : isWelder ? '焊弧状态' : '采集状态'}</div>
           <div className="mt-0.5 text-[16px] font-medium text-slate-100" data-testid={`card-phase-${config.id}`}>
             {offline ? '状态未知' : state.phaseLabel}
             {state.phaseInferred && !offline && <span className="ml-1 text-[10px] text-amber-400">推断</span>}

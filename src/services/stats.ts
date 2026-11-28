@@ -26,11 +26,20 @@ export function cycleMetricSummary(cycles: CycleRecord[], equipmentId?: string):
 }
 
 export function metricLabel(kind: EquipmentKind): string {
-  return kind === 'press' ? '下压段耗时' : '焊弧持续时间'
+  if (kind === 'press') return '下压段耗时'
+  if (kind === 'welder') return '焊弧持续时间'
+  return '未定义指标'
 }
 
-export function metricUnit(kind: EquipmentKind): string {
-  return kind === 'press' ? 'ms' : 'ms'
+/** 类别中文名（含未分类，避免把未知设备显示成焊机） */
+export function equipmentKindLabel(kind: EquipmentKind): string {
+  if (kind === 'press') return '压力机'
+  if (kind === 'welder') return '对焊机'
+  return '未分类设备'
+}
+
+export function metricUnit(_kind: EquipmentKind): string {
+  return 'ms'
 }
 
 export const EVENT_KIND_LABEL: Record<EquipmentEvent['kind'], string> = {
