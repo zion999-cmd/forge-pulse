@@ -1,7 +1,7 @@
 # 验收记录 · YUXIANG-DASHBOARD-P001
 
 - 执行时间：2026-11-28T03:05:06.008Z
-- 目标地址：http://localhost:5180（Vite dev server）
+- 目标地址：http://localhost:5173（Vite dev server）
 - 浏览器：Chrome（Playwright） · 视口 1920×1080 / 1600 / 1440 / 1280
 - 结果：**77/77 项通过**，无失败项
 
