@@ -1,0 +1,159 @@
+import type { EquipmentConfig, EquipmentRuntime } from '../../../src/models/types'
+import type {
+  AcquisitionHealthRecord,
+  CycleDto,
+  DataGap,
+  EquipmentStateDto,
+  HealthDto,
+  PhaseDto,
+  SignalEventDto,
+} from '../../../src/models/contract'
+import { metricDefinitionOf, observedAtOf, receivedAtOf, timePair } from '../../../src/models/contract'
+
+export function signalEventToDto(ev: Extract<import('../../../src/models/types').EquipmentEvent, { kind: 'signal' }>): SignalEventDto {
+  return {
+    eventId: ev.id,
+    dedupeKey: ev.dedupeKey ?? ev.id,
+    equipmentId: ev.equipmentId,
+    pointId: ev.pointId,
+    channel: ev.channel,
+    level: ev.level,
+    edge: ev.edge,
+    observedAt: timePair(observedAtOf(ev)),
+    receivedAt: timePair(receivedAtOf(ev)),
+    sequence: ev.sequence ?? null,
+    quality: ev.quality,
+    collectorId: ev.collectorId ?? null,
+    schemaVersion: ev.schemaVersion ?? 1,
+  }
+}
+
+export function cycleToDto(c: EquipmentRuntime['cycles'][number]): CycleDto {
+  const def = metricDefinitionOf(c.metric.key)
+  return {
+    cycleKey: c.cycleKey ?? `${c.equipmentId}|${Math.round(c.startAt)}|${c.ruleVersion ?? 'unknown'}`,
+    equipmentId: c.equipmentId,
+    kind: c.kind,
+    metric: {
+      key: c.metric.key,
+      label: c.metric.label,
+      valueMs: Math.round(c.metric.valueMs),
+      unit: 'ms',
+      definitionVersion: def?.version ?? 'v1',
+    },
+    startedAt: timePair(c.startAt),
+    endedAt: timePair(c.endAt),
+    totalMs: Math.round(c.totalMs),
+    segments: c.segments.map((s) => ({
+      key: s.key,
+      label: s.label,
+      startAt: timePair(s.startAt),
+      endAt: timePair(s.endAt),
+      durationMs: Math.round(s.durationMs),
+    })),
+    status: c.status,
+    statusNote: c.statusNote ?? null,
+    quality: c.quality,
+    ruleVersion: c.ruleVersion ?? 'unknown',
+    evidenceEventIds: c.evidenceEventIds ?? [],
+  }
+}
+
+export function phaseToDto(p: EquipmentRuntime['phases'][number]): PhaseDto {
+  return {
+    phaseId: p.id,
+    equipmentId: p.equipmentId,
+    phase: p.phase,
+    enteredAt: timePair(p.enteredAt),
+    exitedAt: p.exitedAt == null ? null : timePair(p.exitedAt),
+    durationMs: Math.round(p.durationMs),
+    inferred: p.inferred,
+    ruleVersion: p.ruleVersion,
+    evidenceEventIds: p.evidenceEventIds,
+    quality: p.quality,
+  }
+}
+
+export function stateToDto(runtime: EquipmentRuntime): EquipmentStateDto {
+  const { state, config } = runtime
+  return {
+    equipmentId: config.id,
+    commStatus: state.commStatus,
+    phase: state.phase,
+    phaseLabel: state.phaseLabel,
+    phaseSince: state.phaseSince == null ? null : timePair(state.phaseSince),
+    phaseInferred: state.phaseInferred,
+    points: runtime.points.map((p) => {
+      const ps = state.points[p.id]
+      return {
+        pointId: p.id,
+        channel: p.channel,
+        name: p.name,
+        level: ps?.level ?? 0,
+        active: ps?.active ?? false,
+        quality: ps?.quality ?? 'good',
+      }
+    }),
+    quality: state.quality,
+    qualityReason: state.qualityReason,
+    lastCommAt: state.lastCommAt == null ? null : timePair(state.lastCommAt),
+    evaluatedAt: timePair(runtime.stats.windowEnd),
+    activeCycle: state.activeCycle
+      ? {
+          cycleKey:
+            state.activeCycle.cycleKey ??
+            `${state.activeCycle.equipmentId}|${Math.round(state.activeCycle.startAt)}|${runtime.rule.version}`,
+          startedAt: timePair(state.activeCycle.startAt),
+          elapsedMs: Math.round(state.activeCycle.totalMs),
+        }
+      : null,
+  }
+}
+
+export function healthToDto(health: AcquisitionHealthRecord, gaps: DataGap[]): HealthDto {
+  const openGap = gaps.find((g) => g.toAt == null) ?? null
+  return {
+    ...health,
+    updatedAtIso: new Date(health.updatedAt).toISOString(),
+    gap: openGap
+      ? {
+          id: openGap.id,
+          fromAt: new Date(openGap.fromAt).toISOString(),
+          toAt: null,
+          reason: openGap.reason,
+        }
+      : null,
+  }
+}
+
+export function equipmentToDto(config: EquipmentConfig) {
+  return {
+    equipmentId: config.id,
+    kind: config.kind,
+    code: config.code,
+    name: config.name,
+    line: config.line,
+    modbus: {
+      host: config.modbus.host,
+      port: config.modbus.port,
+      unitId: config.modbus.unitId,
+      pollIntervalMs: config.modbus.pollIntervalMs,
+      timeoutMs: config.modbus.timeoutMs,
+    },
+    ruleVersion: config.rule.version,
+    ruleVerified: config.rule.verified,
+    points: config.points.map((p) => ({
+      pointId: p.id,
+      channel: p.channel,
+      name: p.name,
+      sensorName: p.sensorName,
+      registerType: p.registerType,
+      address: p.address,
+      activeLevel: p.activeLevel,
+      triggerEdge: p.triggerEdge,
+      role: p.role,
+      verified: p.verified,
+      simulated: p.simulated,
+    })),
+  }
+}

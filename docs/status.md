@@ -13,7 +13,7 @@
 | --- | --- | --- | --- |
 | P000 | 工程仓库与交付基线 | **已完成（基线成立）**，3 项待用户决策 | `docs/handoffs/P000.md` |
 | P001 | Dashboard 工厂演示版 | **已完成并独立复核（77/77）**，功能冻结 | `docs/handoffs/P001.md`、`docs/acceptance-report.md`、`docs/proposals/P001.md` §5 |
-| P002 | 事件契约 / 持久化模型 / 后端架构定型 | **提案已收到，待执行**（`docs/proposals/P002.md`） | 本文 §8 评审意见 |
+| P002 | 事件契约 / 持久化模型 / 后端架构定型 | **已完成**：架构定型 + 最小验证 25/25，Dashboard 无回退 | `docs/handoffs/P002.md`、`docs/p002-verification.md`、`docs/architecture/*` |
 
 > P000 的「P001 待独立核验」已于 2026-11-28 在干净克隆完成，结论见 `docs/handoffs/P001.md` §2。
 
@@ -23,10 +23,13 @@
 
 | 项 | 状态 |
 | --- | --- |
-| 构建 `npm run build` | ✅ 通过（`dist` 约 1.0 MB，JS gzip 319 kB） |
+| 构建 `npm run build` | ✅ 通过（`dist` 约 1.0 MB，JS gzip 320 kB） |
 | 静态检查 `npm run lint` | ✅ 0 告警 |
 | 自动验收 `npm run acceptance` | ✅ **77/77**（2026-11-28T03:09Z） |
 | 生产冒烟 `npm run smoke:prod` | ✅ 5 页面 + 演示台 + 0 控制台错误 |
+| 后端验证 `npm run verify:p002` | ✅ **25/25**（`docs/p002-verification.md`） |
+| 服务端类型检查 `npm run typecheck:server` | ✅ 通过 |
+| 后端服务 `npm run server` | 可用（`http://127.0.0.1:8090`，SQLite 验证库 `.data/p002.sqlite`） |
 | 干净克隆复现 `npm ci` → build | ✅ 通过 |
 | 演示站点 `https://devapi.dpdns.org/` | 只读探测 HTTP 200（未验证与当前 HEAD 一致） |
 
@@ -62,15 +65,15 @@
 | 2 | 旧 HTML 原型（`README.txt` / `dashboard/` / `dashboard.zip`） | **确认弃用，不归档**（用户：老版本无用） | P000 §4 的删除限制解除；`docs/handoffs/P000.md` §7-② 记为已结案，无待办 |
 | 3 | P001 提案路径与勾选 | **按实际情况修订** | `docs/proposals/P001.md` §4 已更新为新目录路径与实测证据，§5 清单已勾选并补“仓库与提交”表 |
 
-## 6. 下一步（P002 建议范围）
+## 6. 下一步（P003 范围）
 
-1. 现场核实：DI 有效电平、触发边沿、“到底/回位”语义、对焊机通道清单、Modbus 模块型号与寄存器映射、Unit ID、轮询周期。
-2. 采集服务契约定稿：基于 `docs/modbus-integration.md` 落地 `EquipmentConfig / EquipmentEvent / CycleRecord` 的 REST + WebSocket 契约与时区/时钟约定。
-3. 持久化与断线语义：事件表/时序库选型，断线期间的质量标记与跨断线周期的处理策略。
-4. 实现 `LiveEquipmentProvider` 并通过 `VITE_DATA_SOURCE=live` 切换，页面零改动。
-5. 工程治理：GitHub Actions（lint + build + smoke）、`docs/architecture/`、可选 `apps/` + `services/` monorepo 化（仅在确有必要时）。
+1. **Modbus TCP 采集端**：`modbus-serial` 连接/重连、200ms 轮询、寄存器映射、边沿识别、去抖。
+2. **协议模拟从站**：本地 Modbus TCP server 模拟压力机 2 DI / 焊机 1 DI，可注入断线与电平故障。
+3. **`POST /api/v1/ingest`**：批量投递 + 采集端本地缓冲重投（幂等由 `dedupe_key` 保证）。
+4. **SSE 实时推送**：把事件增量接到 `/api/v1/stream`。
+5. **验收**：断线/恢复演练、重复投递、时钟偏差告警、20 分钟稳定性。
 
----
+P004 起：PostgreSQL 驱动与迁移、增量重算、历史重算对账（详见 `docs/architecture/backend-design.md` §6）。
 
 ## 7. 文档索引
 
@@ -79,6 +82,12 @@
 | `docs/proposals/P000.md` | 工程基线提案（用户撰写） |
 | `docs/proposals/P001.md` | Dashboard 追溯归档（用户撰写） |
 | `docs/proposals/P002.md` | 事件契约 / 持久化 / 后端架构提案（用户撰写；原文件名 `P003.md`，已按提案 §12 更名） |
+| `docs/architecture/event-contract.md` | 统一事件契约 v1（字段语义、幂等、质量、缺口） |
+| `docs/architecture/backend-design.md` | 代码审查结论、路线 A/B/A′ 选型、可靠性矩阵、P003–P007 计划 |
+| `docs/architecture/storage-model.md` | 存储模型（PG/SQLite、主键、索引、事务边界、重算） |
+| `docs/architecture/api-contract.md` | `/api/v1` 契约（端点、DTO、错误码、分页、认证边界） |
+| `docs/p002-verification.md` | P002 最小可运行验证记录（25 项，脚本生成） |
+| `docs/handoffs/P002.md` | P002 执行交接（决策、改动、测试、风险） |
 | `docs/handoffs/P000.md` | 基线执行证据、环境实测、路径对照、风险 |
 | `docs/handoffs/P001.md` | 仓库内独立复核逐条对照 |
 | `docs/acceptance-report.md` | 77 项自动验收明细（脚本生成） |
@@ -94,10 +103,11 @@
 | 日期 | 变更 |
 | --- | --- |
 | 2026-11-28 | 建立仓库基线并纳管 P001；P002 提案评审；用户确认仓库保持 Public、旧原型弃用；P001 提案按实际复核结果修订 |
+| 2026-11-28 | P002 实施完成：统一事件契约、PG/SQLite 存储模型、`/api/v1` 契约、最小可运行验证 25/25；Dashboard 77/77 无回退 |
 
 ---
 
-## 8. P002 提案评审（查阅结论，未开始执行）
+## 8. P002 提案评审（评审结论，已于本轮实施）
 
 > 评审对象：`docs/proposals/P002.md`（原文件名为 `P003.md`，正文自述 `YUXIANG-P002`，已更名为 `P002.md` 以符合其 §12 的文档约定，并避免与 §11 的 P003 阶段冲突）。
 
@@ -121,13 +131,16 @@
 
 由此路线 A（Python 采集 + TS 业务服务复用现有规则）在不重写已验证代码这一点上**证据更强**；若选路线 B，必须同时给出“规则规格单一权威归属”方案与等价性测试，否则违反 §4「保持单一计算口径」。
 
-### 8.3 已识别的契约缺口（P002 需补齐，当前代码尚无）
+### 8.3 已识别的契约缺口（**本轮已补齐**，逐项对应实现）
 
-1. **事件唯一标识不具备幂等语义**：Mock 事件 ID 形如 `sig-<base36 时间>-<自增序号>`（`MockEquipmentProvider.nextId`），重启或重放会变化；§5 要求的稳定 ID 与去重键（如 `equipmentId + pointId + ts + edge + 采集批次`）需在契约层定义。
-2. **缺少「数据缺口」一等对象**：现只有 `DataQuality(good/uncertain/bad)` 与 `CommStatus`，§5/§9 要求的 gap（断线区间、持久化失败区间）无字段承载。
-3. **观测时间 vs 事件发生时间未分离**：现仅有单一 `ts`，§5 要求区分设备时间与接收时间（Modbus 无硬件时间戳场景）。
-4. **周期 ID 由派生层自增生成**（`${equipmentId}-C${seq}`），跨重算不稳定，P002 需定义可复算的确定性 ID 或对账策略。
-5. **测试设施单一**：当前只有 Playwright E2E（77 项）+ 生产冒烟，无单元测试框架；§10 的「最小持久化验证 / 幂等 / 重启一致性」建议引入 vitest 与服务端测试夹具，而不是继续堆 E2E。
+> 实施结果：下列 5 项均已在 P002 落地，见 `docs/architecture/event-contract.md` 与 `docs/handoffs/P002.md`。
+
+
+1. ~~事件唯一标识不具备幂等语义~~ → **已解决**：新增稳定 `dedupeKey = equipmentId|pointId|observedAt|edge|level` + 数据库唯一约束（验证 I1）。
+2. ~~缺少「数据缺口」一等对象~~ → **已解决**：新增 `DataGap` + `data_gap` 表（`comm-loss`/`ingest-failure`/`db-unavailable`），缺口内禁止派生周期（验证 C1/C2）。
+3. ~~观测时间 vs 接收时间未分离~~ → **已解决**：`observedAt`（观测/轮询时刻）与 `receivedAt`（服务接收）分离存储（契约 §3.1）。
+4. ~~周期 ID 跨重算不稳定~~ → **已解决**：`cycleKey = equipmentId|startedAt|ruleVersion` 作为持久化主键（验证 I3/I4）。
+5. **测试设施单一** → **部分解决**：新增 25 项服务端契约/持久化断言（`npm run verify:p002`，自包含夹具，无新框架）；建议 P004 引入 vitest 以覆盖纯函数单测。
 
 ### 8.4 风险提示
 

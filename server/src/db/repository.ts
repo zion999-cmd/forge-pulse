@@ -1,0 +1,607 @@
+import type {
+  CycleRecord,
+  CycleStatus,
+  DataQuality,
+  EquipmentConfig,
+  EquipmentEvent,
+  ProcessPhaseRecord,
+  SignalPointConfig,
+} from '../../../src/models/types'
+import { CONTRACT_VERSION, observedAtOf, receivedAtOf } from '../../../src/models/contract'
+import type { AcquisitionHealthRecord, DataGap } from '../../../src/models/contract'
+import type { SqlDatabase } from './database'
+
+/**
+ * Repository：事实写入 + 派生结果 UPSERT + 查询。
+ * 所有 SQL 保持 SQLite / PostgreSQL 可移植（毫秒整数 + JSON 文本）。
+ */
+export class Repository {
+  constructor(private readonly db: SqlDatabase) {}
+
+  /* ---------------- 元数据 ---------------- */
+
+  upsertEquipment(configs: EquipmentConfig[], now: number): void {
+    for (const c of configs) {
+      this.db.run(
+        `INSERT INTO equipment (equipment_id, kind, code, name, line, rule_version,
+           modbus_host, modbus_port, modbus_unit_id, poll_interval_ms, created_at_ms, updated_at_ms)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(equipment_id) DO UPDATE SET
+           kind=excluded.kind, code=excluded.code, name=excluded.name, line=excluded.line,
+           rule_version=excluded.rule_version, modbus_host=excluded.modbus_host,
+           modbus_port=excluded.modbus_port, modbus_unit_id=excluded.modbus_unit_id,
+           poll_interval_ms=excluded.poll_interval_ms, updated_at_ms=excluded.updated_at_ms`,
+        [
+          c.id,
+          c.kind,
+          c.code,
+          c.name,
+          c.line,
+          c.rule.version,
+          c.modbus.host,
+          c.modbus.port,
+          c.modbus.unitId,
+          c.modbus.pollIntervalMs,
+          now,
+          now,
+        ],
+      )
+
+      this.db.run(
+        `INSERT INTO rule_definition (rule_version, equipment_kind, definition, verified, created_at_ms)
+         VALUES (?,?,?,?,?)
+         ON CONFLICT(rule_version) DO UPDATE SET
+           definition=excluded.definition, verified=excluded.verified`,
+        [c.rule.version, c.kind, JSON.stringify(c.rule), c.rule.verified ? 1 : 0, now],
+      )
+
+      for (const p of c.points) {
+        this.db.run(
+          `INSERT INTO signal_point (point_id, equipment_id, channel, name, sensor_name,
+             register_type, address, active_level, trigger_edge, role, verified, simulated,
+             created_at_ms, updated_at_ms)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(point_id) DO UPDATE SET
+             channel=excluded.channel, name=excluded.name, sensor_name=excluded.sensor_name,
+             register_type=excluded.register_type, address=excluded.address,
+             active_level=excluded.active_level, trigger_edge=excluded.trigger_edge,
+             role=excluded.role, verified=excluded.verified, simulated=excluded.simulated,
+             updated_at_ms=excluded.updated_at_ms`,
+          [
+            p.id,
+            c.id,
+            p.channel,
+            p.name,
+            p.sensorName,
+            p.registerType,
+            p.address,
+            p.activeLevel,
+            p.triggerEdge,
+            p.role,
+            p.verified ? 1 : 0,
+            p.simulated ? 1 : 0,
+            now,
+            now,
+          ],
+        )
+      }
+    }
+  }
+
+  /* ---------------- 事实写入（幂等） ---------------- */
+
+  /**
+   * 写入一批事件，返回实际插入与重复条数。
+   * 依赖 signal_event.dedupe_key / system_event.dedupe_key 唯一约束实现幂等，
+   * 使用 `ON CONFLICT DO NOTHING` + 逐条 changes 计数（方言均支持）。
+   */
+  insertEvents(events: EquipmentEvent[]): { inserted: number; duplicates: number } {
+    let inserted = 0
+    let duplicates = 0
+
+    for (const ev of events) {
+      const dedupeKey = ev.dedupeKey ?? ev.id
+      const observed = observedAtOf(ev)
+      const received = receivedAtOf(ev)
+
+      if (ev.kind === 'signal') {
+        const res = this.db.run(
+          `INSERT INTO signal_event (event_id, dedupe_key, schema_version, equipment_id, point_id,
+             channel, level, edge, observed_at_ms, received_at_ms, sequence, quality, collector_id, rule_version)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(dedupe_key) DO NOTHING`,
+          [
+            ev.id,
+            dedupeKey,
+            ev.schemaVersion ?? CONTRACT_VERSION,
+            ev.equipmentId,
+            ev.pointId,
+            ev.channel,
+            ev.level,
+            ev.edge,
+            observed,
+            received,
+            ev.sequence ?? null,
+            ev.quality,
+            ev.collectorId ?? null,
+            ev.ruleVersion ?? null,
+          ],
+        )
+        if (res.changes > 0) inserted += 1
+        else duplicates += 1
+      } else if (ev.kind === 'comm' || ev.kind === 'anomaly' || ev.kind === 'info') {
+        const res = this.db.run(
+          `INSERT INTO system_event (event_id, dedupe_key, schema_version, equipment_id, kind,
+             observed_at_ms, received_at_ms, sequence, quality, status, code, severity, message,
+             latency_ms, collector_id)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(dedupe_key) DO NOTHING`,
+          [
+            ev.id,
+            dedupeKey,
+            ev.schemaVersion ?? CONTRACT_VERSION,
+            ev.equipmentId,
+            ev.kind,
+            observed,
+            received,
+            ev.sequence ?? null,
+            ev.quality,
+            ev.kind === 'comm' ? ev.status : null,
+            ev.kind === 'anomaly' ? ev.code : null,
+            ev.kind === 'anomaly' ? ev.severity : null,
+            ev.kind === 'comm' ? ev.detail : ev.kind === 'anomaly' ? ev.message : ev.message,
+            ev.kind === 'comm' ? (ev.latencyMs ?? null) : null,
+            ev.collectorId ?? null,
+          ],
+        )
+        if (res.changes > 0) inserted += 1
+        else duplicates += 1
+      } else {
+        // cycle / phase 事件属于派生内容，不作为原始事实入库（避免与派生表重复）
+        duplicates++
+      }
+    }
+
+    return { inserted, duplicates }
+  }
+
+  recordBatch(input: {
+    batchId: string
+    collectorId: string
+    receivedAt: number
+    eventCount: number
+    insertedCount: number
+    duplicateCount: number
+    outOfOrderCount: number
+    note?: string
+  }): void {
+    this.db.run(
+      `INSERT INTO ingest_batch (batch_id, collector_id, received_at_ms, event_count,
+         inserted_count, duplicate_count, out_of_order_count, note)
+       VALUES (?,?,?,?,?,?,?,?)
+       ON CONFLICT(batch_id) DO NOTHING`,
+      [
+        input.batchId,
+        input.collectorId,
+        input.receivedAt,
+        input.eventCount,
+        input.insertedCount,
+        input.duplicateCount,
+        input.outOfOrderCount,
+        input.note ?? '',
+      ],
+    )
+  }
+
+  /* ---------------- 派生结果（UPSERT，可重算） ---------------- */
+
+  upsertCycles(records: CycleRecord[], ruleVersion: string): void {
+    for (const c of records) {
+      const cycleKey =
+        c.cycleKey ?? `${c.equipmentId}|${Math.round(c.startAt)}|${c.ruleVersion ?? ruleVersion}`
+      this.db.run(
+        `INSERT INTO cycle_record (cycle_key, equipment_id, kind, seq, started_at_ms, ended_at_ms,
+           total_ms, metric_key, metric_label, metric_value_ms, metric_version, status, status_note,
+           quality, rule_version, segments, evidence_event_ids)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(cycle_key) DO UPDATE SET
+           seq=excluded.seq, started_at_ms=excluded.started_at_ms, ended_at_ms=excluded.ended_at_ms,
+           total_ms=excluded.total_ms, metric_value_ms=excluded.metric_value_ms,
+           status=excluded.status, status_note=excluded.status_note, quality=excluded.quality,
+           rule_version=excluded.rule_version, segments=excluded.segments,
+           evidence_event_ids=excluded.evidence_event_ids`,
+        [
+          cycleKey,
+          c.equipmentId,
+          c.kind,
+          c.seq,
+          Math.round(c.startAt),
+          Math.round(c.endAt),
+          Math.round(c.totalMs),
+          c.metric.key,
+          c.metric.label,
+          Math.round(c.metric.valueMs),
+          'v1',
+          c.status,
+          c.statusNote ?? null,
+          c.quality,
+          c.ruleVersion ?? ruleVersion,
+          JSON.stringify(c.segments),
+          JSON.stringify(c.evidenceEventIds ?? []),
+        ],
+      )
+    }
+  }
+
+  upsertPhases(phases: ProcessPhaseRecord[]): void {
+    for (const p of phases) {
+      this.db.run(
+        `INSERT INTO process_phase (phase_id, equipment_id, phase, entered_at_ms, exited_at_ms,
+           duration_ms, inferred, rule_version, quality, evidence_event_ids)
+         VALUES (?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(phase_id) DO UPDATE SET
+           exited_at_ms=excluded.exited_at_ms, duration_ms=excluded.duration_ms,
+           inferred=excluded.inferred, quality=excluded.quality,
+           evidence_event_ids=excluded.evidence_event_ids`,
+        [
+          p.id,
+          p.equipmentId,
+          p.phase,
+          Math.round(p.enteredAt),
+          p.exitedAt == null ? null : Math.round(p.exitedAt),
+          Math.round(p.durationMs),
+          p.inferred ? 1 : 0,
+          p.ruleVersion,
+          p.quality,
+          JSON.stringify(p.evidenceEventIds),
+        ],
+      )
+    }
+  }
+
+  upsertState(input: {
+    equipmentId: string
+    commStatus: string
+    phase: string
+    phaseSince: number | null
+    phaseInferred: boolean
+    quality: DataQuality
+    qualityReason: string | null
+    activeCycleKey: string | null
+    lastSuccessAt: number | null
+    updatedAt: number
+  }): void {
+    this.db.run(
+      `INSERT INTO equipment_state (equipment_id, comm_status, phase, phase_since_ms, phase_inferred,
+         quality, quality_reason, active_cycle_key, last_success_at_ms, updated_at_ms)
+       VALUES (?,?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(equipment_id) DO UPDATE SET
+         comm_status=excluded.comm_status, phase=excluded.phase, phase_since_ms=excluded.phase_since_ms,
+         phase_inferred=excluded.phase_inferred, quality=excluded.quality,
+         quality_reason=excluded.quality_reason, active_cycle_key=excluded.active_cycle_key,
+         last_success_at_ms=excluded.last_success_at_ms, updated_at_ms=excluded.updated_at_ms`,
+      [
+        input.equipmentId,
+        input.commStatus,
+        input.phase,
+        input.phaseSince,
+        input.phaseInferred ? 1 : 0,
+        input.quality,
+        input.qualityReason,
+        input.activeCycleKey,
+        input.lastSuccessAt,
+        input.updatedAt,
+      ],
+    )
+  }
+
+  upsertHealth(h: AcquisitionHealthRecord): void {
+    this.db.run(
+      `INSERT INTO acquisition_health (equipment_id, comm_status, last_success_at_ms, last_signal_at_ms,
+         latency_ms, consecutive_failures, quality, gap_started_at_ms, updated_at_ms)
+       VALUES (?,?,?,?,?,?,?,?,?)
+       ON CONFLICT(equipment_id) DO UPDATE SET
+         comm_status=excluded.comm_status, last_success_at_ms=excluded.last_success_at_ms,
+         last_signal_at_ms=excluded.last_signal_at_ms, latency_ms=excluded.latency_ms,
+         consecutive_failures=excluded.consecutive_failures, quality=excluded.quality,
+         gap_started_at_ms=excluded.gap_started_at_ms, updated_at_ms=excluded.updated_at_ms`,
+      [
+        h.equipmentId,
+        h.commStatus,
+        h.lastSuccessAt,
+        h.lastSignalAt,
+        h.latencyMs,
+        h.consecutiveFailures,
+        h.quality,
+        h.gapStartedAt,
+        h.updatedAt,
+      ],
+    )
+  }
+
+  replaceGaps(equipmentId: string, gaps: DataGap[]): void {
+    this.db.run(`DELETE FROM data_gap WHERE equipment_id = ?`, [equipmentId])
+    for (const g of gaps) {
+      this.db.run(
+        `INSERT INTO data_gap (gap_id, equipment_id, from_at_ms, to_at_ms, reason, quality, note)
+         VALUES (?,?,?,?,?,?,?)`,
+        [g.id, g.equipmentId, g.fromAt, g.toAt, g.reason, g.quality, g.note],
+      )
+    }
+  }
+
+  /* ---------------- 查询 ---------------- */
+
+  loadEvents(filter: {
+    equipmentId?: string
+    from?: number
+    to?: number
+    pointId?: string
+    limit?: number
+  } = {}): EquipmentEvent[] {
+    const baseWhere: string[] = []
+    const baseParams: unknown[] = []
+    if (filter.equipmentId) {
+      baseWhere.push('equipment_id = ?')
+      baseParams.push(filter.equipmentId)
+    }
+    if (filter.from != null) {
+      baseWhere.push('observed_at_ms >= ?')
+      baseParams.push(filter.from)
+    }
+    if (filter.to != null) {
+      baseWhere.push('observed_at_ms <= ?')
+      baseParams.push(filter.to)
+    }
+
+    const signalWhere = [...baseWhere]
+    const signalParams = [...baseParams]
+    if (filter.pointId) {
+      signalWhere.push('point_id = ?')
+      signalParams.push(filter.pointId)
+    }
+
+    const signals = this.db.all<Record<string, any>>(
+      `SELECT * FROM signal_event ${signalWhere.length ? `WHERE ${signalWhere.join(' AND ')}` : ''}
+       ORDER BY observed_at_ms ASC, event_id ASC`,
+      signalParams,
+    )
+    // 系统事件没有 point_id，按点位过滤时不返回
+    const systems = filter.pointId
+      ? []
+      : this.db.all<Record<string, any>>(
+          `SELECT * FROM system_event ${baseWhere.length ? `WHERE ${baseWhere.join(' AND ')}` : ''}
+           ORDER BY observed_at_ms ASC, event_id ASC`,
+          baseParams,
+        )
+
+    const events: EquipmentEvent[] = [
+      ...signals.map((row) => ({
+        id: String(row.event_id),
+        dedupeKey: String(row.dedupe_key),
+        schemaVersion: Number(row.schema_version),
+        equipmentId: String(row.equipment_id),
+        ts: Number(row.observed_at_ms),
+        observedAt: Number(row.observed_at_ms),
+        receivedAt: Number(row.received_at_ms),
+        sequence: row.sequence == null ? undefined : Number(row.sequence),
+        source: 'live' as const,
+        quality: row.quality as DataQuality,
+        collectorId: row.collector_id ?? undefined,
+        kind: 'signal' as const,
+        pointId: String(row.point_id),
+        channel: String(row.channel),
+        level: Number(row.level) as 0 | 1,
+        edge: row.edge as 'rising' | 'falling',
+      })),
+      ...systems.map((row) => {
+        const base = {
+          id: String(row.event_id),
+          dedupeKey: String(row.dedupe_key),
+          schemaVersion: Number(row.schema_version),
+          equipmentId: String(row.equipment_id),
+          ts: Number(row.observed_at_ms),
+          observedAt: Number(row.observed_at_ms),
+          receivedAt: Number(row.received_at_ms),
+          sequence: row.sequence == null ? undefined : Number(row.sequence),
+          source: 'live' as const,
+          quality: row.quality as DataQuality,
+          collectorId: row.collector_id ?? undefined,
+        }
+        if (row.kind === 'comm') {
+          return {
+            ...base,
+            kind: 'comm' as const,
+            status: row.status,
+            detail: row.message,
+            latencyMs: row.latency_ms ?? undefined,
+          }
+        }
+        if (row.kind === 'anomaly') {
+          return {
+            ...base,
+            kind: 'anomaly' as const,
+            code: row.code,
+            message: row.message,
+            severity: row.severity,
+          }
+        }
+        return { ...base, kind: 'info' as const, message: row.message }
+      }),
+    ]
+
+    const sorted = events.sort((a, b) => {
+      const d = observedAtOf(a) - observedAtOf(b)
+      if (d !== 0) return d
+      return a.id.localeCompare(b.id)
+    })
+    return filter.limit ? sorted.slice(-filter.limit) : sorted
+  }
+
+  loadCycles(filter: { equipmentId?: string; from?: number; to?: number; limit?: number } = {}): CycleRecord[] {
+    const where: string[] = []
+    const params: unknown[] = []
+    if (filter.equipmentId) {
+      where.push('equipment_id = ?')
+      params.push(filter.equipmentId)
+    }
+    if (filter.from != null) {
+      where.push('started_at_ms >= ?')
+      params.push(filter.from)
+    }
+    if (filter.to != null) {
+      where.push('started_at_ms <= ?')
+      params.push(filter.to)
+    }
+    const sql = `SELECT * FROM cycle_record ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+      ORDER BY started_at_ms DESC LIMIT ${filter.limit ?? 1000}`
+    return this.db.all<Record<string, any>>(sql, params).map((row) => ({
+      id: String(row.cycle_key),
+      cycleKey: String(row.cycle_key),
+      equipmentId: String(row.equipment_id),
+      kind: row.kind as 'press' | 'welder',
+      seq: Number(row.seq ?? 0),
+      startAt: Number(row.started_at_ms),
+      endAt: Number(row.ended_at_ms),
+      totalMs: Number(row.total_ms),
+      metric: {
+        key: String(row.metric_key),
+        label: String(row.metric_label),
+        valueMs: Number(row.metric_value_ms),
+      },
+      segments: JSON.parse(String(row.segments)),
+      status: row.status as CycleStatus,
+      statusNote: row.status_note ?? undefined,
+      quality: row.quality as DataQuality,
+      ruleVersion: String(row.rule_version),
+      evidenceEventIds: JSON.parse(String(row.evidence_event_ids)),
+    }))
+  }
+
+  loadPhases(filter: { equipmentId?: string; limit?: number } = {}): ProcessPhaseRecord[] {
+    const where = filter.equipmentId ? 'WHERE equipment_id = ?' : ''
+    const params = filter.equipmentId ? [filter.equipmentId] : []
+    return this.db
+      .all<Record<string, any>>(
+        `SELECT * FROM process_phase ${where} ORDER BY entered_at_ms DESC LIMIT ${filter.limit ?? 1000}`,
+        params,
+      )
+      .map((row) => ({
+        id: String(row.phase_id),
+        equipmentId: String(row.equipment_id),
+        phase: row.phase,
+        enteredAt: Number(row.entered_at_ms),
+        exitedAt: row.exited_at_ms == null ? null : Number(row.exited_at_ms),
+        durationMs: Number(row.duration_ms),
+        inferred: Number(row.inferred) === 1,
+        ruleVersion: String(row.rule_version),
+        evidenceEventIds: JSON.parse(String(row.evidence_event_ids)),
+        quality: row.quality as DataQuality,
+      }))
+  }
+
+  loadHealth(equipmentId?: string): AcquisitionHealthRecord[] {
+    const rows = this.db.all<Record<string, any>>(
+      `SELECT * FROM acquisition_health ${equipmentId ? 'WHERE equipment_id = ?' : ''} ORDER BY equipment_id`,
+      equipmentId ? [equipmentId] : [],
+    )
+    return rows.map((row) => ({
+      equipmentId: String(row.equipment_id),
+      commStatus: row.comm_status,
+      lastSuccessAt: row.last_success_at_ms == null ? null : Number(row.last_success_at_ms),
+      lastSignalAt: row.last_signal_at_ms == null ? null : Number(row.last_signal_at_ms),
+      latencyMs: row.latency_ms == null ? null : Number(row.latency_ms),
+      consecutiveFailures: Number(row.consecutive_failures),
+      quality: row.quality as DataQuality,
+      gapStartedAt: row.gap_started_at_ms == null ? null : Number(row.gap_started_at_ms),
+      updatedAt: Number(row.updated_at_ms),
+    }))
+  }
+
+  loadGaps(equipmentId?: string): DataGap[] {
+    const rows = this.db.all<Record<string, any>>(
+      `SELECT * FROM data_gap ${equipmentId ? 'WHERE equipment_id = ?' : ''} ORDER BY from_at_ms`,
+      equipmentId ? [equipmentId] : [],
+    )
+    return rows.map((row) => ({
+      id: String(row.gap_id),
+      equipmentId: String(row.equipment_id),
+      fromAt: Number(row.from_at_ms),
+      toAt: row.to_at_ms == null ? null : Number(row.to_at_ms),
+      reason: row.reason,
+      quality: row.quality as DataQuality,
+      note: String(row.note ?? ''),
+    }))
+  }
+
+  listEquipment(): EquipmentConfig[] {
+    const rows = this.db.all<Record<string, any>>('SELECT * FROM equipment ORDER BY code')
+    const points = this.db.all<Record<string, any>>('SELECT * FROM signal_point ORDER BY equipment_id, address')
+    const rules = this.db.all<Record<string, any>>('SELECT * FROM rule_definition')
+    return rows.map((row) => {
+      const rule = rules.find((r) => r.rule_version === row.rule_version)
+      return {
+        id: String(row.equipment_id),
+        kind: row.kind,
+        name: String(row.name),
+        shortName: String(row.name),
+        code: String(row.code),
+        line: String(row.line),
+        description: '',
+        modbus: {
+          host: String(row.modbus_host),
+          port: Number(row.modbus_port),
+          unitId: Number(row.modbus_unit_id),
+          pollIntervalMs: Number(row.poll_interval_ms),
+          timeoutMs: 1000,
+        },
+        points: points
+          .filter((p) => p.equipment_id === row.equipment_id)
+          .map<SignalPointConfig>((p) => ({
+            id: String(p.point_id),
+            equipmentId: String(p.equipment_id),
+            channel: String(p.channel),
+            name: String(p.name),
+            sensorName: String(p.sensor_name ?? ''),
+            registerType: p.register_type,
+            address: Number(p.address),
+            activeLevel: Number(p.active_level) as 0 | 1,
+            triggerEdge: p.trigger_edge,
+            role: p.role,
+            simulated: Number(p.simulated) === 1,
+            verified: Number(p.verified) === 1,
+          })),
+        rule: rule ? JSON.parse(String(rule.definition)) : undefined,
+        demo: { timing: { pressMs: [0, 0], holdMs: [0, 0], returnMs: [0, 0], idleMs: [0, 0], arcMs: [0, 0], arcIdleMs: [0, 0], anomalyRate: 0 } },
+      } as EquipmentConfig
+    })
+  }
+
+  loadState(equipmentId: string): Record<string, unknown> | undefined {
+    return this.db.get<Record<string, unknown>>(
+      'SELECT * FROM equipment_state WHERE equipment_id = ?',
+      [equipmentId],
+    )
+  }
+
+  counts(): Record<string, number> {
+    const one = (sql: string) => Number(this.db.get<{ c: number }>(sql)?.c ?? 0)
+    return {
+      equipment: one('SELECT COUNT(*) AS c FROM equipment'),
+      signal_point: one('SELECT COUNT(*) AS c FROM signal_point'),
+      signal_event: one('SELECT COUNT(*) AS c FROM signal_event'),
+      system_event: one('SELECT COUNT(*) AS c FROM system_event'),
+      process_phase: one('SELECT COUNT(*) AS c FROM process_phase'),
+      cycle_record: one('SELECT COUNT(*) AS c FROM cycle_record'),
+      data_gap: one('SELECT COUNT(*) AS c FROM data_gap'),
+      ingest_batch: one('SELECT COUNT(*) AS c FROM ingest_batch'),
+      equipment_state: one('SELECT COUNT(*) AS c FROM equipment_state'),
+      acquisition_health: one('SELECT COUNT(*) AS c FROM acquisition_health'),
+      rule_definition: one('SELECT COUNT(*) AS c FROM rule_definition'),
+    }
+  }
+
+  transaction<T>(fn: () => T): T {
+    return this.db.transaction(fn)
+  }
+}

@@ -9,7 +9,10 @@
     "lint": "oxlint",
     "preview": "vite preview",
     "acceptance": "node scripts/acceptance.mjs",
-    "smoke:prod": "node scripts/preview-smoke.mjs"
+    "smoke:prod": "node scripts/preview-smoke.mjs",
+    "server": "tsx server/src/api/index.ts",
+    "verify:p002": "tsx server/src/verify/run.ts",
+    "typecheck:server": "tsc -p server/tsconfig.json"
   },
   "dependencies": {
     "echarts": "^6.1.0",
@@ -28,6 +31,7 @@
     "playwright": "^1.65.1",
     "postcss": "^8.5.33",
     "tailwindcss": "^3.4.17",
+    "tsx": "^4.23.15",
     "typescript": "~7.0.2",
     "vite": "^8.3.6"
   },

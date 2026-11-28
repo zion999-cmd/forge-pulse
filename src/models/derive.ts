@@ -11,6 +11,7 @@ import type {
   EquipmentState,
   PhaseId,
   PointRuntimeState,
+  ProcessPhaseRecord,
   SignalPointConfig,
   TimelineEntry,
   TrendPoint,
@@ -32,8 +33,12 @@ interface OpenPressCycle {
   id: string
   seq: number
   startAt: number
+  startEventId: string
+  endEventId: string | null
   bottomAt: number | null
+  bottomEventId: string | null
   releasedAt: number | null
+  releaseEventId: string | null
   quality: DataQuality
   hasBadSignal: boolean
 }
@@ -42,6 +47,8 @@ interface OpenArcCycle {
   id: string
   seq: number
   startAt: number
+  startEventId: string
+  endEventId: string | null
   quality: DataQuality
 }
 
@@ -73,6 +80,7 @@ export function deriveEquipment(input: DeriveInput): EquipmentRuntime {
   let openArc: OpenArcCycle | null = null
 
   const cycles: CycleRecord[] = []
+  const phases: ProcessPhaseRecord[] = []
   const anomalies: DerivedAnomaly[] = []
   const timeline: TimelineEntry[] = []
   let seq = 0
@@ -84,13 +92,32 @@ export function deriveEquipment(input: DeriveInput): EquipmentRuntime {
     if (timeline.length > 500) timeline.shift()
   }
 
-  const setPhase = (next: PhaseId, ts: number) => {
+  let phaseEnteredAt: number | null = null
+  let phaseEnterEventId: string | null = null
+
+  const setPhase = (next: PhaseId, ts: number, evidenceEventId?: string) => {
     if (next === phase) return
     if (isActivePhase(phase) && phaseSince != null) {
       activityMs += Math.max(0, ts - phaseSince)
     }
+    if (phaseSince != null && phaseEnteredAt != null) {
+      phases.push({
+        id: `${config.id}|phase|${Math.round(phaseEnteredAt)}`,
+        equipmentId: config.id,
+        phase,
+        enteredAt: phaseEnteredAt,
+        exitedAt: ts,
+        durationMs: Math.max(0, ts - phaseEnteredAt),
+        inferred: phase === 'returning',
+        ruleVersion: rule.version,
+        evidenceEventIds: [phaseEnterEventId, evidenceEventId].filter((x): x is string => !!x),
+        quality: 'good',
+      })
+    }
     phase = next
     phaseSince = ts
+    phaseEnteredAt = ts
+    phaseEnterEventId = evidenceEventId ?? null
   }
 
   const pushAnomaly = (
@@ -142,7 +169,8 @@ export function deriveEquipment(input: DeriveInput): EquipmentRuntime {
     return segments
   }
 
-  const closePress = (open: OpenPressCycle, endAt: number) => {
+  const closePress = (open: OpenPressCycle, endAt: number, endEventId?: string) => {
+    open.endEventId = endEventId ?? open.endEventId
     const rulePress = rule.type === 'press' ? rule : null
     if (!rulePress) return
     const segments = buildPressSegments(open, endAt)
@@ -194,6 +222,11 @@ export function deriveEquipment(input: DeriveInput): EquipmentRuntime {
       status,
       statusNote,
       quality: open.hasBadSignal ? 'bad' : open.quality,
+      cycleKey: `${config.id}|${Math.round(open.startAt)}|${rulePress.version}`,
+      ruleVersion: rulePress.version,
+      evidenceEventIds: [open.startEventId, open.bottomEventId, open.releaseEventId, open.endEventId].filter(
+        (x): x is string => !!x,
+      ),
     }
     cycles.push(record)
     pushTimeline({
@@ -207,7 +240,8 @@ export function deriveEquipment(input: DeriveInput): EquipmentRuntime {
     })
   }
 
-  const closeArc = (open: OpenArcCycle, endAt: number) => {
+  const closeArc = (open: OpenArcCycle, endAt: number, endEventId?: string) => {
+    open.endEventId = endEventId ?? open.endEventId
     if (rule.type !== 'welder') return
     const durationMs = Math.max(0, endAt - open.startAt)
     let status: CycleRecord['status'] = 'ok'
@@ -249,6 +283,9 @@ export function deriveEquipment(input: DeriveInput): EquipmentRuntime {
       status,
       statusNote,
       quality: open.quality,
+      cycleKey: `${config.id}|${Math.round(open.startAt)}|${rule.version}`,
+      ruleVersion: rule.version,
+      evidenceEventIds: [open.startEventId, open.endEventId].filter((x): x is string => !!x),
     }
     cycles.push(record)
     pushTimeline({
@@ -316,35 +353,41 @@ export function deriveEquipment(input: DeriveInput): EquipmentRuntime {
         const isEnd = ev.pointId === rule.endPointId
 
         if (isStart && ev.edge === rule.cycleStartEdge) {
-          if (openPress) closePress(openPress, ev.ts)
+          if (openPress) closePress(openPress, ev.ts, ev.id)
           seq += 1
           openPress = {
             id: `${config.id}-C${seq}`,
             seq,
             startAt: ev.ts,
+            startEventId: ev.id,
+            endEventId: null,
             bottomAt: null,
+            bottomEventId: null,
             releasedAt: null,
+            releaseEventId: null,
             quality: ev.quality,
             hasBadSignal: ev.quality === 'bad',
           }
-          setPhase('pressing', ev.ts)
+          setPhase('pressing', ev.ts, ev.id)
         } else if (isStart && ev.edge !== rule.cycleStartEdge) {
           // 下压信号复位 => 本次动作结束（回位完成），闭合周期
           if (openPress) {
-            closePress(openPress, ev.ts)
+            closePress(openPress, ev.ts, ev.id)
             openPress = null
           }
-          setPhase('idle', ev.ts)
+          setPhase('idle', ev.ts, ev.id)
         }
 
         if (isEnd && openPress) {
           if (ev.edge === rule.endReachedEdge && openPress.bottomAt == null) {
             openPress.bottomAt = ev.ts
-            setPhase('bottom', ev.ts)
+            openPress.bottomEventId = ev.id
+            setPhase('bottom', ev.ts, ev.id)
           } else if (ev.edge === rule.endReleasedEdge && openPress.bottomAt != null) {
             openPress.releasedAt = ev.ts
+            openPress.releaseEventId = ev.id
             lastEndReleaseAt = ev.ts
-            setPhase('returning', ev.ts)
+            setPhase('returning', ev.ts, ev.id)
           }
           if (ev.quality === 'bad') openPress.hasBadSignal = true
         } else if (isEnd) {
@@ -353,19 +396,21 @@ export function deriveEquipment(input: DeriveInput): EquipmentRuntime {
       } else {
         if (ev.pointId === rule.arcPointId) {
           if (ev.edge === rule.arcStartEdge) {
-            if (openArc) closeArc(openArc, ev.ts)
+            if (openArc) closeArc(openArc, ev.ts, ev.id)
             seq += 1
             openArc = {
               id: `${config.id}-C${seq}`,
               seq,
               startAt: ev.ts,
+              startEventId: ev.id,
+              endEventId: null,
               quality: ev.quality,
             }
-            setPhase('arc-active', ev.ts)
+            setPhase('arc-active', ev.ts, ev.id)
           } else if (ev.edge === rule.arcEndEdge && openArc) {
-            closeArc(openArc, ev.ts)
+            closeArc(openArc, ev.ts, ev.id)
             openArc = null
-            setPhase('idle', ev.ts)
+            setPhase('idle', ev.ts, ev.id)
           }
         }
       }
@@ -599,6 +644,7 @@ export function deriveEquipment(input: DeriveInput): EquipmentRuntime {
     points,
     rule,
     state,
+    phases,
     cycles: [...cycles].sort((a, b) => b.startAt - a.startAt),
     anomalies: anomaliesSorted,
     timeline: timelineSorted,

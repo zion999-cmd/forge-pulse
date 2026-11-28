@@ -157,9 +157,26 @@ export interface EquipmentConfig {
 export interface EventBase {
   id: string
   equipmentId: string
+  /** 观测时间（设备/采集侧），毫秒时间戳。无硬件时间戳时为轮询观测时刻，非物理动作发生时刻 */
   ts: number
   source: DataSourceMode
   quality: DataQuality
+
+  /* ---- P002 统一事件契约字段（可选，向后兼容） ---- */
+  /** 契约版本 */
+  schemaVersion?: number
+  /** 设备侧观测时间，缺省回退到 ts */
+  observedAt?: number
+  /** 服务端/业务层接收时间（用于时延与缺口判定） */
+  receivedAt?: number
+  /** 设备内单调序号，用于乱序检测与稳定排序 */
+  sequence?: number
+  /** 幂等键，同一事实重复投递必须得到同一 dedupeKey */
+  dedupeKey?: string
+  /** 采集端标识（collector-01 / mock 等） */
+  collectorId?: string
+  /** 产生该事件时生效的规则版本（仅派生类事件） */
+  ruleVersion?: string
 }
 
 export interface SignalEvent extends EventBase {
@@ -241,6 +258,40 @@ export interface CycleRecord {
   segments: CycleSegment[]
   status: CycleStatus
   statusNote?: string
+  quality: DataQuality
+
+  /* ---- P002 可追溯性字段（可选） ---- */
+  /** 跨重算稳定的周期键：equipmentId|起点观测时间|规则版本 */
+  cycleKey?: string
+  /** 产生该周期的规则版本 */
+  ruleVersion?: string
+  /** 证据事件 ID（原始事实，可回溯） */
+  evidenceEventIds?: string[]
+}
+
+/** 指标定义：同一 key 在不同设备类型下含义不同，禁止跨类型合并统计 */
+export interface MetricDefinition {
+  key: string
+  label: string
+  equipmentKind: EquipmentKind
+  unit: 'ms' | 'count'
+  formula: string
+  version: string
+}
+
+/** 阶段区间记录：由 derive.ts 产出，可追溯到触发事件与规则版本 */
+export interface ProcessPhaseRecord {
+  id: string
+  equipmentId: string
+  phase: PhaseId
+  enteredAt: number
+  /** null 表示流程结束时该阶段仍未闭合 */
+  exitedAt: number | null
+  durationMs: number
+  /** 该阶段是否属于推断（如“回位”） */
+  inferred: boolean
+  ruleVersion: string
+  evidenceEventIds: string[]
   quality: DataQuality
 }
 
@@ -329,6 +380,8 @@ export interface EquipmentRuntime {
   points: SignalPointConfig[]
   rule: RuleConfig
   state: EquipmentState
+  /** 已闭合的阶段区间（与周期同源派生，供持久化与审计） */
+  phases: ProcessPhaseRecord[]
   cycles: CycleRecord[]
   anomalies: DerivedAnomaly[]
   timeline: TimelineEntry[]

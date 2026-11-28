@@ -145,7 +145,18 @@ src/
     useNow.ts              #   统一实时时钟
   styles/
     index.css              #   Tailwind 入口 + 设计令牌 + 基础组件类
+server/                    # 后端（P002）：事件契约 / 持久化 / API
+  db/schema.postgres.sql   #   目标库 DDL（PostgreSQL）
+  db/schema.sqlite.sql     #   可执行验证 DDL（SQLite，表列一致）
+  src/db/                  #   database（迁移/方言）+ repository（幂等写入/查询）
+  src/domain/engine.ts     #   规则计算唯一入口（复用 src/models/derive.ts）
+  src/ingest/service.ts    #   摄入 → 幂等落库 → 重算 → 派生落库
+  src/api/                 #   /api/v1 REST + SSE + CSV
+  src/verify/              #   25 项最小可运行验证（fixtures + 断言）
+  tsconfig.json
 docs/
+  architecture/            # 事件契约 / 后端架构 / 存储模型 / API 契约
+  p002-verification.md     # P002 验证记录（脚本生成）
   acceptance-report.md     # 自动生成的验收记录（77 项）
   modbus-integration.md    # 后续接入 Modbus 采集服务的接口清单
   deployment.md            # 生产部署（nginx + deploy.sh）
@@ -201,7 +212,34 @@ scripts/
 | `docs/screenshots/07-demo-console.png` | 演示控制台 |
 | `docs/screenshots/prod-*.png` | 生产构建（vite preview）截图 |
 
-## 8. 项目治理文档
+## 8. 后端服务（P002）
+
+事件契约、持久化与 `/api/v1` 已落地在 `server/`，与前端**共用同一套规则引擎**（`src/models/derive.ts`）。
+
+```bash
+npm run verify:p002      # 最小可运行验证：契约 → 规则 → 持久化 → 查询（25 项）
+npm run typecheck:server # 服务端类型检查
+npm run server           # 启动 API（默认 http://127.0.0.1:8090，SQLite: .data/p002.sqlite）
+```
+
+| 端点 | 说明 |
+| --- | --- |
+| `GET /api/v1/equipment` | 设备、点位映射、规则版本 |
+| `GET /api/v1/equipment/{id}/state` | 实时/指定时刻状态（`?at=`） |
+| `GET /api/v1/events` | 事件（游标分页、类型过滤） |
+| `GET /api/v1/cycles` · `/phases` | 周期 / 阶段区间 |
+| `GET /api/v1/metrics` | 指标定义（按设备类型分离） |
+| `GET /api/v1/health` | 采集健康 + 缺口 |
+| `GET /api/v1/export/events` | CSV 导出 |
+| `GET /api/v1/stream` | SSE（当前 hello/heartbeat） |
+
+- 存储：`server/db/schema.postgres.sql`（目标）+ `schema.sqlite.sql`（验证），表/列由断言保证一致。
+- 文档：[事件契约](docs/architecture/event-contract.md) · [后端架构](docs/architecture/backend-design.md) · [存储模型](docs/architecture/storage-model.md) · [API 契约](docs/architecture/api-contract.md)
+- 验证记录：[`docs/p002-verification.md`](docs/p002-verification.md)（25/25）
+
+**未接入**：真实 Modbus 采集（P003）、PostgreSQL 生产驱动（P004）、前端 Live Provider（P005）。
+
+## 9. 项目治理文档
 
 | 文件 | 内容 |
 | --- | --- |
@@ -209,10 +247,12 @@ scripts/
 | [`docs/proposals/`](docs/proposals/) | P000 工程基线、P001 Dashboard 追溯归档、P002 后端架构提案（提案原文） |
 | [`docs/handoffs/`](docs/handoffs/) | 各阶段执行证据与交接（含真实 commit、环境实测、逐条验收对照） |
 
-## 9. 已知限制 / 后续工作
+## 10. 已知限制 / 后续工作
 
 1. 未接入真实 Modbus TCP 采集模块；`MockEquipmentProvider` 为唯一数据源实现。
 2. 运行率类指标仅按演示口径展示（活动时长 / 观测窗口），不作为标准 OEE；未采集产量、合格率相关数据，故不展示。
 3. 演示配置（新增点位、重命名）仅存于内存，刷新即恢复默认，不会写入设备。
 4. 历史数据仅覆盖演示启动前 60 分钟（模拟时间轴），非真实生产日期。
-5. 接入真实采集服务需替换 Provider 并补充后端/网关，接口契约见 [`docs/modbus-integration.md`](docs/modbus-integration.md)。
+5. 接入真实采集服务需替换 Provider 并补充采集端，接口契约见 [`docs/modbus-integration.md`](docs/modbus-integration.md) 与 [`docs/architecture/api-contract.md`](docs/architecture/api-contract.md)。
+6. 后端已具备契约、持久化与查询，但**尚未接入真实 Modbus**（P003）与 **PostgreSQL 生产驱动**（P004）。
+7. 后端 API 无认证，仅监听 `127.0.0.1`；生产前需网关鉴权（P005/P007）。
