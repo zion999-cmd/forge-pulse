@@ -3,7 +3,7 @@
 - 最后更新：2026-11-28
 - 更新者：Pi
 - 依据：`docs/proposals/P000.md`、`docs/proposals/P001.md` 与仓库内实测
-- 仓库：`git@github.com:zion999-cmd/forge-pulse.git` · 分支 `main` · HEAD `e4ad7f5`（Public ⚠️）
+- 仓库：`git@github.com:zion999-cmd/forge-pulse.git` · 分支 `main`（Public ⚠️）
 
 ---
 
@@ -13,7 +13,7 @@
 | --- | --- | --- | --- |
 | P000 | 工程仓库与交付基线 | **已完成（基线成立）**，3 项待用户决策 | `docs/handoffs/P000.md` |
 | P001 | Dashboard 工厂演示版 | **Pi 报告完成 → 已仓库独立复核（77/77）**，功能冻结 | `docs/handoffs/P001.md`、`docs/acceptance-report.md` |
-| P002 | 采集服务契约 / 持久化 / 接口架构 | **未开始** | — |
+| P002 | 事件契约 / 持久化模型 / 后端架构定型 | **提案已收到，待执行**（`docs/proposals/P002.md`） | 本文 §8 评审意见 |
 
 > P000 的「P001 待独立核验」已于 2026-11-28 在干净克隆完成，结论见 `docs/handoffs/P001.md` §2。
 
@@ -80,6 +80,7 @@
 | --- | --- |
 | `docs/proposals/P000.md` | 工程基线提案（用户撰写） |
 | `docs/proposals/P001.md` | Dashboard 追溯归档（用户撰写） |
+| `docs/proposals/P002.md` | 事件契约 / 持久化 / 后端架构提案（用户撰写；原文件名 `P003.md`，已按提案 §12 更名） |
 | `docs/handoffs/P000.md` | 基线执行证据、环境实测、路径对照、风险 |
 | `docs/handoffs/P001.md` | 仓库内独立复核逐条对照 |
 | `docs/acceptance-report.md` | 77 项自动验收明细（脚本生成） |
@@ -87,3 +88,43 @@
 | `docs/deployment.md` | 部署（nginx + `scripts/deploy.sh`） |
 | `docs/demo-script.md` | 工厂演示脚本 |
 | `docs/screenshots/` | 开发 / 生产构建截图 |
+
+---
+
+## 8. P002 提案评审（查阅结论，未开始执行）
+
+> 评审对象：`docs/proposals/P002.md`（原文件名为 `P003.md`，正文自述 `YUXIANG-P002`，已更名为 `P002.md` 以符合其 §12 的文档约定，并避免与 §11 的 P003 阶段冲突）。
+
+### 8.1 与当前仓库的一致性
+
+| 提案假设 | 实际情况 | 处理建议 |
+| --- | --- | --- |
+| §2 关键文件 `src/providers/MockEquipmentDataProvider.ts` | 已更名为 `src/providers/MockEquipmentProvider.ts` | 执行 P002 时以 `docs/handoffs/P000.md` §4 对照表为准 |
+| §2 `src/models/types.ts` 内含 `EquipmentDataProvider` | 契约已抽出到 `src/providers/EquipmentDataProvider.ts` | 同上 |
+| §2 「77 项自动化验收通过」 | 已在干净克隆独立复核，结论成立（`docs/handoffs/P001.md`） | 无须重新核对 |
+| §7 数据库 PostgreSQL | 当前无任何持久化，事件全在内存（上限 24k） | P002 属新增，符合预期 |
+
+### 8.2 路线 A/B 的前置证据（供 P002 §4 决策）
+
+实测结论：**规则与派生层已具备后端复用条件**，无框架与 IO 依赖。
+
+- `src/models/rules.ts`、`src/models/query.ts`：仅 import 类型，零运行时依赖。
+- `src/models/derive.ts`：仅 import `./rules` 与 `../services/format`（纯格式化函数）。
+- `src/models/*`、`src/services/format.ts` **无** `Date.now()` / `Math.random()` / `fetch` / `window` / `document` / `localStorage`；时间一律由 `now` 参数注入 → 同一事件序列可复算（满足 §10「重复计算得到相同结果」）。
+- 未使用 React / DOM / ECharts，可直接被 Node 服务复用（无需重写规则实现）。
+
+由此路线 A（Python 采集 + TS 业务服务复用现有规则）在不重写已验证代码这一点上**证据更强**；若选路线 B，必须同时给出“规则规格单一权威归属”方案与等价性测试，否则违反 §4「保持单一计算口径」。
+
+### 8.3 已识别的契约缺口（P002 需补齐，当前代码尚无）
+
+1. **事件唯一标识不具备幂等语义**：Mock 事件 ID 形如 `sig-<base36 时间>-<自增序号>`（`MockEquipmentProvider.nextId`），重启或重放会变化；§5 要求的稳定 ID 与去重键（如 `equipmentId + pointId + ts + edge + 采集批次`）需在契约层定义。
+2. **缺少「数据缺口」一等对象**：现只有 `DataQuality(good/uncertain/bad)` 与 `CommStatus`，§5/§9 要求的 gap（断线区间、持久化失败区间）无字段承载。
+3. **观测时间 vs 事件发生时间未分离**：现仅有单一 `ts`，§5 要求区分设备时间与接收时间（Modbus 无硬件时间戳场景）。
+4. **周期 ID 由派生层自增生成**（`${equipmentId}-C${seq}`），跨重算不稳定，P002 需定义可复算的确定性 ID 或对账策略。
+5. **测试设施单一**：当前只有 Playwright E2E（77 项）+ 生产冒烟，无单元测试框架；§10 的「最小持久化验证 / 幂等 / 重启一致性」建议引入 vitest 与服务端测试夹具，而不是继续堆 E2E。
+
+### 8.4 风险提示
+
+- 提案 §9 要求「禁止虚构事件填补断线」——当前 Mock 与派生层已满足，但真实采集侧必须在 P003 用同一口径实现，否则前端质量标记会失真。
+- 提案 §3「保护 P001 成果」——P002 应只新增 `services/`、`docs/architecture/` 等，不改动 `src/pages/**` 与 `src/models/**` 的既有行为；如需改，须以等价测试锁定后提交。
+- 仓库当前为 **Public**，P002 将引入数据库 Schema 与后端架构文档，建议先完成 §5 的可见性决策再开工。

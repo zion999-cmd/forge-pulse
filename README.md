@@ -206,7 +206,7 @@ scripts/
 | 文件 | 内容 |
 | --- | --- |
 | [`docs/status.md`](docs/status.md) | 当前阶段、可运行状态、已知限制与待决策事项 |
-| [`docs/proposals/`](docs/proposals/) | P000 工程基线、P001 Dashboard 追溯归档（提案原文） |
+| [`docs/proposals/`](docs/proposals/) | P000 工程基线、P001 Dashboard 追溯归档、P002 后端架构提案（提案原文） |
 | [`docs/handoffs/`](docs/handoffs/) | 各阶段执行证据与交接（含真实 commit、环境实测、逐条验收对照） |
 
 ## 9. 已知限制 / 后续工作
