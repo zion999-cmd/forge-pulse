@@ -26,7 +26,7 @@ npm run smoke:prod     # 对生产构建做页面冒烟 + 截图
 数据源通过 `VITE_DATA_SOURCE=mock|live` 切换（见 `.env.example`）。
 
 - `npm run acceptance` 读取 dev 模式下暴露的只读测试桥（`window.__OEE__`），用于校验统一数据源与页面数值一致；
-  会生成/覆盖 `docs/acceptance-report.md` 与 `docs/screenshots/01–07*.png`。
+  会重写 `docs/acceptance-report.md` 与 `docs/screenshots/01–07*.png`（含执行时间，故每次运行都会产生差异，属正常）。
 - `npm run smoke:prod` 校验生产构建的五个页面、布局与控制台，并输出 `docs/screenshots/prod-*.png`。
 
 ### 生产部署
