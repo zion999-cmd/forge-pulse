@@ -23,7 +23,10 @@ CREATE TABLE IF NOT EXISTS equipment (
   modbus_unit_id INTEGER NOT NULL,
   poll_interval_ms INTEGER NOT NULL,
   created_at_ms  BIGINT NOT NULL,
-  updated_at_ms  BIGINT NOT NULL
+  updated_at_ms  BIGINT NOT NULL,
+  -- P004：产品级扩展（老库由迁移脚本补齐）
+  equipment_type_id TEXT,
+  status         TEXT NOT NULL DEFAULT 'active'
 );
 
 CREATE TABLE IF NOT EXISTS signal_point (
@@ -41,6 +44,11 @@ CREATE TABLE IF NOT EXISTS signal_point (
   simulated      BOOLEAN NOT NULL DEFAULT FALSE,
   created_at_ms  BIGINT NOT NULL,
   updated_at_ms  BIGINT NOT NULL,
+  -- P004：逻辑点位身份（老库由迁移脚本补齐）
+  code           TEXT,
+  signal_type    TEXT NOT NULL DEFAULT 'boolean',
+  unit           TEXT,
+  metadata       JSONB NOT NULL DEFAULT '{}'::jsonb,
   UNIQUE (equipment_id, channel)
 );
 
@@ -113,7 +121,8 @@ CREATE TABLE IF NOT EXISTS process_phase (
   inferred          BOOLEAN NOT NULL DEFAULT FALSE,
   rule_version      TEXT NOT NULL REFERENCES rule_definition (rule_version),
   quality           TEXT NOT NULL,
-  evidence_event_ids TEXT NOT NULL DEFAULT '[]'
+  evidence_event_ids TEXT NOT NULL DEFAULT '[]',
+  calc_version      TEXT NOT NULL DEFAULT 'derive-v1'
 );
 
 CREATE INDEX IF NOT EXISTS idx_process_phase_equipment_time
@@ -138,6 +147,7 @@ CREATE TABLE IF NOT EXISTS cycle_record (
   rule_version     TEXT NOT NULL REFERENCES rule_definition (rule_version),
   segments         TEXT NOT NULL DEFAULT '[]',
   evidence_event_ids TEXT NOT NULL DEFAULT '[]',
+  calc_version      TEXT NOT NULL DEFAULT 'derive-v1',
   CONSTRAINT cycle_time_order CHECK (ended_at_ms >= started_at_ms)
 );
 
@@ -235,3 +245,314 @@ FROM cycle_record;
 COMMENT ON TABLE signal_event IS '原始信号事实，不可变；重复投递由 dedupe_key 唯一约束保证幂等';
 COMMENT ON TABLE cycle_record IS '派生周期；cycle_key = equipmentId|startedAt|ruleVersion，可跨重算对齐';
 COMMENT ON TABLE data_gap IS '采集缺口；缺口区间内禁止派生周期，仅允许标记';
+
+-- =============================================================================
+-- P004 产品领域模型（资源层级 / 采集资源 / 规则编排 / OEE 基础 / 配置版本）
+-- 说明：历史事实表（signal_event / system_event / cycle_record / process_phase /
+--       data_gap / ingest_batch）保持不变；本段只做**新增**，不修改既有事实。
+-- =============================================================================
+
+-- ---------------- 资源层级 ----------------
+CREATE TABLE IF NOT EXISTS factory (
+  factory_id    TEXT PRIMARY KEY,
+  code          TEXT NOT NULL UNIQUE,
+  name          TEXT NOT NULL,
+  status        TEXT NOT NULL CHECK (status IN ('active', 'inactive')),
+  timezone      TEXT NOT NULL,
+  metadata      TEXT NOT NULL DEFAULT '{}',
+  created_at_ms BIGINT NOT NULL,
+  updated_at_ms BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS workshop (
+  workshop_id   TEXT PRIMARY KEY,
+  factory_id    TEXT NOT NULL REFERENCES factory (factory_id),
+  code          TEXT NOT NULL,
+  name          TEXT NOT NULL,
+  status        TEXT NOT NULL CHECK (status IN ('active', 'inactive')),
+  created_at_ms BIGINT NOT NULL,
+  updated_at_ms BIGINT NOT NULL,
+  UNIQUE (factory_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS production_line (
+  line_id       TEXT PRIMARY KEY,
+  workshop_id   TEXT NOT NULL REFERENCES workshop (workshop_id),
+  code          TEXT NOT NULL,
+  name          TEXT NOT NULL,
+  status        TEXT NOT NULL CHECK (status IN ('active', 'inactive')),
+  metadata      TEXT NOT NULL DEFAULT '{}',
+  created_at_ms BIGINT NOT NULL,
+  updated_at_ms BIGINT NOT NULL,
+  UNIQUE (workshop_id, code)
+);
+
+CREATE TABLE IF NOT EXISTS equipment_type (
+  equipment_type_id TEXT PRIMARY KEY,
+  code              TEXT NOT NULL UNIQUE,
+  name              TEXT NOT NULL,
+  category          TEXT NOT NULL,
+  metadata          TEXT NOT NULL DEFAULT '{}',
+  created_at_ms     BIGINT NOT NULL
+);
+
+-- 设备归属（时间区间）：历史统计按区间归属，不随当前产线漂移
+CREATE TABLE IF NOT EXISTS equipment_assignment (
+  assignment_id     TEXT PRIMARY KEY,
+  equipment_id      TEXT NOT NULL REFERENCES equipment (equipment_id) ON DELETE CASCADE,
+  line_id           TEXT NOT NULL REFERENCES production_line (line_id),
+  effective_from_ms BIGINT NOT NULL,
+  effective_to_ms   BIGINT,
+  note              TEXT NOT NULL DEFAULT '',
+  CONSTRAINT assignment_time_order CHECK (effective_to_ms IS NULL OR effective_to_ms > effective_from_ms)
+);
+
+CREATE INDEX IF NOT EXISTS idx_equipment_assignment_equipment
+  ON equipment_assignment (equipment_id, effective_from_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_equipment_assignment_line
+  ON equipment_assignment (line_id, effective_from_ms DESC);
+
+-- ---------------- 采集资源 ----------------
+CREATE TABLE IF NOT EXISTS collector (
+  collector_id   TEXT PRIMARY KEY,
+  name           TEXT NOT NULL,
+  status         TEXT NOT NULL CHECK (status IN ('active', 'inactive')),
+  config_version TEXT NOT NULL DEFAULT '',
+  metadata       JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at_ms  BIGINT NOT NULL,
+  updated_at_ms  BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS acquisition_endpoint (
+  endpoint_id     TEXT PRIMARY KEY,
+  collector_id    TEXT NOT NULL REFERENCES collector (collector_id) ON DELETE CASCADE,
+  protocol        TEXT NOT NULL,
+  host            TEXT NOT NULL,
+  port            INTEGER NOT NULL,
+  unit_id         INTEGER NOT NULL,
+  poll_interval_ms INTEGER NOT NULL,
+  timeout_ms      INTEGER NOT NULL,
+  status          TEXT NOT NULL CHECK (status IN ('active', 'inactive')),
+  note            TEXT NOT NULL DEFAULT '',
+  updated_at_ms   BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_acquisition_endpoint_collector
+  ON acquisition_endpoint (collector_id, status);
+
+CREATE TABLE IF NOT EXISTS acquisition_channel (
+  channel_id    TEXT PRIMARY KEY,
+  endpoint_id   TEXT NOT NULL REFERENCES acquisition_endpoint (endpoint_id) ON DELETE CASCADE,
+  register_type TEXT NOT NULL CHECK (register_type IN ('discrete-input', 'coil', 'input-register', 'holding-register')),
+  address       INTEGER NOT NULL CHECK (address >= 0),
+  bit           INTEGER,
+  data_type     TEXT NOT NULL DEFAULT 'boolean',
+  active_level  SMALLINT NOT NULL DEFAULT 1 CHECK (active_level IN (0, 1)),
+  debounce_ms   INTEGER NOT NULL DEFAULT 0,
+  updated_at_ms BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_acquisition_channel_endpoint
+  ON acquisition_channel (endpoint_id, register_type, address);
+
+-- 逻辑点位 → 物理通道（带生效时间与配置版本；换模块只改绑定）
+CREATE TABLE IF NOT EXISTS signal_binding (
+  binding_id        TEXT PRIMARY KEY,
+  point_id          TEXT NOT NULL REFERENCES signal_point (point_id) ON DELETE CASCADE,
+  channel_id        TEXT NOT NULL REFERENCES acquisition_channel (channel_id),
+  effective_from_ms BIGINT NOT NULL,
+  effective_to_ms   BIGINT,
+  config_version    TEXT NOT NULL DEFAULT '',
+  note              TEXT NOT NULL DEFAULT '',
+  CONSTRAINT signal_binding_time_order CHECK (effective_to_ms IS NULL OR effective_to_ms > effective_from_ms)
+);
+
+CREATE INDEX IF NOT EXISTS idx_signal_binding_point
+  ON signal_binding (point_id, effective_from_ms DESC);
+
+-- ---------------- 规则编排 ----------------
+-- 规则模板（设备类型 → 实现键）
+CREATE TABLE IF NOT EXISTS rule_template (
+  rule_id           TEXT PRIMARY KEY,
+  name              TEXT NOT NULL,
+  equipment_type_id TEXT NOT NULL REFERENCES equipment_type (equipment_type_id),
+  implementation_key TEXT NOT NULL,
+  description       TEXT NOT NULL DEFAULT '',
+  created_at_ms     BIGINT NOT NULL
+);
+
+-- 不可变规则版本
+CREATE TABLE IF NOT EXISTS rule_version_def (
+  rule_version_id TEXT PRIMARY KEY,
+  rule_id         TEXT NOT NULL REFERENCES rule_template (rule_id),
+  version         TEXT NOT NULL,
+  schema_version  INTEGER NOT NULL DEFAULT 1,
+  parameters      TEXT NOT NULL DEFAULT '{}',
+  verified        BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at_ms   BIGINT NOT NULL,
+  UNIQUE (rule_id, version)
+);
+
+-- 规则版本 → 设备（时间区间）
+CREATE TABLE IF NOT EXISTS equipment_rule_binding (
+  binding_id        TEXT PRIMARY KEY,
+  equipment_id      TEXT NOT NULL REFERENCES equipment (equipment_id) ON DELETE CASCADE,
+  rule_version_id   TEXT NOT NULL REFERENCES rule_version_def (rule_version_id),
+  effective_from_ms BIGINT NOT NULL,
+  effective_to_ms   BIGINT,
+  note              TEXT NOT NULL DEFAULT '',
+  CONSTRAINT rule_binding_time_order CHECK (effective_to_ms IS NULL OR effective_to_ms > effective_from_ms)
+);
+
+CREATE INDEX IF NOT EXISTS idx_equipment_rule_binding_equipment
+  ON equipment_rule_binding (equipment_id, effective_from_ms DESC);
+
+-- 规则角色 → 逻辑点位（规则按角色取值，不依赖 DI 序号）
+CREATE TABLE IF NOT EXISTS signal_role_binding (
+  binding_id      TEXT PRIMARY KEY,
+  equipment_id    TEXT NOT NULL REFERENCES equipment (equipment_id) ON DELETE CASCADE,
+  rule_version_id TEXT NOT NULL REFERENCES rule_version_def (rule_version_id) ON DELETE CASCADE,
+  role            TEXT NOT NULL,
+  point_id        TEXT NOT NULL REFERENCES signal_point (point_id),
+  UNIQUE (equipment_id, rule_version_id, role)
+);
+
+CREATE TABLE IF NOT EXISTS process_phase_definition (
+  phase_key        TEXT PRIMARY KEY,
+  name             TEXT NOT NULL,
+  description      TEXT NOT NULL DEFAULT '',
+  measurement_type TEXT NOT NULL DEFAULT 'duration',
+  metadata         TEXT NOT NULL DEFAULT '{}'
+);
+
+-- ---------------- OEE 基础模型（结构 + 数据来源，不计算方法） ----------------
+CREATE TABLE IF NOT EXISTS shift_definition (
+  shift_definition_id TEXT PRIMARY KEY,
+  line_id             TEXT REFERENCES production_line (line_id),
+  code                TEXT NOT NULL,
+  name                TEXT NOT NULL,
+  start_time          TEXT NOT NULL,
+  end_time            TEXT NOT NULL,
+  crosses_midnight    BOOLEAN NOT NULL DEFAULT FALSE,
+  breaks              TEXT NOT NULL DEFAULT '[]',
+  created_at_ms       BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS shift_instance (
+  shift_instance_id   TEXT PRIMARY KEY,
+  shift_definition_id TEXT NOT NULL REFERENCES shift_definition (shift_definition_id),
+  line_id             TEXT NOT NULL REFERENCES production_line (line_id),
+  started_at_ms       BIGINT NOT NULL,
+  ended_at_ms         BIGINT NOT NULL,
+  note                TEXT NOT NULL DEFAULT '',
+  CONSTRAINT shift_instance_order CHECK (ended_at_ms > started_at_ms)
+);
+
+CREATE TABLE IF NOT EXISTS production_context (
+  production_context_id TEXT PRIMARY KEY,
+  equipment_id          TEXT NOT NULL REFERENCES equipment (equipment_id) ON DELETE CASCADE,
+  effective_from_ms     BIGINT NOT NULL,
+  effective_to_ms       BIGINT,
+  product_ref           TEXT,
+  work_order_ref        TEXT,
+  planned_cycle_ms      INTEGER,
+  target_quantity       INTEGER,
+  source                TEXT NOT NULL CHECK (source IN ('manual', 'mes', 'import')),
+  note                  TEXT NOT NULL DEFAULT '',
+  CONSTRAINT production_context_order CHECK (effective_to_ms IS NULL OR effective_to_ms > effective_from_ms)
+);
+
+CREATE INDEX IF NOT EXISTS idx_production_context_equipment
+  ON production_context (equipment_id, effective_from_ms DESC);
+
+CREATE TABLE IF NOT EXISTS equipment_operating_state (
+  state_id        TEXT PRIMARY KEY,
+  equipment_id    TEXT NOT NULL REFERENCES equipment (equipment_id) ON DELETE CASCADE,
+  state           TEXT NOT NULL CHECK (state IN ('running', 'idle', 'stopped', 'fault', 'unknown')),
+  source          TEXT NOT NULL CHECK (source IN ('plc', 'sensor', 'rule-derived', 'manual')),
+  started_at_ms   BIGINT NOT NULL,
+  ended_at_ms     BIGINT,
+  note            TEXT NOT NULL DEFAULT '',
+  evidence        TEXT NOT NULL DEFAULT '[]',
+  CONSTRAINT operating_state_order CHECK (ended_at_ms IS NULL OR ended_at_ms > started_at_ms)
+);
+
+CREATE INDEX IF NOT EXISTS idx_operating_state_equipment
+  ON equipment_operating_state (equipment_id, started_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS downtime_reason_definition (
+  reason_id   TEXT PRIMARY KEY,
+  code        TEXT NOT NULL UNIQUE,
+  name        TEXT NOT NULL,
+  category    TEXT NOT NULL,
+  metadata    TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS downtime_record (
+  downtime_id      TEXT PRIMARY KEY,
+  equipment_id     TEXT NOT NULL REFERENCES equipment (equipment_id) ON DELETE CASCADE,
+  reason_id        TEXT REFERENCES downtime_reason_definition (reason_id),
+  started_at_ms    BIGINT NOT NULL,
+  ended_at_ms      BIGINT,
+  source           TEXT NOT NULL,
+  confirmed        BOOLEAN NOT NULL DEFAULT FALSE,
+  evidence         TEXT NOT NULL DEFAULT '[]',
+  note             TEXT NOT NULL DEFAULT '',
+  CONSTRAINT downtime_order CHECK (ended_at_ms IS NULL OR ended_at_ms > started_at_ms)
+);
+
+CREATE INDEX IF NOT EXISTS idx_downtime_equipment
+  ON downtime_record (equipment_id, started_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS count_record (
+  count_id              TEXT PRIMARY KEY,
+  equipment_id          TEXT NOT NULL REFERENCES equipment (equipment_id) ON DELETE CASCADE,
+  kind                  TEXT NOT NULL CHECK (kind IN ('production', 'good', 'scrap', 'rework')),
+  quantity              INTEGER NOT NULL CHECK (quantity >= 0),
+  started_at_ms         BIGINT NOT NULL,
+  ended_at_ms           BIGINT NOT NULL,
+  source                TEXT NOT NULL CHECK (source IN ('plc', 'sensor', 'manual', 'mes')),
+  production_context_id TEXT REFERENCES production_context (production_context_id),
+  evidence              TEXT NOT NULL DEFAULT '[]',
+  CONSTRAINT count_order CHECK (ended_at_ms >= started_at_ms)
+);
+
+CREATE INDEX IF NOT EXISTS idx_count_record_equipment
+  ON count_record (equipment_id, started_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS metric_definition (
+  metric_id   TEXT PRIMARY KEY,
+  key         TEXT NOT NULL,
+  name        TEXT NOT NULL,
+  unit        TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  UNIQUE (key, name)
+);
+
+CREATE TABLE IF NOT EXISTS metric_rule_version (
+  metric_rule_version_id TEXT PRIMARY KEY,
+  metric_id              TEXT NOT NULL REFERENCES metric_definition (metric_id),
+  version                TEXT NOT NULL,
+  requires               TEXT NOT NULL DEFAULT '[]',
+  formula                TEXT NOT NULL DEFAULT '',
+  verified               BOOLEAN NOT NULL DEFAULT FALSE,
+  effective_from_ms      BIGINT NOT NULL,
+  effective_to_ms        BIGINT,
+  UNIQUE (metric_id, version)
+);
+
+-- ---------------- 配置版本（草稿 → 校验 → 生效 → 历史 → 回滚） ----------------
+CREATE TABLE IF NOT EXISTS config_version (
+  config_version_id TEXT PRIMARY KEY,
+  kind              TEXT NOT NULL,
+  version           TEXT NOT NULL,
+  status            TEXT NOT NULL CHECK (status IN ('draft', 'active', 'archived', 'rejected')),
+  payload           TEXT NOT NULL,
+  issues            TEXT NOT NULL DEFAULT '[]',
+  created_at_ms     BIGINT NOT NULL,
+  activated_at_ms   BIGINT,
+  note              TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_config_version_kind
+  ON config_version (kind, status, created_at_ms DESC);

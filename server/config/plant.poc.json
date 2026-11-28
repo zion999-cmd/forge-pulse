@@ -1,0 +1,542 @@
+{
+  "configVersion": "poc-v1",
+  "createdAt": 1767225600000,
+  "note": "POC 默认配置：3 台压力机 + 1 台对焊机，共 7 个采集点",
+  "factories": [
+    {
+      "factoryId": "factory-yuxiang",
+      "code": "YX",
+      "name": "宇翔钢圈厂",
+      "status": "active",
+      "timezone": "Asia/Shanghai"
+    }
+  ],
+  "workshops": [
+    {
+      "workshopId": "ws-main",
+      "factoryId": "factory-yuxiang",
+      "code": "MAIN",
+      "name": "主车间",
+      "status": "active"
+    }
+  ],
+  "lines": [
+    {
+      "lineId": "line-a",
+      "workshopId": "ws-main",
+      "code": "A",
+      "name": "冲压线 A",
+      "status": "active"
+    }
+  ],
+  "equipmentTypes": [
+    {
+      "equipmentTypeId": "type-hydraulic-press",
+      "code": "hydraulic-press",
+      "name": "液压压力机",
+      "category": "press"
+    },
+    {
+      "equipmentTypeId": "type-butt-welder",
+      "code": "butt-welder",
+      "name": "对焊机",
+      "category": "welder"
+    }
+  ],
+  "equipment": [
+    {
+      "equipmentId": "press01",
+      "equipmentTypeId": "type-hydraulic-press",
+      "code": "PRS-01",
+      "name": "压力机 01",
+      "status": "active"
+    },
+    {
+      "equipmentId": "press02",
+      "equipmentTypeId": "type-hydraulic-press",
+      "code": "PRS-02",
+      "name": "压力机 02",
+      "status": "active"
+    },
+    {
+      "equipmentId": "press03",
+      "equipmentTypeId": "type-hydraulic-press",
+      "code": "PRS-03",
+      "name": "压力机 03",
+      "status": "active"
+    },
+    {
+      "equipmentId": "welder01",
+      "equipmentTypeId": "type-butt-welder",
+      "code": "WLD-01",
+      "name": "对焊机 01",
+      "status": "active"
+    }
+  ],
+  "assignments": [
+    {
+      "assignmentId": "asg-press01-poc",
+      "equipmentId": "press01",
+      "lineId": "line-a",
+      "effectiveFrom": 1767225600000,
+      "effectiveTo": null,
+      "note": "POC 初始归属"
+    },
+    {
+      "assignmentId": "asg-press02-poc",
+      "equipmentId": "press02",
+      "lineId": "line-a",
+      "effectiveFrom": 1767225600000,
+      "effectiveTo": null,
+      "note": "POC 初始归属"
+    },
+    {
+      "assignmentId": "asg-press03-poc",
+      "equipmentId": "press03",
+      "lineId": "line-a",
+      "effectiveFrom": 1767225600000,
+      "effectiveTo": null,
+      "note": "POC 初始归属"
+    },
+    {
+      "assignmentId": "asg-welder01-poc",
+      "equipmentId": "welder01",
+      "lineId": "line-a",
+      "effectiveFrom": 1767225600000,
+      "effectiveTo": null,
+      "note": "POC 初始归属"
+    }
+  ],
+  "collectors": [
+    {
+      "collectorId": "collector-poc",
+      "name": "POC 采集器",
+      "status": "active",
+      "configVersion": "poc-v1"
+    }
+  ],
+  "endpoints": [
+    {
+      "endpointId": "ep-press01",
+      "collectorId": "collector-poc",
+      "protocol": "modbus-tcp",
+      "host": "192.168.10.11",
+      "port": 502,
+      "unitId": 1,
+      "pollIntervalMs": 200,
+      "timeoutMs": 1000,
+      "status": "active",
+      "note": "POC 一设备一端点（产品模型允许共享/拆分）"
+    },
+    {
+      "endpointId": "ep-press02",
+      "collectorId": "collector-poc",
+      "protocol": "modbus-tcp",
+      "host": "192.168.10.12",
+      "port": 502,
+      "unitId": 2,
+      "pollIntervalMs": 200,
+      "timeoutMs": 1000,
+      "status": "active",
+      "note": "POC 一设备一端点（产品模型允许共享/拆分）"
+    },
+    {
+      "endpointId": "ep-press03",
+      "collectorId": "collector-poc",
+      "protocol": "modbus-tcp",
+      "host": "192.168.10.13",
+      "port": 502,
+      "unitId": 3,
+      "pollIntervalMs": 200,
+      "timeoutMs": 1000,
+      "status": "active",
+      "note": "POC 一设备一端点（产品模型允许共享/拆分）"
+    },
+    {
+      "endpointId": "ep-welder01",
+      "collectorId": "collector-poc",
+      "protocol": "modbus-tcp",
+      "host": "192.168.10.21",
+      "port": 502,
+      "unitId": 21,
+      "pollIntervalMs": 200,
+      "timeoutMs": 1000,
+      "status": "active",
+      "note": "POC 一设备一端点（产品模型允许共享/拆分）"
+    }
+  ],
+  "channels": [
+    {
+      "channelId": "ch-press01.di01",
+      "endpointId": "ep-press01",
+      "registerType": "discrete-input",
+      "address": 0,
+      "dataType": "boolean",
+      "activeLevel": 1,
+      "debounceMs": 40
+    },
+    {
+      "channelId": "ch-press01.di02",
+      "endpointId": "ep-press01",
+      "registerType": "discrete-input",
+      "address": 1,
+      "dataType": "boolean",
+      "activeLevel": 1,
+      "debounceMs": 40
+    },
+    {
+      "channelId": "ch-press02.di01",
+      "endpointId": "ep-press02",
+      "registerType": "discrete-input",
+      "address": 0,
+      "dataType": "boolean",
+      "activeLevel": 1,
+      "debounceMs": 40
+    },
+    {
+      "channelId": "ch-press02.di02",
+      "endpointId": "ep-press02",
+      "registerType": "discrete-input",
+      "address": 1,
+      "dataType": "boolean",
+      "activeLevel": 1,
+      "debounceMs": 40
+    },
+    {
+      "channelId": "ch-press03.di01",
+      "endpointId": "ep-press03",
+      "registerType": "discrete-input",
+      "address": 0,
+      "dataType": "boolean",
+      "activeLevel": 1,
+      "debounceMs": 40
+    },
+    {
+      "channelId": "ch-press03.di02",
+      "endpointId": "ep-press03",
+      "registerType": "discrete-input",
+      "address": 1,
+      "dataType": "boolean",
+      "activeLevel": 1,
+      "debounceMs": 40
+    },
+    {
+      "channelId": "ch-welder01.di01",
+      "endpointId": "ep-welder01",
+      "registerType": "discrete-input",
+      "address": 0,
+      "dataType": "boolean",
+      "activeLevel": 1,
+      "debounceMs": 40
+    }
+  ],
+  "points": [
+    {
+      "pointId": "press01.di01",
+      "equipmentId": "press01",
+      "code": "DI-01",
+      "name": "开始下压",
+      "signalType": "boolean",
+      "role": "cycle-start",
+      "verified": false,
+      "metadata": {
+        "sensorName": "下压到位接近开关 A"
+      }
+    },
+    {
+      "pointId": "press01.di02",
+      "equipmentId": "press01",
+      "code": "DI-02",
+      "name": "到底/回位",
+      "signalType": "boolean",
+      "role": "cycle-end",
+      "verified": false,
+      "metadata": {
+        "sensorName": "到底限位开关 B"
+      }
+    },
+    {
+      "pointId": "press02.di01",
+      "equipmentId": "press02",
+      "code": "DI-01",
+      "name": "开始下压",
+      "signalType": "boolean",
+      "role": "cycle-start",
+      "verified": false,
+      "metadata": {
+        "sensorName": "下压到位接近开关 A"
+      }
+    },
+    {
+      "pointId": "press02.di02",
+      "equipmentId": "press02",
+      "code": "DI-02",
+      "name": "到底/回位",
+      "signalType": "boolean",
+      "role": "cycle-end",
+      "verified": false,
+      "metadata": {
+        "sensorName": "到底限位开关 B"
+      }
+    },
+    {
+      "pointId": "press03.di01",
+      "equipmentId": "press03",
+      "code": "DI-01",
+      "name": "开始下压",
+      "signalType": "boolean",
+      "role": "cycle-start",
+      "verified": false,
+      "metadata": {
+        "sensorName": "下压到位接近开关 A"
+      }
+    },
+    {
+      "pointId": "press03.di02",
+      "equipmentId": "press03",
+      "code": "DI-02",
+      "name": "到底/回位",
+      "signalType": "boolean",
+      "role": "cycle-end",
+      "verified": false,
+      "metadata": {
+        "sensorName": "到底限位开关 B"
+      }
+    },
+    {
+      "pointId": "welder01.di01",
+      "equipmentId": "welder01",
+      "code": "DI-01",
+      "name": "焊弧检测",
+      "signalType": "boolean",
+      "role": "arc-detect",
+      "verified": false,
+      "metadata": {
+        "sensorName": "焊弧检测模块（待确认型号）"
+      }
+    }
+  ],
+  "bindings": [
+    {
+      "bindingId": "sb-press01.di01-poc",
+      "pointId": "press01.di01",
+      "channelId": "ch-press01.di01",
+      "effectiveFrom": 1767225600000,
+      "effectiveTo": null,
+      "configVersion": "poc-v1"
+    },
+    {
+      "bindingId": "sb-press01.di02-poc",
+      "pointId": "press01.di02",
+      "channelId": "ch-press01.di02",
+      "effectiveFrom": 1767225600000,
+      "effectiveTo": null,
+      "configVersion": "poc-v1"
+    },
+    {
+      "bindingId": "sb-press02.di01-poc",
+      "pointId": "press02.di01",
+      "channelId": "ch-press02.di01",
+      "effectiveFrom": 1767225600000,
+      "effectiveTo": null,
+      "configVersion": "poc-v1"
+    },
+    {
+      "bindingId": "sb-press02.di02-poc",
+      "pointId": "press02.di02",
+      "channelId": "ch-press02.di02",
+      "effectiveFrom": 1767225600000,
+      "effectiveTo": null,
+      "configVersion": "poc-v1"
+    },
+    {
+      "bindingId": "sb-press03.di01-poc",
+      "pointId": "press03.di01",
+      "channelId": "ch-press03.di01",
+      "effectiveFrom": 1767225600000,
+      "effectiveTo": null,
+      "configVersion": "poc-v1"
+    },
+    {
+      "bindingId": "sb-press03.di02-poc",
+      "pointId": "press03.di02",
+      "channelId": "ch-press03.di02",
+      "effectiveFrom": 1767225600000,
+      "effectiveTo": null,
+      "configVersion": "poc-v1"
+    },
+    {
+      "bindingId": "sb-welder01.di01-poc",
+      "pointId": "welder01.di01",
+      "channelId": "ch-welder01.di01",
+      "effectiveFrom": 1767225600000,
+      "effectiveTo": null,
+      "configVersion": "poc-v1"
+    }
+  ],
+  "ruleDefinitions": [
+    {
+      "ruleId": "rule-press",
+      "name": "压力机两信号动作识别",
+      "equipmentTypeId": "type-hydraulic-press",
+      "implementationKey": "press-v1",
+      "description": "起点 + 到底/回位"
+    },
+    {
+      "ruleId": "rule-welder",
+      "name": "对焊机焊弧计时",
+      "equipmentTypeId": "type-butt-welder",
+      "implementationKey": "welder-v1",
+      "description": "焊弧有效区间"
+    }
+  ],
+  "ruleVersions": [
+    {
+      "ruleVersionId": "PRESS-RULE-v0.1-demo",
+      "ruleId": "rule-press",
+      "version": "v0.1-demo",
+      "schemaVersion": 1,
+      "parameters": {
+        "startEdge": "rising",
+        "bottomEdge": "rising",
+        "releasedEdge": "falling",
+        "returningGraceMs": 1500,
+        "minActionMs": 500,
+        "maxActionMs": 2400,
+        "staleSignalMs": 45000,
+        "debounceMs": 40,
+        "verified": false
+      },
+      "verified": false,
+      "createdAt": 1767225600000
+    },
+    {
+      "ruleVersionId": "WELDER-RULE-v0.1-demo",
+      "ruleId": "rule-welder",
+      "version": "v0.1-demo",
+      "schemaVersion": 1,
+      "parameters": {
+        "arcStartEdge": "rising",
+        "arcEndEdge": "falling",
+        "minArcMs": 300,
+        "maxArcMs": 1500,
+        "debounceMs": 60,
+        "staleSignalMs": 60000,
+        "verified": false
+      },
+      "verified": false,
+      "createdAt": 1767225600000
+    }
+  ],
+  "equipmentRuleBindings": [
+    {
+      "bindingId": "erb-press01-poc",
+      "equipmentId": "press01",
+      "ruleVersionId": "PRESS-RULE-v0.1-demo",
+      "effectiveFrom": 1767225600000,
+      "effectiveTo": null,
+      "note": "POC 绑定"
+    },
+    {
+      "bindingId": "erb-press02-poc",
+      "equipmentId": "press02",
+      "ruleVersionId": "PRESS-RULE-v0.1-demo",
+      "effectiveFrom": 1767225600000,
+      "effectiveTo": null,
+      "note": "POC 绑定"
+    },
+    {
+      "bindingId": "erb-press03-poc",
+      "equipmentId": "press03",
+      "ruleVersionId": "PRESS-RULE-v0.1-demo",
+      "effectiveFrom": 1767225600000,
+      "effectiveTo": null,
+      "note": "POC 绑定"
+    },
+    {
+      "bindingId": "erb-welder01-poc",
+      "equipmentId": "welder01",
+      "ruleVersionId": "WELDER-RULE-v0.1-demo",
+      "effectiveFrom": 1767225600000,
+      "effectiveTo": null,
+      "note": "POC 绑定"
+    }
+  ],
+  "roleBindings": [
+    {
+      "bindingId": "srb-press01-start",
+      "equipmentId": "press01",
+      "ruleVersionId": "PRESS-RULE-v0.1-demo",
+      "role": "start",
+      "pointId": "press01.di01"
+    },
+    {
+      "bindingId": "srb-press01-bottom",
+      "equipmentId": "press01",
+      "ruleVersionId": "PRESS-RULE-v0.1-demo",
+      "role": "bottom",
+      "pointId": "press01.di02"
+    },
+    {
+      "bindingId": "srb-press02-start",
+      "equipmentId": "press02",
+      "ruleVersionId": "PRESS-RULE-v0.1-demo",
+      "role": "start",
+      "pointId": "press02.di01"
+    },
+    {
+      "bindingId": "srb-press02-bottom",
+      "equipmentId": "press02",
+      "ruleVersionId": "PRESS-RULE-v0.1-demo",
+      "role": "bottom",
+      "pointId": "press02.di02"
+    },
+    {
+      "bindingId": "srb-press03-start",
+      "equipmentId": "press03",
+      "ruleVersionId": "PRESS-RULE-v0.1-demo",
+      "role": "start",
+      "pointId": "press03.di01"
+    },
+    {
+      "bindingId": "srb-press03-bottom",
+      "equipmentId": "press03",
+      "ruleVersionId": "PRESS-RULE-v0.1-demo",
+      "role": "bottom",
+      "pointId": "press03.di02"
+    },
+    {
+      "bindingId": "srb-welder01-arc",
+      "equipmentId": "welder01",
+      "ruleVersionId": "WELDER-RULE-v0.1-demo",
+      "role": "arc",
+      "pointId": "welder01.di01"
+    }
+  ],
+  "phaseDefinitions": [
+    {
+      "phaseKey": "pressing",
+      "name": "下压中",
+      "description": "DI-01 有效、DI-02 无效",
+      "measurementType": "duration"
+    },
+    {
+      "phaseKey": "bottom",
+      "name": "到底",
+      "description": "两路同时有效",
+      "measurementType": "duration"
+    },
+    {
+      "phaseKey": "returning",
+      "name": "回位（推断）",
+      "description": "到底信号释放后的推断阶段",
+      "measurementType": "duration"
+    },
+    {
+      "phaseKey": "arc-active",
+      "name": "焊弧有效",
+      "description": "焊弧检测有效区间",
+      "measurementType": "duration"
+    }
+  ]
+}

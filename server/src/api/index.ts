@@ -2,6 +2,8 @@ import { openDatabase } from '../db/database'
 import { Repository } from '../db/repository'
 import { IngestionService } from '../ingest/service'
 import { seedConfigs } from '../domain/equipment'
+import { loadPlant } from '../domain/plant'
+import { PlantRepository } from '../db/plantRepository'
 import { EventHub } from './hub'
 import { createApiServer } from './server'
 
@@ -19,10 +21,32 @@ const host = process.env.HOST ?? '127.0.0.1'
 const dbFile = process.env.P002_DB ?? '.data/p002.sqlite'
 const ingestToken = process.env.INGEST_TOKEN ?? ''
 
+const plantConfigPath = process.env.PLANT_CONFIG ?? ''
+
 const db = openDatabase(dbFile)
 const repo = new Repository(db)
-const configs = seedConfigs()
-repo.upsertEquipment(configs, Date.now())
+
+/**
+ * 设备配置来源（P004）：
+ *  - 设置 PLANT_CONFIG 时从正式配置包加载（严格校验，失败即退出）；
+ *  - 未设置时使用 POC 默认配置（`src/mock/equipmentConfig.ts`，仅作演示默认）。
+ */
+let configs
+if (plantConfigPath) {
+  const loaded = loadPlant(plantConfigPath, Date.now())
+  const plantRepo = new PlantRepository(db)
+  plantRepo.applyPlantConfig(loaded.plant, Date.now())
+  configs = loaded.equipment
+  repo.upsertEquipment(configs, Date.now())
+  const unimplemented = loaded.compiled.filter((c) => !c.ruleImplemented).map((c) => c.config.id)
+  console.log(
+    `[forge-pulse] 已加载配置 ${loaded.plant.configVersion}（${plantConfigPath}）：设备 ${configs.length} 台` +
+      (unimplemented.length ? `；仅采集（无规则）：${unimplemented.join(',')}` : ''),
+  )
+} else {
+  configs = seedConfigs()
+  repo.upsertEquipment(configs, Date.now())
+}
 
 const hub = new EventHub()
 const service = new IngestionService(repo, configs, {

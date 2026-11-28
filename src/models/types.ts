@@ -51,7 +51,7 @@ export interface SignalPointConfig {
   /** 现场传感器名称（待核实） */
   sensorName: string
   /** Modbus 寄存器类型 */
-  registerType: 'discrete-input' | 'coil' | 'holding-register'
+  registerType: 'discrete-input' | 'coil' | 'input-register' | 'holding-register'
   /** 寄存器地址（0 基） */
   address: number
   /** 有效电平（待现场核实） */
@@ -112,7 +112,18 @@ export interface WelderRuleConfig extends RuleBase {
   maxArcMs: number
 }
 
-export type RuleConfig = PressRuleConfig | WelderRuleConfig
+/**
+ * 未配置规则实现（P004）：只采集原始事件，不产生阶段与周期。
+ * 明确区别于"待机"——未知 ≠ 无事发生。
+ */
+export interface NoRuleConfig extends RuleBase {
+  type: 'unconfigured'
+  reason: string
+  /** 设备类型（便于诊断） */
+  equipmentTypeCode?: string
+}
+
+export type RuleConfig = PressRuleConfig | WelderRuleConfig | NoRuleConfig
 
 /** 演示模拟参数（明确标记为模拟数据） */
 export interface DemoTiming {

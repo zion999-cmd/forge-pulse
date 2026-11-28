@@ -1,4 +1,8 @@
-# 存储模型（P002）
+# 存储模型（P002 → P004）
+
+> P004 扩展：新增 24 张产品级表（资源/采集/规则/OEE/配置版本），并对 4 张既有表补列。
+> 事实表（signal_event / system_event / cycle_record / process_phase / data_gap / ingest_batch）
+> 的 ID、幂等键、时间戳语义**完全不变**。P004 迁移验证见 §7。
 
 - 目标库：**PostgreSQL**（`server/db/schema.postgres.sql`）
 - 可执行验证库：**SQLite**（`server/db/schema.sqlite.sql`，Node 内置 `node:sqlite`）
@@ -100,10 +104,62 @@ data_gap(gap_id, equipment_id, from_at_ms, to_at_ms, reason, quality, note)
 
 ---
 
-## 6. 未完成的存储工作（P004）
+## 6. P004 新增的产品级模型
 
-1. **PostgreSQL 驱动与真实迁移**：`pg` + `migrate` 脚本，PG 侧跑同一套 S1–S3 与 C1 用例。
-2. **`jsonb` / `text[]` 索引优化**：`segments`、`evidence_event_ids` 的查询模式确定后再升级。
+| 分组 | 表 |
+| --- | --- |
+| 资源层级 | `factory` `workshop` `production_line` `equipment_type` `equipment_assignment` |
+| 采集资源 | `collector` `acquisition_endpoint` `acquisition_channel` `signal_binding` |
+| 规则编排 | `rule_template` `rule_version_def` `equipment_rule_binding` `signal_role_binding` `process_phase_definition` |
+| OEE 基础 | `shift_definition` `shift_instance` `production_context` `equipment_operating_state` `downtime_reason_definition` `downtime_record` `count_record` `metric_definition` `metric_rule_version` |
+| 配置版本 | `config_version` |
+
+既有表补列（新库直接建好，老库由迁移脚本 `ALTER`）：
+
+| 表 | 新列 | 说明 |
+| --- | --- | --- |
+| `equipment` | `equipment_type_id`, `status` | 类型外键；`kind` 降级为兼容列 |
+| `signal_point` | `code`, `signal_type`, `unit`, `metadata` | 逻辑点位身份；通道信息迁至 `acquisition_channel`（兼容期保留旧列） |
+| `cycle_record` | `calc_version` | 计算实现版本（便于重算比对） |
+| `process_phase` | `calc_version` | 同上 |
+
+索引：归属按 `(equipment_id, effective_from_ms)` 与 `(line_id, effective_from_ms)`；
+端点按 `(collector_id, status)`；通道按 `(endpoint_id, register_type, address)`；
+绑定按 `(point_id, effective_from_ms)`；规则绑定按 `(equipment_id, effective_from_ms)`。
+
+方言一致性：`npm run verify:p004` 的 **S1** 断言 PG 与 SQLite 的**35 张表 / 306 列**完全一致
+（逐表逐列比对，防止两套 DDL 漂移）。
+
+## 7. P003.1 → P004 迁移（V9）
+
+脚本：`server/src/db/migration004.ts`，幂等、单事务、只增不删。
+
+步骤：
+
+1. 补列（`PRAGMA table_info` 判断，缺才 `ALTER`）；
+2. 执行目标 schema（全部 `CREATE TABLE IF NOT EXISTS`）；
+3. 回填：POC 工厂/车间/产线、设备类型、归属、采集器/端点/通道/绑定、规则模板/版本/绑定、阶段定义、配置版本；
+4. 返回 `MigrationReport`（补列清单、实体计数、迁移前后事实快照、`preserved` 布尔）。
+
+事实保护校验（迁移前后对比）：
+
+| 项 | 校验方式 |
+| --- | --- |
+| 事件条数 | `COUNT(*)` signal_event / system_event / cycle_record / process_phase / data_gap |
+| 时间范围 | `MIN/MAX(observed_at_ms)` |
+| 幂等键 | `dedupe_key` 首尾样本摘要 |
+| 派生可重算 | 迁移后重跑 `recompute()`，周期键/耗时/状态与迁移前一致 |
+
+**V9 实测**：6 条信号 + 2 条通信事件、2 个周期，迁移后事实完全一致，
+回填 类型 2 / 端点 4 / 绑定 7，二次迁移实体不重复。
+
+> 旧 schema 快照保留在 `server/db/legacy/schema.p003.1.{sqlite,postgres}.sql`，
+> 用于持续验证"老库能升级"。
+
+## 8. 未完成的存储工作（P005）
+
+1. **PostgreSQL 驱动与真实迁移**：`pg` + `migrate` 脚本；在真实 PG 上复跑 P002 25 + P003 12 + P003.1 15 + P004 12 作为门槛（P004 提案 §9.5 明确把 PG 留给下一阶段）。
+2. **`jsonb` / `text[]` 索引优化**：`segments`、`evidence_event_ids` 的查询模式确定后再升级（当前兼容期统一用 JSON 文本以保证 SQLite/PG 同一套 SQL）。
 3. **保留策略与分区**：`signal_event` 按月分区 + 冷数据归档。
 4. **增量重算**：当前每次重算是设备全量扫描（60 分钟 6214 事件 ≈ 1.2s）；生产需按「最后闭合周期位置」增量推进。
 5. **规则版本下发与历史口径报告**：`rule_definition` 已有表，缺下发流程与跨版本统计报表。

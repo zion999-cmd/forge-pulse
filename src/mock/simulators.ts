@@ -287,6 +287,7 @@ export function seedHistoryEvents(
   }
 
   const rule = config.rule
+  if (rule.type !== 'welder') return out
   const arcPoint = config.points.find((p) => p.id === rule.arcPointId)
   if (!arcPoint) return out
   let ts = from + range(rng, timing.arcIdleMs)

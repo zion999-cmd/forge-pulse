@@ -27,6 +27,11 @@ export interface CollectorPointConfig {
 
 export interface CollectorDeviceConfig {
   equipmentId: string
+  /**
+   * 轮询实例标识（P004）：同一设备可能有多个采集端点 → 多个轮询器，
+   * 但事件仍归属同一 equipmentId。缺省等于 equipmentId。
+   */
+  instanceId?: string
   host: string
   port: number
   unitId: number

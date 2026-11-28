@@ -16,6 +16,7 @@
 | P002 | 事件契约 / 持久化模型 / 后端架构定型 | **已完成**：架构定型 + 最小验证 25/25 | `docs/handoffs/P002.md`、`docs/p002-verification.md`、`docs/architecture/*` |
 | P003 | Modbus TCP 采集端 / 模拟从站 / 摄入闭环 | **已完成**：12/12 集成验证 + 真 TCP 端到端 smoke | `docs/handoffs/P003.md`、`docs/p003-verification.md`、`docs/p003-e2e-evidence.md` |
 | P003.1 | 可靠性修复（F01–F05） | **已完成**：15/15 新增用例，三套回归全绿 | `docs/handoffs/P003.1.md`、`docs/p003-1-verification.md` |
+| P004 | 产品领域模型 / 配置体系 / 规则架构 | **已完成**：V1–V10 + C1 + S1 = 12/12，四套回归全绿 | `docs/handoffs/P004.md`、`docs/p004-verification.md`、`docs/architecture/domain-model.md` |
 
 > P000 的「P001 待独立核验」已于 2026-11-28 在干净克隆完成，结论见 `docs/handoffs/P001.md` §2。
 
@@ -32,6 +33,8 @@
 | 后端验证 `npm run verify:p002` | ✅ **25/25**（`docs/p002-verification.md`） |
 | 采集链路验证 `npm run verify:p003` | ✅ **12/12**（`docs/p003-verification.md`） |
 | 可靠性修复验证 `npm run verify:p003.1` | ✅ **15/15**（`docs/p003-1-verification.md`） |
+| 领域模型验证 `npm run verify:p004` | ✅ **12/12**（`docs/p004-verification.md`） |
+| 配置 CLI `npm run config` | ✅ validate / activate / list / rollback 手工验证通过 |
 | 服务端类型检查 `npm run typecheck:server` | ✅ 通过 |
 | 后端服务 `npm run server` | 可用（`http://127.0.0.1:8090`；设置 `INGEST_TOKEN` 后开放写入） |
 | 模拟从站 `npm run sim` | 可用（4 台设备 7 个 DI，真 Modbus TCP） |
@@ -71,13 +74,14 @@
 | 2 | 旧 HTML 原型（`README.txt` / `dashboard/` / `dashboard.zip`） | **确认弃用，不归档**（用户：老版本无用） | P000 §4 的删除限制解除；`docs/handoffs/P000.md` §7-② 记为已结案，无待办 |
 | 3 | P001 提案路径与勾选 | **按实际情况修订** | `docs/proposals/P001.md` §4 已更新为新目录路径与实测证据，§5 清单已勾选并补“仓库与提交”表 |
 
-## 6. 下一步（P004 范围）
+## 6. 下一步（P005 范围，`docs/proposals/P00x.md`）
 
-1. **PostgreSQL 驱动与迁移**：`pg` + migrator；在真 PG 上复跑 P002（25 项）与 P003（12 项）作为验收门槛。
-2. **增量重算与历史对账**：按最后闭合周期位置推进，替代当前设备全量扫描；提供重算对账报告。
-3. **时钟偏差告警**：采集端/服务端时钟偏移检测与告警阈值。
-4. **规则版本下发**：`rule_definition` 的发布流程与跨版本统计口径报告。
-5. **保留策略**：`signal_event` 分区与归档，队列改 append-only（P007 备份恢复演练）。
+1. **PostgreSQL 驱动**：实现现有 `SqlDatabase` 接口，方言差异（BOOLEAN/BIGINT/JSONB/事务）实测；连接配置化，禁止静默回退 SQLite。
+2. **在真实 PG 上复跑**：P002 25 + P003 12 + P003.1 15 + P004 12 作为验收门槛；P003.1→P004 迁移在 PG 重放。
+3. **故障演练**：DB 不可用、连接中断、提交失败、确认丢失、采集端重启。
+4. **查询与规模**：索引验证、稳定游标、大范围限制、导出内存控制、重算性能基线。
+5. **规则版本固化**：首次派生时固化版本快照，重算仅作用于未固化区间（P004 已知限制）。
+6. **保留策略与清理**：`signal_point` 冗余列、`equipment.kind` 兼容列清理；事件分区归档。
 
 ## 7. 文档索引
 
@@ -87,6 +91,13 @@
 | `docs/proposals/P001.md` | Dashboard 追溯归档（用户撰写） |
 | `docs/proposals/P002.md` | 事件契约 / 持久化 / 后端架构提案（用户撰写；原文件名 `P003.md`，已按提案 §12 更名） |
 | `docs/architecture/event-contract.md` | 统一事件契约 v1（字段语义、幂等、质量、缺口） |
+| `docs/architecture/domain-model.md` | P004 领域模型总览、身份规则、与 POC 兼容策略 |
+| `docs/architecture/resource-hierarchy.md` | 工厂/车间/产线/设备归属（时间区间） |
+| `docs/architecture/acquisition-model.md` | 采集器/端点/通道/逻辑点/绑定（共享端点、多端点） |
+| `docs/architecture/rule-architecture.md` | 设备类型 → 规则实现 → 版本 → 角色绑定 → 派生 |
+| `docs/architecture/oee-domain-model.md` | OEE 基础模型与数据质量要求（仅结构） |
+| `docs/p004-verification.md` | P004 架构验证记录（V1–V10 + C1 + S1） |
+| `docs/handoffs/P004.md` | P004 执行交接（决策、V1–V10、风险、P005 入口） |
 | `docs/architecture/backend-design.md` | 代码审查结论、路线 A/B/A′ 选型、可靠性矩阵、P003–P007 计划 |
 | `docs/architecture/storage-model.md` | 存储模型（PG/SQLite、主键、索引、事务边界、重算） |
 | `docs/architecture/api-contract.md` | `/api/v1` 契约（端点、DTO、错误码、分页、认证边界） |
@@ -116,6 +127,7 @@
 | 2026-11-28 | P002 实施完成：统一事件契约、PG/SQLite 存储模型、`/api/v1` 契约、最小可运行验证 25/25；Dashboard 77/77 无回退 |
 | 2026-11-28 | P003 实施完成：Modbus TCP 模拟从站、采集端、`POST /api/v1/ingest`、SSE 增量推送；12/12 集成验证通过，端到端真值误差 +3~+4ms |
 | 2026-11-28 | P003.1 修复完成：逐条确认（F01）、队列损坏隔离与打捞（F02）、快照语义（F03）、跨缺口周期降级（F04）、SSE 先订阅后补齐（F05）；15/15 新用例 + 三套回归全绿 |
+| 2026-11-28 | P004 完成：资源层级/采集资源/规则编排/OEE 基础模型 + 配置校验与生命周期 + P003.1→P004 幂等迁移；V1–V10 12/12，四套既有回归全绿；PostgreSQL 驱动顺延 P005（`P00x.md` 范围） |
 
 ---
 

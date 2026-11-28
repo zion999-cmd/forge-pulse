@@ -166,7 +166,7 @@ export class Collector {
     this.running = true
     for (const device of this.config.devices) {
       const poller = new DevicePoller(
-        device,
+        { ...device, instanceId: device.instanceId ?? device.equipmentId },
         {
           signal: (ev) => this.onSignal(ev),
           comm: (ev) => this.buffer([ev]),
@@ -319,6 +319,15 @@ export class Collector {
 
   deviceHealth(equipmentId: string): DeviceHealth | undefined {
     return this.pollers.find((p) => p.device.equipmentId === equipmentId)?.health()
+  }
+
+  /** 多端点的设备：按实例查询 */
+  deviceHealthByInstance(instanceId: string): DeviceHealth | undefined {
+    return this.pollers.find((p) => (p.device.instanceId ?? p.device.equipmentId) === instanceId)?.health()
+  }
+
+  instances(): string[] {
+    return this.pollers.map((p) => p.device.instanceId ?? p.device.equipmentId)
   }
 
   /** 直接轮询一次（验证脚本用，避免依赖定时器） */

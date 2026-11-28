@@ -150,7 +150,9 @@ export function cycleDurationOption(runtime: EquipmentRuntime): EChartsCoreOptio
   const threshold =
     runtime.rule.type === 'press'
       ? [runtime.rule.minActionMs, runtime.rule.maxActionMs]
-      : [runtime.rule.minArcMs, runtime.rule.maxArcMs]
+      : runtime.rule.type === 'welder'
+        ? [runtime.rule.minArcMs, runtime.rule.maxArcMs]
+        : [0, 1]
 
   return {
     tooltip: {

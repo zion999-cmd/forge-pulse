@@ -375,8 +375,10 @@ export function deriveEquipment(input: DeriveInput): EquipmentRuntime {
         meta: ev.quality !== 'good' ? `数据质量：${ev.quality === 'bad' ? '坏' : '存疑'}` : undefined,
       })
 
-      // P003.1 F03：首次/恢复快照只建立电平基线，不产生动作事件
-      if (isSnapshotEvent(ev)) {
+      // P004：未配置规则实现的设备只记录原始事件
+      if (rule.type === 'unconfigured') {
+        // 不产生阶段/周期，保持电平与质量跟踪
+      } else if (isSnapshotEvent(ev)) {
         pushTimeline({
           id: `${ev.id}-snapshot`,
           ts: ev.ts,
@@ -504,7 +506,10 @@ export function deriveEquipment(input: DeriveInput): EquipmentRuntime {
   let quality: DataQuality = 'good'
   let qualityReason: string | null = null
 
-  if (commOffline) {
+  if (rule.type === 'unconfigured') {
+    quality = 'uncertain'
+    qualityReason = `设备类型未配置规则实现（${rule.equipmentTypeCode ?? 'unknown'}）：仅记录原始事件，不派生阶段与周期`
+  } else if (commOffline) {
     quality = 'bad'
     qualityReason = 'Modbus TCP 通信中断，界面展示的是最后一次已知状态'
   } else if (stale) {
@@ -596,7 +601,9 @@ export function deriveEquipment(input: DeriveInput): EquipmentRuntime {
     }
   }
 
-  const phaseLabel = commOffline
+  const phaseLabel = rule.type === 'unconfigured'
+    ? '规则未配置 · 状态未知'
+    : commOffline
     ? '通信中断 · 状态未知'
     : live.phase === 'unknown'
       ? '状态未知'

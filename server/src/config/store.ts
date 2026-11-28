@@ -1,0 +1,115 @@
+import type { SqlDatabase } from '../db/database'
+
+/**
+ * 配置生命周期（P004 §10）：草稿 → 校验 → 生效 → 历史版本 → 回滚
+ *
+ * 规则：
+ *  - 同一 kind 同时只有一个 active 版本（激活时把旧的置为 archived）；
+ *  - 版本记录不可变形（payload 只读入库），回滚 = 把历史版本重新置为 active；
+ *  - 校验结果（issues）随版本一起保存，便于追溯"当时为什么被拒绝/放行"。
+ */
+
+export type ConfigKind = 'plant' | 'collector' | 'rules'
+export type ConfigStatus = 'draft' | 'active' | 'archived' | 'rejected'
+
+export interface ConfigVersionRecord {
+  configVersionId: string
+  kind: ConfigKind
+  version: string
+  status: ConfigStatus
+  payload: unknown
+  issues: { severity: string; code: string; message: string }[]
+  createdAt: number
+  activatedAt: number | null
+  note: string
+}
+
+export class ConfigStore {
+  constructor(private readonly db: SqlDatabase) {}
+
+  saveDraft(input: {
+    kind: ConfigKind
+    version: string
+    payload: unknown
+    issues?: { severity: string; code: string; message: string }[]
+    note?: string
+  }): ConfigVersionRecord {
+    const now = Date.now()
+    const id = `cv-${input.kind}-${input.version}-${now.toString(36)}`
+    const hasErrors = (input.issues ?? []).some((i) => i.severity === 'error')
+    this.db.run(
+      `INSERT INTO config_version (config_version_id, kind, version, status, payload, issues, created_at_ms, activated_at_ms, note)
+       VALUES (?,?,?,?,?,?,?,?,?)`,
+      [
+        id,
+        input.kind,
+        input.version,
+        hasErrors ? 'rejected' : 'draft',
+        JSON.stringify(input.payload),
+        JSON.stringify(input.issues ?? []),
+        now,
+        null,
+        input.note ?? '',
+      ],
+    )
+    return this.get(id)!
+  }
+
+  get(id: string): ConfigVersionRecord | null {
+    const row = this.db.get<Record<string, unknown>>('SELECT * FROM config_version WHERE config_version_id = ?', [id])
+    return row ? this.map(row) : null
+  }
+
+  active(kind: ConfigKind): ConfigVersionRecord | null {
+    const row = this.db.get<Record<string, unknown>>(
+      "SELECT * FROM config_version WHERE kind = ? AND status = 'active' ORDER BY activated_at_ms DESC LIMIT 1",
+      [kind],
+    )
+    return row ? this.map(row) : null
+  }
+
+  list(kind: ConfigKind): ConfigVersionRecord[] {
+    return this.db
+      .all<Record<string, unknown>>('SELECT * FROM config_version WHERE kind = ? ORDER BY created_at_ms DESC', [kind])
+      .map((r) => this.map(r))
+  }
+
+  /** 生效：旧 active 归档，目标版本置为 active（同一事务） */
+  activate(id: string): ConfigVersionRecord {
+    return this.db.transaction(() => {
+      const record = this.get(id)
+      if (!record) throw new Error(`配置版本不存在：${id}`)
+      if (record.status === 'rejected') throw new Error(`该版本校验未通过，不能生效：${id}`)
+      const now = Date.now()
+      this.db.run("UPDATE config_version SET status = 'archived' WHERE kind = ? AND status = 'active'", [record.kind])
+      this.db.run("UPDATE config_version SET status = 'active', activated_at_ms = ? WHERE config_version_id = ?", [now, id])
+      return this.get(id)!
+    })
+  }
+
+  /** 回滚：把历史版本重新生效（语义与 activate 相同，单独命名以表达意图） */
+  rollback(id: string): ConfigVersionRecord {
+    return this.activate(id)
+  }
+
+  markRejected(id: string, issues: { severity: string; code: string; message: string }[]): void {
+    this.db.run(
+      "UPDATE config_version SET status = 'rejected', issues = ? WHERE config_version_id = ?",
+      [JSON.stringify(issues), id],
+    )
+  }
+
+  private map(row: Record<string, unknown>): ConfigVersionRecord {
+    return {
+      configVersionId: String(row.config_version_id),
+      kind: row.kind as ConfigKind,
+      version: String(row.version),
+      status: row.status as ConfigStatus,
+      payload: JSON.parse(String(row.payload)),
+      issues: JSON.parse(String(row.issues ?? '[]')),
+      createdAt: Number(row.created_at_ms),
+      activatedAt: row.activated_at_ms == null ? null : Number(row.activated_at_ms),
+      note: String(row.note ?? ''),
+    }
+  }
+}

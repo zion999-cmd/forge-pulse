@@ -73,6 +73,9 @@ export function evaluatePhase(
   lastEndReleaseAt: number | null,
   now: number,
 ): PhaseResult {
+  if (config.rule.type === 'unconfigured') {
+    return { phase: 'unknown', inferred: true }
+  }
   if (config.rule.type === 'press') {
     return evaluatePressPhase(config.rule, levels, lastEndReleaseAt, now)
   }
@@ -90,6 +93,14 @@ export function isActivePhase(phase: PhaseId): boolean {
 
 /** 规则摘要，用于界面展示“当前阶段规则版本” */
 export function describeRule(rule: RuleConfig): { key: string; value: string }[] {
+  if (rule.type === 'unconfigured') {
+    return [
+      { key: '规则状态', value: '未配置规则实现' },
+      { key: '设备类型', value: rule.equipmentTypeCode ?? '未知' },
+      { key: '说明', value: rule.reason },
+      { key: '数据处理', value: '仅记录原始事件，不派生阶段/周期' },
+    ]
+  }
   if (rule.type === 'press') {
     return [
       { key: '规则类型', value: '两信号动作识别（下压 / 到底-回位）' },

@@ -1,0 +1,420 @@
+import type { SqlDatabase } from './database'
+import type { PlantConfig } from '../../../src/models/domain/plantConfig'
+
+/**
+ * P004 产品级实体的持久化（资源层级 / 采集资源 / 规则编排 / OEE 基础）。
+ *
+ * 与 P002 的 Repository 分离：后者只管事实与派生，这里只管"配置与主数据"。
+ * 所有写入幂等（ON CONFLICT DO NOTHING / UPDATE），可按配置版本反复应用。
+ */
+export class PlantRepository {
+  constructor(private readonly db: SqlDatabase) {}
+
+  applyPlantConfig(plant: PlantConfig, now = Date.now()): void {
+    this.db.transaction(() => {
+      for (const f of plant.factories) {
+        this.db.run(
+          `INSERT INTO factory (factory_id, code, name, status, timezone, metadata, created_at_ms, updated_at_ms)
+           VALUES (?,?,?,?,?,?,?,?)
+           ON CONFLICT(factory_id) DO UPDATE SET code=excluded.code, name=excluded.name, status=excluded.status,
+             timezone=excluded.timezone, metadata=excluded.metadata, updated_at_ms=excluded.updated_at_ms`,
+          [f.factoryId, f.code, f.name, f.status, f.timezone, JSON.stringify(f.metadata ?? {}), now, now],
+        )
+      }
+      for (const w of plant.workshops) {
+        this.db.run(
+          `INSERT INTO workshop (workshop_id, factory_id, code, name, status, created_at_ms, updated_at_ms)
+           VALUES (?,?,?,?,?,?,?)
+           ON CONFLICT(workshop_id) DO UPDATE SET factory_id=excluded.factory_id, code=excluded.code,
+             name=excluded.name, status=excluded.status, updated_at_ms=excluded.updated_at_ms`,
+          [w.workshopId, w.factoryId, w.code, w.name, w.status, now, now],
+        )
+      }
+      for (const l of plant.lines) {
+        this.db.run(
+          `INSERT INTO production_line (line_id, workshop_id, code, name, status, metadata, created_at_ms, updated_at_ms)
+           VALUES (?,?,?,?,?,?,?,?)
+           ON CONFLICT(line_id) DO UPDATE SET workshop_id=excluded.workshop_id, code=excluded.code,
+             name=excluded.name, status=excluded.status, metadata=excluded.metadata, updated_at_ms=excluded.updated_at_ms`,
+          [l.lineId, l.workshopId, l.code, l.name, l.status, JSON.stringify(l.metadata ?? {}), now, now],
+        )
+      }
+      for (const t of plant.equipmentTypes) {
+        this.db.run(
+          `INSERT INTO equipment_type (equipment_type_id, code, name, category, metadata, created_at_ms)
+           VALUES (?,?,?,?,?,?)
+           ON CONFLICT(equipment_type_id) DO UPDATE SET code=excluded.code, name=excluded.name,
+             category=excluded.category, metadata=excluded.metadata`,
+          [t.equipmentTypeId, t.code, t.name, t.category, JSON.stringify(t.metadata ?? {}), now],
+        )
+      }
+      for (const e of plant.equipment) {
+        this.db.run(
+          `INSERT INTO equipment (equipment_id, kind, code, name, line, rule_version, modbus_host, modbus_port,
+             modbus_unit_id, poll_interval_ms, created_at_ms, updated_at_ms, equipment_type_id, status)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(equipment_id) DO UPDATE SET code=excluded.code, name=excluded.name,
+             equipment_type_id=excluded.equipment_type_id, status=excluded.status, updated_at_ms=excluded.updated_at_ms`,
+          [
+            e.equipmentId,
+            plant.equipmentTypes.find((t) => t.equipmentTypeId === e.equipmentTypeId)?.category === 'welder' ? 'welder' : 'press',
+            e.code,
+            e.name,
+            '',
+            '',
+            '0.0.0.0',
+            502,
+            1,
+            200,
+            now,
+            now,
+            e.equipmentTypeId,
+            e.status,
+          ],
+        )
+      }
+      for (const a of plant.assignments) {
+        this.db.run(
+          `INSERT INTO equipment_assignment (assignment_id, equipment_id, line_id, effective_from_ms, effective_to_ms, note)
+           VALUES (?,?,?,?,?,?)
+           ON CONFLICT(assignment_id) DO UPDATE SET line_id=excluded.line_id,
+             effective_from_ms=excluded.effective_from_ms, effective_to_ms=excluded.effective_to_ms, note=excluded.note`,
+          [a.assignmentId, a.equipmentId, a.lineId, a.effectiveFrom, a.effectiveTo, a.note ?? ''],
+        )
+      }
+      for (const c of plant.collectors) {
+        this.db.run(
+          `INSERT INTO collector (collector_id, name, status, config_version, metadata, created_at_ms, updated_at_ms)
+           VALUES (?,?,?,?,?,?,?)
+           ON CONFLICT(collector_id) DO UPDATE SET name=excluded.name, status=excluded.status,
+             config_version=excluded.config_version, metadata=excluded.metadata, updated_at_ms=excluded.updated_at_ms`,
+          [c.collectorId, c.name, c.status, c.configVersion, JSON.stringify(c.metadata ?? {}), now, now],
+        )
+      }
+      for (const ep of plant.endpoints) {
+        this.db.run(
+          `INSERT INTO acquisition_endpoint (endpoint_id, collector_id, protocol, host, port, unit_id,
+             poll_interval_ms, timeout_ms, status, note, updated_at_ms)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(endpoint_id) DO UPDATE SET collector_id=excluded.collector_id, protocol=excluded.protocol,
+             host=excluded.host, port=excluded.port, unit_id=excluded.unit_id,
+             poll_interval_ms=excluded.poll_interval_ms, timeout_ms=excluded.timeout_ms,
+             status=excluded.status, note=excluded.note, updated_at_ms=excluded.updated_at_ms`,
+          [
+            ep.endpointId,
+            ep.collectorId,
+            ep.protocol,
+            ep.host,
+            ep.port,
+            ep.unitId,
+            ep.pollIntervalMs,
+            ep.timeoutMs,
+            ep.status,
+            ep.note ?? '',
+            now,
+          ],
+        )
+      }
+      for (const ch of plant.channels) {
+        this.db.run(
+          `INSERT INTO acquisition_channel (channel_id, endpoint_id, register_type, address, bit, data_type,
+             active_level, debounce_ms, updated_at_ms)
+           VALUES (?,?,?,?,?,?,?,?,?)
+           ON CONFLICT(channel_id) DO UPDATE SET endpoint_id=excluded.endpoint_id,
+             register_type=excluded.register_type, address=excluded.address, bit=excluded.bit,
+             data_type=excluded.data_type, active_level=excluded.active_level,
+             debounce_ms=excluded.debounce_ms, updated_at_ms=excluded.updated_at_ms`,
+          [ch.channelId, ch.endpointId, ch.registerType, ch.address, ch.bit ?? null, ch.dataType, ch.activeLevel, ch.debounceMs, now],
+        )
+      }
+      for (const p of plant.points) {
+        this.db.run(
+          `UPDATE signal_point SET code=?, signal_type=?, unit=?, verified=? WHERE point_id=?`,
+          [p.code, p.signalType, p.unit ?? null, p.verified ? 1 : 0, p.pointId],
+        )
+        this.db.run(
+          `INSERT INTO signal_point (point_id, equipment_id, channel, name, sensor_name, register_type, address,
+             active_level, trigger_edge, role, simulated, verified, created_at_ms, updated_at_ms, code, signal_type, unit, metadata)
+           SELECT ?,?,?,?,?,COALESCE(c.register_type,'discrete-input'),COALESCE(c.address,0),
+                  COALESCE(c.active_level,1),'both',?,0,?,?,?,?,?,?,?
+           FROM (SELECT 1) AS dummy
+           LEFT JOIN acquisition_channel c ON c.channel_id = (
+             SELECT channel_id FROM signal_binding WHERE point_id = ? ORDER BY effective_from_ms DESC LIMIT 1
+           )
+           WHERE NOT EXISTS (SELECT 1 FROM signal_point WHERE point_id = ?)`,
+          [
+            p.pointId,
+            p.equipmentId,
+            p.code,
+            p.name,
+            String(p.metadata?.sensorName ?? ''),
+            p.role,
+            p.verified ? 1 : 0,
+            now,
+            now,
+            p.code,
+            p.signalType,
+            p.unit ?? null,
+            JSON.stringify(p.metadata ?? {}),
+            p.pointId,
+            p.pointId,
+          ],
+        )
+      }
+      for (const b of plant.bindings) {
+        this.db.run(
+          `INSERT INTO signal_binding (binding_id, point_id, channel_id, effective_from_ms, effective_to_ms, config_version, note)
+           VALUES (?,?,?,?,?,?,?)
+           ON CONFLICT(binding_id) DO UPDATE SET channel_id=excluded.channel_id,
+             effective_from_ms=excluded.effective_from_ms, effective_to_ms=excluded.effective_to_ms,
+             config_version=excluded.config_version, note=excluded.note`,
+          [b.bindingId, b.pointId, b.channelId, b.effectiveFrom, b.effectiveTo, b.configVersion, b.note ?? ''],
+        )
+      }
+      for (const rd of plant.ruleDefinitions) {
+        this.db.run(
+          `INSERT INTO rule_template (rule_id, name, equipment_type_id, implementation_key, description, created_at_ms)
+           VALUES (?,?,?,?,?,?)
+           ON CONFLICT(rule_id) DO UPDATE SET name=excluded.name, equipment_type_id=excluded.equipment_type_id,
+             implementation_key=excluded.implementation_key, description=excluded.description`,
+          [rd.ruleId, rd.name, rd.equipmentTypeId, rd.implementationKey, rd.description ?? '', now],
+        )
+      }
+      for (const rv of plant.ruleVersions) {
+        this.db.run(
+          `INSERT INTO rule_version_def (rule_version_id, rule_id, version, schema_version, parameters, verified, created_at_ms)
+           VALUES (?,?,?,?,?,?,?)
+           ON CONFLICT(rule_version_id) DO UPDATE SET parameters=excluded.parameters, verified=excluded.verified`,
+          [rv.ruleVersionId, rv.ruleId, rv.version, rv.schemaVersion, JSON.stringify(rv.parameters), rv.verified ? 1 : 0, rv.createdAt],
+        )
+      }
+      for (const b of plant.equipmentRuleBindings) {
+        this.db.run(
+          `INSERT INTO equipment_rule_binding (binding_id, equipment_id, rule_version_id, effective_from_ms, effective_to_ms, note)
+           VALUES (?,?,?,?,?,?)
+           ON CONFLICT(binding_id) DO UPDATE SET rule_version_id=excluded.rule_version_id,
+             effective_from_ms=excluded.effective_from_ms, effective_to_ms=excluded.effective_to_ms, note=excluded.note`,
+          [b.bindingId, b.equipmentId, b.ruleVersionId, b.effectiveFrom, b.effectiveTo, b.note ?? ''],
+        )
+      }
+      for (const rb of plant.roleBindings) {
+        this.db.run(
+          `INSERT INTO signal_role_binding (binding_id, equipment_id, rule_version_id, role, point_id)
+           VALUES (?,?,?,?,?)
+           ON CONFLICT(equipment_id, rule_version_id, role) DO UPDATE SET point_id=excluded.point_id, binding_id=excluded.binding_id`,
+          [rb.bindingId, rb.equipmentId, rb.ruleVersionId, rb.role, rb.pointId],
+        )
+      }
+      for (const ph of plant.phaseDefinitions) {
+        this.db.run(
+          `INSERT INTO process_phase_definition (phase_key, name, description, measurement_type, metadata)
+           VALUES (?,?,?,?,?)
+           ON CONFLICT(phase_key) DO UPDATE SET name=excluded.name, description=excluded.description,
+             measurement_type=excluded.measurement_type, metadata=excluded.metadata`,
+          [ph.phaseKey, ph.name, ph.description, ph.measurementType, JSON.stringify(ph.metadata ?? {})],
+        )
+      }
+      if (plant.oee) this.applyOee(plant.oee, now)
+    })
+  }
+
+  private applyOee(oee: NonNullable<PlantConfig['oee']>, now: number): void {
+    for (const s of oee.shifts) {
+      this.db.run(
+        `INSERT INTO shift_definition (shift_definition_id, line_id, code, name, start_time, end_time, crosses_midnight, breaks, created_at_ms)
+         VALUES (?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(shift_definition_id) DO UPDATE SET code=excluded.code, name=excluded.name,
+           start_time=excluded.start_time, end_time=excluded.end_time,
+           crosses_midnight=excluded.crosses_midnight, breaks=excluded.breaks`,
+        [s.shiftDefinitionId, s.lineId ?? null, s.code, s.name, s.startTime, s.endTime, s.crossesMidnight ? 1 : 0, JSON.stringify(s.breaks ?? []), now],
+      )
+    }
+    for (const si of oee.shiftInstances) {
+      this.db.run(
+        `INSERT INTO shift_instance (shift_instance_id, shift_definition_id, line_id, started_at_ms, ended_at_ms, note)
+         VALUES (?,?,?,?,?,?) ON CONFLICT(shift_instance_id) DO UPDATE SET started_at_ms=excluded.started_at_ms,
+           ended_at_ms=excluded.ended_at_ms, note=excluded.note`,
+        [si.shiftInstanceId, si.shiftDefinitionId, si.lineId, si.startedAt, si.endedAt, si.note ?? ''],
+      )
+    }
+    for (const pc of oee.productionContexts) {
+      this.db.run(
+        `INSERT INTO production_context (production_context_id, equipment_id, effective_from_ms, effective_to_ms,
+           product_ref, work_order_ref, planned_cycle_ms, target_quantity, source, note)
+         VALUES (?,?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(production_context_id) DO UPDATE SET effective_from_ms=excluded.effective_from_ms,
+           effective_to_ms=excluded.effective_to_ms, product_ref=excluded.product_ref,
+           work_order_ref=excluded.work_order_ref, planned_cycle_ms=excluded.planned_cycle_ms,
+           target_quantity=excluded.target_quantity, source=excluded.source, note=excluded.note`,
+        [
+          pc.productionContextId,
+          pc.equipmentId,
+          pc.effectiveFrom,
+          pc.effectiveTo,
+          pc.productRef ?? null,
+          pc.workOrderRef ?? null,
+          pc.plannedCycleMs ?? null,
+          pc.targetQuantity ?? null,
+          pc.source,
+          pc.note ?? '',
+        ],
+      )
+    }
+    for (const os of oee.operatingStates) {
+      this.db.run(
+        `INSERT INTO equipment_operating_state (state_id, equipment_id, state, source, started_at_ms, ended_at_ms, note, evidence)
+         VALUES (?,?,?,?,?,?,?,?)
+         ON CONFLICT(state_id) DO UPDATE SET state=excluded.state, source=excluded.source,
+           started_at_ms=excluded.started_at_ms, ended_at_ms=excluded.ended_at_ms,
+           note=excluded.note, evidence=excluded.evidence`,
+        [os.stateId, os.equipmentId, os.state, os.source, os.startedAt, os.endedAt, os.note ?? '', JSON.stringify(os.evidence ?? [])],
+      )
+    }
+    for (const r of oee.downtimeReasons) {
+      this.db.run(
+        `INSERT INTO downtime_reason_definition (reason_id, code, name, category, metadata)
+         VALUES (?,?,?,?,?) ON CONFLICT(reason_id) DO UPDATE SET code=excluded.code, name=excluded.name,
+           category=excluded.category, metadata=excluded.metadata`,
+        [r.reasonId, r.code, r.name, r.category, JSON.stringify(r.metadata ?? {})],
+      )
+    }
+    for (const d of oee.downtimes) {
+      this.db.run(
+        `INSERT INTO downtime_record (downtime_id, equipment_id, reason_id, started_at_ms, ended_at_ms, source, confirmed, evidence, note)
+         VALUES (?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(downtime_id) DO UPDATE SET reason_id=excluded.reason_id, started_at_ms=excluded.started_at_ms,
+           ended_at_ms=excluded.ended_at_ms, source=excluded.source, confirmed=excluded.confirmed,
+           evidence=excluded.evidence, note=excluded.note`,
+        [
+          d.downtimeId,
+          d.equipmentId,
+          d.reasonId ?? null,
+          d.startedAt,
+          d.endedAt,
+          d.source,
+          d.confirmed ? 1 : 0,
+          JSON.stringify(d.evidence ?? []),
+          d.note ?? '',
+        ],
+      )
+    }
+    for (const c of oee.counts) {
+      this.db.run(
+        `INSERT INTO count_record (count_id, equipment_id, kind, quantity, started_at_ms, ended_at_ms, source, production_context_id, evidence)
+         VALUES (?,?,?,?,?,?,?,?,?)
+         ON CONFLICT(count_id) DO UPDATE SET quantity=excluded.quantity, started_at_ms=excluded.started_at_ms,
+           ended_at_ms=excluded.ended_at_ms, source=excluded.source,
+           production_context_id=excluded.production_context_id, evidence=excluded.evidence`,
+        [
+          c.countId,
+          c.equipmentId,
+          c.kind,
+          c.quantity,
+          c.startedAt,
+          c.endedAt,
+          c.source,
+          c.productionContextId ?? null,
+          JSON.stringify(c.evidence ?? []),
+        ],
+      )
+    }
+    for (const m of oee.metrics) {
+      this.db.run(
+        `INSERT INTO metric_definition (metric_id, key, name, unit, description)
+         VALUES (?,?,?,?,?) ON CONFLICT(metric_id) DO UPDATE SET key=excluded.key, name=excluded.name,
+           unit=excluded.unit, description=excluded.description`,
+        [m.metricId, m.key, m.name, m.unit, m.description],
+      )
+    }
+    for (const mv of oee.metricRuleVersions) {
+      this.db.run(
+        `INSERT INTO metric_rule_version (metric_rule_version_id, metric_id, version, requires, formula, verified, effective_from_ms, effective_to_ms)
+         VALUES (?,?,?,?,?,?,?,?)
+         ON CONFLICT(metric_rule_version_id) DO UPDATE SET requires=excluded.requires, formula=excluded.formula,
+           verified=excluded.verified, effective_from_ms=excluded.effective_from_ms,
+           effective_to_ms=excluded.effective_to_ms`,
+        [
+          mv.metricRuleVersionId,
+          mv.metricId,
+          mv.version,
+          JSON.stringify(mv.requires),
+          mv.formula,
+          mv.verified ? 1 : 0,
+          mv.effectiveFrom,
+          mv.effectiveTo,
+        ],
+      )
+    }
+  }
+
+  /* ---------------- 时间点解析（历史归属/历史规则） ---------------- */
+
+  lineAt(equipmentId: string, ts: number): string | null {
+    const row = this.db.get<{ line_id: string }>(
+      `SELECT line_id FROM equipment_assignment
+       WHERE equipment_id = ? AND effective_from_ms <= ? AND (effective_to_ms IS NULL OR ? < effective_to_ms)
+       ORDER BY effective_from_ms DESC LIMIT 1`,
+      [equipmentId, ts, ts],
+    )
+    return row?.line_id ?? null
+  }
+
+  ruleVersionAt(equipmentId: string, ts: number): string | null {
+    const row = this.db.get<{ rule_version_id: string }>(
+      `SELECT rule_version_id FROM equipment_rule_binding
+       WHERE equipment_id = ? AND effective_from_ms <= ? AND (effective_to_ms IS NULL OR ? < effective_to_ms)
+       ORDER BY effective_from_ms DESC LIMIT 1`,
+      [equipmentId, ts, ts],
+    )
+    return row?.rule_version_id ?? null
+  }
+
+  /** 按产线与时间段统计周期数（历史归属不随当前产线漂移） */
+  cycleCountByLine(lineId: string, from: number, to: number): number {
+    return Number(
+      this.db.get<{ c: number }>(
+        `SELECT COUNT(*) AS c
+         FROM cycle_record c
+         JOIN equipment_assignment a
+           ON a.equipment_id = c.equipment_id
+          AND a.effective_from_ms <= c.started_at_ms
+          AND (a.effective_to_ms IS NULL OR c.started_at_ms < a.effective_to_ms)
+         WHERE a.line_id = ? AND c.started_at_ms >= ? AND c.started_at_ms <= ?`,
+        [lineId, from, to],
+      )?.c ?? 0,
+    )
+  }
+
+  equipmentInLine(lineId: string, ts: number): string[] {
+    return this.db
+      .all<{ equipment_id: string }>(
+        `SELECT equipment_id FROM equipment_assignment
+         WHERE line_id = ? AND effective_from_ms <= ? AND (effective_to_ms IS NULL OR ? < effective_to_ms)
+         ORDER BY equipment_id`,
+        [lineId, ts, ts],
+      )
+      .map((r) => r.equipment_id)
+  }
+
+  counts(): Record<string, number> {
+    const one = (table: string) => Number(this.db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM ${table}`)?.c ?? 0)
+    return {
+      factory: one('factory'),
+      production_line: one('production_line'),
+      equipment_type: one('equipment_type'),
+      equipment_assignment: one('equipment_assignment'),
+      acquisition_endpoint: one('acquisition_endpoint'),
+      acquisition_channel: one('acquisition_channel'),
+      signal_binding: one('signal_binding'),
+      rule_template: one('rule_template'),
+      rule_version_def: one('rule_version_def'),
+      equipment_rule_binding: one('equipment_rule_binding'),
+      signal_role_binding: one('signal_role_binding'),
+      config_version: one('config_version'),
+      count_record: one('count_record'),
+      downtime_record: one('downtime_record'),
+      equipment_operating_state: one('equipment_operating_state'),
+      metric_rule_version: one('metric_rule_version'),
+    }
+  }
+}

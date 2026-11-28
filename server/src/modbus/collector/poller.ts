@@ -18,6 +18,8 @@ export type PollerPhase = 'idle' | 'online' | 'offline'
 
 export interface DeviceHealth {
   equipmentId: string
+  /** 轮询实例（多端点时为 `${equipmentId}@${endpointId}`） */
+  instanceId: string
   phase: PollerPhase
   connected: boolean
   lastSuccessAt: number | null
@@ -90,6 +92,7 @@ export class DevicePoller {
   health(): DeviceHealth {
     return {
       equipmentId: this.device.equipmentId,
+      instanceId: this.device.instanceId ?? this.device.equipmentId,
       phase: this.phase,
       connected: this.client.isConnected,
       lastSuccessAt: this.lastSuccessAt,

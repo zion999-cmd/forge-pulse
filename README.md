@@ -145,8 +145,8 @@ src/
     useNow.ts              #   统一实时时钟
   styles/
     index.css              #   Tailwind 入口 + 设计令牌 + 基础组件类
-server/                    # 后端（P002/P003）：契约 / 持久化 / API / 采集端 / 模拟从站
-  config/                  #   采集端与模拟从站配置样例
+server/                    # 后端（P002/P003/P004）：契约 / 持久化 / API / 采集端 / 模拟从站 / 领域模型
+  config/                  #   采集端、模拟从站、正式设备配置（plant.poc.json / plant.multi.json）
   src/modbus/sim/          #   Modbus TCP 模拟从站（真协议 + 故障注入 + 真值日志）
   src/modbus/collector/    #   采集端（轮询 / 去抖 / 有界落盘队列 / 投递）
   src/api/ingest.ts        #   POST /api/v1/ingest（鉴权 + 校验 + 幂等）
@@ -156,10 +156,10 @@ server/                    # 后端（P002/P003）：契约 / 持久化 / API / 
   src/domain/engine.ts     #   规则计算唯一入口（复用 src/models/derive.ts）
   src/ingest/service.ts    #   摄入 → 幂等落库 → 重算 → 派生落库
   src/api/                 #   /api/v1 REST + SSE + CSV
-  src/verify/              #   25 项最小可运行验证（fixtures + 断言）
+  src/verify/              #   p002 25 项 / p003 12 项 / p003-1 15 项 / p004 12 项
   tsconfig.json
 docs/
-  architecture/            # 事件契约 / 后端架构 / 存储模型 / API 契约
+  architecture/            # 事件契约 / 后端架构 / 存储模型 / API 契约 / 领域模型 / 资源层级 / 采集模型 / 规则架构 / OEE 模型
   p002-verification.md     # P002 验证记录（脚本生成）
   acceptance-report.md     # 自动生成的验收记录（77 项）
   modbus-integration.md    # 后续接入 Modbus 采集服务的接口清单
@@ -224,8 +224,14 @@ scripts/
 npm run verify:p002      # 契约 → 规则 → 持久化 → 查询（25 项）
 npm run verify:p003      # Modbus TCP 采集中继：模拟从站 → 采集端 → 持久化 → API/SSE（12 项）
 npm run verify:p003.1    # 可靠性修复回归：逐条确认/队列损坏/快照语义/跨缺口/SSE（15 项）
+npm run verify:p004      # 领域模型与配置体系：多工厂/共享端点/多源/扩点位/规则版本/迁移（12 项）
+npm run config:examples  # 由代码夹具重新生成 server/config/plant.*.json
+npm run config -- validate server/config/plant.multi.json   # 配置校验
+npm run config -- activate server/config/plant.multi.json   # 生效（旧版本自动归档）
+npm run config -- list plant                                 # 版本历史
+npm run config -- rollback <configVersionId>                 # 回滚
 npm run typecheck:server # 服务端类型检查
-npm run server           # 启动 API（默认 http://127.0.0.1:8090）
+npm run server           # 启动 API（默认 http://127.0.0.1:8090；PLANT_CONFIG=... 使用正式配置）
 npm run sim              # 启动 4 台设备的 Modbus TCP 模拟从站（真 TCP）
 npm run collector        # 启动采集端（读配置，落盘队列 + 幂等投递）
 ```
@@ -255,7 +261,8 @@ Modbus TCP 模拟从站(7 DI)  →  采集端(轮询/去抖/队列)  →  POST /
 - 文档：[事件契约](docs/architecture/event-contract.md) · [后端架构](docs/architecture/backend-design.md) · [存储模型](docs/architecture/storage-model.md) · [API 契约](docs/architecture/api-contract.md)
 - 验证记录：[`docs/p002-verification.md`](docs/p002-verification.md)（25/25）
 
-**已接入**：真实 Modbus TCP 协议链路（对模拟从站，P003）。**未接入**：真实工业硬件、PostgreSQL 生产驱动（P004）、前端 Live Provider（P005）。
+**已接入**：真实 Modbus TCP 协议链路（对模拟从站，P003）；产品级领域模型与配置体系（P004）。
+**未接入**：真实工业硬件、PostgreSQL 生产驱动（P005）、前端 Live Provider（P005）。
 
 ## 9. 项目治理文档
 
@@ -272,6 +279,7 @@ Modbus TCP 模拟从站(7 DI)  →  采集端(轮询/去抖/队列)  →  POST /
 3. 演示配置（新增点位、重命名）仅存于内存，刷新即恢复默认，不会写入设备。
 4. 历史数据仅覆盖演示启动前 60 分钟（模拟时间轴），非真实生产日期。
 5. 接入真实采集服务需替换 Provider 并补充采集端，接口契约见 [`docs/modbus-integration.md`](docs/modbus-integration.md) 与 [`docs/architecture/api-contract.md`](docs/architecture/api-contract.md)。
-6. 后端已具备契约、持久化与查询，但**尚未接入真实 Modbus**（P003）与 **PostgreSQL 生产驱动**（P004）。
+6. 后端已具备契约、持久化、查询与 Modbus 采集（对模拟从站）；**PostgreSQL 生产驱动尚未实现**（P005）。
 7. 后端 API 无认证，仅监听 `127.0.0.1`；生产前需网关鉴权（P005/P007）。
 8. 跨通信缺口的周期会被降级为 `incomplete/bad`（`CYCLE_SPANS_GAP`），缺口期间的动作为不可观测、不做推断。
+9. 正式设备配置在 `server/config/plant.*.json`（`PLANT_CONFIG` 指定）；未指定时仍用 POC 演示配置。PostgreSQL 未实现（P005）。
