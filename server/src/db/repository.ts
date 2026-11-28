@@ -95,9 +95,14 @@ export class Repository {
    * 依赖 signal_event.dedupe_key / system_event.dedupe_key 唯一约束实现幂等，
    * 使用 `ON CONFLICT DO NOTHING` + 逐条 changes 计数（方言均支持）。
    */
-  insertEvents(events: EquipmentEvent[]): { inserted: number; duplicates: number } {
+  insertEvents(events: EquipmentEvent[]): {
+    inserted: number
+    duplicates: number
+    insertedEvents: EquipmentEvent[]
+  } {
     let inserted = 0
     let duplicates = 0
+    const insertedEvents: EquipmentEvent[] = []
 
     for (const ev of events) {
       const dedupeKey = ev.dedupeKey ?? ev.id
@@ -127,8 +132,10 @@ export class Repository {
             ev.ruleVersion ?? null,
           ],
         )
-        if (res.changes > 0) inserted += 1
-        else duplicates += 1
+        if (res.changes > 0) {
+          inserted += 1
+          insertedEvents.push(ev)
+        } else duplicates += 1
       } else if (ev.kind === 'comm' || ev.kind === 'anomaly' || ev.kind === 'info') {
         const res = this.db.run(
           `INSERT INTO system_event (event_id, dedupe_key, schema_version, equipment_id, kind,
@@ -154,15 +161,17 @@ export class Repository {
             ev.collectorId ?? null,
           ],
         )
-        if (res.changes > 0) inserted += 1
-        else duplicates += 1
+        if (res.changes > 0) {
+          inserted += 1
+          insertedEvents.push(ev)
+        } else duplicates += 1
       } else {
         // cycle / phase 事件属于派生内容，不作为原始事实入库（避免与派生表重复）
         duplicates++
       }
     }
 
-    return { inserted, duplicates }
+    return { inserted, duplicates, insertedEvents }
   }
 
   recordBatch(input: {

@@ -145,7 +145,11 @@ src/
     useNow.ts              #   统一实时时钟
   styles/
     index.css              #   Tailwind 入口 + 设计令牌 + 基础组件类
-server/                    # 后端（P002）：事件契约 / 持久化 / API
+server/                    # 后端（P002/P003）：契约 / 持久化 / API / 采集端 / 模拟从站
+  config/                  #   采集端与模拟从站配置样例
+  src/modbus/sim/          #   Modbus TCP 模拟从站（真协议 + 故障注入 + 真值日志）
+  src/modbus/collector/    #   采集端（轮询 / 去抖 / 有界落盘队列 / 投递）
+  src/api/ingest.ts        #   POST /api/v1/ingest（鉴权 + 校验 + 幂等）
   db/schema.postgres.sql   #   目标库 DDL（PostgreSQL）
   db/schema.sqlite.sql     #   可执行验证 DDL（SQLite，表列一致）
   src/db/                  #   database（迁移/方言）+ repository（幂等写入/查询）
@@ -217,10 +221,22 @@ scripts/
 事件契约、持久化与 `/api/v1` 已落地在 `server/`，与前端**共用同一套规则引擎**（`src/models/derive.ts`）。
 
 ```bash
-npm run verify:p002      # 最小可运行验证：契约 → 规则 → 持久化 → 查询（25 项）
+npm run verify:p002      # 契约 → 规则 → 持久化 → 查询（25 项）
+npm run verify:p003      # Modbus TCP 采集中继：模拟从站 → 采集端 → 持久化 → API/SSE（12 项）
 npm run typecheck:server # 服务端类型检查
-npm run server           # 启动 API（默认 http://127.0.0.1:8090，SQLite: .data/p002.sqlite）
+npm run server           # 启动 API（默认 http://127.0.0.1:8090）
+npm run sim              # 启动 4 台设备的 Modbus TCP 模拟从站（真 TCP）
+npm run collector        # 启动采集端（读配置，落盘队列 + 幂等投递）
 ```
+
+采集链路（P003）：
+
+```
+Modbus TCP 模拟从站(7 DI)  →  采集端(轮询/去抖/队列)  →  POST /api/v1/ingest  →  规则引擎(derive.ts)  →  SQLite/PG  →  REST + SSE
+```
+
+写入接口必须配置 `INGEST_TOKEN`（未配置时返回 503，不开放匿名写入）。端到端证据见
+[`docs/p003-e2e-evidence.md`](docs/p003-e2e-evidence.md)：压力机真值 901ms → 链路 905ms，焊弧 801ms → 804ms。
 
 | 端点 | 说明 |
 | --- | --- |
@@ -231,13 +247,14 @@ npm run server           # 启动 API（默认 http://127.0.0.1:8090，SQLite: .
 | `GET /api/v1/metrics` | 指标定义（按设备类型分离） |
 | `GET /api/v1/health` | 采集健康 + 缺口 |
 | `GET /api/v1/export/events` | CSV 导出 |
-| `GET /api/v1/stream` | SSE（当前 hello/heartbeat） |
+| `POST /api/v1/ingest` | 采集端写入（Bearer Token + 逐条校验 + 幂等） |
+| `GET /api/v1/stream` | SSE（实时事件 + `Last-Event-ID` 补齐） |
 
 - 存储：`server/db/schema.postgres.sql`（目标）+ `schema.sqlite.sql`（验证），表/列由断言保证一致。
 - 文档：[事件契约](docs/architecture/event-contract.md) · [后端架构](docs/architecture/backend-design.md) · [存储模型](docs/architecture/storage-model.md) · [API 契约](docs/architecture/api-contract.md)
 - 验证记录：[`docs/p002-verification.md`](docs/p002-verification.md)（25/25）
 
-**未接入**：真实 Modbus 采集（P003）、PostgreSQL 生产驱动（P004）、前端 Live Provider（P005）。
+**已接入**：真实 Modbus TCP 协议链路（对模拟从站，P003）。**未接入**：真实工业硬件、PostgreSQL 生产驱动（P004）、前端 Live Provider（P005）。
 
 ## 9. 项目治理文档
 

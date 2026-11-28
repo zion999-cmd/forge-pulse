@@ -1,0 +1,9 @@
+{
+  "scenario": { "enabled": true, "intervalMs": 6000 },
+  "slaves": [
+    { "equipmentId": "press01", "host": "127.0.0.1", "port": 15021, "unitId": 1, "kind": "press" },
+    { "equipmentId": "press02", "host": "127.0.0.1", "port": 15022, "unitId": 2, "kind": "press" },
+    { "equipmentId": "press03", "host": "127.0.0.1", "port": 15023, "unitId": 3, "kind": "press" },
+    { "equipmentId": "welder01", "host": "127.0.0.1", "port": 15024, "unitId": 21, "kind": "welder" }
+  ]
+}

@@ -8,6 +8,8 @@ import type { Repository } from '../db/repository'
 import type { IngestionService } from '../ingest/service'
 import { computeSnapshot } from '../domain/engine'
 import { cycleToDto, equipmentToDto, healthToDto, phaseToDto, signalEventToDto, stateToDto } from './dto'
+import { handleIngest, type IngestOptions } from './ingest'
+import { encodeEventCursor, type EventHub } from './hub'
 
 const MAX_RANGE_MS = 7 * 24 * 60 * 60 * 1000
 const DEFAULT_LIMIT = 200
@@ -18,6 +20,13 @@ interface Ctx {
   service: IngestionService
   configs: EquipmentConfig[]
   contractVersion?: number
+  /** SSE 推送总线（事件先落库再推送） */
+  hub?: EventHub
+  /** 写入接口受控访问配置 */
+  ingest?: IngestOptions
+  /** 故障注入（验证用） */
+  faults?: { storageUnavailable: boolean }
+  heartbeatMs?: number
 }
 
 export interface ApiServerOptions extends Ctx {
@@ -75,7 +84,7 @@ function decodeCursor(cursor: string): { observedAt: number; id: string } | null
 }
 
 export function createApiServer(opts: ApiServerOptions) {
-  const { repo, service, configs } = opts
+  const { repo, service, configs, hub } = opts
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://localhost')
@@ -85,6 +94,21 @@ export function createApiServer(opts: ApiServerOptions) {
       if (req.method === 'OPTIONS') {
         res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' })
         res.end()
+        return
+      }
+
+      // ---------------- ingest（受控写入） ----------------
+      if (path === '/api/v1/ingest' && req.method === 'POST') {
+        await handleIngest(req, res, {
+          configs,
+          service,
+          options: {
+            token: opts.ingest?.token ?? '',
+            maxBatch: opts.ingest?.maxBatch,
+            maxBodyBytes: opts.ingest?.maxBodyBytes,
+          },
+          faults: opts.faults,
+        })
         return
       }
 
@@ -297,19 +321,76 @@ export function createApiServer(opts: ApiServerOptions) {
         return
       }
 
-      // ---------------- SSE ----------------
+      // ---------------- SSE（增量推送 + 游标补齐） ----------------
       if (path === '/api/v1/stream' && req.method === 'GET') {
+        const equipmentId = url.searchParams.get('equipmentId') ?? undefined
+        const lastEventId = url.searchParams.get('cursor') ?? req.headers['last-event-id'] ?? null
+
         res.writeHead(200, {
           'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-cache',
           connection: 'keep-alive',
+          'x-accel-buffering': 'no',
         })
-        const startedAt = Date.now()
-        res.write(`event: hello\ndata: ${JSON.stringify({ contractVersion: CONTRACT_VERSION, startedAt })}\n\n`)
+
+        const write = (event: string, id: string | null, data: unknown) => {
+          if (id) res.write(`id: ${id}\n`)
+          res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+        }
+
+        const toStreamDto = (ev: (typeof snapshotEvents)[number]) =>
+          ev.kind === 'signal'
+            ? signalEventToDto(ev)
+            : {
+                eventId: ev.id,
+                equipmentId: ev.equipmentId,
+                kind: ev.kind,
+                observedAt: timePair(ev.ts),
+                receivedAt: timePair(ev.receivedAt ?? ev.ts),
+                quality: ev.quality,
+                payload: ev,
+              }
+
+        const snapshotEvents = service.listEvents({ equipmentId })
+        const matches = (ev: (typeof snapshotEvents)[number]) => !equipmentId || ev.equipmentId === equipmentId
+
+        // 1) 断线补齐：从 Last-Event-ID / cursor 之后重放已持久化事件
+        let replayed = 0
+        if (lastEventId) {
+          const decoded = decodeCursor(String(lastEventId))
+          if (decoded) {
+            for (const ev of snapshotEvents) {
+              if (ev.ts < decoded.observedAt) continue
+              if (ev.ts === decoded.observedAt && ev.id <= decoded.id) continue
+              if (!matches(ev)) continue
+              write('event', encodeEventCursor(ev), toStreamDto(ev))
+              replayed += 1
+            }
+          }
+        }
+
+        write('hello', null, {
+          contractVersion: CONTRACT_VERSION,
+          startedAt: Date.now(),
+          resumedFrom: lastEventId,
+          replayed,
+        })
+
+        // 2) 实时推送（持久化成功之后才 publish）
+        const unsubscribe = hub?.subscribe((msg) => {
+          if (!matches(msg.event)) return
+          write('event', msg.id, toStreamDto(msg.event))
+        })
+
         const timer = setInterval(() => {
-          res.write(`event: heartbeat\ndata: ${JSON.stringify({ at: Date.now(), counts: repo.counts() })}\n\n`)
-        }, 5000)
-        req.on('close', () => clearInterval(timer))
+          write('heartbeat', null, { at: Date.now(), counts: repo.counts() })
+        }, opts.heartbeatMs ?? 5000)
+
+        req.on('close', () => {
+          clearInterval(timer)
+          unsubscribe?.()
+          res.end()
+        })
         return
       }
 

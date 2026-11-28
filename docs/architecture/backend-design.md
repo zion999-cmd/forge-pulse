@@ -89,16 +89,18 @@
 
 | # | 故障 | 处理策略 | 可自动恢复 | 验证 |
 | --- | --- | --- | --- | --- |
-| 1 | Modbus 读取失败 | 重试 + 连续失败计数；写 `acquisition_health`，超阈值发 `comm=degraded` | ✅ | 契约/健康字段就绪；P003 实测 |
+| 1 | Modbus 读取失败 | 重连 + 连续失败计数；首次失败发 `comm=degraded`，达阈值转 `offline` | ✅ | P003 T6/T7 |
 | 2 | 通信中断/恢复 | offline→online 之间记 `data_gap`；状态 `unknown`、质量 `bad`；恢复后继续采集 | ✅ | C1 / C2 |
-| 3 | 输入状态不确定 | 质量标 `uncertain`，不推断动作 | ✅（标记） | 契约定义；P003 实测 |
+| 3 | 输入状态不确定 | 质量标 `uncertain`，不推断动作 | ✅（标记） | P003 T7（断线恢复 resync） |
 | 4 | 重复事件 | `dedupe_key` 唯一约束 | ✅ | I1 |
 | 5 | 事件乱序 | 摄入时稳定排序 + 记录 `out_of_order_count` | ✅ | I2 |
 | 6 | 状态机中途重启 | 事实持久化 + 纯函数重算 | ✅ | I4 |
-| 7 | 数据库暂时不可用 | 采集端本地缓冲（P003 实现）；服务返回 503 + `ingest_batch` 失败记录 | ⚠️ 部分（缓冲期有限） | 设计已定，P003/P007 验证 |
-| 8 | 部分事件持久化失败 | 单批事务：全成或全败；失败批次保留在采集端缓冲重投 | ✅（幂等重投） | 事务边界见 §5.4 |
+| 7 | 数据库暂时不可用 | 采集端有界落盘队列保留事件；服务返回 503 `storage_unavailable` + `retryable` | ✅（受容量约束） | P003 T8 |
+| 8 | 部分事件持久化失败 | 单批事务全成/全败；失败批次保留缓冲重投（幂等） | ✅ | P003 T8 |
 | 9 | 未完成周期恢复 | 开放周期不落库（仅 `equipment_state.active_cycle_key`）；重启后由事件重算 | ✅ | I4 |
 | 10 | 规则变更后的历史查询 | `cycle_record.rule_version` 固定历史口径；查询按版本分组，不静默合并 | ✅（口径隔离） | 契约 §6.4 |
+| 11 | 采集端/服务端分别重启 | 队列落盘 + 事实幂等；重启后继续投递并重算 | ✅ | P003 T9 |
+| 12 | 多设备互相影响 | 每设备独立轮询器与健康状态 | ✅ | P003 T11 |
 
 **红线**：缺口期间不得虚构事件；超时只作故障保护与诊断信号，不作为动作完成判据。
 
@@ -115,7 +117,7 @@
 | 摄入服务 | `server/src/ingest/service.ts` |
 | 持久化 | `server/src/db/{database,repository}.ts` + `server/db/schema.*.sql` |
 | API | `server/src/api/{server,dto}.ts`、`server/src/api/index.ts`（入口） |
-| 验证 | `server/src/verify/{run,fixtures}.ts` |
+| 验证 | `server/src/verify/run.ts`（P002 25 项）、`server/src/verify/p003/run.ts`（P003 12 项） |
 
 ### 5.4 事务边界
 
@@ -125,11 +127,13 @@
 
 ---
 
+> P003 已实现"采集端 + 模拟从站 + ingest + SSE"，本表 P003 行状态更新为**已完成**。
+
 ## 6. 后续阶段计划（提案 §11 落地版）
 
 | 阶段 | 范围 | 入口条件 | 产出 |
 | --- | --- | --- | --- |
-| **P003** | Modbus TCP 采集服务 + 协议模拟器：连接、轮询、寄存器映射、边沿识别、去抖、重连、`POST /ingest` | P002 契约冻结 | 采集端 + 模拟从站 + 断线演练报告 |
+| **P003** ✅ | Modbus TCP 采集服务 + 协议模拟器 + ingest + SSE | 已完成 | `docs/handoffs/P003.md`、`docs/p003-verification.md` |
 | **P004** | 事件持久化与后台计算：PostgreSQL 驱动、迁移脚本、规则版本下发、历史重算与对账 | 现场点位核实（电平/边沿/语义） | `pg` Repository、迁移与重算工具、对账报告 |
 | **P005** | 正式数据接入：`LiveEquipmentProvider`（REST + SSE），保留 Mock，五页面组件复用 | P004 稳定运行 | 前端切换开关 + 双源一致性比对 |
 | **P006** | 基础 OEE/KPI 与外部接口：仅使用已采集数据可支撑的指标（活动时长占比等），MES 只读取数与统计 | P005 上线 | 指标定义文档 + 只读 API |

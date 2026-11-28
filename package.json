@@ -12,10 +12,14 @@
     "smoke:prod": "node scripts/preview-smoke.mjs",
     "server": "tsx server/src/api/index.ts",
     "verify:p002": "tsx server/src/verify/run.ts",
-    "typecheck:server": "tsc -p server/tsconfig.json"
+    "typecheck:server": "tsc -p server/tsconfig.json",
+    "collector": "tsx server/src/collector/index.ts",
+    "verify:p003": "tsx server/src/verify/p003/run.ts",
+    "sim": "tsx server/src/modbus/sim/index.ts"
   },
   "dependencies": {
     "echarts": "^6.1.0",
+    "modbus-serial": "^8.0.25",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-router-dom": "^7.18.6",

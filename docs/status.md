@@ -13,7 +13,8 @@
 | --- | --- | --- | --- |
 | P000 | 工程仓库与交付基线 | **已完成（基线成立）**，3 项待用户决策 | `docs/handoffs/P000.md` |
 | P001 | Dashboard 工厂演示版 | **已完成并独立复核（77/77）**，功能冻结 | `docs/handoffs/P001.md`、`docs/acceptance-report.md`、`docs/proposals/P001.md` §5 |
-| P002 | 事件契约 / 持久化模型 / 后端架构定型 | **已完成**：架构定型 + 最小验证 25/25，Dashboard 无回退 | `docs/handoffs/P002.md`、`docs/p002-verification.md`、`docs/architecture/*` |
+| P002 | 事件契约 / 持久化模型 / 后端架构定型 | **已完成**：架构定型 + 最小验证 25/25 | `docs/handoffs/P002.md`、`docs/p002-verification.md`、`docs/architecture/*` |
+| P003 | Modbus TCP 采集端 / 模拟从站 / 摄入闭环 | **已完成**：12/12 集成验证 + 真 TCP 端到端 smoke | `docs/handoffs/P003.md`、`docs/p003-verification.md`、`docs/p003-e2e-evidence.md` |
 
 > P000 的「P001 待独立核验」已于 2026-11-28 在干净克隆完成，结论见 `docs/handoffs/P001.md` §2。
 
@@ -28,8 +29,11 @@
 | 自动验收 `npm run acceptance` | ✅ **77/77**（2026-11-28T03:09Z） |
 | 生产冒烟 `npm run smoke:prod` | ✅ 5 页面 + 演示台 + 0 控制台错误 |
 | 后端验证 `npm run verify:p002` | ✅ **25/25**（`docs/p002-verification.md`） |
+| 采集链路验证 `npm run verify:p003` | ✅ **12/12**（`docs/p003-verification.md`） |
 | 服务端类型检查 `npm run typecheck:server` | ✅ 通过 |
-| 后端服务 `npm run server` | 可用（`http://127.0.0.1:8090`，SQLite 验证库 `.data/p002.sqlite`） |
+| 后端服务 `npm run server` | 可用（`http://127.0.0.1:8090`；设置 `INGEST_TOKEN` 后开放写入） |
+| 模拟从站 `npm run sim` | 可用（4 台设备 7 个 DI，真 Modbus TCP） |
+| 采集端 `npm run collector` | 可用（配置驱动，落盘队列 + 幂等投递） |
 | 干净克隆复现 `npm ci` → build | ✅ 通过 |
 | 演示站点 `https://devapi.dpdns.org/` | 只读探测 HTTP 200（未验证与当前 HEAD 一致） |
 
@@ -65,15 +69,13 @@
 | 2 | 旧 HTML 原型（`README.txt` / `dashboard/` / `dashboard.zip`） | **确认弃用，不归档**（用户：老版本无用） | P000 §4 的删除限制解除；`docs/handoffs/P000.md` §7-② 记为已结案，无待办 |
 | 3 | P001 提案路径与勾选 | **按实际情况修订** | `docs/proposals/P001.md` §4 已更新为新目录路径与实测证据，§5 清单已勾选并补“仓库与提交”表 |
 
-## 6. 下一步（P003 范围）
+## 6. 下一步（P004 范围）
 
-1. **Modbus TCP 采集端**：`modbus-serial` 连接/重连、200ms 轮询、寄存器映射、边沿识别、去抖。
-2. **协议模拟从站**：本地 Modbus TCP server 模拟压力机 2 DI / 焊机 1 DI，可注入断线与电平故障。
-3. **`POST /api/v1/ingest`**：批量投递 + 采集端本地缓冲重投（幂等由 `dedupe_key` 保证）。
-4. **SSE 实时推送**：把事件增量接到 `/api/v1/stream`。
-5. **验收**：断线/恢复演练、重复投递、时钟偏差告警、20 分钟稳定性。
-
-P004 起：PostgreSQL 驱动与迁移、增量重算、历史重算对账（详见 `docs/architecture/backend-design.md` §6）。
+1. **PostgreSQL 驱动与迁移**：`pg` + migrator；在真 PG 上复跑 P002（25 项）与 P003（12 项）作为验收门槛。
+2. **增量重算与历史对账**：按最后闭合周期位置推进，替代当前设备全量扫描；提供重算对账报告。
+3. **时钟偏差告警**：采集端/服务端时钟偏移检测与告警阈值。
+4. **规则版本下发**：`rule_definition` 的发布流程与跨版本统计口径报告。
+5. **保留策略**：`signal_event` 分区与归档，队列改 append-only（P007 备份恢复演练）。
 
 ## 7. 文档索引
 
@@ -87,6 +89,9 @@ P004 起：PostgreSQL 驱动与迁移、增量重算、历史重算对账（详�
 | `docs/architecture/storage-model.md` | 存储模型（PG/SQLite、主键、索引、事务边界、重算） |
 | `docs/architecture/api-contract.md` | `/api/v1` 契约（端点、DTO、错误码、分页、认证边界） |
 | `docs/p002-verification.md` | P002 最小可运行验证记录（25 项，脚本生成） |
+| `docs/p003-verification.md` | P003 集成验证记录（12 项 + 时序统计） |
+| `docs/p003-e2e-evidence.md` | P003 真 TCP 端到端证据（真值 vs 观测） |
+| `docs/handoffs/P003.md` | P003 执行交接（组件、决策、测试、风险） |
 | `docs/handoffs/P002.md` | P002 执行交接（决策、改动、测试、风险） |
 | `docs/handoffs/P000.md` | 基线执行证据、环境实测、路径对照、风险 |
 | `docs/handoffs/P001.md` | 仓库内独立复核逐条对照 |
@@ -104,6 +109,7 @@ P004 起：PostgreSQL 驱动与迁移、增量重算、历史重算对账（详�
 | --- | --- |
 | 2026-11-28 | 建立仓库基线并纳管 P001；P002 提案评审；用户确认仓库保持 Public、旧原型弃用；P001 提案按实际复核结果修订 |
 | 2026-11-28 | P002 实施完成：统一事件契约、PG/SQLite 存储模型、`/api/v1` 契约、最小可运行验证 25/25；Dashboard 77/77 无回退 |
+| 2026-11-28 | P003 实施完成：Modbus TCP 模拟从站、采集端、`POST /api/v1/ingest`、SSE 增量推送；12/12 集成验证通过，端到端真值误差 +3~+4ms |
 
 ---
 

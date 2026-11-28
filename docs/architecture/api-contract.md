@@ -67,9 +67,8 @@
 | GET | `/api/v1/metrics` | 指标定义（key/label/公式/版本/适用设备类型） |
 | GET | `/api/v1/health` | 服务健康 + 各设备健康 + 表行数 |
 | GET | `/api/v1/export/events` | CSV 导出（UTF-8 BOM，`observed_at` 为 ISO） |
-| GET | `/api/v1/stream` | SSE：`hello` + `heartbeat`（事件流 P003 接入） |
-
-> `POST /api/v1/ingest` 属于 P003（随采集端一起交付），当前摄入通过进程内 `IngestionService` 完成验证。
+| POST | `/api/v1/ingest` | 采集端写入（Bearer Token，逐条校验 + 幂等） |
+| GET | `/api/v1/stream` | SSE：`hello` + 实时 `event` + `heartbeat`，支持 `Last-Event-ID` 补齐 |
 
 ---
 
@@ -169,15 +168,60 @@
 }
 ```
 
-### 3.6 SSE `/api/v1/stream`
+### 3.6 `POST /api/v1/ingest`（P003 已实现）
+
+请求头：`Authorization: Bearer <INGEST_TOKEN>`（服务端未配置 Token 时接口返回 503，不开放匿名写入）。
+
+```json
+{
+  "collectorId": "collector-01",
+  "batchId": "batch-collector-01-1764-1",
+  "events": [ { "id": "sig-press01-DI-01-1764000000000", "kind": "signal", "equipmentId": "press01",
+                "pointId": "press01.di01", "channel": "DI-01", "level": 1, "edge": "rising",
+                "observedAt": 1764000000000, "quality": "good" } ]
+}
+```
+
+响应（逐条校验，允许部分接受）：
+
+```json
+{
+  "data": { "batchId": "…", "status": "persisted_with_rejections", "accepted": 3,
+            "inserted": 3, "duplicates": 0, "outOfOrder": 0,
+            "rejected": [{ "index": 4, "eventId": "bad-1", "code": "invalid_level", "message": "level 必须为 0 或 1" }] },
+  "meta": { "contractVersion": 1, "generatedAt": "…", "persistedAt": "…", "retryable": false }
+}
+```
+
+| 结果 | HTTP | status / code | 采集端动作 |
+| --- | --- | --- | --- |
+| 全部持久化 | 200 | `persisted` | 出队 |
+| 部分持久化 | 200 | `persisted_with_rejections` | 出队（拒绝条目计入 `rejected`） |
+| 整批拒绝 | 422 | `rejected` | 出队并记录原因（毒丸事件） |
+| 存储不可用 | 503 | `storage_unavailable` + `retryable: true` | **保留队列**，退避重试 |
+| 未授权 | 401 | `unauthorized` | 停止投递并告警 |
+| 写入未启用 | 503 | `ingest_disabled` | 停止投递并告警 |
+
+校验规则（摘要）：设备/点位必须存在；`level` ∈ {0,1}；`edge` 与 `level` 必须一致；`quality` 枚举；
+`observedAt` 不得超前 60s、不得早于 7 天；`cycle`/`phase` 等派生事件一律拒绝（`derived_event_rejected`）。
+`receivedAt` 由服务端赋值。
+
+### 3.7 SSE `/api/v1/stream`
 
 ```
+id: <base64url(observedAt|eventId)>
+event: event
+data: { …事件 DTO… }
+
 event: hello
-data: {"contractVersion":1,"startedAt":1764000000000}
+data: {"contractVersion":1,"startedAt":1764000000000,"resumedFrom":"…","replayed":2}
 
 event: heartbeat
 data: {"at":1764000005000,"counts":{"signal_event":6228}}
 ```
+
+- 断线重连：请求头 `Last-Event-ID: <id>`（或 `?cursor=`）→ 服务先从持久层补齐该游标之后的事件，再进入实时推送。
+- SSE 仅作加速通道：事件先落库后推送，丢失的帧可用 `/api/v1/events?cursor=` 补齐。
 
 ---
 

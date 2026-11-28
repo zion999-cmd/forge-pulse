@@ -1,0 +1,63 @@
+{
+  "collectorId": "collector-01",
+  "ingestUrl": "http://127.0.0.1:8090/api/v1/ingest",
+  "ingestToken": "",
+  "flushIntervalMs": 400,
+  "maxBatchSize": 200,
+  "retry": { "maxAttempts": 5, "baseDelayMs": 200, "maxDelayMs": 3000 },
+  "queue": { "path": ".data/collector-queue.json", "maxEvents": 5000, "overflow": "drop-oldest" },
+  "devices": [
+    {
+      "equipmentId": "press01",
+      "host": "127.0.0.1",
+      "port": 15021,
+      "unitId": 1,
+      "pollIntervalMs": 100,
+      "timeoutMs": 500,
+      "reconnectDelayMs": 500,
+      "failureThreshold": 3,
+      "points": [
+        { "pointId": "press01.di01", "channel": "DI-01", "registerType": "discrete-input", "address": 0, "activeLevel": 1, "debounceMs": 40 },
+        { "pointId": "press01.di02", "channel": "DI-02", "registerType": "discrete-input", "address": 1, "activeLevel": 1, "debounceMs": 40 }
+      ]
+    },
+    {
+      "equipmentId": "press02",
+      "host": "127.0.0.1",
+      "port": 15022,
+      "unitId": 2,
+      "pollIntervalMs": 100,
+      "timeoutMs": 500,
+      "failureThreshold": 3,
+      "points": [
+        { "pointId": "press02.di01", "channel": "DI-01", "registerType": "discrete-input", "address": 0, "activeLevel": 1, "debounceMs": 40 },
+        { "pointId": "press02.di02", "channel": "DI-02", "registerType": "discrete-input", "address": 1, "activeLevel": 1, "debounceMs": 40 }
+      ]
+    },
+    {
+      "equipmentId": "press03",
+      "host": "127.0.0.1",
+      "port": 15023,
+      "unitId": 3,
+      "pollIntervalMs": 100,
+      "timeoutMs": 500,
+      "failureThreshold": 3,
+      "points": [
+        { "pointId": "press03.di01", "channel": "DI-01", "registerType": "discrete-input", "address": 0, "activeLevel": 1, "debounceMs": 40 },
+        { "pointId": "press03.di02", "channel": "DI-02", "registerType": "discrete-input", "address": 1, "activeLevel": 1, "debounceMs": 40 }
+      ]
+    },
+    {
+      "equipmentId": "welder01",
+      "host": "127.0.0.1",
+      "port": 15024,
+      "unitId": 21,
+      "pollIntervalMs": 100,
+      "timeoutMs": 500,
+      "failureThreshold": 3,
+      "points": [
+        { "pointId": "welder01.di01", "channel": "DI-01", "registerType": "discrete-input", "address": 0, "activeLevel": 1, "debounceMs": 40 }
+      ]
+    }
+  ]
+}

@@ -18,6 +18,8 @@ export interface IngestResult {
   inserted: number
   duplicates: number
   outOfOrderCount: number
+  /** 本次真正写入的新事件（供 SSE 精确推送，重复事件不推送） */
+  insertedEvents: EquipmentEvent[]
   derived: RecomputeResult[]
 }
 
@@ -53,7 +55,11 @@ export class IngestionService {
   constructor(
     private readonly repo: Repository,
     private readonly configs: EquipmentConfig[],
-    private readonly options: { defaultCollectorId?: string } = {},
+    private readonly options: {
+      defaultCollectorId?: string
+      /** 事件成功持久化后的回调（API 层用于 SSE 推送；失败不影响写入） */
+      onPersisted?: (events: EquipmentEvent[], info: { batchId: string; receivedAt: number }) => void
+    } = {},
   ) {}
 
   /** 写入一批事件（幂等），可选立即重算 */
@@ -68,7 +74,7 @@ export class IngestionService {
     )
     const outOfOrder = findOutOfOrder(normalized)
 
-    const { inserted, duplicates } = this.repo.transaction(() => this.repo.insertEvents(normalized))
+    const { inserted, duplicates, insertedEvents } = this.repo.transaction(() => this.repo.insertEvents(normalized))
 
     this.repo.recordBatch({
       batchId,
@@ -83,6 +89,14 @@ export class IngestionService {
 
     const derived = opts.recompute === false ? [] : this.recomputeAll(opts.now ?? receivedAt)
 
+    if (insertedEvents.length > 0 && this.options.onPersisted) {
+      try {
+        this.options.onPersisted(insertedEvents, { batchId, receivedAt })
+      } catch {
+        // 推送失败不影响已持久化事实
+      }
+    }
+
     return {
       batchId,
       receivedAt,
@@ -90,6 +104,7 @@ export class IngestionService {
       inserted,
       duplicates,
       outOfOrderCount: outOfOrder.length,
+      insertedEvents,
       derived,
     }
   }
