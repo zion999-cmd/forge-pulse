@@ -201,7 +201,15 @@ scripts/
 | `docs/screenshots/07-demo-console.png` | 演示控制台 |
 | `docs/screenshots/prod-*.png` | 生产构建（vite preview）截图 |
 
-## 8. 已知限制 / 后续工作
+## 8. 项目治理文档
+
+| 文件 | 内容 |
+| --- | --- |
+| [`docs/status.md`](docs/status.md) | 当前阶段、可运行状态、已知限制与待决策事项 |
+| [`docs/proposals/`](docs/proposals/) | P000 工程基线、P001 Dashboard 追溯归档（提案原文） |
+| [`docs/handoffs/`](docs/handoffs/) | 各阶段执行证据与交接（含真实 commit、环境实测、逐条验收对照） |
+
+## 9. 已知限制 / 后续工作
 
 1. 未接入真实 Modbus TCP 采集模块；`MockEquipmentProvider` 为唯一数据源实现。
 2. 运行率类指标仅按演示口径展示（活动时长 / 观测窗口），不作为标准 OEE；未采集产量、合格率相关数据，故不展示。
