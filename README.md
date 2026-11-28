@@ -223,6 +223,7 @@ scripts/
 ```bash
 npm run verify:p002      # 契约 → 规则 → 持久化 → 查询（25 项）
 npm run verify:p003      # Modbus TCP 采集中继：模拟从站 → 采集端 → 持久化 → API/SSE（12 项）
+npm run verify:p003.1    # 可靠性修复回归：逐条确认/队列损坏/快照语义/跨缺口/SSE（15 项）
 npm run typecheck:server # 服务端类型检查
 npm run server           # 启动 API（默认 http://127.0.0.1:8090）
 npm run sim              # 启动 4 台设备的 Modbus TCP 模拟从站（真 TCP）
@@ -273,3 +274,4 @@ Modbus TCP 模拟从站(7 DI)  →  采集端(轮询/去抖/队列)  →  POST /
 5. 接入真实采集服务需替换 Provider 并补充采集端，接口契约见 [`docs/modbus-integration.md`](docs/modbus-integration.md) 与 [`docs/architecture/api-contract.md`](docs/architecture/api-contract.md)。
 6. 后端已具备契约、持久化与查询，但**尚未接入真实 Modbus**（P003）与 **PostgreSQL 生产驱动**（P004）。
 7. 后端 API 无认证，仅监听 `127.0.0.1`；生产前需网关鉴权（P005/P007）。
+8. 跨通信缺口的周期会被降级为 `incomplete/bad`（`CYCLE_SPANS_GAP`），缺口期间的动作为不可观测、不做推断。

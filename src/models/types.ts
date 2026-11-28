@@ -185,6 +185,13 @@ export interface SignalEvent extends EventBase {
   channel: string
   level: 0 | 1
   edge: 'rising' | 'falling'
+  /**
+   * 事件来源语义（P003.1 F03）：
+   *  - `transition`（默认）：观测到真实电平变化，可参与动作/周期识别；
+   *  - `snapshot`：首次采集或通信恢复时的电平快照，**不代表期间发生过动作**，
+   *    只用于建立电平与质量基线，禁止据此开启/闭合周期。
+   */
+  origin?: 'transition' | 'snapshot'
 }
 
 export interface PhaseEvent extends EventBase {

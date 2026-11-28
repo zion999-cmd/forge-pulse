@@ -289,9 +289,10 @@ await scenario('T6', 'Modbus 中断 → 通信 offline、状态未知、缺口�
 
     const health = h.service.health('press01')
     assert(health.gaps.length >= 1, '未记录数据缺口')
-    const gap = health.gaps[0]
+    // 断线判定可能存在"瞬时重连→再次失败"，因此以「当前仍存在开放缺口」为准
+    const gap = health.gaps.filter((g) => g.toAt === null).pop()
+    assert(gap, `当前无开放缺口：${JSON.stringify(health.gaps)}`)
     assert(gap.reason === 'comm-loss', `缺口原因 ${gap.reason}`)
-    assert(gap.toAt === null, '中断中的缺口应为开放状态')
 
     const state = await apiGet(h, `/api/v1/equipment/press01/state`)
     const s = state.body.data as { commStatus: string; phase: string; quality: string }

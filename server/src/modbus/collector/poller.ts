@@ -193,9 +193,10 @@ export class DevicePoller {
   ): void {
     const state = this.debounce.get(point.pointId)!
     if (resync) {
-      // 断线恢复：当前电平与断线前已知值不同则补一条 uncertain 事件（无法还原期间过程）
+      // F03：通信恢复只做电平快照（snapshot），不产生动作起点；
+      // 与断线前已知电平不同时仍记录，便于诊断，但 origin=snapshot 不参与周期识别。
       if (state.emitted !== level) {
-        this.emit(point, level, at, 'uncertain')
+        this.emit(point, level, at, 'uncertain', 'snapshot')
         state.emitted = level
       }
       state.candidate = level
@@ -212,12 +213,20 @@ export class DevicePoller {
     if (stableMs < point.debounceMs) return
 
     if (state.emitted !== level) {
-      this.emit(point, level, at, quality)
+      // 首次采集（emitted == null）为状态快照，不是动作事件
+      const isFirstSnapshot = state.emitted == null
+      this.emit(point, level, at, quality, isFirstSnapshot ? 'snapshot' : 'transition')
       state.emitted = level
     }
   }
 
-  private emit(point: CollectorPointConfig, level: 0 | 1, at: number, quality: DataQuality): void {
+  private emit(
+    point: CollectorPointConfig,
+    level: 0 | 1,
+    at: number,
+    quality: DataQuality,
+    origin: 'transition' | 'snapshot',
+  ): void {
     const edge = level === 1 ? 'rising' : 'falling'
     const state = this.debounce.get(point.pointId)!
     state.lastEventAt = at
@@ -234,6 +243,7 @@ export class DevicePoller {
       channel: point.channel,
       level,
       edge,
+      origin,
       sequence: undefined,
       collectorId: 'collector',
       dedupeKey: signalDedupeKey({

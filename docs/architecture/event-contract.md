@@ -59,6 +59,7 @@ Metric / KPI（指标定义独立，按设备类型区分）
 | `received_at_ms` | bigint | 业务层接收时刻，用于时延与缺口判定 |
 | `sequence` | bigint? | 设备/采集端单调序号，用于乱序检测 |
 | `quality` | good/uncertain/bad | 信号质量（见 §5） |
+| `event_origin` | transition/snapshot | **P003.1**：`transition`=真实电平变化；`snapshot`=首次采集/通信恢复的电平快照，**不参与动作与周期识别** |
 | `collector_id` | text? | 采集端标识，多源接入防串号 |
 
 **逻辑有效电平不落在事件里**：有效电平由 `signal_point.active_level` 与规则 `activeLevels` 决定，事件只记录物理电平。这是"原始信号值 vs 逻辑有效状态"分离的落地点。
@@ -103,12 +104,19 @@ Metric / KPI（指标定义独立，按设备类型区分）
 | | `bad` | 校验失败、通道异常、通信中断期间的数据 |
 | 设备状态质量 | `good/uncertain/bad` | 聚合当前事件质量 + 通信状态 + 陈旧判定（`staleSignalMs`） |
 | 缺口 `data_gap` | `comm-loss` / `ingest-failure` / `db-unavailable` | 通信 offline→online 之间构成一段缺口；**缺口内不生成任何事件/周期** |
-| 周期异常 | `PRESS_NO_BOTTOM` | 下压后未检测到"到底"信号 → `status=incomplete` |
+| 周期异常 | `CYCLE_SPANS_GAP` | 周期区间与通信缺口相交 → `status=incomplete`、`quality=bad`，时长不可信 |
+| | `PRESS_NO_BOTTOM` | 下压后未检测到"到底"信号 → `status=incomplete` |
 | | `PRESS_STROKE_OUT_OF_RANGE` | 下压段耗时超出规则上下限 → `status=anomaly` |
 | | `WELD_ARC_OUT_OF_RANGE` | 焊弧时长超出规则区间 → `status=anomaly` |
 | | `SIGNAL_FLICKER` | 去抖窗口内反复跳变（信号质量问题，不改写事实） |
 
 **红线**：任何情况下不得用"补数据"方式填补缺口；缺口只能标记（验证 C2）。
+
+**快照语义（P003.1 F03）**：首次采集与通信恢复产生的电平事件 `origin=snapshot`，
+只更新电平基线与质量，不得据此开启/闭合周期——否则"启动时 DI 已为高电平"会伪造一个动作起点。
+
+**跨缺口周期（P003.1 F04）**：周期区间与 `data_gap` 相交时，由同一规则引擎降级为
+`incomplete` + `quality=bad` + `CYCLE_SPANS_GAP`，不得作为正常周期参与统计解读。
 
 ---
 

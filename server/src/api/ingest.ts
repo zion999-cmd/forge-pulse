@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { EquipmentConfig, EquipmentEvent, SignalEvent } from '../../../src/models/types'
-import { CONTRACT_VERSION, observedAtOf } from '../../../src/models/contract'
+import { CONTRACT_VERSION, eventDedupeKey, observedAtOf } from '../../../src/models/contract'
 import type { IngestionService } from '../ingest/service'
 
 /**
@@ -34,6 +34,16 @@ export interface RejectionItem {
   eventId: string | null
   code: string
   message: string
+}
+
+/** 逐条处理结果（P003.1 F01）：客户端据此按标识确认出队，禁止按汇总计数出队 */
+export interface IngestItemResult {
+  index: number
+  eventId: string
+  dedupeKey: string
+  outcome: 'persisted' | 'duplicate' | 'rejected'
+  code?: string
+  message?: string
 }
 
 interface IngestBody {
@@ -139,6 +149,10 @@ export function validateEvent(
   }
 
   if (kind === 'signal') {
+    const originRaw = ev.origin
+    if (originRaw != null && originRaw !== 'transition' && originRaw !== 'snapshot') {
+      return reject('invalid_origin', `origin 必须为 transition/snapshot，实际 ${String(originRaw)}`, id)
+    }
     const pointId = typeof ev.pointId === 'string' ? ev.pointId : null
     if (!pointId) return reject('missing_point_id', '信号事件缺少 pointId', id)
     const point = config.points.find((p) => p.id === pointId)
@@ -162,6 +176,7 @@ export function validateEvent(
       channel: point.channel,
       level: level as 0 | 1,
       edge: edge as 'rising' | 'falling',
+      origin: (originRaw ?? 'transition') as 'transition' | 'snapshot',
     }
     return { ok: true, event: signal }
   }
@@ -263,17 +278,32 @@ export async function handleIngest(
     return
   }
 
-  const accepted: EquipmentEvent[] = []
+  const accepted: { index: number; event: EquipmentEvent }[] = []
   const rejected: RejectionItem[] = []
   body.events.forEach((raw, index) => {
     const result = validateEvent(raw, index, { configs: deps.configs, now })
-    if (result.ok) accepted.push(result.event)
+    if (result.ok) accepted.push({ index, event: result.event })
     else rejected.push(result.rejection)
   })
 
   if (accepted.length === 0) {
     send(res, 422, {
-      data: { batchId: null, status: 'rejected', inserted: 0, duplicates: 0, accepted: 0, rejected },
+      data: {
+        batchId: null,
+        status: 'rejected',
+        accepted: 0,
+        inserted: 0,
+        duplicates: 0,
+        rejected,
+        results: rejected.map<IngestItemResult>((r) => ({
+          index: r.index,
+          eventId: r.eventId ?? '',
+          dedupeKey: '',
+          outcome: 'rejected',
+          code: r.code,
+          message: r.message,
+        })),
+      },
       meta: meta({ retryable: false }),
     })
     return
@@ -286,21 +316,51 @@ export async function handleIngest(
   }
 
   try {
-    const result = deps.service.ingest(accepted, {
-      collectorId,
-      receivedAt: now,
-      batchId: typeof body.batchId === 'string' ? body.batchId : undefined,
-      now,
-    })
+    const result = deps.service.ingest(
+      accepted.map((a) => a.event),
+      {
+        collectorId,
+        receivedAt: now,
+        batchId: typeof body.batchId === 'string' ? body.batchId : undefined,
+        now,
+      },
+    )
+
+    // 逐条结果：以服务端实际写入集合 + 批内去重共同判定
+    // 客户端可能未携带 dedupeKey，这里与服务端归一化逻辑使用同一函数计算规范键
+    const canonicalKey = (ev: EquipmentEvent) => ev.dedupeKey ?? eventDedupeKey(ev)
+    const insertedKeys = new Set(result.insertedEvents.map(canonicalKey))
+    const seenInBatch = new Set<string>()
+    const results: IngestItemResult[] = []
+    for (const { index, event } of accepted) {
+      const key = canonicalKey(event)
+      const dupInBatch = seenInBatch.has(key)
+      seenInBatch.add(key)
+      const outcome: IngestItemResult['outcome'] =
+        !dupInBatch && insertedKeys.has(key) ? 'persisted' : 'duplicate'
+      results.push({ index, eventId: event.id, dedupeKey: key, outcome })
+    }
+    for (const r of rejected) {
+      results.push({
+        index: r.index,
+        eventId: r.eventId ?? '',
+        dedupeKey: '',
+        outcome: 'rejected',
+        code: r.code,
+        message: r.message,
+      })
+    }
+    results.sort((a, b) => a.index - b.index)
+
     send(res, 200, {
       data: {
         batchId: result.batchId,
         status: rejected.length ? 'persisted_with_rejections' : 'persisted',
         accepted: accepted.length,
-        inserted: result.inserted,
-        duplicates: result.duplicates,
-        outOfOrder: result.outOfOrderCount,
+        inserted: results.filter((r) => r.outcome === 'persisted').length,
+        duplicates: results.filter((r) => r.outcome === 'duplicate').length,
         rejected,
+        results,
       },
       meta: meta({ persistedAt: new Date().toISOString(), retryable: false }),
     })

@@ -15,7 +15,8 @@
     "typecheck:server": "tsc -p server/tsconfig.json",
     "collector": "tsx server/src/collector/index.ts",
     "verify:p003": "tsx server/src/verify/p003/run.ts",
-    "sim": "tsx server/src/modbus/sim/index.ts"
+    "sim": "tsx server/src/modbus/sim/index.ts",
+    "verify:p003.1": "tsx server/src/verify/p003-1/run.ts"
   },
   "dependencies": {
     "echarts": "^6.1.0",

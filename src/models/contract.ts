@@ -431,6 +431,23 @@ export function deriveDataGaps(events: EquipmentEvent[], equipmentId: string): D
   return gaps
 }
 
+/** 是否为电平快照事件（首次同步/恢复同步），不参与动作识别 */
+export function isSnapshotEvent(ev: EquipmentEvent): boolean {
+  return ev.kind === 'signal' && ev.origin === 'snapshot'
+}
+
+/**
+ * 周期是否与通信缺口相交（P003.1 F04）。
+ * 相交周期的起止跨越了未知区间，不得作为完整、可信的正常周期。
+ */
+export function cycleIntersectsGap(startAt: number, endAt: number, gaps: DataGap[]): DataGap | null {
+  for (const gap of gaps) {
+    const gapEnd = gap.toAt ?? Number.POSITIVE_INFINITY
+    if (startAt <= gapEnd && endAt >= gap.fromAt) return gap
+  }
+  return null
+}
+
 /** 判断事件是否落在缺口区间内（缺口内不得派生周期） */
 export function isWithinGap(ts: number, gaps: DataGap[]): boolean {
   return gaps.some((g) => ts >= g.fromAt && (g.toAt == null || ts <= g.toAt))

@@ -92,8 +92,12 @@
 | 1 | Modbus 读取失败 | 重连 + 连续失败计数；首次失败发 `comm=degraded`，达阈值转 `offline` | ✅ | P003 T6/T7 |
 | 2 | 通信中断/恢复 | offline→online 之间记 `data_gap`；状态 `unknown`、质量 `bad`；恢复后继续采集 | ✅ | C1 / C2 |
 | 3 | 输入状态不确定 | 质量标 `uncertain`，不推断动作 | ✅（标记） | P003 T7（断线恢复 resync） |
-| 4 | 重复事件 | `dedupe_key` 唯一约束 | ✅ | I1 |
+| 4 | 重复事件 | `dedupe_key` 唯一约束 + 逐条确认 `results[]` 后才出队 | ✅ | I1 / F01-* |
 | 5 | 事件乱序 | 摄入时稳定排序 + 记录 `out_of_order_count` | ✅ | I2 |
+| 13 | 采集端队列损坏/写盘失败 | 隔离损坏文件、禁止覆盖、打捞恢复、`persistFailures` 可观测 | ✅（人工介入） | F02-* |
+| 14 | 首次/恢复快照伪造动作 | `origin=snapshot` 不参与周期识别 | ✅ | F03-* |
+| 15 | 跨缺口周期 | 区间相交即降级 `incomplete/bad` + `CYCLE_SPANS_GAP` | ✅ | F04-* |
+| 16 | SSE 补齐竞态 | 先订阅、再补齐、再回放缓冲，按 eventId 去重 | ✅ | F05-* |
 | 6 | 状态机中途重启 | 事实持久化 + 纯函数重算 | ✅ | I4 |
 | 7 | 数据库暂时不可用 | 采集端有界落盘队列保留事件；服务返回 503 `storage_unavailable` + `retryable` | ✅（受容量约束） | P003 T8 |
 | 8 | 部分事件持久化失败 | 单批事务全成/全败；失败批次保留缓冲重投（幂等） | ✅ | P003 T8 |
@@ -117,7 +121,7 @@
 | 摄入服务 | `server/src/ingest/service.ts` |
 | 持久化 | `server/src/db/{database,repository}.ts` + `server/db/schema.*.sql` |
 | API | `server/src/api/{server,dto}.ts`、`server/src/api/index.ts`（入口） |
-| 验证 | `server/src/verify/run.ts`（P002 25 项）、`server/src/verify/p003/run.ts`（P003 12 项） |
+| 验证 | `server/src/verify/run.ts`（P002 25 项）、`server/src/verify/p003/run.ts`（P003 12 项）、`server/src/verify/p003-1/run.ts`（P003.1 15 项） |
 
 ### 5.4 事务边界
 

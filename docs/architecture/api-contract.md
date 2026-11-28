@@ -187,11 +187,19 @@
 ```json
 {
   "data": { "batchId": "…", "status": "persisted_with_rejections", "accepted": 3,
-            "inserted": 3, "duplicates": 0, "outOfOrder": 0,
-            "rejected": [{ "index": 4, "eventId": "bad-1", "code": "invalid_level", "message": "level 必须为 0 或 1" }] },
+            "inserted": 3, "duplicates": 0, "rejected": [],
+            "results": [
+              { "index": 0, "eventId": "sig-…", "dedupeKey": "press01|press01.di01|1764…|rising|1", "outcome": "persisted" },
+              { "index": 1, "eventId": "sig-…", "dedupeKey": "…", "outcome": "duplicate" },
+              { "index": 2, "eventId": "bad-1", "dedupeKey": "", "outcome": "rejected",
+                "code": "invalid_level", "message": "level 必须为 0 或 1" }
+            ] },
   "meta": { "contractVersion": 1, "generatedAt": "…", "persistedAt": "…", "retryable": false }
 }
 ```
+
+`results[]` 与请求 `events[]` **逐条对应**（按 `index` 排序），客户端必须据此按 `dedupeKey`（缺省 `eventId`）
+出队；**不得**用 `inserted/duplicates` 汇总计数删除队列元素（P003.1 F01）。
 
 | 结果 | HTTP | status / code | 采集端动作 |
 | --- | --- | --- | --- |
@@ -220,7 +228,9 @@ event: heartbeat
 data: {"at":1764000005000,"counts":{"signal_event":6228}}
 ```
 
-- 断线重连：请求头 `Last-Event-ID: <id>`（或 `?cursor=`）→ 服务先从持久层补齐该游标之后的事件，再进入实时推送。
+- 断线重连：请求头 `Last-Event-ID: <id>`（或 `?cursor=`）→ 服务**先订阅**再补齐（消除窗口），
+  补齐游标**包含**同一时间戳事件（仅跳过游标自身 id），实时帧按 `eventId` 去重。
+- 因此客户端可能收到少量重复（同一毫秒边界），**允许按 `id` 幂等去重**，但服务端不得静默遗漏已持久化事件。
 - SSE 仅作加速通道：事件先落库后推送，丢失的帧可用 `/api/v1/events?cursor=` 补齐。
 
 ---

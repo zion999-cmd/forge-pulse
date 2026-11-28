@@ -112,8 +112,8 @@ export class Repository {
       if (ev.kind === 'signal') {
         const res = this.db.run(
           `INSERT INTO signal_event (event_id, dedupe_key, schema_version, equipment_id, point_id,
-             channel, level, edge, observed_at_ms, received_at_ms, sequence, quality, collector_id, rule_version)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+             channel, level, edge, observed_at_ms, received_at_ms, sequence, quality, collector_id, rule_version, event_origin)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
            ON CONFLICT(dedupe_key) DO NOTHING`,
           [
             ev.id,
@@ -130,6 +130,7 @@ export class Repository {
             ev.quality,
             ev.collectorId ?? null,
             ev.ruleVersion ?? null,
+            ev.origin ?? 'transition',
           ],
         )
         if (res.changes > 0) {
@@ -402,6 +403,7 @@ export class Repository {
         channel: String(row.channel),
         level: Number(row.level) as 0 | 1,
         edge: row.edge as 'rising' | 'falling',
+        origin: (row.event_origin ?? 'transition') as 'transition' | 'snapshot',
       })),
       ...systems.map((row) => {
         const base = {

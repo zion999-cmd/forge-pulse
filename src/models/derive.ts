@@ -17,6 +17,7 @@ import type {
   TrendPoint,
 } from './types'
 import { evaluatePhase, isActivePhase, isPointActive, labelOf } from './rules'
+import { cycleIntersectsGap, deriveDataGaps, isSnapshotEvent } from './contract'
 import { formatDuration, formatTime, startOfDay } from '../services/format'
 
 interface DeriveInput {
@@ -61,6 +62,8 @@ export function deriveEquipment(input: DeriveInput): EquipmentRuntime {
   const bucketMs = input.bucketMs ?? 5 * 60 * 1000
   const rule = config.rule
   const pointMap = new Map(points.map((p) => [p.id, p]))
+  // 通信缺口（由 comm 事件推出）：跨缺口的周期不能算作完整可信周期
+  const gaps = deriveDataGaps(events, config.id)
 
   const levels: Record<string, 0 | 1> = {}
   const pointSince: Record<string, number | null> = {}
@@ -205,6 +208,19 @@ export function deriveEquipment(input: DeriveInput): EquipmentRuntime {
       })
     }
 
+    const gap = cycleIntersectsGap(open.startAt, endAt, gaps)
+    if (gap) {
+      status = 'incomplete'
+      statusNote = `跨通信缺口（${formatDuration(gap.fromAt)}–${gap.toAt ? formatDuration(gap.toAt) : '进行中'}），周期不可信`
+      pushAnomaly({
+        id: `${open.id}-G`,
+        ts: endAt,
+        code: 'CYCLE_SPANS_GAP',
+        message: '动作周期跨越通信缺口，期间的信号无法观测，不能作为正常周期',
+        severity: 'error',
+      })
+    }
+
     const record: CycleRecord = {
       id: open.id,
       equipmentId: config.id,
@@ -221,7 +237,7 @@ export function deriveEquipment(input: DeriveInput): EquipmentRuntime {
       segments,
       status,
       statusNote,
-      quality: open.hasBadSignal ? 'bad' : open.quality,
+      quality: gap ? 'bad' : open.hasBadSignal ? 'bad' : open.quality,
       cycleKey: `${config.id}|${Math.round(open.startAt)}|${rulePress.version}`,
       ruleVersion: rulePress.version,
       evidenceEventIds: [open.startEventId, open.bottomEventId, open.releaseEventId, open.endEventId].filter(
@@ -253,7 +269,18 @@ export function deriveEquipment(input: DeriveInput): EquipmentRuntime {
       status = 'anomaly'
       statusNote = `焊接时长超过上限 ${rule.maxArcMs}ms`
     }
-    if (status === 'anomaly') {
+    const gap = cycleIntersectsGap(open.startAt, endAt, gaps)
+    if (gap) {
+      status = 'incomplete'
+      statusNote = `跨通信缺口（焊弧区间被中断），焊接时长不可信`
+      pushAnomaly({
+        id: `${open.id}-G`,
+        ts: endAt,
+        code: 'CYCLE_SPANS_GAP',
+        message: '焊接过程跨越通信缺口，焊弧时长不能作为正常焊接记录',
+        severity: 'error',
+      })
+    } else if (status === 'anomaly') {
       pushAnomaly({
         id: `${open.id}-A`,
         ts: endAt,
@@ -282,7 +309,7 @@ export function deriveEquipment(input: DeriveInput): EquipmentRuntime {
       ],
       status,
       statusNote,
-      quality: open.quality,
+      quality: gap ? 'bad' : open.quality,
       cycleKey: `${config.id}|${Math.round(open.startAt)}|${rule.version}`,
       ruleVersion: rule.version,
       evidenceEventIds: [open.startEventId, open.endEventId].filter((x): x is string => !!x),
@@ -348,7 +375,18 @@ export function deriveEquipment(input: DeriveInput): EquipmentRuntime {
         meta: ev.quality !== 'good' ? `数据质量：${ev.quality === 'bad' ? '坏' : '存疑'}` : undefined,
       })
 
-      if (rule.type === 'press') {
+      // P003.1 F03：首次/恢复快照只建立电平基线，不产生动作事件
+      if (isSnapshotEvent(ev)) {
+        pushTimeline({
+          id: `${ev.id}-snapshot`,
+          ts: ev.ts,
+          type: 'signal',
+          title: `${ev.channel} ${point?.name ?? '未知点位'} 状态快照 → ${ev.level === 1 ? '高电平' : '低电平'}`,
+          detail: `${ev.quality === 'uncertain' ? '通信恢复同步' : '首次采集同步'} · ${formatTime(ev.ts)}`,
+          tone: ev.quality === 'uncertain' ? 'warn' : 'muted',
+          meta: '快照事件不参与动作与周期识别',
+        })
+      } else if (rule.type === 'press') {
         const isStart = ev.pointId === rule.startPointId
         const isEnd = ev.pointId === rule.endPointId
 

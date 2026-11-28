@@ -1,18 +1,32 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import type { EquipmentEvent } from '../../../../src/models/types'
+import { eventDedupeKey } from '../../../../src/models/contract'
 
 /**
- * 有界、可恢复的事件缓存（P003 §6）。
+ * 有界、可恢复的事件缓存（P003 / P003.1 F01+F02）。
  *
- * 语义：
- *  - 事件先入队并**落盘**，成功被服务端确认（inserted + duplicates）后才从队列移除；
- *  - 服务端不可用、进程重启时队列内容保留，重启后继续投递（幂等由 dedupe_key 保证）；
- *  - 容量上限 `maxEvents`，溢出策略：
- *      `drop-oldest`（默认）：丢弃最旧事件并累加 dropped 计数，同时暴露错误状态；
- *      `reject`：拒绝新事件并累加 rejected 计数。
- *  - 不静默丢数据：任何丢弃都计入 stats，并通过日志/健康接口可观测。
+ * 确认语义（F01）：
+ *  - 出队只按**事件标识**进行（`dedupeKey ?? id`），不按数量；
+ *  - 调用方必须提供服务端逐条确认结果，未确认的事件一律保留；
+ *  - 重复（duplicate）同样是"已可靠存储"，可以出队。
+ *
+ * 损坏保护（F02）：
+ *  - 队列文件无法解析时**隔离（rename）为 .corrupt-<ts>**，不覆盖、不静默清空；
+ *  - 隔离失败时进入只读故障态（不再写盘），继续保留内存数据与告警；
+ *  - `salvage()` 提供人工恢复入口，`stats()` 暴露 corrupted / corruptPath / persistFailures。
  */
+
+export function eventKey(ev: EquipmentEvent): string {
+  return ev.dedupeKey ?? eventDedupeKey(ev)
+}
+
+export interface QueueCorruption {
+  detectedAt: number
+  originalPath: string
+  quarantinePath: string | null
+  reason: string
+}
 
 export interface QueueStats {
   size: number
@@ -20,9 +34,14 @@ export interface QueueStats {
   overflowPolicy: 'drop-oldest' | 'reject'
   enqueued: number
   acked: number
+  discarded: number
   dropped: number
   rejected: number
   persisted: boolean
+  persistFailures: number
+  lastPersistError: string | null
+  corrupted: boolean
+  corruption: QueueCorruption | null
   path: string
 }
 
@@ -34,40 +53,143 @@ export interface QueueOptions {
   persist?: boolean
 }
 
+interface PersistedShape {
+  version: 1
+  events: EquipmentEvent[]
+}
+
 export class PersistentEventQueue {
   private events: EquipmentEvent[] = []
   private enqueued = 0
   private acked = 0
+  private discarded = 0
   private dropped = 0
   private rejected = 0
+  private persistFailures = 0
+  private lastPersistError: string | null = null
+  private corruption: QueueCorruption | null = null
+  private writable: boolean
   private readonly path: string
   private readonly persist: boolean
 
   constructor(private readonly opts: QueueOptions) {
     this.path = resolve(opts.path)
     this.persist = opts.persist ?? true
+    this.writable = this.persist
     this.load()
   }
 
+  /* ---------------- 载入与损坏保护 ---------------- */
+
   private load(): void {
-    if (!this.persist) return
-    if (!existsSync(this.path)) return
+    if (!this.persist || !existsSync(this.path)) return
     try {
-      const raw = JSON.parse(readFileSync(this.path, 'utf8')) as { events: EquipmentEvent[] }
-      this.events = Array.isArray(raw.events) ? raw.events : []
-    } catch {
-      // 损坏的队列文件：保留原文件备查，从空队列继续（不静默删除）
-      this.events = []
+      const raw = JSON.parse(readFileSync(this.path, 'utf8')) as PersistedShape | EquipmentEvent[]
+      const events = Array.isArray(raw) ? raw : raw?.events
+      if (!Array.isArray(events)) throw new Error('队列文件缺少 events 数组')
+      const invalid = events.filter((e) => !e || typeof e !== 'object' || typeof (e as EquipmentEvent).id !== 'string')
+      if (invalid.length > 0) throw new Error(`队列文件含 ${invalid.length} 条非法事件`)
+      this.events = events
+    } catch (err) {
+      this.quarantine(err)
     }
   }
 
-  private flush(): void {
-    if (!this.persist) return
-    mkdirSync(dirname(this.path), { recursive: true })
-    const tmp = `${this.path}.tmp`
-    writeFileSync(tmp, JSON.stringify({ events: this.events }), 'utf8')
-    renameSync(tmp, this.path)
+  /** 隔离损坏文件：绝不覆盖原始数据，并进入告警状态 */
+  private quarantine(err: unknown): void {
+    const detectedAt = Date.now()
+    const quarantinePath = `${this.path}.corrupt-${detectedAt}`
+    let moved: string | null = null
+    try {
+      renameSync(this.path, quarantinePath)
+      moved = quarantinePath
+    } catch {
+      // rename 失败时退化为复制 + 保留原文件；再失败则停止写盘
+      try {
+        copyFileSync(this.path, quarantinePath)
+        moved = quarantinePath
+      } catch {
+        moved = null
+        this.writable = false
+      }
+    }
+    this.corruption = {
+      detectedAt,
+      originalPath: this.path,
+      quarantinePath: moved,
+      reason: String(err instanceof Error ? err.message : err),
+    }
+    // 不自动清空磁盘上的损坏文件；内存从空队列开始，但保持告警
+    this.events = moved ? [] : this.salvageUnsafe(this.path)
   }
+
+  /** 损坏文件的解析结果（尽量恢复，不做静默丢弃） */
+  salvage(): { events: EquipmentEvent[]; source: string | null } {
+    const source = this.corruption?.quarantinePath ?? (existsSync(this.path) ? this.path : null)
+    if (!source) return { events: [], source: null }
+    return { events: this.salvageUnsafe(source), source }
+  }
+
+  /** 人工恢复：把可解析的事件重新入队（幂等，不会重复计算容量上限之外的数据） */
+  restore(events: EquipmentEvent[]): { accepted: number; dropped: number; rejected: number } {
+    const result = this.push(events)
+    this.corruption = null
+    this.writable = this.persist
+    return result
+  }
+
+  private salvageUnsafe(path: string): EquipmentEvent[] {
+    try {
+      const raw = JSON.parse(readFileSync(path, 'utf8')) as PersistedShape | EquipmentEvent[]
+      const events = Array.isArray(raw) ? raw : raw?.events
+      if (Array.isArray(events)) {
+        return events.filter((e): e is EquipmentEvent => !!e && typeof (e as EquipmentEvent).id === 'string')
+      }
+    } catch {
+      /* fall through：尝试逐行恢复 */
+    }
+    try {
+      const lines = readFileSync(path, 'utf8').split('\n')
+      const recovered: EquipmentEvent[] = []
+      for (const line of lines) {
+        const trimmed = line.trim()
+        if (!trimmed) continue
+        try {
+          const ev = JSON.parse(trimmed) as EquipmentEvent
+          if (ev && typeof ev.id === 'string') recovered.push(ev)
+        } catch {
+          /* 单行损坏跳过，保留其余 */
+        }
+      }
+      return recovered
+    } catch {
+      return []
+    }
+  }
+
+  /* ---------------- 写盘 ---------------- */
+
+  private flush(): void {
+    if (!this.persist || !this.writable) return
+    const tmp = `${this.path}.tmp`
+    const payload: PersistedShape = { version: 1, events: this.events }
+    try {
+      mkdirSync(dirname(this.path), { recursive: true })
+      writeFileSync(tmp, JSON.stringify(payload), 'utf8')
+      renameSync(tmp, this.path)
+      this.lastPersistError = null
+    } catch (err) {
+      this.persistFailures += 1
+      this.lastPersistError = String(err instanceof Error ? err.message : err)
+      try {
+        rmSync(tmp, { force: true })
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  /* ---------------- 入队 / 出队 ---------------- */
 
   push(events: EquipmentEvent[]): { accepted: number; dropped: number; rejected: number } {
     let accepted = 0
@@ -96,24 +218,47 @@ export class PersistentEventQueue {
     return this.events.slice(0, n)
   }
 
-  /** 确认已被服务端持久化的条数（inserted + duplicates） */
-  ack(count: number): void {
-    if (count <= 0) return
-    this.events.splice(0, count)
-    this.acked += count
-    this.flush()
+  keys(events: EquipmentEvent[]): string[] {
+    return events.map(eventKey)
   }
 
-  /** 丢弃队首 N 条（仅用于服务端明确拒绝的情况，需调用方记录原因） */
-  discard(count: number): void {
-    if (count <= 0) return
-    this.events.splice(0, count)
-    this.rejected += count
+  /**
+   * 按事件标识确认出队（F01）：只移除服务端确认 persisted/duplicate 的事件。
+   * 返回实际移除条数。
+   */
+  ackKeys(keys: Iterable<string>): number {
+    const set = new Set(keys)
+    if (set.size === 0) return 0
+    const before = this.events.length
+    this.events = this.events.filter((e) => !set.has(eventKey(e)))
+    const removed = before - this.events.length
+    this.acked += removed
     this.flush()
+    return removed
+  }
+
+  /** 服务端明确拒绝的事件出队（计入 discarded，需调用方记录原因） */
+  discardKeys(keys: Iterable<string>): number {
+    const set = new Set(keys)
+    if (set.size === 0) return 0
+    const before = this.events.length
+    this.events = this.events.filter((e) => !set.has(eventKey(e)))
+    const removed = before - this.events.length
+    this.discarded += removed
+    this.flush()
+    return removed
   }
 
   size(): number {
     return this.events.length
+  }
+
+  has(key: string): boolean {
+    return this.events.some((e) => eventKey(e) === key)
+  }
+
+  pendingKeys(): string[] {
+    return this.events.map(eventKey)
   }
 
   stats(): QueueStats {
@@ -123,9 +268,14 @@ export class PersistentEventQueue {
       overflowPolicy: this.opts.overflow,
       enqueued: this.enqueued,
       acked: this.acked,
+      discarded: this.discarded,
       dropped: this.dropped,
       rejected: this.rejected,
       persisted: this.persist,
+      persistFailures: this.persistFailures,
+      lastPersistError: this.lastPersistError,
+      corrupted: this.corruption != null,
+      corruption: this.corruption,
       path: this.path,
     }
   }

@@ -1,4 +1,5 @@
 import type { EquipmentEvent, SignalEvent } from '../../../../src/models/types'
+import { eventDedupeKey } from '../../../../src/models/contract'
 import type { CollectorConfig } from './config'
 import { DevicePoller, type DeviceHealth } from './poller'
 import { PersistentEventQueue } from './queue'
@@ -21,11 +22,24 @@ import { PersistentEventQueue } from './queue'
  *  - "HTTP 请求发出"不等于"事件已存储"，判定以响应为准。
  */
 
+export type IngestOutcome = 'persisted' | 'duplicate' | 'rejected'
+
+export interface IngestItemResult {
+  index?: number
+  eventId?: string
+  dedupeKey?: string
+  outcome: IngestOutcome
+  code?: string
+  message?: string
+}
+
 export interface IngestResponse {
   status: 'persisted' | 'persisted_with_rejections' | 'rejected'
   inserted: number
   duplicates: number
   rejected: number
+  /** 逐条处理结果；缺失时视为不可确认（必须保留队列） */
+  results?: IngestItemResult[]
   message?: string
 }
 
@@ -58,16 +72,29 @@ export class HttpIngestTransport implements IngestTransport {
         signal: controller.signal,
       })
       const body = (await res.json().catch(() => ({}))) as {
-        data?: { status: IngestResponse['status']; inserted: number; duplicates: number; rejected?: unknown[] }
+        data?: {
+          status: IngestResponse['status']
+          inserted: number
+          duplicates: number
+          rejected?: unknown[]
+          results?: unknown
+        }
         error?: { code: string; message: string; retryable?: boolean }
       }
 
       if (res.ok && body.data) {
+        const rawResults = (body.data as { results?: unknown }).results
+        const results = Array.isArray(rawResults)
+          ? (rawResults as IngestItemResult[]).filter(
+              (r) => r && (r.outcome === 'persisted' || r.outcome === 'duplicate' || r.outcome === 'rejected'),
+            )
+          : undefined
         return {
           status: body.data.status,
           inserted: body.data.inserted ?? 0,
           duplicates: body.data.duplicates ?? 0,
           rejected: body.data.rejected?.length ?? 0,
+          results,
         }
       }
 
@@ -91,6 +118,10 @@ export interface CollectorStats {
   retries: number
   lastFlushAt: number | null
   lastError: string | null
+  /** 被服务端明确拒绝并出队的事件数（schema 校验失败） */
+  rejectedEvents: number
+  /** 因鉴权/协议错误阻塞投递（事件仍在队列中，需人工排查） */
+  blocked: boolean
   devices: DeviceHealth[]
 }
 
@@ -113,6 +144,8 @@ export class Collector {
   private retries = 0
   private lastFlushAt: number | null = null
   private lastError: string | null = null
+  private rejectedEvents = 0
+  private blocked = false
   private running = false
   private flushingPromise: Promise<void> | null = null
 
@@ -199,26 +232,63 @@ export class Collector {
             batchId,
             events: batch,
           })
-          const persisted = res.inserted + res.duplicates
-          this.queue.ack(persisted)
-          if (res.rejected > 0) {
-            // 服务端明确拒绝的条目也在同一批中，出队并记录（否则会永久阻塞队列）
-            this.queue.discard(res.rejected)
-            this.lastError = `服务端拒绝了 ${res.rejected} 条事件（schema 校验失败）`
+
+          // ---- F01：只按服务端逐条确认结果出队 ----
+          if (!res.results || res.results.length === 0) {
+            // 服务端未提供逐条结果 → 无法确认哪些事件已持久化，保留整批（可重试）
+            throw Object.assign(
+              new Error('服务端未返回逐条确认结果（results），为避免误删队列已保留整批事件'),
+              { retryable: true },
+            )
           }
+
+          // 规范键：与服务端 normalizeEvent 使用同一实现，避免「本地 id vs 服务端 dedupeKey」错配
+          const canonical = (e: EquipmentEvent) => e.dedupeKey ?? eventDedupeKey(e)
+          const batchKeys = new Set(batch.map(canonical))
+          // 服务端的 rejected 条目可能只带 eventId，需要按 id→key 反查，避免漏删导致队列永久阻塞
+          const idToKey = new Map(batch.map((e) => [e.id, canonical(e)]))
+          const confirmedKeys = new Set<string>()
+          const rejectedKeys = new Set<string>()
+          for (const item of res.results) {
+            const rawKey = item.dedupeKey && item.dedupeKey.length > 0 ? item.dedupeKey : item.eventId ?? ''
+            const key = batchKeys.has(rawKey) ? rawKey : idToKey.get(rawKey) ?? rawKey
+            if (!key || !batchKeys.has(key)) continue
+            if (item.outcome === 'persisted' || item.outcome === 'duplicate') confirmedKeys.add(key)
+            else rejectedKeys.add(key)
+          }
+
+          const ackedNow = this.queue.ackKeys(confirmedKeys)
+          const discardedNow = this.queue.discardKeys(rejectedKeys)
+          const unconfirmed = batch.length - ackedNow - discardedNow
+          if (unconfirmed > 0) {
+            // 服务端既未确认也未拒绝的事件必须保留，等待下轮重投
+            this.lastError = `${unconfirmed} 条事件未获得服务端确认，已保留在队列`
+          }
+          if (discardedNow > 0) {
+            const reasons = res.results
+              .filter((r) => r.outcome === 'rejected')
+              .map((r) => r.code ?? 'rejected')
+            this.lastError = `服务端拒绝 ${discardedNow} 条事件（${[...new Set(reasons)].join(',')}），已出队并记录`
+            this.rejectedEvents += discardedNow
+          }
+
           this.flushedBatches += 1
           this.lastFlushAt = Date.now()
-          if (persisted > 0) this.lastError = null
+          if (ackedNow + discardedNow === 0) {
+            throw Object.assign(new Error('服务端未确认任何事件，整批保留重试'), { retryable: true })
+          }
           this.log(
-            `flush ${batchId}: inserted=${res.inserted} duplicates=${res.duplicates} rejected=${res.rejected} queue=${this.queue.size()}`,
+            `flush ${batchId}: persisted/duplicate=${ackedNow} rejected=${discardedNow} unconfirmed=${unconfirmed} queue=${this.queue.size()}`,
           )
+          if (unconfirmed === 0 && discardedNow === 0) this.lastError = null
         } catch (err) {
           const retryable = (err as Error & { retryable?: boolean }).retryable !== false
           this.failedBatches += 1
           this.lastError = String(err instanceof Error ? err.message : err)
           this.log(`flush 失败（${retryable ? '可重试' : '不可重试'}）：${this.lastError}`)
           if (!retryable) {
-            this.queue.discard(batch.length)
+            // 非可重试（如 401/415）：不删除事件，交由人工排查；保留计数便于告警
+            this.blocked = true
             break
           }
           this.retries += 1
@@ -241,6 +311,8 @@ export class Collector {
       retries: this.retries,
       lastFlushAt: this.lastFlushAt,
       lastError: this.lastError,
+      rejectedEvents: this.rejectedEvents,
+      blocked: this.blocked,
       devices: this.pollers.map((p) => p.health()),
     }
   }

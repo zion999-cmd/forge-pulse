@@ -58,7 +58,9 @@ CREATE TABLE IF NOT EXISTS signal_event (
   sequence       INTEGER,
   quality        TEXT NOT NULL CHECK (quality IN ('good', 'uncertain', 'bad')),
   collector_id   TEXT,
-  rule_version   TEXT
+  rule_version   TEXT,
+  event_origin   TEXT NOT NULL DEFAULT 'transition'
+                 CHECK (event_origin IN ('transition', 'snapshot'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_signal_event_equipment_time

@@ -1,6 +1,6 @@
 import { createServer, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import type { EquipmentConfig } from '../../../src/models/types'
+import type { EquipmentConfig, EquipmentEvent } from '../../../src/models/types'
 import { CONTRACT_VERSION, METRIC_DEFINITIONS, timePair } from '../../../src/models/contract'
 import type { ApiErrorCode } from '../../../src/models/contract'
 import { toCsv } from '../../../src/services/csv'
@@ -9,7 +9,7 @@ import type { IngestionService } from '../ingest/service'
 import { computeSnapshot } from '../domain/engine'
 import { cycleToDto, equipmentToDto, healthToDto, phaseToDto, signalEventToDto, stateToDto } from './dto'
 import { handleIngest, type IngestOptions } from './ingest'
-import { encodeEventCursor, type EventHub } from './hub'
+import { encodeEventCursor, type EventHub, type HubMessage } from './hub'
 
 const MAX_RANGE_MS = 7 * 24 * 60 * 60 * 1000
 const DEFAULT_LIMIT = 200
@@ -321,7 +321,7 @@ export function createApiServer(opts: ApiServerOptions) {
         return
       }
 
-      // ---------------- SSE（增量推送 + 游标补齐） ----------------
+      // ---------------- SSE（先订阅 → 再补齐 → 再实时，消除遗漏窗口） ----------------
       if (path === '/api/v1/stream' && req.method === 'GET') {
         const equipmentId = url.searchParams.get('equipmentId') ?? undefined
         const lastEventId = url.searchParams.get('cursor') ?? req.headers['last-event-id'] ?? null
@@ -338,7 +338,7 @@ export function createApiServer(opts: ApiServerOptions) {
           res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
         }
 
-        const toStreamDto = (ev: (typeof snapshotEvents)[number]) =>
+        const toStreamDto = (ev: EquipmentEvent) =>
           ev.kind === 'signal'
             ? signalEventToDto(ev)
             : {
@@ -351,21 +351,47 @@ export function createApiServer(opts: ApiServerOptions) {
                 payload: ev,
               }
 
-        const snapshotEvents = service.listEvents({ equipmentId })
-        const matches = (ev: (typeof snapshotEvents)[number]) => !equipmentId || ev.equipmentId === equipmentId
+        const matches = (ev: EquipmentEvent) => !equipmentId || ev.equipmentId === equipmentId
 
-        // 1) 断线补齐：从 Last-Event-ID / cursor 之后重放已持久化事件
+        // 已发送/已见过的 eventId（用于去重，允许客户端幂等去重，但服务端不重复推同一事实）
+        const sentIds = new Set<string>()
+        const remember = (id: string) => {
+          sentIds.add(id)
+          if (sentIds.size > 10_000) {
+            const first = sentIds.values().next().value
+            if (first) sentIds.delete(first)
+          }
+        }
+
+        let replaying = true
+        const buffered: HubMessage[] = []
+
+        // ① 先订阅：补齐期间新写入的事件进入缓冲，不会因为快照与订阅的竞态而丢失
+        const unsubscribe = hub?.subscribe((msg) => {
+          if (!matches(msg.event)) return
+          if (replaying) buffered.push(msg)
+          else writeLive(msg)
+        })
+
+        const writeLive = (msg: HubMessage) => {
+          if (sentIds.has(msg.event.id)) return
+          remember(msg.event.id)
+          write('event', msg.id, toStreamDto(msg.event))
+        }
+
+        // ② 再从持久层补齐：游标按 observedAt 包含边界，同一毫秒内的事件不会遗漏
+        const snapshotEvents = service.listEvents({ equipmentId })
+        const decoded = lastEventId ? decodeCursor(String(lastEventId)) : null
         let replayed = 0
-        if (lastEventId) {
-          const decoded = decodeCursor(String(lastEventId))
-          if (decoded) {
-            for (const ev of snapshotEvents) {
-              if (ev.ts < decoded.observedAt) continue
-              if (ev.ts === decoded.observedAt && ev.id <= decoded.id) continue
-              if (!matches(ev)) continue
-              write('event', encodeEventCursor(ev), toStreamDto(ev))
-              replayed += 1
-            }
+        if (decoded) {
+          for (const ev of snapshotEvents) {
+            if (ev.ts < decoded.observedAt) continue
+            if (ev.ts === decoded.observedAt && ev.id === decoded.id) continue
+            if (!matches(ev)) continue
+            if (sentIds.has(ev.id)) continue
+            remember(ev.id)
+            write('event', encodeEventCursor(ev), toStreamDto(ev))
+            replayed += 1
           }
         }
 
@@ -374,16 +400,21 @@ export function createApiServer(opts: ApiServerOptions) {
           startedAt: Date.now(),
           resumedFrom: lastEventId,
           replayed,
+          note: '游标补齐包含同一时间戳事件；客户端可按 id 幂等去重',
         })
 
-        // 2) 实时推送（持久化成功之后才 publish）
-        const unsubscribe = hub?.subscribe((msg) => {
-          if (!matches(msg.event)) return
-          write('event', msg.id, toStreamDto(msg.event))
-        })
+        // ③ 回放补齐期间缓冲的实时事件（按 eventId 去重，保证不重不漏）
+        replaying = false
+        let bufferedFlushed = 0
+        for (const msg of buffered) {
+          if (sentIds.has(msg.event.id)) continue
+          writeLive(msg)
+          bufferedFlushed += 1
+        }
+        buffered.length = 0
 
         const timer = setInterval(() => {
-          write('heartbeat', null, { at: Date.now(), counts: repo.counts() })
+          write('heartbeat', null, { at: Date.now(), counts: repo.counts(), subscribers: hub?.stats().subscribers ?? 0 })
         }, opts.heartbeatMs ?? 5000)
 
         req.on('close', () => {
