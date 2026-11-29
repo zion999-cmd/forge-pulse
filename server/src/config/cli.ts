@@ -16,7 +16,7 @@ import { compilePlant, validatePlantConfig } from '../../../src/models/domain/pl
  */
 const [cmd, arg] = process.argv.slice(2)
 const dbFile = process.env.P002_DB ?? '.data/p002.sqlite'
-const db = openDatabase(dbFile)
+const db = await openDatabase(process.env.DATABASE_URL ?? dbFile)
 const store = new ConfigStore(db)
 
 const usage = `用法：
@@ -43,7 +43,7 @@ try {
       // R02：校验 + 编译错误（含规则构造失败）共同决定能否生效
       const compiled = compilePlant(plant, { at: Date.now() })
       const issues = [...validatePlantConfig(plant), ...compiled.issues]
-      const record = store.saveDraft({ kind: 'plant', version: plant.configVersion, payload: plant, issues })
+      const record = await store.saveDraft({ kind: 'plant', version: plant.configVersion, payload: plant, issues })
       if (record.status === 'rejected') {
         console.error('配置校验未通过，拒绝生效：')
         for (const i of record.issues.filter((x) => x.severity === 'error')) console.error(`  [${i.code}] ${i.message}`)
@@ -57,15 +57,15 @@ try {
         process.exitCode = 1
         break
       }
-      const active = store.activate(record.configVersionId)
+      const active = await store.activate(record.configVersionId)
       const plantRepo = new PlantRepository(db)
-      plantRepo.applyPlantConfig(plant, Date.now())
+      await plantRepo.applyPlantConfig(plant, Date.now())
       console.log(`已生效 ${active.version}（${active.configVersionId}）；设备 ${plant.equipment.length}，点位 ${plant.points.length}`)
       break
     }
     case 'list': {
       const kind = (arg ?? 'plant') as 'plant'
-      const rows = store.list(kind)
+      const rows = await store.list(kind)
       if (rows.length === 0) console.log('（无版本）')
       for (const r of rows) {
         console.log(`${r.status.padEnd(8)} ${r.version.padEnd(16)} ${r.configVersionId}  ${new Date(r.createdAt).toISOString()}`)
@@ -74,14 +74,14 @@ try {
     }
     case 'rollback': {
       if (!arg) throw new Error('缺少版本 ID')
-      const record = store.rollback(arg)
+      const record = await store.rollback(arg)
       const plantRepo = new PlantRepository(db)
-      plantRepo.applyPlantConfig(record.payload as never, Date.now())
+      await plantRepo.applyPlantConfig(record.payload as never, Date.now())
       console.log(`已回滚到 ${record.version}（${record.configVersionId}）`)
       break
     }
     case 'active': {
-      const active = store.active((arg ?? 'plant') as 'plant')
+      const active = await store.active((arg ?? 'plant') as 'plant')
       if (!active) console.log('（无生效版本）')
       else console.log(`${active.version}  ${active.configVersionId}  activatedAt=${active.activatedAt}`)
       break
@@ -90,6 +90,6 @@ try {
       console.log(usage)
   }
 } finally {
-  db.close()
+  await db.close()
   if (process.env.CONFIG_CLI_CLEAN === '1') rmSync('.data/config-cli.sqlite', { force: true })
 }

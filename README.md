@@ -226,6 +226,7 @@ npm run verify:p003      # Modbus TCP 采集中继：模拟从站 → 采集端 
 npm run verify:p003.1    # 可靠性修复回归：逐条确认/队列损坏/快照语义/跨缺口/SSE（15 项）
 npm run verify:p004      # 领域模型与配置体系：多工厂/共享端点/多源/扩点位/规则版本/迁移（12 项）
 npm run verify:p004.1    # 审查修复回归：产线归属/配置激活门槛/异步边界/设备类型身份（9 项）
+npm run verify:p005      # 真实 PostgreSQL 16 验收：schema/幂等/并发/规则版本/端到端/性能（10 项）
 npm run config:examples  # 由代码夹具重新生成 server/config/plant.*.json
 npm run config -- validate server/config/plant.multi.json   # 配置校验
 npm run config -- activate server/config/plant.multi.json   # 生效（旧版本自动归档）
@@ -263,7 +264,7 @@ Modbus TCP 模拟从站(7 DI)  →  采集端(轮询/去抖/队列)  →  POST /
 - 验证记录：[`docs/p002-verification.md`](docs/p002-verification.md)（25/25）
 
 **已接入**：真实 Modbus TCP 协议链路（对模拟从站，P003）；产品级领域模型与配置体系（P004）。
-**未接入**：真实工业硬件、PostgreSQL 生产驱动（P005）、前端 Live Provider（P005）。
+**已接入**：PostgreSQL 16（异步驱动 + 真实库验收，P005）。**未接入**：真实工业硬件、前端 Live Provider（P006）。
 
 ## 9. 项目治理文档
 
@@ -285,4 +286,6 @@ Modbus TCP 模拟从站(7 DI)  →  采集端(轮询/去抖/队列)  →  POST /
 8. 跨通信缺口的周期会被降级为 `incomplete/bad`（`CYCLE_SPANS_GAP`），缺口期间的动作为不可观测、不做推断。
 9. 正式设备配置在 `server/config/plant.*.json`（`PLANT_CONFIG` 指定）；未指定时仍用 POC 演示配置。配置编译错误会**阻断启动**（不会带错误运行）。
 10. 未知设备类型（如输送机）以 `unclassified` 采集，不套用压力机/焊机规则，也不产生周期。
-11. PostgreSQL 未实现（P005）；异步边界方案见 `docs/architecture/pg-async-boundary.md`。
+11. 数据库：默认 SQLite（开发）；正式部署配置 `DATABASE_URL` 使用 PostgreSQL，连接失败直接退出（不静默回退）。
+    初始化/备份/排障见 [`docs/deployment-postgres.md`](docs/deployment-postgres.md)；真实 PG 验收见 [`docs/p005-verification.md`](docs/p005-verification.md)。
+12. SQLite→PG 批量导入工具尚未交付（P006）；当前以同源事件集派生一致作为对照证据。

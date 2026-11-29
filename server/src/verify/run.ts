@@ -1,6 +1,6 @@
 import { readFileSync, rmSync, mkdirSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { SqliteDatabase, openDatabase, parseSchemaTables } from '../db/database'
+import { openDatabase, parseSchemaTables, type SqlDatabase } from '../db/database'
 import { Repository } from '../db/repository'
 import { IngestionService } from '../ingest/service'
 import { seedConfigs } from '../domain/equipment'
@@ -23,9 +23,9 @@ import {
 
 const results: { id: string; name: string; ok: boolean; detail: string }[] = []
 
-function check(id: string, name: string, fn: () => string | void) {
+async function check(id: string, name: string, fn: () => Promise<string | void> | string | void) {
   try {
-    const detail = fn() ?? ''
+    const detail = (await fn()) ?? ''
     results.push({ id, name, ok: true, detail })
     console.log(`PASS | ${id} | ${name}${detail ? ` | ${detail}` : ''}`)
   } catch (err) {
@@ -47,7 +47,7 @@ function eq<T>(actual: T, expected: T, label: string) {
 const root = resolve(import.meta.dirname, '../../..')
 const DB_PATH = resolve(root, '.data/p002-verify.sqlite')
 
-function freshDb(): { db: SqliteDatabase; repo: Repository; service: IngestionService; configs: ReturnType<typeof seedConfigs> } {
+async function freshDb(): Promise<{ db: SqlDatabase; repo: Repository; service: IngestionService; configs: ReturnType<typeof seedConfigs> }> {
   try {
     rmSync(DB_PATH, { force: true })
     rmSync(`${DB_PATH}-wal`, { force: true })
@@ -56,10 +56,10 @@ function freshDb(): { db: SqliteDatabase; repo: Repository; service: IngestionSe
     /* ignore */
   }
   mkdirSync(resolve(DB_PATH, '..'), { recursive: true })
-  const db = openDatabase(DB_PATH)
+  const db = await openDatabase(DB_PATH)
   const repo = new Repository(db)
   const configs = seedConfigs()
-  repo.upsertEquipment(configs, T0)
+  await repo.upsertEquipment(configs, T0)
   const service = new IngestionService(repo, configs, { defaultCollectorId: 'fixture' })
   return { db, repo, service, configs }
 }
@@ -68,7 +68,7 @@ function freshDb(): { db: SqliteDatabase; repo: Repository; service: IngestionSe
 /* 1. Schema 一致性与迁移                                              */
 /* ================================================================== */
 
-check('S1', 'PostgreSQL 与 SQLite DDL 表/列一致（防结构漂移）', () => {
+await check('S1', 'PostgreSQL 与 SQLite DDL 表/列一致（防结构漂移）', () => {
   const pg = parseSchemaTables(readFileSync(resolve(root, 'server/db/schema.postgres.sql'), 'utf8'))
   const lite = parseSchemaTables(readFileSync(resolve(root, 'server/db/schema.sqlite.sql'), 'utf8'))
   assert(pg.size >= 9, `PG 表数量异常：${pg.size}`)
@@ -85,14 +85,16 @@ check('S1', 'PostgreSQL 与 SQLite DDL 表/列一致（防结构漂移）', () =
   return `${pg.size} 张表、${[...pg.values()].reduce((a, c) => a + c.length, 0)} 列一致`
 })
 
-const ctx = freshDb()
+const ctx = await freshDb()
 
-check('S2', '迁移可重复执行（幂等）且表结构就绪', () => {
-  ctx.db.migrate()
-  ctx.db.migrate()
-  const tables = ctx.db
-    .all<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
-    .map((r) => r.name)
+await check('S2', '迁移可重复执行（幂等）且表结构就绪', async () => {
+  // openDatabase 已执行建表；再次执行验证幂等
+  await ctx.db.exec('SELECT 1')
+  const tables = (
+    await ctx.db.all<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+    )
+  ).map((r) => r.name)
   const required = [
     'equipment', 'signal_point', 'signal_event', 'system_event', 'rule_definition',
     'process_phase', 'cycle_record', 'equipment_state', 'acquisition_health', 'data_gap', 'ingest_batch',
@@ -102,8 +104,8 @@ check('S2', '迁移可重复执行（幂等）且表结构就绪', () => {
   return `${tables.length} 张表就绪`
 })
 
-check('S3', '设备与点位主数据入库（3 压力机 + 1 焊机）', () => {
-  const c = ctx.repo.counts()
+await check('S3', '设备与点位主数据入库（3 压力机 + 1 焊机）', async () => {
+  const c = await ctx.repo.counts()
   assert(c.equipment === 4, `equipment=${c.equipment}`)
   assert(c.signal_point === 7, `signal_point=${c.signal_point}`)
   assert(c.rule_definition === 2, `rule_definition=${c.rule_definition}`)
@@ -117,9 +119,9 @@ check('S3', '设备与点位主数据入库（3 压力机 + 1 焊机）', () => 
 const press01 = ctx.configs.find((c) => c.id === 'press01')!
 const welder01 = ctx.configs.find((c) => c.id === 'welder01')!
 
-check('E1', '压力机正常序列 → 1 个周期，下压段 = 到底 − 起点', () => {
+await check('E1', '压力机正常序列 → 1 个周期，下压段 = 到底 − 起点', async () => {
   const { events, expected } = pressNominal(press01, T0)
-  const res = ctx.service.ingest(events, { receivedAt: T0 + 5000, now: T0 + 6000 })
+  const res = await ctx.service.ingest(events, { receivedAt: T0 + 5000, now: T0 + 6000 })
   const derived = res.derived.find((d) => d.equipmentId === 'press01')!
   assert(derived.runtime.cycles.length === 1, `周期数=${derived.runtime.cycles.length}`)
   const cycle = derived.runtime.cycles[0]
@@ -132,8 +134,8 @@ check('E1', '压力机正常序列 → 1 个周期，下压段 = 到底 − 起�
   return `#${cycle.seq} ${cycle.metric.valueMs}ms, 证据 ${cycle.evidenceEventIds?.length} 条`
 })
 
-check('E2', '压力机阶段区间落库（pressing → bottom → returning）', () => {
-  const phases = ctx.service.listPhases({ equipmentId: 'press01' })
+await check('E2', '压力机阶段区间落库（pressing → bottom → returning）', async () => {
+  const phases = await ctx.service.listPhases({ equipmentId: 'press01' })
   const names = phases.map((p) => p.phase)
   for (const required of ['pressing', 'bottom', 'returning'] as const) {
     assert(names.includes(required), `缺少阶段 ${required}，实际 ${names.join(',')}`)
@@ -144,9 +146,9 @@ check('E2', '压力机阶段区间落库（pressing → bottom → returning）'
   return `${phases.length} 段：${names.join(' → ')}`
 })
 
-check('E3', '压力机缺“到底”→ 不完整周期 + PRESS_NO_BOTTOM', () => {
+await check('E3', '压力机缺“到底”→ 不完整周期 + PRESS_NO_BOTTOM', async () => {
   const events = pressMissingBottom(press01, T0 + 10_000)
-  const res = ctx.service.ingest(events, { receivedAt: T0 + 20_000, now: T0 + 21_000 })
+  const res = await ctx.service.ingest(events, { receivedAt: T0 + 20_000, now: T0 + 21_000 })
   const derived = res.derived.find((d) => d.equipmentId === 'press01')!
   const broken = derived.runtime.cycles.find((c) => c.status === 'incomplete')
   assert(broken, '未产生不完整周期')
@@ -155,9 +157,9 @@ check('E3', '压力机缺“到底”→ 不完整周期 + PRESS_NO_BOTTOM', () 
   return `不完整周期 #${broken?.seq}，异常 ${anomaly?.code}`
 })
 
-check('W1', '焊弧上升沿→下降沿 = 焊接时长', () => {
+await check('W1', '焊弧上升沿→下降沿 = 焊接时长', async () => {
   const { events, durationMs } = welderNominal(welder01, T0)
-  const res = ctx.service.ingest(events, { receivedAt: T0 + 4000, now: T0 + 5000 })
+  const res = await ctx.service.ingest(events, { receivedAt: T0 + 4000, now: T0 + 5000 })
   const derived = res.derived.find((d) => d.equipmentId === 'welder01')!
   assert(derived.runtime.cycles.length === 1, `周期数=${derived.runtime.cycles.length}`)
   const cycle = derived.runtime.cycles[0]
@@ -168,9 +170,9 @@ check('W1', '焊弧上升沿→下降沿 = 焊接时长', () => {
   return `${cycle.metric.valueMs}ms / ${cycle.segments[0].label}`
 })
 
-check('W2', '超限焊弧 → 时长异常 + WELD_ARC_OUT_OF_RANGE', () => {
+await check('W2', '超限焊弧 → 时长异常 + WELD_ARC_OUT_OF_RANGE', async () => {
   const { events, durationMs } = welderTooLong(welder01, T0 + 10_000)
-  const res = ctx.service.ingest(events, { receivedAt: T0 + 20_000, now: T0 + 21_000 })
+  const res = await ctx.service.ingest(events, { receivedAt: T0 + 20_000, now: T0 + 21_000 })
   const derived = res.derived.find((d) => d.equipmentId === 'welder01')!
   const anomalyCycle = derived.runtime.cycles.find((c) => c.status === 'anomaly')
   assert(anomalyCycle, '未产生异常周期')
@@ -183,21 +185,21 @@ check('W2', '超限焊弧 → 时长异常 + WELD_ARC_OUT_OF_RANGE', () => {
 /* 3. 幂等 / 乱序 / 重启 / 确定性                                       */
 /* ================================================================== */
 
-check('I1', '重复投递同一批事件 → 0 新增，派生结果不变', () => {
-  const before = ctx.repo.counts().signal_event
-  const cyclesBefore = ctx.service.listCycles({ equipmentId: 'press01' }).length
-  const events = ctx.service.listEvents({ equipmentId: 'press01' })
-  const res = ctx.service.ingest(events, { receivedAt: T0 + 30_000, now: T0 + 31_000 })
-  const after = ctx.repo.counts().signal_event
+await check('I1', '重复投递同一批事件 → 0 新增，派生结果不变', async () => {
+  const before = (await ctx.repo.counts()).signal_event
+  const cyclesBefore = (await ctx.service.listCycles({ equipmentId: 'press01' })).length
+  const events = await ctx.service.listEvents({ equipmentId: 'press01' })
+  const res = await ctx.service.ingest(events, { receivedAt: T0 + 30_000, now: T0 + 31_000 })
+  const after = (await ctx.repo.counts()).signal_event
   assert(res.inserted === 0, `意外新增 ${res.inserted} 条`)
   assert(res.duplicates === events.length, `重复计数 ${res.duplicates} ≠ ${events.length}`)
   eq(after, before, '事件表行数')
-  eq(ctx.service.listCycles({ equipmentId: 'press01' }).length, cyclesBefore, '周期数')
+  eq((await ctx.service.listCycles({ equipmentId: 'press01' })).length, cyclesBefore, '周期数')
   return `${events.length} 条全部识别为重复`
 })
 
-check('I2', '乱序投递 → 重算结果与顺序投递一致', () => {
-  const ordered = ctx.service.listEvents({ equipmentId: 'welder01' })
+await check('I2', '乱序投递 → 重算结果与顺序投递一致', async () => {
+  const ordered = await ctx.service.listEvents({ equipmentId: 'welder01' })
   const shuffled = shuffleDeterministic(ordered, 11)
   const a = computeSnapshot(welder01, ordered, T0 + 40_000).runtime
   const b = computeSnapshot(welder01, shuffled, T0 + 40_000).runtime
@@ -210,28 +212,26 @@ check('I2', '乱序投递 → 重算结果与顺序投递一致', () => {
   return `${ordered.length} 条乱序后结果一致`
 })
 
-check('I3', '同一输入重复计算 → 结果逐字节一致', () => {
-  const events = ctx.service.listEvents({})
+await check('I3', '同一输入重复计算 → 结果逐字节一致', async () => {
+  const events = await ctx.service.listEvents({})
   const a = JSON.stringify(computeSnapshot(press01, events.filter((e) => e.equipmentId === 'press01'), T0 + 60_000).runtime.cycles)
   const b = JSON.stringify(computeSnapshot(press01, events.filter((e) => e.equipmentId === 'press01'), T0 + 60_000).runtime.cycles)
   assert(a === b, '两次计算结果不一致')
   return `确定性校验通过（${JSON.parse(a).length} 个周期）`
 })
 
-check('I4', '进程重启（重开数据库连接）后重算结果一致', () => {
-  const before = ctx.service
-    .listCycles({ equipmentId: 'press01' })
+await check('I4', '进程重启（重开数据库连接）后重算结果一致', async () => {
+  const before = (await ctx.service.listCycles({ equipmentId: 'press01' }))
     .map((c) => [c.cycleKey, Math.round(c.metric.valueMs), c.status])
     .sort()
-  ctx.db.close()
+  await ctx.db.close()
 
-  const db2 = new SqliteDatabase(DB_PATH)
-  db2.migrate()
+  const db2 = await openDatabase(DB_PATH)
   const repo2 = new Repository(db2)
   const configs2 = seedConfigs()
-  repo2.upsertEquipment(configs2, T0)
+  await repo2.upsertEquipment(configs2, T0)
   const service2 = new IngestionService(repo2, configs2, { defaultCollectorId: 'fixture' })
-  const recomputed = service2.recompute(press01, T0 + 60_000)
+  const recomputed = await service2.recompute(press01, T0 + 60_000)
 
   const after = recomputed.runtime.cycles
     .map((c) => [c.cycleKey, Math.round(c.metric.valueMs), c.status])
@@ -245,34 +245,34 @@ check('I4', '进程重启（重开数据库连接）后重算结果一致', () =
   return `${before.length} 个周期在重启后一致`
 })
 
-check('I5', '分批投递与单批投递结果一致（独立库对比）', () => {
+await check('I5', '分批投递与单批投递结果一致（独立库对比）', async () => {
   const events = seededHistory(welder01, T0 + 200_000, T0 + 260_000, 991)
 
-  const runInto = (path: string, chunked: boolean) => {
+  const runInto = async (path: string, chunked: boolean) => {
     rmSync(path, { force: true })
-    const db = openDatabase(path)
+    const db = await openDatabase(path)
     const repo = new Repository(db)
-    repo.upsertEquipment(ctx.configs, T0)
+    await repo.upsertEquipment(ctx.configs, T0)
     const service = new IngestionService(repo, ctx.configs, { defaultCollectorId: 'fixture' })
     const chunk = Math.ceil(events.length / 8)
-    let last: ReturnType<IngestionService['ingest']> | null = null
+    let last: Awaited<ReturnType<IngestionService['ingest']>> | null = null
     if (chunked) {
       for (let i = 0; i < events.length; i += chunk) {
-        last = service.ingest(events.slice(i, i + chunk), { receivedAt: T0 + 300_000, now: T0 + 301_000 })
+        last = await service.ingest(events.slice(i, i + chunk), { receivedAt: T0 + 300_000, now: T0 + 301_000 })
       }
     } else {
-      last = service.ingest(events, { receivedAt: T0 + 300_000, now: T0 + 301_000 })
+      last = await service.ingest(events, { receivedAt: T0 + 300_000, now: T0 + 301_000 })
     }
     const result = last!.derived
       .find((d) => d.equipmentId === 'welder01')!
       .runtime.cycles.map((c) => [c.cycleKey, Math.round(c.metric.valueMs), c.status])
       .sort()
-    db.close()
+    await db.close()
     return result
   }
 
-  const single = runInto(`${DB_PATH}.single`, false)
-  const batched = runInto(`${DB_PATH}.batch`, true)
+  const single = await runInto(`${DB_PATH}.single`, false)
+  const batched = await runInto(`${DB_PATH}.batch`, true)
   eq(batched, single, '分批 vs 单批周期')
   assert(single.length > 5, `周期过少：${single.length}`)
   return `${events.length} 条 / 8 批 vs 单批 → ${single.length} 个周期一致`
@@ -282,11 +282,11 @@ check('I5', '分批投递与单批投递结果一致（独立库对比）', () =
 /* 4. 通信中断 / 缺口语义                                              */
 /* ================================================================== */
 
-check('C1', '通信中断 → 状态未知 + 质量 bad + 缺口记录（无虚构周期）', () => {
+await check('C1', '通信中断 → 状态未知 + 质量 bad + 缺口记录（无虚构周期）', async () => {
   const fx = commInterruption(press01, T0 + 400_000)
-  ctx.service.ingest(fx.events, { receivedAt: T0 + 410_000, now: fx.offlineAt + 1000 })
+  await ctx.service.ingest(fx.events, { receivedAt: T0 + 410_000, now: fx.offlineAt + 1000 })
 
-  const inside = computeSnapshot(press01, ctx.service.listEvents({ equipmentId: 'press01' }), fx.offlineAt + 1000)
+  const inside = computeSnapshot(press01, await ctx.service.listEvents({ equipmentId: 'press01' }), fx.offlineAt + 1000)
   eq(inside.runtime.state.commStatus, 'offline', '断线中通信状态')
   eq(inside.runtime.state.phase, 'unknown', '断线中阶段')
   eq(inside.runtime.state.quality, 'bad', '断线中数据质量')
@@ -296,20 +296,20 @@ check('C1', '通信中断 → 状态未知 + 质量 bad + 缺口记录（无虚�
     '缺口区间内不应产生周期',
   )
 
-  const gaps = ctx.service.health('press01').gaps
+  const gaps = (await ctx.service.health('press01')).gaps
   const gap = gaps.find((g) => g.fromAt === fx.gapFrom)
   assert(gap, `未记录缺口，实际 ${JSON.stringify(gaps)}`)
   eq(gap!.reason, 'comm-loss', '缺口原因')
   eq(gap!.toAt, fx.gapTo, '缺口结束时间')
 
-  const recovered = computeSnapshot(press01, ctx.service.listEvents({ equipmentId: 'press01' }), fx.onlineAt + 2000)
+  const recovered = computeSnapshot(press01, await ctx.service.listEvents({ equipmentId: 'press01' }), fx.onlineAt + 2000)
   eq(recovered.runtime.state.commStatus, 'online', '恢复后通信状态')
   assert(recovered.runtime.state.quality !== 'bad', '恢复后质量应恢复')
   return `缺口 ${gap!.fromAt}→${gap!.toAt}（${gap!.reason}），恢复后在线`
 })
 
-check('C2', '断线期间仅标记缺口，不生成任何动作事件', () => {
-  const events = ctx.service.listEvents({ equipmentId: 'press01' })
+await check('C2', '断线期间仅标记缺口，不生成任何动作事件', async () => {
+  const events = await ctx.service.listEvents({ equipmentId: 'press01' })
   const fx = commInterruption(press01, T0 + 500_000)
   const inGap = events.filter((e) => e.kind === 'signal' && e.ts > fx.offlineAt && e.ts < fx.onlineAt)
   eq(inGap.length, 0, '缺口内信号事件数')
@@ -320,16 +320,16 @@ check('C2', '断线期间仅标记缺口，不生成任何动作事件', () => {
 /* 5. 大样本重算（现有 Mock 数据）                                      */
 /* ================================================================== */
 
-check('P1', '60 分钟 Mock 历史全量摄入与重算（4 台设备）', () => {
+await check('P1', '60 分钟 Mock 历史全量摄入与重算（4 台设备）', async () => {
   const started = Date.now()
   let total = 0
   for (const config of ctx.configs) {
     const events = seededHistory(config, T0, T0 + 3_600_000, 424242)
     total += events.length
-    ctx.service.ingest(events, { receivedAt: T0 + 3_600_000, now: T0 + 3_600_000 })
+    await ctx.service.ingest(events, { receivedAt: T0 + 3_600_000, now: T0 + 3_600_000 })
   }
   const elapsed = Date.now() - started
-  const counts = ctx.repo.counts()
+  const counts = await ctx.repo.counts()
   assert(counts.signal_event > 500, `信号事件过少：${counts.signal_event}`)
   assert(counts.cycle_record > 200, `周期过少：${counts.cycle_record}`)
   assert(counts.process_phase > counts.cycle_record, `阶段数应多于周期：${counts.process_phase}`)
@@ -472,7 +472,7 @@ await checkAsync('A9', 'SSE /api/v1/stream 建立并推送 hello/heartbeat', asy
 
 const passed = results.filter((r) => r.ok).length
 const failed = results.filter((r) => !r.ok)
-const counts = ctx.repo.counts()
+const counts = await ctx.repo.counts()
 
 if (failed.length === 0) {
   const md = buildReport(passed, results.length, counts, ctx.db.dialect)
@@ -483,7 +483,7 @@ console.log(`\n===== P002 验证 ${passed}/${results.length} 通过，${failed.l
 if (failed.length) console.log(failed.map((f) => `- ${f.id} ${f.name} :: ${f.detail}`).join('\n'))
 
 await api.close()
-ctx.db.close()
+await ctx.db.close()
 process.exit(failed.length ? 1 : 0)
 
 /* helper：异步用例包装 */

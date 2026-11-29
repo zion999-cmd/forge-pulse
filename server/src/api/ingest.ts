@@ -316,7 +316,7 @@ export async function handleIngest(
   }
 
   try {
-    const result = deps.service.ingest(
+    const result = await deps.service.ingest(
       accepted.map((a) => a.event),
       {
         collectorId,

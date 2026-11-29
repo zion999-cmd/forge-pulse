@@ -18,23 +18,33 @@ const db = new DatabaseSync(workerData.file)
 db.exec('PRAGMA journal_mode = WAL')
 db.exec('PRAGMA foreign_keys = ON')
 
+/** 与 SqliteDatabase 适配器保持一致：boolean → 0/1，undefined → null */
+function normalizeParams(params = []) {
+  return params.map((p) => {
+    if (p === undefined) return null
+    if (typeof p === 'boolean') return p ? 1 : 0
+    return p
+  })
+}
+
 async function run(op, payload) {
+  const params = normalizeParams(payload?.params)
   switch (op) {
     case 'exec':
       db.exec(payload.sql)
       return null
     case 'run': {
       const stmt = db.prepare(payload.sql)
-      const info = stmt.run(...(payload.params ?? []))
+      const info = stmt.run(...params)
       return { changes: Number(info.changes) }
     }
     case 'all': {
       const stmt = db.prepare(payload.sql)
-      return stmt.all(...(payload.params ?? []))
+      return stmt.all(...params)
     }
     case 'get': {
       const stmt = db.prepare(payload.sql)
-      return stmt.get(...(payload.params ?? []))
+      return stmt.get(...params)
     }
     case 'begin':
       db.exec('BEGIN IMMEDIATE')

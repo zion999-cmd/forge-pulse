@@ -179,7 +179,7 @@ await scenario('F01-1', '混合批次（有效+重复+非法）逐条确认，�
     const stats = collector.stats()
     assert(stats.queue.size === 0, `确认后队列应为空，实际 ${stats.queue.size}`)
     assert(stats.rejectedEvents === 1, `拒绝计数 ${stats.rejectedEvents} ≠ 1`)
-    assert(h.repo.counts().signal_event === 2, `入库 ${h.repo.counts().signal_event} ≠ 2`)
+    assert((await h.repo.counts()).signal_event === 2, `入库 ${(await h.repo.counts()).signal_event} ≠ 2`)
 
     return `4 条入队 → persisted/duplicate 3 条出队、rejected 1 条出队并计数；入库 2 条`
   } finally {
@@ -217,7 +217,7 @@ await scenario('F01-2', '服务端未返回逐条结果时整批保留（禁止�
     await collector.flushOnce()
 
     assert(queue.size() === 2, `缺少逐条结果时不得删除队列，实际剩余 ${queue.size}`)
-    assert(h.repo.counts().signal_event === 0, '不应写入任何事件')
+    assert((await h.repo.counts()).signal_event === 0, '不应写入任何事件')
     assert(
       (collector.stats().lastError ?? '').includes('逐条确认'),
       `错误信息未提示确认缺失：${collector.stats().lastError}`,
@@ -231,7 +231,7 @@ await scenario('F01-2', '服务端未返回逐条结果时整批保留（禁止�
     await collector2.flushOnce()
     await collector2.flushOnce()
     assert(queue.size() === 0, `恢复后队列应清空，实际 ${queue.size}`)
-    assert(h.repo.counts().signal_event === 2, `入库 ${h.repo.counts().signal_event} ≠ 2`)
+    assert((await h.repo.counts()).signal_event === 2, `入库 ${(await h.repo.counts()).signal_event} ≠ 2`)
 
     return '汇总型响应 → 队列保留 2 条并告警；切换正常传输层后精确一次入库'
   } finally {
@@ -266,7 +266,7 @@ await scenario('F01-3', '503 可重试失败保留整批；恢复后精确一次
     await collector.flushOnce()
     await collector.flushOnce()
     assert(queue.size() === 0, `恢复后队列应清空，实际 ${queue.size}`)
-    const first = h.repo.counts().signal_event
+    const first = (await h.repo.counts()).signal_event
     assert(first === 2, `入库 ${first} ≠ 2`)
 
     // 再次投递同样内容（模拟客户端重试）→ 全部 duplicate，不新增事实
@@ -276,7 +276,7 @@ await scenario('F01-3', '503 可重试失败保留整批；恢复后精确一次
     ])
     await collector.flushOnce()
     assert(queue.size() === 0, '重复投递也应被确认出队')
-    assert(h.repo.counts().signal_event === first, `重复投递改变了事实数：${first} → ${h.repo.counts().signal_event}`)
+    assert((await h.repo.counts()).signal_event === first, `重复投递改变了事实数：${first} → ${(await h.repo.counts()).signal_event}`)
 
     return `503 时保留 2 条 → 恢复后入库 2 条 → 重投被识别为 duplicate（事实数不变）`
   } finally {
@@ -334,7 +334,7 @@ await scenario('F02-2', '损坏文件可人工打捞并恢复重投', async () =
     transport: new HttpIngestTransport({ url: h.ingestUrl, token: TOKEN }),
   })
   await collector.flushOnce()
-  assert(h.repo.counts().signal_event === 1, `恢复重投未入库：${h.repo.counts().signal_event}`)
+  assert((await h.repo.counts()).signal_event === 1, `恢复重投未入库：${(await h.repo.counts()).signal_event}`)
 
   return `逐行打捞 1 条 → restore → 重投入库成功（source=${salvaged.source?.split('/').pop()}）`
 })
@@ -357,7 +357,7 @@ await scenario('F02-3', '写盘失败可观测（persistFailures），事件仍�
     transport: new HttpIngestTransport({ url: h.ingestUrl, token: TOKEN }),
   })
   await collector.flushOnce()
-  assert(h.repo.counts().signal_event === 1, '写盘失败但内存事件应可正常投递')
+  assert((await h.repo.counts()).signal_event === 1, '写盘失败但内存事件应可正常投递')
 
   return `persistFailures=${stats.persistFailures}（${stats.lastPersistError?.slice(0, 40)}…），内存事件投递成功`
 })
@@ -376,16 +376,16 @@ await scenario('F03-1', '启动时 DI 已为高电平：只产生 snapshot 快�
     await startSims(h, ['press01'])
     collector.start()
     await waitFor('press01 online', () => collector.deviceHealth('press01')?.phase === 'online', 8000)
-    await waitFor('快照入库', () => h.repo.counts().signal_event >= 2, 8000)
+    await waitFor('快照入库', async () => (await h.repo.counts()).signal_event >= 2, 8000)
     await collector.flushOnce()
 
-    const signals = h.service.listEvents({ equipmentId: 'press01' }).filter((e) => e.kind === 'signal')
+    const signals = (await h.service.listEvents({ equipmentId: 'press01' })).filter((e) => e.kind === 'signal')
     const snapshot = signals.filter((e) => e.kind === 'signal' && e.origin === 'snapshot')
     assert(snapshot.length === 2, `快照事件 ${snapshot.length} ≠ 2`)
     const di01 = snapshot.find((e) => e.kind === 'signal' && e.channel === 'DI-01')
     assert(di01 && di01.kind === 'signal' && di01.level === 1, 'DI-01 电平快照缺失或电平错误')
 
-    const cycles = h.service.listCycles({ equipmentId: 'press01' })
+    const cycles = await h.service.listCycles({ equipmentId: 'press01' })
     assert(cycles.length === 0, `快照不应产生周期，实际 ${cycles.length} 个`)
 
     const state = await apiGet(h, '/api/v1/equipment/press01/state')
@@ -409,17 +409,17 @@ await scenario('F03-2', '快照后电平回落：仍不产生任何周期（无�
     sim.setDiscreteInput(0, true, { pointId: 'press01.di01', note: '启动前高电平' })
     await startSims(h, ['press01'])
     collector.start()
-    await waitFor('快照入库', () => h.repo.counts().signal_event >= 2, 8000)
+    await waitFor('快照入库', async () => (await h.repo.counts()).signal_event >= 2, 8000)
 
     sim.setDiscreteInput(0, false, { pointId: 'press01.di01', note: '启动后回落' })
-    await waitFor('回落事件入库', () => h.repo.counts().signal_event >= 3, 8000)
+    await waitFor('回落事件入库', async () => (await h.repo.counts()).signal_event >= 3, 8000)
     await collector.flushOnce()
 
-    const signals = h.service.listEvents({ equipmentId: 'press01' }).filter((e) => e.kind === 'signal')
+    const signals = (await h.service.listEvents({ equipmentId: 'press01' })).filter((e) => e.kind === 'signal')
     const transition = signals.filter((e) => e.kind === 'signal' && e.origin === 'transition')
     assert(transition.length === 1, `真实变化事件 ${transition.length} ≠ 1`)
     assert(
-      h.service.listCycles({ equipmentId: 'press01' }).length === 0,
+      (await h.service.listCycles({ equipmentId: 'press01' })).length === 0,
       '快照 + 回落不应生成周期',
     )
     return 'snapshot(1) + transition(1) → 周期 0（无虚假起点）'
@@ -437,7 +437,7 @@ await scenario('F03-3', '断线恢复：resync 记为 snapshot/uncertain，不�
     await startSims(h, ['press01'])
     collector.start()
     await waitFor('online', () => collector.deviceHealth('press01')?.phase === 'online', 8000)
-    await waitFor('初始快照', () => h.repo.counts().signal_event >= 2, 8000)
+    await waitFor('初始快照', async () => (await h.repo.counts()).signal_event >= 2, 8000)
 
     await sim.stop()
     await waitFor('offline', () => collector.deviceHealth('press01')?.phase === 'offline', 8000)
@@ -448,20 +448,20 @@ await scenario('F03-3', '断线恢复：resync 记为 snapshot/uncertain，不�
     await waitFor('恢复 online', () => collector.deviceHealth('press01')?.phase === 'online', 10000)
     await waitFor(
       'resync 快照入库',
-      () =>
-        h.service
-          .listEvents({ equipmentId: 'press01' })
-          .some((e) => e.kind === 'signal' && e.origin === 'snapshot' && e.channel === 'DI-01' && e.level === 1),
+      async () =>
+        (await h.service.listEvents({ equipmentId: 'press01' })).some(
+          (e) => e.kind === 'signal' && e.origin === 'snapshot' && e.channel === 'DI-01' && e.level === 1,
+        ),
       8000,
     )
     await collector.flushOnce()
 
-    const resync = h.service
-      .listEvents({ equipmentId: 'press01' })
-      .filter((e) => e.kind === 'signal' && e.origin === 'snapshot' && e.channel === 'DI-01' && e.level === 1)
+    const resync = (await h.service.listEvents({ equipmentId: 'press01' })).filter(
+      (e) => e.kind === 'signal' && e.origin === 'snapshot' && e.channel === 'DI-01' && e.level === 1,
+    )
     assert(resync.length >= 1, '缺少 resync 快照')
     assert(resync.every((e) => e.quality === 'uncertain'), 'resync 快照质量应为 uncertain')
-    assert(h.service.listCycles({ equipmentId: 'press01' }).length === 0, 'resync 不应产生周期')
+    assert((await h.service.listCycles({ equipmentId: 'press01' })).length === 0, 'resync 不应产生周期')
 
     return `恢复后 snapshot(DI-01=1, uncertain) 已记录；周期 0`
   } finally {
@@ -510,14 +510,15 @@ await scenario('F04-1', '压力机周期跨越缺口 → incomplete + CYCLE_SPAN
     const res = await postIngest(h, evs)
     assert(res.status === 200, `摄入失败：${res.status} ${JSON.stringify(res.body)}`)
 
-    const cycles = h.service.listCycles({ equipmentId: 'press01' })
+    const cycles = await h.service.listCycles({ equipmentId: 'press01' })
     assert(cycles.length === 1, `周期数 ${cycles.length} ≠ 1`)
     const cycle = cycles[0]
     assert(cycle.status === 'incomplete', `状态 ${cycle.status} ≠ incomplete`)
     assert(cycle.quality === 'bad', `质量 ${cycle.quality} ≠ bad`)
     assert(/缺口/.test(cycle.statusNote ?? ''), `备注未说明缺口：${cycle.statusNote}`)
 
-    const anomalies = h.service.recompute(h.configs.find((c) => c.id === 'press01')!, Date.now()).runtime.anomalies
+    const recomputed = await h.service.recompute(h.configs.find((c) => c.id === 'press01')!, Date.now())
+    const anomalies = recomputed.runtime.anomalies
     const gapAnomaly = anomalies.find((a) => a.code === 'CYCLE_SPANS_GAP')
     assert(gapAnomaly, `缺少 CYCLE_SPANS_GAP 异常：${anomalies.map((a) => a.code).join(',')}`)
 
@@ -560,7 +561,7 @@ await scenario('F04-2', '对焊机焊弧跨越缺口 → 不作为正常焊接�
 
     const res = await postIngest(h, evs)
     assert(res.status === 200, `摄入失败：${res.status}`)
-    const cycles = h.service.listCycles({ equipmentId: 'welder01' })
+    const cycles = await h.service.listCycles({ equipmentId: 'welder01' })
     assert(cycles.length === 1, `焊接记录数 ${cycles.length} ≠ 1`)
     const cycle = cycles[0]
     assert(cycle.status === 'incomplete', `状态 ${cycle.status} ≠ incomplete`)
@@ -583,7 +584,7 @@ await scenario('F04-3', '无缺口的正常周期不受影响（回归对照）'
       { ...makeSignal('press01', 'press01.di01', 'DI-01', 0, t - 2000) },
     ] as unknown as EquipmentEvent[]
     await postIngest(h, evs)
-    const cycles = h.service.listCycles({ equipmentId: 'press01' })
+    const cycles = await h.service.listCycles({ equipmentId: 'press01' })
     assert(cycles.length === 1, `周期数 ${cycles.length}`)
     assert(cycles[0].status === 'ok', `状态 ${cycles[0].status} ≠ ok`)
     assert(cycles[0].quality === 'good', `质量 ${cycles[0].quality} ≠ good`)
@@ -606,9 +607,9 @@ await scenario('F05-1', '补齐期间并发写入：不遗漏已持久化事件'
     await postIngest(h, [anchor])
     const cursor = Buffer.from(`${anchor.ts}|${anchor.id}`, 'utf8').toString('base64url')
 
-    const ssePromise = openSse(`http://127.0.0.1:${h.apiPort}/api/v1/stream`, { lastEventId: cursor })
+    const ssePromise = await openSse(`http://127.0.0.1:${h.apiPort}/api/v1/stream`, { lastEventId: cursor })
     const concurrent: string[] = []
-    const writer = (async () => {
+    const writer = await (async () => {
       for (let i = 0; i < 10; i++) {
         const ev = makeSignal('press01', 'press01.di01', 'DI-01', (i % 2) as 0 | 1, t - 2000 + i * 50)
         await postIngest(h, [ev])

@@ -27,17 +27,17 @@ export interface ConfigVersionRecord {
 export class ConfigStore {
   constructor(private readonly db: SqlDatabase) {}
 
-  saveDraft(input: {
+  async saveDraft(input: {
     kind: ConfigKind
     version: string
     payload: unknown
     issues?: { severity: string; code: string; message: string }[]
     note?: string
-  }): ConfigVersionRecord {
+  }): Promise<ConfigVersionRecord> {
     const now = Date.now()
     const id = `cv-${input.kind}-${input.version}-${now.toString(36)}`
     const hasErrors = (input.issues ?? []).some((i) => i.severity === 'error')
-    this.db.run(
+    await this.db.run(
       `INSERT INTO config_version (config_version_id, kind, version, status, payload, issues, created_at_ms, activated_at_ms, note)
        VALUES (?,?,?,?,?,?,?,?,?)`,
       [
@@ -52,48 +52,55 @@ export class ConfigStore {
         input.note ?? '',
       ],
     )
-    return this.get(id)!
+    const created = await this.get(id)
+    if (!created) throw new Error(`配置版本写入失败：${id}`)
+    return created
   }
 
-  get(id: string): ConfigVersionRecord | null {
-    const row = this.db.get<Record<string, unknown>>('SELECT * FROM config_version WHERE config_version_id = ?', [id])
+  async get(id: string): Promise<ConfigVersionRecord | null> {
+    const row = await this.db.get<Record<string, unknown>>('SELECT * FROM config_version WHERE config_version_id = ?', [id])
     return row ? this.map(row) : null
   }
 
-  active(kind: ConfigKind): ConfigVersionRecord | null {
-    const row = this.db.get<Record<string, unknown>>(
+  async active(kind: ConfigKind): Promise<ConfigVersionRecord | null> {
+    const row = await this.db.get<Record<string, unknown>>(
       "SELECT * FROM config_version WHERE kind = ? AND status = 'active' ORDER BY activated_at_ms DESC LIMIT 1",
       [kind],
     )
     return row ? this.map(row) : null
   }
 
-  list(kind: ConfigKind): ConfigVersionRecord[] {
-    return this.db
-      .all<Record<string, unknown>>('SELECT * FROM config_version WHERE kind = ? ORDER BY created_at_ms DESC', [kind])
-      .map((r) => this.map(r))
+  async list(kind: ConfigKind): Promise<ConfigVersionRecord[]> {
+    const rows = await this.db.all<Record<string, unknown>>(
+      'SELECT * FROM config_version WHERE kind = ? ORDER BY created_at_ms DESC',
+      [kind],
+    )
+    return rows.map((r) => this.map(r))
   }
 
   /** 生效：旧 active 归档，目标版本置为 active（同一事务） */
-  activate(id: string): ConfigVersionRecord {
-    return this.db.transaction(() => {
-      const record = this.get(id)
+  async activate(id: string): Promise<ConfigVersionRecord> {
+    return this.db.transaction(async (tx) => {
+      const store = new ConfigStore(tx)
+      const record = await store.get(id)
       if (!record) throw new Error(`配置版本不存在：${id}`)
       if (record.status === 'rejected') throw new Error(`该版本校验未通过，不能生效：${id}`)
       const now = Date.now()
-      this.db.run("UPDATE config_version SET status = 'archived' WHERE kind = ? AND status = 'active'", [record.kind])
-      this.db.run("UPDATE config_version SET status = 'active', activated_at_ms = ? WHERE config_version_id = ?", [now, id])
-      return this.get(id)!
+      await tx.run("UPDATE config_version SET status = 'archived' WHERE kind = ? AND status = 'active'", [record.kind])
+      await tx.run("UPDATE config_version SET status = 'active', activated_at_ms = ? WHERE config_version_id = ?", [now, id])
+      const updated = await store.get(id)
+      if (!updated) throw new Error(`配置版本在激活后丢失：${id}`)
+      return updated
     })
   }
 
   /** 回滚：把历史版本重新生效（语义与 activate 相同，单独命名以表达意图） */
-  rollback(id: string): ConfigVersionRecord {
+  async rollback(id: string): Promise<ConfigVersionRecord> {
     return this.activate(id)
   }
 
-  markRejected(id: string, issues: { severity: string; code: string; message: string }[]): void {
-    this.db.run(
+  async markRejected(id: string, issues: { severity: string; code: string; message: string }[]): Promise<void> {
+    await this.db.run(
       "UPDATE config_version SET status = 'rejected', issues = ? WHERE config_version_id = ?",
       [JSON.stringify(issues), id],
     )

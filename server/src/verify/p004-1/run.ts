@@ -143,15 +143,15 @@ function writeFixture(name: string, plant: PlantConfig): string {
 /* R01 历史产线归属                                                   */
 /* ================================================================== */
 
-await scenario('R01-1', '迁移按设备声明的产线回填：压力机 → A 线，对焊机 → B 线', () => {
+await scenario('R01-1', '迁移按设备声明的产线回填：压力机 → A 线，对焊机 → B 线', async () => {
   const db = new SqliteDatabase(freshPath('r01'))
-  db.exec(LEGACY_SCHEMA)
+  await db.exec(LEGACY_SCHEMA)
   const repo = new Repository(db)
-  repo.upsertEquipment(DEFAULT_EQUIPMENT, T0)
+  await repo.upsertEquipment(DEFAULT_EQUIPMENT, T0)
   const service = new IngestionService(repo, DEFAULT_EQUIPMENT)
-  service.ingest([sig('press01', 'press01.di01', 'DI-01', 1, T0 + 1000)], { now: T0 + 2000 })
+  await service.ingest([sig('press01', 'press01.di01', 'DI-01', 1, T0 + 1000)], { now: T0 + 2000 })
 
-  const report = migrateToP004(db, SCHEMA_SQLITE, DEFAULT_EQUIPMENT, T0 + 3000)
+  const report = await migrateToP004(db, SCHEMA_SQLITE, DEFAULT_EQUIPMENT, T0 + 3000)
   const plantRepo = new PlantRepository(db)
 
   assert(report.lines.length === 2, `应从配置推导出 2 条产线，实际 ${report.lines.length}：${JSON.stringify(report.lines)}`)
@@ -160,8 +160,8 @@ await scenario('R01-1', '迁移按设备声明的产线回填：压力机 → A 
   assert(lineA && lineB, `产线缺失：${report.lines.map((l) => l.name)}`)
   assert(lineA.equipmentIds.length === 3 && lineB.equipmentIds.length === 1, `归属分布异常：${JSON.stringify(report.lines)}`)
 
-  const pressLine = plantRepo.lineAt('press01', T0 + 4000)
-  const welderLine = plantRepo.lineAt('welder01', T0 + 4000)
+  const pressLine = await plantRepo.lineAt('press01', T0 + 4000)
+  const welderLine = await plantRepo.lineAt('welder01', T0 + 4000)
   assert(pressLine === lineA.lineId, `press01 归属 ${pressLine} ≠ ${lineA.lineId}`)
   assert(welderLine === lineB.lineId, `welder01 归属 ${welderLine} ≠ ${lineB.lineId}`)
   assert(pressLine !== welderLine, '压力机与对焊机被归到同一条产线')
@@ -169,28 +169,28 @@ await scenario('R01-1', '迁移按设备声明的产线回填：压力机 → A 
   const allAssigned = ['press01', 'press02', 'press03', 'welder01'].every((id) => plantRepo.lineAt(id, T0 + 4000) != null)
   assert(allAssigned, '存在未归属设备')
 
-  db.close()
+  await db.close()
   return `${lineA.name}(${lineA.equipmentIds.join(',')}) / ${lineB.name}(${lineB.equipmentIds.join(',')})`
 })
 
-await scenario('R01-2', '迁移幂等：重复执行不产生重复产线或归属', () => {
+await scenario('R01-2', '迁移幂等：重复执行不产生重复产线或归属', async () => {
   const db = new SqliteDatabase(freshPath('r01-idem'))
-  db.exec(LEGACY_SCHEMA)
+  await db.exec(LEGACY_SCHEMA)
   const repo = new Repository(db)
-  repo.upsertEquipment(DEFAULT_EQUIPMENT, T0)
-  new IngestionService(repo, DEFAULT_EQUIPMENT).ingest([sig('press01', 'press01.di01', 'DI-01', 1, T0 + 1000)], { now: T0 + 2000 })
+  await repo.upsertEquipment(DEFAULT_EQUIPMENT, T0)
+  await new IngestionService(repo, DEFAULT_EQUIPMENT).ingest([sig('press01', 'press01.di01', 'DI-01', 1, T0 + 1000)], { now: T0 + 2000 })
 
-  const first = migrateToP004(db, SCHEMA_SQLITE, DEFAULT_EQUIPMENT, T0 + 3000)
-  const lines1 = db.all<{ c: number }>('SELECT COUNT(*) AS c FROM production_line')[0].c
-  const asg1 = db.all<{ c: number }>('SELECT COUNT(*) AS c FROM equipment_assignment')[0].c
-  const second = migrateToP004(db, SCHEMA_SQLITE, DEFAULT_EQUIPMENT, T0 + 4000)
-  const lines2 = db.all<{ c: number }>('SELECT COUNT(*) AS c FROM production_line')[0].c
-  const asg2 = db.all<{ c: number }>('SELECT COUNT(*) AS c FROM equipment_assignment')[0].c
+  const first = await migrateToP004(db, SCHEMA_SQLITE, DEFAULT_EQUIPMENT, T0 + 3000)
+  const lines1 = (await db.all<{ c: number }>('SELECT COUNT(*) AS c FROM production_line'))[0].c
+  const asg1 = (await db.all<{ c: number }>('SELECT COUNT(*) AS c FROM equipment_assignment'))[0].c
+  const second = await migrateToP004(db, SCHEMA_SQLITE, DEFAULT_EQUIPMENT, T0 + 4000)
+  const lines2 = (await db.all<{ c: number }>('SELECT COUNT(*) AS c FROM production_line'))[0].c
+  const asg2 = (await db.all<{ c: number }>('SELECT COUNT(*) AS c FROM equipment_assignment'))[0].c
 
   assert(lines1 === 2 && lines2 === 2, `产线数 ${lines1} → ${lines2}`)
   assert(asg1 === asg2, `归属记录了变化：${asg1} → ${asg2}`)
   assert(JSON.stringify(first.lines) === JSON.stringify(second.lines), '两次迁移的产线推导不一致')
-  db.close()
+  await db.close()
   return `产线 2 条、归属 ${asg1} 条，二次迁移不变`
 })
 
@@ -287,16 +287,16 @@ await scenario('R02-3', 'CLI activate 与 server 启动均拒绝带编译错误�
 /* R03 异步数据库边界                                                 */
 /* ================================================================== */
 
-await scenario('R03-1', '既有 Repository/IngestionService 原样跑在异步驱动上，结果与同步一致', () => {
+await scenario('R03-1', '既有 Repository/IngestionService 原样跑在异步驱动上，结果与同步一致', async () => {
   const syncPath = freshPath('r03-sync')
   const bridgePath = freshPath('r03-bridge')
 
-  const ingestInto = (db: { run: Function; all: Function; get: Function; exec: Function; transaction: Function }) => {
+  const ingestInto = async (db: { run: Function; all: Function; get: Function; exec: Function; transaction: Function }) => {
     const repo = new Repository(db as never)
-    repo.upsertEquipment(DEFAULT_EQUIPMENT, T0)
+    await repo.upsertEquipment(DEFAULT_EQUIPMENT, T0)
     const service = new IngestionService(repo, DEFAULT_EQUIPMENT)
     const ts = T0 + 10_000
-    service.ingest(
+    await service.ingest(
       [
         sig('press01', 'press01.di01', 'DI-01', 1, ts),
         sig('press01', 'press01.di02', 'DI-02', 1, ts + 900),
@@ -306,25 +306,29 @@ await scenario('R03-1', '既有 Repository/IngestionService 原样跑在异步�
       { now: ts + 5000 },
     )
     return {
-      cycles: service.listCycles({ equipmentId: 'press01' }).map((c) => [c.cycleKey, Math.round(c.metric.valueMs), c.status]),
-      events: service.listEvents({ equipmentId: 'press01' }).length,
+      cycles: (await service.listCycles({ equipmentId: 'press01' })).map((c) => [
+        c.cycleKey,
+        Math.round(c.metric.valueMs),
+        c.status,
+      ]),
+      events: (await service.listEvents({ equipmentId: 'press01' })).length,
     }
   }
 
-  const syncDb = openDatabase(syncPath)
-  const syncResult = ingestInto(syncDb)
+  const syncDb = await openDatabase(syncPath)
+  const syncResult = await ingestInto(syncDb)
   syncDb.close()
 
   // 桥：主线程同步门面 → worker 内异步执行同一批 SQL（业务代码未复制）
   const bridge = openWorkerBackedDatabase(bridgePath)
-  bridge.exec(SCHEMA_SQLITE)
-  const bridgeResult = ingestInto(bridge)
-  bridge.close()
+  await bridge.exec(SCHEMA_SQLITE)
+  const bridgeResult = await ingestInto(bridge)
+  await bridge.close()
 
-  const directRead = openDatabase(bridgePath)
-  const persisted = Number(directRead.get<{ c: number }>('SELECT COUNT(*) AS c FROM signal_event')?.c ?? 0)
-  const cycleRows = Number(directRead.get<{ c: number }>('SELECT COUNT(*) AS c FROM cycle_record')?.c ?? 0)
-  directRead.close()
+  const directRead = await openDatabase(bridgePath)
+  const persisted = Number((await directRead.get<{ c: number }>('SELECT COUNT(*) AS c FROM signal_event'))?.c ?? 0)
+  const cycleRows = Number((await directRead.get<{ c: number }>('SELECT COUNT(*) AS c FROM cycle_record'))?.c ?? 0)
+  await directRead.close()
 
   assert(persisted === 4, `bridge 写入事件 ${persisted} ≠ 4`)
   assert(cycleRows === 1, `bridge 写入周期 ${cycleRows} ≠ 1`)
@@ -333,14 +337,14 @@ await scenario('R03-1', '既有 Repository/IngestionService 原样跑在异步�
   return `同一 Repository 在同步/异步驱动上结果一致（事件 ${persisted}、周期 ${cycleRows}，${bridgeResult.cycles[0][1]}ms）`
 })
 
-await scenario('R03-2', '跨异步边界的事务回滚：不留半成品', () => {
+await scenario('R03-2', '跨异步边界的事务回滚：不留半成品', async () => {
   const path = freshPath('r03-tx')
   const bridge = openWorkerBackedDatabase(path)
-  bridge.exec(SCHEMA_SQLITE)
+  await bridge.exec(SCHEMA_SQLITE)
 
   try {
-    bridge.transaction(() => {
-      bridge.run(
+    await bridge.transaction(async () => {
+      await bridge.run(
         `INSERT INTO factory (factory_id, code, name, status, timezone, metadata, created_at_ms, updated_at_ms)
          VALUES ('f-tx','F','F','active','UTC','{}',1,1)`,
       )
@@ -351,8 +355,8 @@ await scenario('R03-2', '跨异步边界的事务回滚：不留半成品', () =
     assert(String((err as Error).message) === '业务失败', `异常被吞：${String(err)}`)
   }
 
-  const rows = bridge.all<{ c: number }>('SELECT COUNT(*) AS c FROM factory')[0].c
-  bridge.close()
+  const rows = (await bridge.all<{ c: number }>('SELECT COUNT(*) AS c FROM factory'))[0].c
+  await bridge.close()
   assert(rows === 0, `回滚后仍有 ${rows} 行`)
   return '事务内写入 + 抛错 → 回滚干净（0 行）'
 })
@@ -361,7 +365,7 @@ await scenario('R03-2', '跨异步边界的事务回滚：不留半成品', () =
 /* R04 设备类型真实身份                                               */
 /* ================================================================== */
 
-await scenario('R04-1', '未分类设备：kind=unclassified，权威身份为 equipmentTypeId', () => {
+await scenario('R04-1', '未分类设备：kind=unclassified，权威身份为 equipmentTypeId', async () => {
   const plant = buildMultiPlant()
   const compiled = compilePlant(plant, { at: T0 + 1000 })
   const conveyor = compiled.equipment.find((e) => e.config.id === 'conveyor01')!
@@ -375,47 +379,47 @@ await scenario('R04-1', '未分类设备：kind=unclassified，权威身份为 e
   assert(welder.config.kind === 'welder', `welder01 kind=${welder.config.kind}`)
   assert(legacyKindOf('conveyor') === 'unclassified' && legacyKindOf('press') === 'press', 'legacyKindOf 映射错误')
 
-  const db = openDatabase(freshPath('r04'))
+  const db = await openDatabase(freshPath('r04'))
   const plantRepo = new PlantRepository(db)
-  plantRepo.applyPlantConfig(plant, T0 + 1000)
-  const row = db.get<{ kind: string; equipment_type_id: string }>(
+  await plantRepo.applyPlantConfig(plant, T0 + 1000)
+  const row = await db.get<{ kind: string; equipment_type_id: string }>(
     "SELECT kind, equipment_type_id FROM equipment WHERE equipment_id = 'conveyor01'",
   )
-  db.close()
+  await db.close()
   assert(row?.kind === 'unclassified', `DB 中 kind=${row?.kind}（不得被写成 press）`)
   assert(row?.equipment_type_id === 'type-conveyor', `DB 中 type=${row?.equipment_type_id}`)
 
   return `conveyor01: kind=unclassified / type=type-conveyor；press01=press；welder01=welder`
 })
 
-await scenario('R04-2', '旧库迁移放宽 kind 约束后可写入未分类设备，且事实不变', () => {
+await scenario('R04-2', '旧库迁移放宽 kind 约束后可写入未分类设备，且事实不变', async () => {
   const db = new SqliteDatabase(freshPath('r04-legacy'))
-  db.exec(LEGACY_SCHEMA)
+  await db.exec(LEGACY_SCHEMA)
   const repo = new Repository(db)
-  repo.upsertEquipment(DEFAULT_EQUIPMENT, T0)
-  new IngestionService(repo, DEFAULT_EQUIPMENT).ingest([sig('press01', 'press01.di01', 'DI-01', 1, T0 + 1000)], { now: T0 + 2000 })
-  const before = snapshotFacts(db)
+  await repo.upsertEquipment(DEFAULT_EQUIPMENT, T0)
+  await new IngestionService(repo, DEFAULT_EQUIPMENT).ingest([sig('press01', 'press01.di01', 'DI-01', 1, T0 + 1000)], { now: T0 + 2000 })
+  const before = await snapshotFacts(db)
 
-  const report = migrateToP004(db, SCHEMA_SQLITE, DEFAULT_EQUIPMENT, T0 + 3000)
+  const report = await migrateToP004(db, SCHEMA_SQLITE, DEFAULT_EQUIPMENT, T0 + 3000)
   assert(report.equipmentTableRebuilt === true, '未触发表结构放宽')
-  const ddl = db.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type='table' AND name='equipment'")!
-  assert(ddl.sql.includes('unclassified'), 'equipment.kind 约束未放宽')
-  const fkViolations = db.all('PRAGMA foreign_key_check')
+  const ddl = await db.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type='table' AND name='equipment'")
+  assert(ddl?.sql.includes('unclassified'), 'equipment.kind 约束未放宽')
+  const fkViolations = await db.all('PRAGMA foreign_key_check')
   assert(fkViolations.length === 0, `外键违规：${JSON.stringify(fkViolations).slice(0, 200)}`)
   assert(report.preserved, '重建导致事实被改变')
 
   // 迁移后可以写入未分类设备（在同一工厂下新增输送机）
   const plant = pocPlusConveyor()
-  new PlantRepository(db).applyPlantConfig(plant, T0 + 4000)
-  const kind = db.get<{ kind: string }>("SELECT kind FROM equipment WHERE equipment_id='conveyor01'")?.kind
+  await new PlantRepository(db).applyPlantConfig(plant, T0 + 4000)
+  const kind = (await db.get<{ kind: string }>("SELECT kind FROM equipment WHERE equipment_id='conveyor01'"))?.kind
   assert(kind === 'unclassified', `写入后 kind=${kind}`)
 
   // 二次迁移不再重建
-  const second = migrateToP004(db, SCHEMA_SQLITE, DEFAULT_EQUIPMENT, T0 + 5000)
+  const second = await migrateToP004(db, SCHEMA_SQLITE, DEFAULT_EQUIPMENT, T0 + 5000)
   assert(second.equipmentTableRebuilt === false, '二次迁移重复重建表')
-  assert(snapshotFacts(db).signal_event === before.signal_event, '事实数变化')
+  assert((await snapshotFacts(db)).signal_event === before.signal_event, '事实数变化')
 
-  db.close()
+  await db.close()
   return `旧 CHECK → 重建放行 unclassified；外键 0 违规；事实 ${before.signal_event} 条不变；二次迁移不重建`
 })
 

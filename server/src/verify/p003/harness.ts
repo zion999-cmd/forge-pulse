@@ -1,7 +1,7 @@
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import ModbusRTU from 'modbus-serial'
-import { openDatabase, type SqliteDatabase } from '../../db/database'
+import { openDatabase, type SqlDatabase } from '../../db/database'
 import { Repository } from '../../db/repository'
 import { IngestionService } from '../../ingest/service'
 import { EventHub } from '../../api/hub'
@@ -29,7 +29,7 @@ export interface TimingSample {
 
 export interface Harness {
   id: string
-  db: SqliteDatabase
+  db: SqlDatabase
   repo: Repository
   service: IngestionService
   hub: EventHub
@@ -62,10 +62,10 @@ export async function createHarness(opts: { token?: string; heartbeatMs?: number
   const dbPath = resolve(dir, 'p003.sqlite')
   rmSync(dbPath, { force: true })
 
-  const db = openDatabase(dbPath)
+  const db = await openDatabase(dbPath)
   const repo = new Repository(db)
   const configs = seedConfigs()
-  repo.upsertEquipment(configs, Date.now())
+  await repo.upsertEquipment(configs, Date.now())
 
   const hub = new EventHub()
   const faults = { storageUnavailable: false }
@@ -226,12 +226,12 @@ export async function rawRead(port: number, unitId: number, address: number, cou
 /* 时序采样                                                            */
 /* ------------------------------------------------------------------ */
 
-export function collectTiming(
+export async function collectTiming(
   h: Harness,
   label: string,
   truth: { at: number; pointId: string; level: number }[],
-): TimingSample[] {
-  const events = h.service.listEvents({})
+): Promise<TimingSample[]> {
+  const events = await h.service.listEvents({})
   const samples: TimingSample[] = []
   for (const t of truth) {
     const match = events.find(

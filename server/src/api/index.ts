@@ -23,7 +23,7 @@ const ingestToken = process.env.INGEST_TOKEN ?? ''
 
 const plantConfigPath = process.env.PLANT_CONFIG ?? ''
 
-const db = openDatabase(dbFile)
+const db = await openDatabase(process.env.DATABASE_URL ?? dbFile)
 const repo = new Repository(db)
 
 /**
@@ -32,6 +32,7 @@ const repo = new Repository(db)
  *  - 未设置时使用 POC 默认配置（`src/mock/equipmentConfig.ts`，仅作演示默认）。
  */
 let configs
+let timelines: Record<string, import('../../../src/models/domain/plantConfig').RuleTimelineEntry[]> = {}
 if (plantConfigPath) {
   let loaded
   try {
@@ -39,13 +40,13 @@ if (plantConfigPath) {
   } catch (err) {
     // R02：生产配置编译失败必须阻断启动，不得"记录问题后继续运行"
     console.error(`[forge-pulse] 配置加载失败，拒绝启动：${String(err instanceof Error ? err.message : err)}`)
-    db.close()
+    await db.close()
     process.exit(1)
   }
   const plantRepo = new PlantRepository(db)
-  plantRepo.applyPlantConfig(loaded.plant, Date.now())
+  await plantRepo.applyPlantConfig(loaded.plant, Date.now())
   configs = loaded.equipment
-  repo.upsertEquipment(configs, Date.now())
+  await repo.upsertEquipment(configs, Date.now())
   console.log(
     `[forge-pulse] 已加载配置 ${loaded.plant.configVersion}（${plantConfigPath}）：设备 ${configs.length} 台` +
       (loaded.intentionalUnruled.length
@@ -54,12 +55,13 @@ if (plantConfigPath) {
   )
 } else {
   configs = seedConfigs()
-  repo.upsertEquipment(configs, Date.now())
+  await repo.upsertEquipment(configs, Date.now())
 }
 
 const hub = new EventHub()
 const service = new IngestionService(repo, configs, {
   defaultCollectorId: 'collector-01',
+  timelines,
   onPersisted: (events, info) => {
     hub.publish(events)
     void info
@@ -74,7 +76,7 @@ console.log(`[forge-pulse] 写入接口：${ingestToken ? '已启用（Bearer To
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, async () => {
     await api.close()
-    db.close()
+    await db.close()
     process.exit(0)
   })
 }

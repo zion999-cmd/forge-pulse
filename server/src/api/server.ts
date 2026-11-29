@@ -114,10 +114,12 @@ export function createApiServer(opts: ApiServerOptions) {
 
       // ---------------- health ----------------
       if (path === '/api/v1/health' && req.method === 'GET') {
-        const counts = repo.counts()
-        const perEquipment = configs.map((c) => {
-          const { health, gaps } = service.health(c.id)
-          return healthToDto(
+        const counts = await repo.counts()
+        const perEquipment: ReturnType<typeof healthToDto>[] = []
+        for (const c of configs) {
+          const { health, gaps } = await service.health(c.id)
+          perEquipment.push(
+            healthToDto(
             health ?? {
               equipmentId: c.id,
               commStatus: 'online',
@@ -130,8 +132,9 @@ export function createApiServer(opts: ApiServerOptions) {
               updatedAt: Date.now(),
             },
             gaps,
+            ),
           )
-        })
+        }
         ok(res, {
           status: 'ok',
           counts,
@@ -166,9 +169,8 @@ export function createApiServer(opts: ApiServerOptions) {
           const range = parseRange(url)
           const pointId = url.searchParams.get('pointId') ?? undefined
           const limit = Math.min(num(url.searchParams.get('limit')) ?? DEFAULT_LIMIT, MAX_LIMIT)
-          const events = service
-            .listEvents({ equipmentId, ...range, pointId })
-            .filter((ev) => ev.kind === 'signal')
+          const allEvents = await service.listEvents({ equipmentId, ...range, pointId })
+          const events = allEvents.filter((ev) => ev.kind === 'signal')
           const page = events.slice(-limit)
           ok(
             res,
@@ -180,14 +182,14 @@ export function createApiServer(opts: ApiServerOptions) {
 
         if (sub === '/state' && req.method === 'GET') {
           const at = num(url.searchParams.get('at')) ?? Date.now()
-          const events = service.listEvents({ equipmentId })
+          const events = await service.listEvents({ equipmentId })
           const { runtime } = computeSnapshot(config, events, at)
           ok(res, stateToDto(runtime))
           return
         }
 
         if (sub === '/health' && req.method === 'GET') {
-          const { health, gaps } = service.health(equipmentId)
+          const { health, gaps } = await service.health(equipmentId)
           if (!health) {
             fail(res, 404, 'not_found', `设备 ${equipmentId} 尚无采集健康记录`)
             return
@@ -198,7 +200,7 @@ export function createApiServer(opts: ApiServerOptions) {
 
         if (sub === '/phases' && req.method === 'GET') {
           const limit = Math.min(num(url.searchParams.get('limit')) ?? DEFAULT_LIMIT, MAX_LIMIT)
-          const phases = service.listPhases({ equipmentId, limit })
+          const phases = await service.listPhases({ equipmentId, limit })
           ok(res, phases.map(phaseToDto), { count: phases.length })
           return
         }
@@ -206,7 +208,7 @@ export function createApiServer(opts: ApiServerOptions) {
         if (sub === '/cycles' && req.method === 'GET') {
           const range = parseRange(url)
           const limit = Math.min(num(url.searchParams.get('limit')) ?? DEFAULT_LIMIT, MAX_LIMIT)
-          const cycles = service.listCycles({ equipmentId, ...range, limit })
+          const cycles = await service.listCycles({ equipmentId, ...range, limit })
           ok(res, cycles.map(cycleToDto), { count: cycles.length })
           return
         }
@@ -233,7 +235,7 @@ export function createApiServer(opts: ApiServerOptions) {
           return
         }
 
-        let events = service.listEvents({ equipmentId, from, to })
+        let events = await service.listEvents({ equipmentId, from, to })
         if (kind) events = events.filter((ev) => ev.kind === kind)
         if (cursor) {
           events = events.filter((ev) => ev.ts > cursor.observedAt || (ev.ts === cursor.observedAt && ev.id > cursor.id))
@@ -269,7 +271,7 @@ export function createApiServer(opts: ApiServerOptions) {
         const limit = Math.min(num(url.searchParams.get('limit')) ?? DEFAULT_LIMIT, MAX_LIMIT)
         const equipmentId = url.searchParams.get('equipmentId') ?? undefined
         const status = url.searchParams.get('status') ?? undefined
-        let cycles = service.listCycles({ equipmentId, from, to, limit })
+        let cycles = await service.listCycles({ equipmentId, from, to, limit })
         if (status) cycles = cycles.filter((c) => c.status === status)
         ok(res, cycles.map(cycleToDto), { count: cycles.length })
         return
@@ -279,7 +281,7 @@ export function createApiServer(opts: ApiServerOptions) {
       if (path === '/api/v1/phases' && req.method === 'GET') {
         const limit = Math.min(num(url.searchParams.get('limit')) ?? DEFAULT_LIMIT, MAX_LIMIT)
         const equipmentId = url.searchParams.get('equipmentId') ?? undefined
-        const phases = service.listPhases({ equipmentId, limit })
+        const phases = await service.listPhases({ equipmentId, limit })
         ok(res, phases.map(phaseToDto), { count: phases.length })
         return
       }
@@ -288,7 +290,7 @@ export function createApiServer(opts: ApiServerOptions) {
       if (path === '/api/v1/export/events' && req.method === 'GET') {
         const { from, to } = parseRange(url)
         const equipmentId = url.searchParams.get('equipmentId') ?? undefined
-        const events = service.listEvents({ equipmentId, from, to })
+        const events = await service.listEvents({ equipmentId, from, to })
         const pointName = (id: string) => {
           for (const c of configs) {
             const p = c.points.find((x) => x.id === id)
@@ -380,7 +382,7 @@ export function createApiServer(opts: ApiServerOptions) {
         }
 
         // ② 再从持久层补齐：游标按 observedAt 包含边界，同一毫秒内的事件不会遗漏
-        const snapshotEvents = service.listEvents({ equipmentId })
+        const snapshotEvents = await service.listEvents({ equipmentId })
         const decoded = lastEventId ? decodeCursor(String(lastEventId)) : null
         let replayed = 0
         if (decoded) {
@@ -413,8 +415,14 @@ export function createApiServer(opts: ApiServerOptions) {
         }
         buffered.length = 0
 
-        const timer = setInterval(() => {
-          write('heartbeat', null, { at: Date.now(), counts: repo.counts(), subscribers: hub?.stats().subscribers ?? 0 })
+        const timer = setInterval(async () => {
+          let counts: Record<string, number> = {}
+          try {
+            counts = await repo.counts()
+          } catch {
+            // 心跳查询失败不应中断连接
+          }
+          write('heartbeat', null, { at: Date.now(), counts, subscribers: hub?.stats().subscribers ?? 0 })
         }, opts.heartbeatMs ?? 5000)
 
         req.on('close', () => {

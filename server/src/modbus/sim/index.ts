@@ -49,7 +49,7 @@ if (config.scenario?.enabled !== false) {
   }
 }
 
-function timerLoop(
+async function timerLoop(
   equipmentId: string,
   slave: SimulatedSlave,
   steps: typeof PRESS_STROKE,

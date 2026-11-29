@@ -1,26 +1,45 @@
-import { DatabaseSync } from 'node:sqlite'
 import { readFileSync, mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { createPostgresDatabase, type PostgresOptions } from './postgresDatabase'
 
 /**
- * P002 最小持久化层（SQLite 驱动，用于可执行验证）。
+ * 统一数据库接口（P005：**异步原生**）
  *
- * 生产目标为 PostgreSQL（server/db/schema.postgres.sql）。两者表/列一致，
- * 因此 Repository 的 SQL 保持可移植：时间统一为毫秒整数，复杂结构以 JSON 文本存储。
- * P004 引入 pg 驱动时，只需新增一个实现本接口的 PostgresDatabase，Repository 不变。
+ * 背景（见 docs/architecture/pg-async-boundary.md）：
+ *  - `pg` 只能异步调用，同步接口无法由它实现；
+ *  - 因此接口本身异步化，SQLite 用微任务包装同步驱动，业务层统一 `await`；
+ *  - Repository / IngestionService 只有**一份实现**，不因驱动不同而复制逻辑。
+ *
+ * 事务：`transaction(fn)` 把事务内的执行器（tx）交给回调，
+ * 保证**事务内所有 SQL 落在同一连接**（PG 上是同一个 Client，SQLite 上是同一连接）。
  */
+
+export type SqlDialect = 'sqlite' | 'postgres'
+
 export interface SqlResult {
   changes: number
 }
 
 export interface SqlDatabase {
-  readonly dialect: 'sqlite' | 'postgres'
-  exec(sql: string): void
-  run(sql: string, params?: unknown[]): SqlResult
-  all<T = Record<string, unknown>>(sql: string, params?: unknown[]): T[]
-  get<T = Record<string, unknown>>(sql: string, params?: unknown[]): T | undefined
-  transaction<T>(fn: () => T): T
-  close(): void
+  readonly dialect: SqlDialect
+  exec(sql: string): Promise<void>
+  run(sql: string, params?: unknown[]): Promise<SqlResult>
+  all<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>
+  get<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | undefined>
+  transaction<T>(fn: (tx: SqlDatabase) => Promise<T>): Promise<T>
+  /** 建表/迁移（幂等） */
+  migrate(): Promise<void>
+  close(): Promise<void>
+}
+
+/** 参数归一化：SQLite 只接受 number/string/bigint/null/Buffer，布尔与 undefined 需要转换 */
+function normalizeSqliteParams(params: unknown[] = []): unknown[] {
+  return params.map((p) => {
+    if (p === undefined) return null
+    if (typeof p === 'boolean') return p ? 1 : 0
+    return p
+  })
 }
 
 function schemaPath(): string {
@@ -38,28 +57,27 @@ export class SqliteDatabase implements SqlDatabase {
     this.db.exec('PRAGMA foreign_keys = ON')
   }
 
-  exec(sql: string): void {
+  async exec(sql: string): Promise<void> {
     this.db.exec(sql)
   }
 
-  run(sql: string, params: unknown[] = []): SqlResult {
-    const stmt = this.db.prepare(sql)
-    const info = stmt.run(...(params as never[]))
+  async run(sql: string, params: unknown[] = []): Promise<SqlResult> {
+    const info = this.db.prepare(sql).run(...(normalizeSqliteParams(params) as never[]))
     return { changes: Number(info.changes) }
   }
 
-  all<T = Record<string, unknown>>(sql: string, params: unknown[] = []): T[] {
-    return this.db.prepare(sql).all(...(params as never[])) as T[]
+  async all<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
+    return this.db.prepare(sql).all(...(normalizeSqliteParams(params) as never[])) as T[]
   }
 
-  get<T = Record<string, unknown>>(sql: string, params: unknown[] = []): T | undefined {
-    return this.db.prepare(sql).get(...(params as never[])) as T | undefined
+  async get<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T | undefined> {
+    return this.db.prepare(sql).get(...(normalizeSqliteParams(params) as never[])) as T | undefined
   }
 
-  transaction<T>(fn: () => T): T {
+  async transaction<T>(fn: (tx: SqlDatabase) => Promise<T>): Promise<T> {
     this.db.exec('BEGIN IMMEDIATE')
     try {
-      const result = fn()
+      const result = await fn(this)
       this.db.exec('COMMIT')
       return result
     } catch (err) {
@@ -68,19 +86,47 @@ export class SqliteDatabase implements SqlDatabase {
     }
   }
 
-  close(): void {
+  async close(): Promise<void> {
     this.db.close()
   }
 
   /** 执行 schema.sqlite.sql（幂等，全部 IF NOT EXISTS） */
-  migrate(): void {
-    this.exec(readFileSync(schemaPath(), 'utf8'))
+  async migrate(): Promise<void> {
+    await this.exec(readFileSync(schemaPath(), 'utf8'))
   }
 }
 
-export function openDatabase(file = process.env.P002_DB ?? '.data/p002.sqlite'): SqliteDatabase {
-  const db = new SqliteDatabase(file)
-  db.migrate()
+export interface OpenDatabaseOptions {
+  /** sqlite 文件路径，或 postgres 连接串 */
+  target?: string
+  dialect?: SqlDialect
+  /** postgres 额外选项 */
+  postgres?: PostgresOptions
+  /** 是否自动执行建表（默认 true；导入历史数据时可关闭） */
+  migrate?: boolean
+}
+
+/**
+ * 打开数据库。
+ *
+ * - `sqlite`：本地开发/测试默认（当前工作目录 .data/*.sqlite）
+ * - `postgres`：正式部署（连接串来自环境变量，绝不静默回退到 SQLite）
+ */
+export async function openDatabase(
+  target: string = process.env.P002_DB ?? '.data/p002.sqlite',
+  options: OpenDatabaseOptions = {},
+): Promise<SqlDatabase> {
+  const dialect: SqlDialect =
+    options.dialect ?? (target.startsWith('postgres://') || target.startsWith('postgresql://') ? 'postgres' : 'sqlite')
+
+  if (dialect === 'postgres') {
+    const db = await createPostgresDatabase(target, options.postgres)
+    if (options.migrate !== false) await db.migrate()
+    return db
+  }
+
+  const db = new SqliteDatabase(target)
+  if (options.migrate !== false) await db.migrate()
   return db
 }
 

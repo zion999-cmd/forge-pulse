@@ -18,6 +18,12 @@ import type { EquipmentConfig } from '../../../src/models/types'
 export interface MigrationOptions {
   now?: number
   /**
+   * 显式产线映射（产线名称 → 稳定 lineId）。
+   * P005 §5/A：正式历史身份必须使用稳定业务标识；
+   * 不提供时按名称排序生成 `line-<n>`（仅适用于一次性 POC 迁移）。
+   */
+  lineIds?: Record<string, string>
+  /**
    * 迁移后写入的工厂/车间身份。
    * 默认值与 POC 的正式配置（server/config/plant.poc.json）保持一致，
    * 避免"迁移一套 ID、配置另一套 ID"导致同一实体重复或冲突。
@@ -36,6 +42,8 @@ export interface MigrationReport {
   applied: string[]
   /** 从配置推导出的产线（lineId → name） */
   lines: { lineId: string; name: string; equipmentIds: string[] }[]
+  /** lineId 来源：显式映射（稳定）或按名称排序推导（仅 POC 迁移） */
+  lineIdSource: 'explicit' | 'derived-name-order'
   /** 是否重建了 equipment 表（放宽 kind 约束以支持 unclassified） */
   equipmentTableRebuilt: boolean
   skipped: string[]
@@ -74,27 +82,27 @@ const COLUMNS: ColumnSpec[] = [
   { table: 'process_phase', column: 'calc_version', ddl: "calc_version TEXT NOT NULL DEFAULT 'derive-v1'" },
 ]
 
-function tableColumns(db: SqlDatabase, table: string): Set<string> {
-  const rows = db.all<{ name: string }>(`PRAGMA table_info(${table})`)
+async function tableColumns(db: SqlDatabase, table: string): Promise<Set<string>> {
+  const rows = await db.all<{ name: string }>(`PRAGMA table_info(${table})`)
   return new Set(rows.map((r) => r.name))
 }
 
-export function snapshotFacts(db: SqlDatabase): FactsSnapshot {
-  const one = (sql: string) => Number(db.get<{ c: number }>(sql)?.c ?? 0)
-  const ts = db.get<{ first: number | null; last: number | null }>(
+export async function snapshotFacts(db: SqlDatabase): Promise<FactsSnapshot> {
+  const one = async (sql: string) => Number((await db.get<{ c: number }>(sql))?.c ?? 0)
+  const ts = await db.get<{ first: number | null; last: number | null }>(
     'SELECT MIN(observed_at_ms) AS first, MAX(observed_at_ms) AS last FROM signal_event',
   )
-  const digestRows = db.all<{ k: string }>(
+  const digestRows = await db.all<{ k: string }>(
     "SELECT dedupe_key AS k FROM signal_event ORDER BY dedupe_key LIMIT 500",
   )
   // 简单摘要：条数 + 首尾键 + 键首位字符累计（足以发现内容被改写）
   const digest = `${digestRows.length}:${digestRows[0]?.k ?? ''}:${digestRows[digestRows.length - 1]?.k ?? ''}`
   return {
-    signal_event: one('SELECT COUNT(*) AS c FROM signal_event'),
-    system_event: one('SELECT COUNT(*) AS c FROM system_event'),
-    cycle_record: one('SELECT COUNT(*) AS c FROM cycle_record'),
-    process_phase: one('SELECT COUNT(*) AS c FROM process_phase'),
-    data_gap: one('SELECT COUNT(*) AS c FROM data_gap'),
+    signal_event: await one('SELECT COUNT(*) AS c FROM signal_event'),
+    system_event: await one('SELECT COUNT(*) AS c FROM system_event'),
+    cycle_record: await one('SELECT COUNT(*) AS c FROM cycle_record'),
+    process_phase: await one('SELECT COUNT(*) AS c FROM process_phase'),
+    data_gap: await one('SELECT COUNT(*) AS c FROM data_gap'),
     firstObservedAt: ts?.first ?? null,
     lastObservedAt: ts?.last ?? null,
     dedupeKeyDigest: digest,
@@ -106,17 +114,17 @@ export function snapshotFacts(db: SqlDatabase): FactsSnapshot {
  * @param schemaSql  P004 目标 schema（SQLite 方言），用于创建缺失的新表
  * @param configs    回填所需的设备配置（POC 默认配置）
  */
-export function migrateToP004(
+export async function migrateToP004(
   db: SqlDatabase,
   schemaSql: string,
   configs: EquipmentConfig[],
   optionsOrNow: MigrationOptions | number = Date.now(),
-): MigrationReport {
+): Promise<MigrationReport> {
   const options: MigrationOptions = typeof optionsOrNow === 'number' ? { now: optionsOrNow } : optionsOrNow
   const now = options.now ?? Date.now()
   const factory = options.factory ?? DEFAULT_MIGRATION_RESOURCES.factory
   const workshop = options.workshop ?? DEFAULT_MIGRATION_RESOURCES.workshop
-  const before = snapshotFacts(db)
+  const before = await snapshotFacts(db)
   const columnsAdded: { table: string; column: string }[] = []
   const applied: string[] = []
   const skipped: string[] = []
@@ -124,16 +132,17 @@ export function migrateToP004(
   // R01：产线来自配置声明（不在事务内，返回值也要用）
   const lineNames = [...new Set(configs.map((c) => (c.line ?? '').trim()).filter(Boolean))].sort()
   const lineIdByName = new Map<string, string>()
-  lineNames.forEach((name, index) => lineIdByName.set(name, `line-${index + 1}`))
+  const explicitLineIds = options.lineIds
+  lineNames.forEach((name, index) => lineIdByName.set(name, explicitLineIds?.[name] ?? `line-${index + 1}`))
   let rebuilt = false
 
   // 0) 先放宽 equipment.kind 约束（必须在事务外：PRAGMA foreign_keys 在事务内无效）
-  rebuilt = ensureEquipmentKindAllowsUnclassified(db)
+  rebuilt = await ensureEquipmentKindAllowsUnclassified(db)
 
-  db.transaction(() => {
+  await db.transaction(async (tx) => {
     // 1) 补列
     for (const spec of COLUMNS) {
-      const cols = tableColumns(db, spec.table)
+      const cols = await tableColumns(db, spec.table)
       if (cols.size === 0) {
         skipped.push(`${spec.table}: 表不存在`)
         continue
@@ -142,34 +151,34 @@ export function migrateToP004(
         skipped.push(`${spec.table}.${spec.column}: 已存在`)
         continue
       }
-      db.exec(`ALTER TABLE ${spec.table} ADD COLUMN ${spec.ddl}`)
+      await tx.exec(`ALTER TABLE ${spec.table} ADD COLUMN ${spec.ddl}`)
       columnsAdded.push({ table: spec.table, column: spec.column })
     }
 
     // 2) 建表（全部 IF NOT EXISTS）
-    db.exec(schemaSql)
+    await tx.exec(schemaSql)
     applied.push('schema:create-missing-tables')
 
     // 3) 回填资源层级：工厂/车间来自迁移选项，产线来自配置声明（R01）
     const factoryId = factory.id
     const workshopId = workshop.id
-    db.run(
+    await tx.run(
       `INSERT INTO factory (factory_id, code, name, status, timezone, metadata, created_at_ms, updated_at_ms)
        VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(factory_id) DO NOTHING`,
       [factoryId, factory.code, factory.name, 'active', factory.timezone, '{}', now, now],
     )
-    db.run(
+    await tx.run(
       `INSERT INTO workshop (workshop_id, factory_id, code, name, status, created_at_ms, updated_at_ms)
        VALUES (?,?,?,?,?,?,?) ON CONFLICT(workshop_id) DO NOTHING`,
       [workshopId, factoryId, workshop.code, workshop.name, 'active', now, now],
     )
-    lineNames.forEach((name, index) => {
-      db.run(
+    for (const [index, name] of lineNames.entries()) {
+      await tx.run(
         `INSERT INTO production_line (line_id, workshop_id, code, name, status, metadata, created_at_ms, updated_at_ms)
          VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(line_id) DO UPDATE SET name = excluded.name`,
         [lineIdByName.get(name)!, workshopId, `L${index + 1}`, name, 'active', '{}', now, now],
       )
-    })
+    }
 
     // 设备类型（按 kind 建立）
     const typeByKind: Record<string, { id: string; code: string; name: string; category: string }> = {
@@ -177,7 +186,7 @@ export function migrateToP004(
       welder: { id: 'type-butt-welder', code: 'butt-welder', name: '对焊机', category: 'welder' },
     }
     for (const t of Object.values(typeByKind)) {
-      db.run(
+      await tx.run(
         `INSERT INTO equipment_type (equipment_type_id, code, name, category, metadata, created_at_ms)
          VALUES (?,?,?,?,?,?) ON CONFLICT(equipment_type_id) DO NOTHING`,
         [t.id, t.code, t.name, t.category, '{}', now],
@@ -186,17 +195,17 @@ export function migrateToP004(
 
     // 采集器 + 端点 + 通道 + 绑定
     const collectorId = 'collector-poc'
-    db.run(
+    await tx.run(
       `INSERT INTO collector (collector_id, name, status, config_version, metadata, created_at_ms, updated_at_ms)
        VALUES (?,?,?,?,?,?,?) ON CONFLICT(collector_id) DO NOTHING`,
       [collectorId, 'POC 采集器', 'active', 'poc-v1', '{}', now, now],
     )
 
-    const earliest = db.get<{ t: number | null }>('SELECT MIN(observed_at_ms) AS t FROM signal_event')?.t ?? 0
+    const earliest = (await tx.get<{ t: number | null }>('SELECT MIN(observed_at_ms) AS t FROM signal_event'))?.t ?? 0
 
     for (const config of configs) {
       const type = typeByKind[config.kind] ?? typeByKind.press
-      db.run('UPDATE equipment SET equipment_type_id = ?, status = COALESCE(status, ?) WHERE equipment_id = ?', [
+      await tx.run('UPDATE equipment SET equipment_type_id = ?, status = COALESCE(status, ?) WHERE equipment_id = ?', [
         type.id,
         'active',
         config.id,
@@ -207,7 +216,7 @@ export function migrateToP004(
       if (!equipmentLineId) {
         throw new Error(`设备 ${config.id} 未声明产线（config.line），无法迁移归属性`)
       }
-      db.run(
+      await tx.run(
         `INSERT INTO equipment_assignment (assignment_id, equipment_id, line_id, effective_from_ms, effective_to_ms, note)
          VALUES (?,?,?,?,?,?) ON CONFLICT(assignment_id) DO UPDATE SET line_id = excluded.line_id`,
         [`asg-${config.id}-initial`, config.id, equipmentLineId, earliest, null, '迁移回填（按配置声明的产线）'],
@@ -215,7 +224,7 @@ export function migrateToP004(
 
       // 端点（POC 假设一设备一端点，历史事实不变；产品模型允许共享）
       const endpointId = `ep-${config.id}`
-      db.run(
+      await tx.run(
         `INSERT INTO acquisition_endpoint (endpoint_id, collector_id, protocol, host, port, unit_id,
            poll_interval_ms, timeout_ms, status, note, updated_at_ms)
          VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(endpoint_id) DO NOTHING`,
@@ -236,19 +245,19 @@ export function migrateToP004(
 
       for (const point of config.points) {
         const channelId = `ch-${point.id}`
-        db.run(
+        await tx.run(
           `INSERT INTO acquisition_channel (channel_id, endpoint_id, register_type, address, bit, data_type,
              active_level, debounce_ms, updated_at_ms)
            VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(channel_id) DO NOTHING`,
           [channelId, endpointId, point.registerType, point.address, null, 'boolean', point.activeLevel, 40, now],
         )
-        db.run(
+        await tx.run(
           `INSERT INTO signal_binding (binding_id, point_id, channel_id, effective_from_ms, effective_to_ms,
              config_version, note)
            VALUES (?,?,?,?,?,?,?) ON CONFLICT(binding_id) DO NOTHING`,
           [`sb-${point.id}-poc`, point.id, channelId, earliest, null, 'poc-v1', 'POC 迁移回填'],
         )
-        db.run('UPDATE signal_point SET code = COALESCE(code, ?), signal_type = COALESCE(signal_type, ?) WHERE point_id = ?', [
+        await tx.run('UPDATE signal_point SET code = COALESCE(code, ?), signal_type = COALESCE(signal_type, ?) WHERE point_id = ?', [
           point.channel,
           'boolean',
           point.id,
@@ -258,12 +267,12 @@ export function migrateToP004(
       // 规则：模板 + 版本 + 绑定 + 角色绑定
       const implementationKey = config.rule.type === 'welder' ? 'welder-v1' : 'press-v1'
       const ruleId = `rule-${config.kind}`
-      db.run(
+      await tx.run(
         `INSERT INTO rule_template (rule_id, name, equipment_type_id, implementation_key, description, created_at_ms)
          VALUES (?,?,?,?,?,?) ON CONFLICT(rule_id) DO NOTHING`,
         [ruleId, `${config.kind} 规则模板`, type.id, implementationKey, 'POC 迁移回填', now],
       )
-      db.run(
+      await tx.run(
         `INSERT INTO rule_version_def (rule_version_id, rule_id, version, schema_version, parameters, verified, created_at_ms)
          VALUES (?,?,?,?,?,?,?) ON CONFLICT(rule_version_id) DO NOTHING`,
         [
@@ -276,25 +285,25 @@ export function migrateToP004(
           now,
         ],
       )
-      db.run(
+      await tx.run(
         `INSERT INTO equipment_rule_binding (binding_id, equipment_id, rule_version_id, effective_from_ms, effective_to_ms, note)
          VALUES (?,?,?,?,?,?) ON CONFLICT(binding_id) DO NOTHING`,
         [`erb-${config.id}-poc`, config.id, config.rule.version, earliest, null, 'POC 迁移回填'],
       )
 
       if (config.rule.type === 'press') {
-        db.run(
+        await tx.run(
           `INSERT INTO signal_role_binding (binding_id, equipment_id, rule_version_id, role, point_id)
            VALUES (?,?,?,?,?) ON CONFLICT(equipment_id, rule_version_id, role) DO NOTHING`,
           [`srb-${config.id}-start`, config.id, config.rule.version, 'start', config.rule.startPointId],
         )
-        db.run(
+        await tx.run(
           `INSERT INTO signal_role_binding (binding_id, equipment_id, rule_version_id, role, point_id)
            VALUES (?,?,?,?,?) ON CONFLICT(equipment_id, rule_version_id, role) DO NOTHING`,
           [`srb-${config.id}-bottom`, config.id, config.rule.version, 'bottom', config.rule.endPointId],
         )
       } else if (config.rule.type === 'welder') {
-        db.run(
+        await tx.run(
           `INSERT INTO signal_role_binding (binding_id, equipment_id, rule_version_id, role, point_id)
            VALUES (?,?,?,?,?) ON CONFLICT(equipment_id, rule_version_id, role) DO NOTHING`,
           [`srb-${config.id}-arc`, config.id, config.rule.version, 'arc', config.rule.arcPointId],
@@ -310,7 +319,7 @@ export function migrateToP004(
       ['arc-active', '焊弧有效', '焊弧检测信号有效区间'],
     ]
     for (const [key, name, description] of phases) {
-      db.run(
+      await tx.run(
         `INSERT INTO process_phase_definition (phase_key, name, description, measurement_type, metadata)
          VALUES (?,?,?,?,?) ON CONFLICT(phase_key) DO NOTHING`,
         [key, name, description, 'duration', '{}'],
@@ -318,19 +327,19 @@ export function migrateToP004(
     }
 
     // OEE 基础词表（结构示例，不代表现场口径）
-    db.run(
+    await tx.run(
       `INSERT INTO metric_definition (metric_id, key, name, unit, description)
        VALUES (?,?,?,?,?) ON CONFLICT(metric_id) DO NOTHING`,
       ['metric-oee', 'oee', 'OEE', 'ratio', '设备综合效率（口径待客户确认）'],
     )
-    db.run(
+    await tx.run(
       `INSERT INTO downtime_reason_definition (reason_id, code, name, category, metadata)
        VALUES (?,?,?,?,?) ON CONFLICT(reason_id) DO NOTHING`,
       ['reason-unclassified', 'UNCLASSIFIED', '未分类停机', 'unclassified', '{}'],
     )
 
     // 配置版本（POC 默认生效版本）
-    db.run(
+    await tx.run(
       `INSERT INTO config_version (config_version_id, kind, version, status, payload, issues, created_at_ms, activated_at_ms, note)
        VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(config_version_id) DO NOTHING`,
       [
@@ -347,7 +356,7 @@ export function migrateToP004(
     )
   })
 
-  const after = snapshotFacts(db)
+  const after = await snapshotFacts(db)
   const preserved =
     after.signal_event === before.signal_event &&
     after.system_event === before.system_event &&
@@ -358,7 +367,7 @@ export function migrateToP004(
     after.lastObservedAt === before.lastObservedAt &&
     after.dedupeKeyDigest === before.dedupeKeyDigest
 
-  const count = (table: string) => Number(db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM ${table}`)?.c ?? 0)
+  const count = async (table: string) => Number((await db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM ${table}`))?.c ?? 0)
 
   const lines = lineNames.map((name) => ({
     lineId: lineIdByName.get(name)!,
@@ -370,24 +379,25 @@ export function migrateToP004(
     applied,
     skipped,
     lines,
+    lineIdSource: explicitLineIds && lineNames.every((n) => explicitLineIds[n]) ? 'explicit' : 'derived-name-order',
     equipmentTableRebuilt: rebuilt,
     columnsAdded,
     entityCounts: {
-      factory: count('factory'),
-      workshop: count('workshop'),
-      production_line: count('production_line'),
-      equipment_type: count('equipment_type'),
-      equipment_assignment: count('equipment_assignment'),
-      collector: count('collector'),
-      acquisition_endpoint: count('acquisition_endpoint'),
-      acquisition_channel: count('acquisition_channel'),
-      signal_binding: count('signal_binding'),
-      rule_template: count('rule_template'),
-      rule_version_def: count('rule_version_def'),
-      equipment_rule_binding: count('equipment_rule_binding'),
-      signal_role_binding: count('signal_role_binding'),
-      process_phase_definition: count('process_phase_definition'),
-      config_version: count('config_version'),
+      factory: await count('factory'),
+      workshop: await count('workshop'),
+      production_line: await count('production_line'),
+      equipment_type: await count('equipment_type'),
+      equipment_assignment: await count('equipment_assignment'),
+      collector: await count('collector'),
+      acquisition_endpoint: await count('acquisition_endpoint'),
+      acquisition_channel: await count('acquisition_channel'),
+      signal_binding: await count('signal_binding'),
+      rule_template: await count('rule_template'),
+      rule_version_def: await count('rule_version_def'),
+      equipment_rule_binding: await count('equipment_rule_binding'),
+      signal_role_binding: await count('signal_role_binding'),
+      process_phase_definition: await count('process_phase_definition'),
+      config_version: await count('config_version'),
     },
     factsBefore: before,
     factsAfter: after,
@@ -402,20 +412,20 @@ export function migrateToP004(
  * 重建过程关闭外键检查并在同一事务内完成，重建后执行 foreign_key_check；
  * 事实表（signal_event 等）不参与重建，仅其 REFERENCES equipment 的文本继续有效。
  */
-function ensureEquipmentKindAllowsUnclassified(db: SqlDatabase): boolean {
-  const row = db.get<{ sql: string }>(
+async function ensureEquipmentKindAllowsUnclassified(db: SqlDatabase): Promise<boolean> {
+  const row = await db.get<{ sql: string }>(
     "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'equipment'",
   )
   if (!row?.sql) return false
   if (row.sql.includes('unclassified')) return false
 
-  const cols = new Set(db.all<{ name: string }>('PRAGMA table_info(equipment)').map((c) => c.name))
+  const cols = new Set((await db.all<{ name: string }>('PRAGMA table_info(equipment)')).map((c) => c.name))
   const hasStatus = cols.has('status')
 
-  db.exec('PRAGMA foreign_keys = OFF')
+  await db.exec('PRAGMA foreign_keys = OFF')
   try {
-    db.transaction(() => {
-      db.exec(`CREATE TABLE equipment_p4 (
+    await db.transaction(async (tx) => {
+      await tx.exec(`CREATE TABLE equipment_p4 (
         equipment_id      TEXT PRIMARY KEY,
         kind              TEXT NOT NULL CHECK (kind IN ('press', 'welder', 'unclassified')),
         code              TEXT NOT NULL UNIQUE,
@@ -430,21 +440,21 @@ function ensureEquipmentKindAllowsUnclassified(db: SqlDatabase): boolean {
         updated_at_ms     INTEGER NOT NULL,
         equipment_type_id TEXT${hasStatus ? ",\n        status            TEXT NOT NULL DEFAULT 'active'" : ''}
       )`)
-      db.exec(`INSERT INTO equipment_p4 (
+      await tx.exec(`INSERT INTO equipment_p4 (
         equipment_id, kind, code, name, line, rule_version, modbus_host, modbus_port,
         modbus_unit_id, poll_interval_ms, created_at_ms, updated_at_ms${hasStatus ? ', status' : ''})
         SELECT equipment_id, kind, code, name, line, rule_version, modbus_host, modbus_port,
         modbus_unit_id, poll_interval_ms, created_at_ms, updated_at_ms${hasStatus ? ', status' : ''}
         FROM equipment`)
-      db.exec('DROP TABLE equipment')
-      db.exec('ALTER TABLE equipment_p4 RENAME TO equipment')
+      await tx.exec('DROP TABLE equipment')
+      await tx.exec('ALTER TABLE equipment_p4 RENAME TO equipment')
     })
-    const violations = db.all('PRAGMA foreign_key_check')
+    const violations = await db.all('PRAGMA foreign_key_check')
     if (violations.length > 0) {
       throw new Error(`equipment 表重建后存在外键违规：${JSON.stringify(violations).slice(0, 200)}`)
     }
   } finally {
-    db.exec('PRAGMA foreign_keys = ON')
+    await db.exec('PRAGMA foreign_keys = ON')
   }
   return true
 }

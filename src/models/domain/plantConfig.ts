@@ -358,6 +358,8 @@ export function legacyKindOf(category: string | undefined): 'press' | 'welder' |
 
 export interface CompiledEquipment {
   config: EquipmentConfig
+  /** 规则版本时间线（升序）；用于历史重算时按起点选版本 */
+  ruleTimeline: RuleTimelineEntry[]
   equipmentTypeId: string
   equipmentTypeCode: string
   ruleImplemented: boolean
@@ -367,6 +369,16 @@ export interface CompiledEquipment {
   rolePointIds: Record<string, string>
   /** 该设备涉及的采集端点（可多个） */
   endpointIds: string[]
+}
+
+/** 规则版本时间线：周期必须使用"起点所在区间"的版本（P005 §7） */
+export interface RuleTimelineEntry {
+  /** 生效起点（含） */
+  from: number
+  /** 生效终点（不含），null 表示至今 */
+  to: number | null
+  ruleVersionId: string
+  rule: EquipmentConfig['rule']
 }
 
 export interface CompileResult {
@@ -511,7 +523,43 @@ export function compilePlant(plant: PlantConfig, options: { at: number }): Compi
       }
     }
 
+    // 规则版本时间线：同一设备所有绑定区间
+    const timeline: RuleTimelineEntry[] = []
+    for (const binding of plant.equipmentRuleBindings
+      .filter((b) => b.equipmentId === equipment.equipmentId)
+      .sort((a, b) => a.effectiveFrom - b.effectiveFrom)) {
+      const version = plant.ruleVersions.find((v) => v.ruleVersionId === binding.ruleVersionId)
+      const def = version ? plant.ruleDefinitions.find((d) => d.ruleId === version.ruleId) : undefined
+      const impl = def ? getRuleImplementation(def.implementationKey) : undefined
+      if (!version || !impl) continue
+      const points: Record<string, string> = {}
+      for (const rb of plant.roleBindings.filter(
+        (b) => b.ruleVersionId === version.ruleVersionId && b.equipmentId === equipment.equipmentId,
+      )) {
+        points[rb.role] = rb.pointId
+      }
+      const levels: Record<string, 0 | 1> = {}
+      for (const pointId of Object.values(points)) {
+        const resolved = resolvedPoints.find((r) => r.point.pointId === pointId)
+        if (resolved) levels[pointId] = resolved.channel.activeLevel
+      }
+      const built = impl.build({
+        ruleVersionId: version.ruleVersionId,
+        parameters: version.parameters,
+        resolveRole: (role) => points[role] ?? null,
+        roleLevels: levels,
+      })
+      if (!built.ok) continue
+      timeline.push({
+        from: binding.effectiveFrom,
+        to: binding.effectiveTo,
+        ruleVersionId: version.ruleVersionId,
+        rule: built.rule,
+      })
+    }
+
     compiled.push({
+      ruleTimeline: timeline,
       equipmentTypeId: equipment.equipmentTypeId,
       equipmentTypeCode: type?.code ?? 'unknown',
       ruleImplemented,

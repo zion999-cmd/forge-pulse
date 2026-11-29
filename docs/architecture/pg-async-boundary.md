@@ -1,8 +1,8 @@
 # PostgreSQL 异步边界设计（R03 / P005 前置）
 
 - 审查项：**R03** —— 同步 `SqlDatabase` 不能假定可直接由 `pg` 驱动实现
-- 状态：**方案已定 + 过渡方案已可执行验证**（`npm run verify:p004.1` 的 R03-1/R03-2）
-- 真实 PostgreSQL 验证：**P005 门槛**，本阶段不实施
+- 状态：**已实施**（P005）：接口异步化完成，`pg` 驱动落地，真实 PG16 验收 10/10
+- 验证：`npm run verify:p005`（`docs/p005-verification.md`）；过渡桥（worker）保留为诊断工具
 
 ---
 
@@ -143,7 +143,15 @@ export interface SqlDatabase {
 
 ---
 
-## 6. 现状结论
+## 6. P005 实施结果（回填）
+
+- `SqlDatabase` 已异步化；`SqliteDatabase` 用微任务包装，`PostgresDatabase` 用 `pg.Pool`；
+- 方言适配已实测：占位符 `?→$n`、`BIGINT→number`、`BOOLEAN`（业务传 boolean，SQLite 适配器转 0/1）、
+  事务单连接、连接池 checkout/release；
+- 同一 `Repository`/`IngestionService` 跑两种驱动（R03 用例 + P005 全套用例）；
+- 提案中列为验收门槛的五套用例全部在真实 PG 上通过（P1–P10）。
+
+## 7. 现状结论
 
 - **R03 已给出决策与证据**：同步接口不能直接由 `pg` 实现；过渡桥（A）已可执行并通过验证；
   长期方案（B）的改造点、方言差异与验收门槛已明确，进入 P005 执行。

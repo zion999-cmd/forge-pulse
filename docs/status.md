@@ -17,7 +17,8 @@
 | P003 | Modbus TCP 采集端 / 模拟从站 / 摄入闭环 | **已完成**：12/12 集成验证 + 真 TCP 端到端 smoke | `docs/handoffs/P003.md`、`docs/p003-verification.md`、`docs/p003-e2e-evidence.md` |
 | P003.1 | 可靠性修复（F01–F05） | **已完成**：15/15 新增用例，三套回归全绿 | `docs/handoffs/P003.1.md`、`docs/p003-1-verification.md` |
 | P004 | 产品领域模型 / 配置体系 / 规则架构 | **已完成**：V1–V10 + C1 + S1 = 12/12 | `docs/handoffs/P004.md`、`docs/p004-verification.md`、`docs/architecture/domain-model.md` |
-| P004.1 | 独立审查修复（R01–R04） | **已完成**：9/9 新增回归；R01/R02/R04 已修，R03 方案 + 过渡桥验证 | `docs/handoffs/P004.1.md`、`docs/p004-1-verification.md`、`docs/architecture/pg-async-boundary.md` |
+| P004.1 | 独立审查修复（R01–R04） | **已完成**：9/9 新增回归 | `docs/handoffs/P004.1.md`、`docs/p004-1-verification.md`、`docs/architecture/pg-async-boundary.md` |
+| P005 | PostgreSQL 异步持久化 / 端到端验证 | **已完成**：真实 PG16 上 10/10；全套回归无回退 | `docs/handoffs/P005.md`、`docs/p005-verification.md`、`docs/deployment-postgres.md` |
 
 > P000 的「P001 待独立核验」已于 2026-11-28 在干净克隆完成，结论见 `docs/handoffs/P001.md` §2。
 
@@ -36,6 +37,7 @@
 | 可靠性修复验证 `npm run verify:p003.1` | ✅ **15/15**（`docs/p003-1-verification.md`） |
 | 领域模型验证 `npm run verify:p004` | ✅ **12/12**（`docs/p004-verification.md`） |
 | 审查修复验证 `npm run verify:p004.1` | ✅ **9/9**（`docs/p004-1-verification.md`） |
+| PostgreSQL 验收 `npm run verify:p005` | ✅ **10/10**（真实 PG 16.16，`docs/p005-verification.md`） |
 | 配置 CLI `npm run config` | ✅ validate / activate / list / rollback 手工验证通过 |
 | 服务端类型检查 `npm run typecheck:server` | ✅ 通过 |
 | 后端服务 `npm run server` | 可用（`http://127.0.0.1:8090`；设置 `INGEST_TOKEN` 后开放写入） |
@@ -76,7 +78,17 @@
 | 2 | 旧 HTML 原型（`README.txt` / `dashboard/` / `dashboard.zip`） | **确认弃用，不归档**（用户：老版本无用） | P000 §4 的删除限制解除；`docs/handoffs/P000.md` §7-② 记为已结案，无待办 |
 | 3 | P001 提案路径与勾选 | **按实际情况修订** | `docs/proposals/P001.md` §4 已更新为新目录路径与实测证据，§5 清单已勾选并补“仓库与提交”表 |
 
-## 6. 下一步（P005 范围，`docs/proposals/P00x.md`）
+## 6. 下一步（P006 范围）
+
+| 项 | 说明 |
+| --- | --- |
+| SQLite→PG 导入工具 | 保留 eventId/dedupeKey/时间戳/origin/ruleVersion，附对账脚本 |
+| 增量重算与对账 | 以全量重算为基准，避免性能优化改变口径 |
+| 旧兼容列退役 | `equipment.kind`、`signal_point` 旧通道列（前置条件见 P005 handoff §6） |
+| OEE 指标口径 | 班次/停机/计数就绪判定已具备，需客户确认口径后实现 |
+| 稳定性与压测 | 容器重启、承诺后确认丢失、池耗尽、长稳（P007） |
+
+## 7. 历史阶段（P005 前置，已归档）
 
 > R03 已确定演进方案：**异步原生化**（`SqlDatabase` → Promise），过渡期可用已验证的 worker 同步门面；
 > 详见 `docs/architecture/pg-async-boundary.md`。
@@ -104,6 +116,9 @@
 | `docs/architecture/pg-async-boundary.md` | PostgreSQL 异步边界方案（R03）：方案对比、改造清单、方言差异、P005 门槛 |
 | `docs/p004-1-verification.md` | P004.1 审查修复验证（R01–R04，9 项） |
 | `docs/handoffs/P004.1.md` | P004.1 执行交接（逐项修复方式与证据） |
+| `docs/deployment-postgres.md` | PostgreSQL 初始化/迁移/备份恢复/排障 |
+| `docs/p005-verification.md` | P005 真实 PG 验收记录（10 项） |
+| `docs/handoffs/P005.md` | P005 执行交接（架构、用例、限制、P006 入口） |
 | `docs/p004-verification.md` | P004 架构验证记录（V1–V10 + C1 + S1） |
 | `docs/handoffs/P004.md` | P004 执行交接（决策、V1–V10、风险、P005 入口） |
 | `docs/architecture/backend-design.md` | 代码审查结论、路线 A/B/A′ 选型、可靠性矩阵、P003–P007 计划 |
@@ -136,7 +151,8 @@
 | 2026-11-28 | P003 实施完成：Modbus TCP 模拟从站、采集端、`POST /api/v1/ingest`、SSE 增量推送；12/12 集成验证通过，端到端真值误差 +3~+4ms |
 | 2026-11-28 | P003.1 修复完成：逐条确认（F01）、队列损坏隔离与打捞（F02）、快照语义（F03）、跨缺口周期降级（F04）、SSE 先订阅后补齐（F05）；15/15 新用例 + 三套回归全绿 |
 | 2026-11-28 | P004 完成：资源层级/采集资源/规则编排/OEE 基础模型 + 配置校验与生命周期 + P003.1→P004 幂等迁移；V1–V10 12/12，四套既有回归全绿；PostgreSQL 驱动顺延 P005（`P00x.md` 范围） |
-| 2026-11-28 | P004.1 审查修复：R01 产线按配置声明回填、R02 编译错误阻断生产配置、R03 异步边界方案 + worker 过渡桥验证、R04 设备类型身份（unclassified 不落 press）；9/9 新增用例，五套回归全绿 |
+| 2026-11-28 | P004.1 审查修复：R01 产线按配置声明回填、R02 编译错误阻断生产配置、R03 异步边界方案 + worker 过渡桥验证、R04 设备类型身份（unclassified 不落 press）；9/9 新增用例 |
+| 2026-11-28 | P005 完成：`SqlDatabase` 异步原生化 + `pg` 驱动（占位符/BOOL/BIGINT/事务单连接）+ 真实 PG16 端到端验收 10/10；规则版本按区间固定、产线 ID 显式映射；六套回归全绿 |
 
 ---
 

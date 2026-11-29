@@ -20,9 +20,9 @@ export class Repository {
 
   /* ---------------- 元数据 ---------------- */
 
-  upsertEquipment(configs: EquipmentConfig[], now: number): void {
+  async upsertEquipment(configs: EquipmentConfig[], now: number): Promise<void> {
     for (const c of configs) {
-      this.db.run(
+      await this.db.run(
         `INSERT INTO equipment (equipment_id, kind, code, name, line, rule_version,
            modbus_host, modbus_port, modbus_unit_id, poll_interval_ms, created_at_ms, updated_at_ms)
          VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
@@ -47,16 +47,16 @@ export class Repository {
         ],
       )
 
-      this.db.run(
+      await this.db.run(
         `INSERT INTO rule_definition (rule_version, equipment_kind, definition, verified, created_at_ms)
          VALUES (?,?,?,?,?)
          ON CONFLICT(rule_version) DO UPDATE SET
            definition=excluded.definition, verified=excluded.verified`,
-        [c.rule.version, c.kind, JSON.stringify(c.rule), c.rule.verified ? 1 : 0, now],
+        [c.rule.version, c.kind, JSON.stringify(c.rule), c.rule.verified, now],
       )
 
       for (const p of c.points) {
-        this.db.run(
+        await this.db.run(
           `INSERT INTO signal_point (point_id, equipment_id, channel, name, sensor_name,
              register_type, address, active_level, trigger_edge, role, verified, simulated,
              created_at_ms, updated_at_ms)
@@ -78,8 +78,8 @@ export class Repository {
             p.activeLevel,
             p.triggerEdge,
             p.role,
-            p.verified ? 1 : 0,
-            p.simulated ? 1 : 0,
+            p.verified,
+            p.simulated,
             now,
             now,
           ],
@@ -95,11 +95,11 @@ export class Repository {
    * 依赖 signal_event.dedupe_key / system_event.dedupe_key 唯一约束实现幂等，
    * 使用 `ON CONFLICT DO NOTHING` + 逐条 changes 计数（方言均支持）。
    */
-  insertEvents(events: EquipmentEvent[]): {
+  async insertEvents(events: EquipmentEvent[]): Promise<{
     inserted: number
     duplicates: number
     insertedEvents: EquipmentEvent[]
-  } {
+  }> {
     let inserted = 0
     let duplicates = 0
     const insertedEvents: EquipmentEvent[] = []
@@ -110,7 +110,7 @@ export class Repository {
       const received = receivedAtOf(ev)
 
       if (ev.kind === 'signal') {
-        const res = this.db.run(
+        const res = await this.db.run(
           `INSERT INTO signal_event (event_id, dedupe_key, schema_version, equipment_id, point_id,
              channel, level, edge, observed_at_ms, received_at_ms, sequence, quality, collector_id, rule_version, event_origin)
            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -138,7 +138,7 @@ export class Repository {
           insertedEvents.push(ev)
         } else duplicates += 1
       } else if (ev.kind === 'comm' || ev.kind === 'anomaly' || ev.kind === 'info') {
-        const res = this.db.run(
+        const res = await this.db.run(
           `INSERT INTO system_event (event_id, dedupe_key, schema_version, equipment_id, kind,
              observed_at_ms, received_at_ms, sequence, quality, status, code, severity, message,
              latency_ms, collector_id)
@@ -175,7 +175,7 @@ export class Repository {
     return { inserted, duplicates, insertedEvents }
   }
 
-  recordBatch(input: {
+  async recordBatch(input: {
     batchId: string
     collectorId: string
     receivedAt: number
@@ -184,8 +184,8 @@ export class Repository {
     duplicateCount: number
     outOfOrderCount: number
     note?: string
-  }): void {
-    this.db.run(
+  }): Promise<void> {
+    await this.db.run(
       `INSERT INTO ingest_batch (batch_id, collector_id, received_at_ms, event_count,
          inserted_count, duplicate_count, out_of_order_count, note)
        VALUES (?,?,?,?,?,?,?,?)
@@ -205,11 +205,11 @@ export class Repository {
 
   /* ---------------- 派生结果（UPSERT，可重算） ---------------- */
 
-  upsertCycles(records: CycleRecord[], ruleVersion: string): void {
+  async upsertCycles(records: CycleRecord[], ruleVersion: string): Promise<void> {
     for (const c of records) {
       const cycleKey =
         c.cycleKey ?? `${c.equipmentId}|${Math.round(c.startAt)}|${c.ruleVersion ?? ruleVersion}`
-      this.db.run(
+      await this.db.run(
         `INSERT INTO cycle_record (cycle_key, equipment_id, kind, seq, started_at_ms, ended_at_ms,
            total_ms, metric_key, metric_label, metric_value_ms, metric_version, status, status_note,
            quality, rule_version, segments, evidence_event_ids)
@@ -243,9 +243,9 @@ export class Repository {
     }
   }
 
-  upsertPhases(phases: ProcessPhaseRecord[]): void {
+  async upsertPhases(phases: ProcessPhaseRecord[]): Promise<void> {
     for (const p of phases) {
-      this.db.run(
+      await this.db.run(
         `INSERT INTO process_phase (phase_id, equipment_id, phase, entered_at_ms, exited_at_ms,
            duration_ms, inferred, rule_version, quality, evidence_event_ids)
          VALUES (?,?,?,?,?,?,?,?,?,?)
@@ -260,7 +260,7 @@ export class Repository {
           Math.round(p.enteredAt),
           p.exitedAt == null ? null : Math.round(p.exitedAt),
           Math.round(p.durationMs),
-          p.inferred ? 1 : 0,
+          p.inferred,
           p.ruleVersion,
           p.quality,
           JSON.stringify(p.evidenceEventIds),
@@ -269,7 +269,7 @@ export class Repository {
     }
   }
 
-  upsertState(input: {
+  async upsertState(input: {
     equipmentId: string
     commStatus: string
     phase: string
@@ -280,8 +280,8 @@ export class Repository {
     activeCycleKey: string | null
     lastSuccessAt: number | null
     updatedAt: number
-  }): void {
-    this.db.run(
+  }): Promise<void> {
+    await this.db.run(
       `INSERT INTO equipment_state (equipment_id, comm_status, phase, phase_since_ms, phase_inferred,
          quality, quality_reason, active_cycle_key, last_success_at_ms, updated_at_ms)
        VALUES (?,?,?,?,?,?,?,?,?,?)
@@ -295,7 +295,7 @@ export class Repository {
         input.commStatus,
         input.phase,
         input.phaseSince,
-        input.phaseInferred ? 1 : 0,
+        input.phaseInferred,
         input.quality,
         input.qualityReason,
         input.activeCycleKey,
@@ -305,8 +305,8 @@ export class Repository {
     )
   }
 
-  upsertHealth(h: AcquisitionHealthRecord): void {
-    this.db.run(
+  async upsertHealth(h: AcquisitionHealthRecord): Promise<void> {
+    await this.db.run(
       `INSERT INTO acquisition_health (equipment_id, comm_status, last_success_at_ms, last_signal_at_ms,
          latency_ms, consecutive_failures, quality, gap_started_at_ms, updated_at_ms)
        VALUES (?,?,?,?,?,?,?,?,?)
@@ -329,10 +329,10 @@ export class Repository {
     )
   }
 
-  replaceGaps(equipmentId: string, gaps: DataGap[]): void {
-    this.db.run(`DELETE FROM data_gap WHERE equipment_id = ?`, [equipmentId])
+  async replaceGaps(equipmentId: string, gaps: DataGap[]): Promise<void> {
+    await this.db.run(`DELETE FROM data_gap WHERE equipment_id = ?`, [equipmentId])
     for (const g of gaps) {
-      this.db.run(
+      await this.db.run(
         `INSERT INTO data_gap (gap_id, equipment_id, from_at_ms, to_at_ms, reason, quality, note)
          VALUES (?,?,?,?,?,?,?)`,
         [g.id, g.equipmentId, g.fromAt, g.toAt, g.reason, g.quality, g.note],
@@ -342,13 +342,13 @@ export class Repository {
 
   /* ---------------- 查询 ---------------- */
 
-  loadEvents(filter: {
+  async loadEvents(filter: {
     equipmentId?: string
     from?: number
     to?: number
     pointId?: string
     limit?: number
-  } = {}): EquipmentEvent[] {
+  } = {}): Promise<EquipmentEvent[]> {
     const baseWhere: string[] = []
     const baseParams: unknown[] = []
     if (filter.equipmentId) {
@@ -371,7 +371,7 @@ export class Repository {
       signalParams.push(filter.pointId)
     }
 
-    const signals = this.db.all<Record<string, any>>(
+    const signals = await this.db.all<Record<string, any>>(
       `SELECT * FROM signal_event ${signalWhere.length ? `WHERE ${signalWhere.join(' AND ')}` : ''}
        ORDER BY observed_at_ms ASC, event_id ASC`,
       signalParams,
@@ -379,7 +379,7 @@ export class Repository {
     // 系统事件没有 point_id，按点位过滤时不返回
     const systems = filter.pointId
       ? []
-      : this.db.all<Record<string, any>>(
+      : await this.db.all<Record<string, any>>(
           `SELECT * FROM system_event ${baseWhere.length ? `WHERE ${baseWhere.join(' AND ')}` : ''}
            ORDER BY observed_at_ms ASC, event_id ASC`,
           baseParams,
@@ -449,7 +449,7 @@ export class Repository {
     return filter.limit ? sorted.slice(-filter.limit) : sorted
   }
 
-  loadCycles(filter: { equipmentId?: string; from?: number; to?: number; limit?: number } = {}): CycleRecord[] {
+  async loadCycles(filter: { equipmentId?: string; from?: number; to?: number; limit?: number } = {}): Promise<CycleRecord[]> {
     const where: string[] = []
     const params: unknown[] = []
     if (filter.equipmentId) {
@@ -466,7 +466,8 @@ export class Repository {
     }
     const sql = `SELECT * FROM cycle_record ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
       ORDER BY started_at_ms DESC LIMIT ${filter.limit ?? 1000}`
-    return this.db.all<Record<string, any>>(sql, params).map((row) => ({
+    const rows = await this.db.all<Record<string, any>>(sql, params)
+    return rows.map((row) => ({
       id: String(row.cycle_key),
       cycleKey: String(row.cycle_key),
       equipmentId: String(row.equipment_id),
@@ -489,15 +490,14 @@ export class Repository {
     }))
   }
 
-  loadPhases(filter: { equipmentId?: string; limit?: number } = {}): ProcessPhaseRecord[] {
+  async loadPhases(filter: { equipmentId?: string; limit?: number } = {}): Promise<ProcessPhaseRecord[]> {
     const where = filter.equipmentId ? 'WHERE equipment_id = ?' : ''
     const params = filter.equipmentId ? [filter.equipmentId] : []
-    return this.db
-      .all<Record<string, any>>(
-        `SELECT * FROM process_phase ${where} ORDER BY entered_at_ms DESC LIMIT ${filter.limit ?? 1000}`,
-        params,
-      )
-      .map((row) => ({
+    const rows = await this.db.all<Record<string, any>>(
+      `SELECT * FROM process_phase ${where} ORDER BY entered_at_ms DESC LIMIT ${filter.limit ?? 1000}`,
+      params,
+    )
+    return rows.map((row) => ({
         id: String(row.phase_id),
         equipmentId: String(row.equipment_id),
         phase: row.phase,
@@ -511,8 +511,8 @@ export class Repository {
       }))
   }
 
-  loadHealth(equipmentId?: string): AcquisitionHealthRecord[] {
-    const rows = this.db.all<Record<string, any>>(
+  async loadHealth(equipmentId?: string): Promise<AcquisitionHealthRecord[]> {
+    const rows = await this.db.all<Record<string, any>>(
       `SELECT * FROM acquisition_health ${equipmentId ? 'WHERE equipment_id = ?' : ''} ORDER BY equipment_id`,
       equipmentId ? [equipmentId] : [],
     )
@@ -529,8 +529,8 @@ export class Repository {
     }))
   }
 
-  loadGaps(equipmentId?: string): DataGap[] {
-    const rows = this.db.all<Record<string, any>>(
+  async loadGaps(equipmentId?: string): Promise<DataGap[]> {
+    const rows = await this.db.all<Record<string, any>>(
       `SELECT * FROM data_gap ${equipmentId ? 'WHERE equipment_id = ?' : ''} ORDER BY from_at_ms`,
       equipmentId ? [equipmentId] : [],
     )
@@ -545,10 +545,10 @@ export class Repository {
     }))
   }
 
-  listEquipment(): EquipmentConfig[] {
-    const rows = this.db.all<Record<string, any>>('SELECT * FROM equipment ORDER BY code')
-    const points = this.db.all<Record<string, any>>('SELECT * FROM signal_point ORDER BY equipment_id, address')
-    const rules = this.db.all<Record<string, any>>('SELECT * FROM rule_definition')
+  async listEquipment(): Promise<EquipmentConfig[]> {
+    const rows = await this.db.all<Record<string, any>>('SELECT * FROM equipment ORDER BY code')
+    const points = await this.db.all<Record<string, any>>('SELECT * FROM signal_point ORDER BY equipment_id, address')
+    const rules = await this.db.all<Record<string, any>>('SELECT * FROM rule_definition')
     return rows.map((row) => {
       const rule = rules.find((r) => r.rule_version === row.rule_version)
       return {
@@ -588,31 +588,35 @@ export class Repository {
     })
   }
 
-  loadState(equipmentId: string): Record<string, unknown> | undefined {
+  async loadState(equipmentId: string): Promise<Record<string, unknown> | undefined> {
     return this.db.get<Record<string, unknown>>(
       'SELECT * FROM equipment_state WHERE equipment_id = ?',
       [equipmentId],
     )
   }
 
-  counts(): Record<string, number> {
-    const one = (sql: string) => Number(this.db.get<{ c: number }>(sql)?.c ?? 0)
+  async counts(): Promise<Record<string, number>> {
+    const one = async (sql: string) => Number((await this.db.get<{ c: number }>(sql))?.c ?? 0)
     return {
-      equipment: one('SELECT COUNT(*) AS c FROM equipment'),
-      signal_point: one('SELECT COUNT(*) AS c FROM signal_point'),
-      signal_event: one('SELECT COUNT(*) AS c FROM signal_event'),
-      system_event: one('SELECT COUNT(*) AS c FROM system_event'),
-      process_phase: one('SELECT COUNT(*) AS c FROM process_phase'),
-      cycle_record: one('SELECT COUNT(*) AS c FROM cycle_record'),
-      data_gap: one('SELECT COUNT(*) AS c FROM data_gap'),
-      ingest_batch: one('SELECT COUNT(*) AS c FROM ingest_batch'),
-      equipment_state: one('SELECT COUNT(*) AS c FROM equipment_state'),
-      acquisition_health: one('SELECT COUNT(*) AS c FROM acquisition_health'),
-      rule_definition: one('SELECT COUNT(*) AS c FROM rule_definition'),
+      equipment: await one('SELECT COUNT(*) AS c FROM equipment'),
+      signal_point: await one('SELECT COUNT(*) AS c FROM signal_point'),
+      signal_event: await one('SELECT COUNT(*) AS c FROM signal_event'),
+      system_event: await one('SELECT COUNT(*) AS c FROM system_event'),
+      process_phase: await one('SELECT COUNT(*) AS c FROM process_phase'),
+      cycle_record: await one('SELECT COUNT(*) AS c FROM cycle_record'),
+      data_gap: await one('SELECT COUNT(*) AS c FROM data_gap'),
+      ingest_batch: await one('SELECT COUNT(*) AS c FROM ingest_batch'),
+      equipment_state: await one('SELECT COUNT(*) AS c FROM equipment_state'),
+      acquisition_health: await one('SELECT COUNT(*) AS c FROM acquisition_health'),
+      rule_definition: await one('SELECT COUNT(*) AS c FROM rule_definition'),
     }
   }
 
-  transaction<T>(fn: () => T): T {
-    return this.db.transaction(fn)
+  /**
+   * 事务：回调收到绑定到同一连接的新 Repository（PG 上是一个 Client），
+   * 保证事务内所有 SQL 不分散到不同连接。
+   */
+  async transaction<T>(fn: (repo: Repository) => Promise<T>): Promise<T> {
+    return this.db.transaction(async (tx) => fn(new Repository(tx)))
   }
 }

@@ -80,26 +80,26 @@ export class WorkerBackedSqlDatabase implements SqlDatabase {
     return reply.result as T
   }
 
-  exec(sql: string): void {
+  async exec(sql: string): Promise<void> {
     this.call('exec', { sql })
   }
 
-  run(sql: string, params: unknown[] = []): SqlResult {
+  async run(sql: string, params: unknown[] = []): Promise<SqlResult> {
     return this.call<SqlResult>('run', { sql, params })
   }
 
-  all<T = Record<string, unknown>>(sql: string, params: unknown[] = []): T[] {
+  async all<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
     return this.call<T[]>('all', { sql, params })
   }
 
-  get<T = Record<string, unknown>>(sql: string, params: unknown[] = []): T | undefined {
+  async get<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T | undefined> {
     return this.call<T | undefined>('get', { sql, params })
   }
 
-  transaction<T>(fn: () => T): T {
+  async transaction<T>(fn: (tx: import('../database').SqlDatabase) => Promise<T>): Promise<T> {
     this.call('begin', {})
     try {
-      const result = fn()
+      const result = await fn(this)
       this.call('commit', {})
       return result
     } catch (err) {
@@ -112,7 +112,11 @@ export class WorkerBackedSqlDatabase implements SqlDatabase {
     }
   }
 
-  close(): void {
+  async migrate(): Promise<void> {
+    throw new Error('WorkerBackedSqlDatabase 仅用于诊断，不支持 migrate')
+  }
+
+  async close(): Promise<void> {
     if (this.closed) return
     try {
       this.call('close', {})

@@ -43,13 +43,13 @@ async function settleEvents(
 ): Promise<void> {
   await waitFor(
     `信号事件达到 ${minSignalEvents} 条（含队列）`,
-    () => h.repo.counts().signal_event + collector.stats().queue.size >= minSignalEvents,
+    async () => (await h.repo.counts()).signal_event + collector.stats().queue.size >= minSignalEvents,
     8000,
   )
   await collector.flushOnce()
   await waitFor(
     `信号事件已落库 ${minSignalEvents} 条`,
-    () => h.repo.counts().signal_event >= minSignalEvents,
+    async () => (await h.repo.counts()).signal_event >= minSignalEvents,
     8000,
   )
 }
@@ -102,13 +102,13 @@ await scenario('T2', '四台设备七个采集点全部经 Modbus TCP 采集并�
     await startSims(h)
     collector.start()
     await waitFor('四台设备全部 online', () => collector.stats().devices.every((d) => d.phase === 'online'), 10000)
-    await waitFor('初始状态同步事件入库', () => h.repo.counts().signal_event >= 7, 8000)
+    await waitFor('初始状态同步事件入库', async () => (await h.repo.counts()).signal_event >= 7, 8000)
     await collector.flushOnce()
 
     const health = collector.stats().devices
     const pointCount = health.reduce((a, d) => a + d.points.length, 0)
     assert(pointCount === 7, `采集点总数 ${pointCount} ≠ 7`)
-    const events = h.service.listEvents({}).filter((e) => e.kind === 'signal')
+    const events = (await h.service.listEvents({})).filter((e) => e.kind === 'signal')
     const pointsSeen = new Set(events.map((e) => (e.kind === 'signal' ? e.pointId : '')))
     assert(pointsSeen.size === 7, `入库点位 ${pointsSeen.size} ≠ 7：${[...pointsSeen].join(',')}`)
 
@@ -137,10 +137,10 @@ await scenario('T3', '压力机动作经采集链路生成周期（时长误差 
     await playScenario(h.sims.get('press01')!, PRESS_STROKE, {
       pointIds: ['press01.di01', 'press01.di02'],
     })
-    await waitFor('周期落库', () => h.repo.counts().cycle_record >= 1, 8000)
+    await waitFor('周期落库', async () => (await h.repo.counts()).cycle_record >= 1, 8000)
     await collector.flushOnce()
 
-    const cycles = h.service.listCycles({ equipmentId: 'press01' })
+    const cycles = await h.service.listCycles({ equipmentId: 'press01' })
     assert(cycles.length >= 1, `无周期：${cycles.length}`)
     const cycle = cycles[cycles.length - 1]
     const truthDuration = 900 // PRESS_STROKE: 0 → 900ms 为下压段
@@ -152,7 +152,7 @@ await scenario('T3', '压力机动作经采集链路生成周期（时长误差 
     assert(cycle.ruleVersion?.startsWith('PRESS-RULE'), `规则版本缺失：${cycle.ruleVersion}`)
     assert((cycle.evidenceEventIds ?? []).length >= 2, '证据事件不足')
 
-    pressTimings = collectTiming(
+    pressTimings = await collectTiming(
       h,
       'press-stroke',
       [
@@ -182,10 +182,10 @@ await scenario('T4', '焊弧上升沿→下降沿 = 焊接时长（误差 < 轮�
     await sleep(150)
 
     await playScenario(h.sims.get('welder01')!, WELDER_ARC, { pointIds: ['welder01.di01'] })
-    await waitFor('焊弧周期落库', () => h.service.listCycles({ equipmentId: 'welder01' }).length >= 1, 8000)
+    await waitFor('焊弧周期落库', async () => (await h.service.listCycles({ equipmentId: 'welder01' })).length >= 1, 8000)
     await collector.flushOnce()
 
-    const cycles = h.service.listCycles({ equipmentId: 'welder01' })
+    const cycles = await h.service.listCycles({ equipmentId: 'welder01' })
     const cycle = cycles[cycles.length - 1]
     const tolerance = 70 + 25 + 120
     assert(Math.abs(cycle.metric.valueMs - 800) <= tolerance, `焊弧 ${cycle.metric.valueMs}ms 超差（真值 800ms）`)
@@ -235,7 +235,7 @@ await scenario('T5', 'POST /api/v1/ingest：鉴权、schema 校验、幂等', as
     const second = await postIngest(h, batch)
     const d2 = second.body.data as { inserted: number; duplicates: number; status: string }
     assert(d2.inserted === 0 && d2.duplicates === 3, `重复投递应 0 新增/3 重复，实际 ${JSON.stringify(d2)}`)
-    assert(h.repo.counts().signal_event === 2, `signal_event=${h.repo.counts().signal_event}`)
+    assert((await h.repo.counts()).signal_event === 2, `signal_event=${(await h.repo.counts()).signal_event}`)
 
     // schema 校验：非法等级 / 设备 / 派生事件
     const invalid = await postIngest(h, [
@@ -276,18 +276,18 @@ await scenario('T6', 'Modbus 中断 → 通信 offline、状态未知、缺口�
     collector.start()
     await waitFor('press01 online', () => collector.deviceHealth('press01')?.phase === 'online', 8000)
     await collector.flushOnce()
-    const before = h.repo.counts().signal_event
+    const before = (await h.repo.counts()).signal_event
 
     await h.sims.get('press01')!.stop()
     await waitFor('采集端判定 offline', () => collector.deviceHealth('press01')?.phase === 'offline', 8000)
     await collector.flushOnce()
 
-    const commEvents = h.service
-      .listEvents({ equipmentId: 'press01' })
-      .filter((e) => e.kind === 'comm' && e.status === 'offline')
+    const commEvents = (await h.service.listEvents({ equipmentId: 'press01' })).filter(
+      (e) => e.kind === 'comm' && e.status === 'offline',
+    )
     assert(commEvents.length >= 1, '未产生 comm offline 事件')
 
-    const health = h.service.health('press01')
+    const health = await h.service.health('press01')
     assert(health.gaps.length >= 1, '未记录数据缺口')
     // 断线判定可能存在"瞬时重连→再次失败"，因此以「当前仍存在开放缺口」为准
     const gap = health.gaps.filter((g) => g.toAt === null).pop()
@@ -300,7 +300,7 @@ await scenario('T6', 'Modbus 中断 → 通信 offline、状态未知、缺口�
     assert(s.phase === 'unknown', `state.phase=${s.phase}（不得为 idle）`)
     assert(s.quality === 'bad', `state.quality=${s.quality}`)
 
-    const after = h.repo.counts().signal_event
+    const after = (await h.repo.counts()).signal_event
     assert(after === before, `断线后不应新增信号事件：${before} → ${after}`)
 
     return `offline 事件 ${commEvents.length} 条；缺口 ${gap.fromAt}→开放；state=${s.phase}/${s.quality}；断线期间 0 新增信号`
@@ -335,11 +335,14 @@ await scenario('T7', '从站重启/DI 变化后重连 → 状态同步事件（q
     await collector.flushOnce()
     await waitFor(
       'resync 事件入库',
-      () => h.service.listEvents({ equipmentId: 'press01' }).some((e) => e.kind === 'signal' && e.quality === 'uncertain'),
+      async () =>
+        (await h.service.listEvents({ equipmentId: 'press01' })).some(
+          (e) => e.kind === 'signal' && e.quality === 'uncertain',
+        ),
       6000,
     )
 
-    const events = h.service.listEvents({ equipmentId: 'press01' })
+    const events = await h.service.listEvents({ equipmentId: 'press01' })
     const resync = events.filter((e) => e.kind === 'signal' && e.quality === 'uncertain')
     const online = events.filter((e) => e.kind === 'comm' && e.status === 'online')
     assert(resync.length >= 1, '缺少 resync 的 uncertain 信号事件')
@@ -372,21 +375,21 @@ await scenario('T8', '存储不可用时事件保留在队列；恢复后投递�
 
     const queued = collector.stats().queue.size
     assert(queued > 0, `存储不可用期间队列为空（应保留事件）`)
-    assert(h.repo.counts().signal_event === 0, '存储不可用时不应写入事件')
+    assert((await h.repo.counts()).signal_event === 0, '存储不可用时不应写入事件')
 
     h.faults.storageUnavailable = false
     await collector.flushOnce()
     await waitFor('队列排空', () => collector.stats().queue.size === 0, 8000)
-    const persisted1 = h.repo.counts().signal_event
+    const persisted1 = (await h.repo.counts()).signal_event
     assert(persisted1 >= 2, `恢复后事件数 ${persisted1}`)
 
     // 人为再投一次同一批事件（模拟客户端重试）→ 全部 duplicate
-    const events = h.service.listEvents({})
+    const events = await h.service.listEvents({})
     const res = await postIngest(h, events)
     const data = res.body.data as { inserted: number; duplicates: number }
     assert(data.inserted === 0, `重复投递应 0 新增，实际 ${data.inserted}`)
     assert(data.duplicates === events.length, `重复数 ${data.duplicates} ≠ ${events.length}`)
-    assert(h.repo.counts().signal_event === persisted1, '重复投递改变了行数')
+    assert((await h.repo.counts()).signal_event === persisted1, '重复投递改变了行数')
 
     return `队列保留 ${queued} 条 → 恢复后入库 ${persisted1} 条 → 重复投递 ${data.duplicates} 条被忽略`
   } finally {
@@ -407,7 +410,7 @@ await scenario('T9', '服务端重启：停机期间事件不丢失，重启后�
     collector.start()
     await waitFor('online', () => collector.deviceHealth('press01')?.phase === 'online', 8000)
     await settleEvents(h, collector, 2)
-    const baseline = h.repo.counts().signal_event
+    const baseline = (await h.repo.counts()).signal_event
 
     // 停服务端
     await h.api.close()
@@ -434,14 +437,14 @@ await scenario('T9', '服务端重启：停机期间事件不丢失，重启后�
 
     await collector.flushOnce()
     await waitFor('队列排空', () => collector.stats().queue.size === 0, 8000)
-    await waitFor('周期生成', () => h.service.listCycles({ equipmentId: 'press01' }).length >= 1, 8000)
+    await waitFor('周期生成', async () => (await h.service.listCycles({ equipmentId: 'press01' })).length >= 1, 8000)
 
-    const after = h.repo.counts().signal_event
+    const after = (await h.repo.counts()).signal_event
     assert(after > baseline, `重启后事件未增加：${baseline} → ${after}`)
 
-    const cycles1 = h.service.listCycles({ equipmentId: 'press01' }).map((c) => c.cycleKey)
-    h.service.recompute(h.configs.find((c) => c.id === 'press01')!, Date.now())
-    const cycles2 = h.service.listCycles({ equipmentId: 'press01' }).map((c) => c.cycleKey)
+    const cycles1 = (await h.service.listCycles({ equipmentId: 'press01' })).map((c) => c.cycleKey)
+    await h.service.recompute(h.configs.find((c) => c.id === 'press01')!, Date.now())
+    const cycles2 = (await h.service.listCycles({ equipmentId: 'press01' })).map((c) => c.cycleKey)
     assert(JSON.stringify(cycles1) === JSON.stringify(cycles2), '重算后周期集合不一致')
 
     await restarted.close()
@@ -482,11 +485,11 @@ await scenario('T10', 'SSE：先落库后推送；Last-Event-ID 断线补齐', a
     }
 
     await readUntil(() => buffer.includes('event: hello'))
-    const persistedBefore = h.service.listEvents({ equipmentId: 'welder01' }).filter((e) => e.kind === 'signal').length
+    const persistedBefore = (await h.service.listEvents({ equipmentId: 'welder01' })).filter((e) => e.kind === 'signal').length
     await playScenario(h.sims.get('welder01')!, WELDER_ARC, { pointIds: ['welder01.di01'] })
     await waitFor(
       '焊弧事件落库',
-      () => h.service.listEvents({ equipmentId: 'welder01' }).filter((e) => e.kind === 'signal').length >= persistedBefore + 2,
+      async () => (await h.service.listEvents({ equipmentId: 'welder01' })).filter((e) => e.kind === 'signal').length >= persistedBefore + 2,
       8000,
     )
     await readUntil(() => (buffer.match(/event: event/g)?.length ?? 0) >= 2)
@@ -502,11 +505,11 @@ await scenario('T10', 'SSE：先落库后推送；Last-Event-ID 断线补齐', a
     controller.abort()
 
     // 断线期间再产生一次焊接；先用 REST 确认已持久化，再用 Last-Event-ID 补齐
-    const persistedBefore2 = h.service.listEvents({ equipmentId: 'welder01' }).filter((e) => e.kind === 'signal').length
+    const persistedBefore2 = (await h.service.listEvents({ equipmentId: 'welder01' })).filter((e) => e.kind === 'signal').length
     await playScenario(h.sims.get('welder01')!, WELDER_ARC, { pointIds: ['welder01.di01'] })
     await waitFor(
       '断线期间事件已落库',
-      () => h.service.listEvents({ equipmentId: 'welder01' }).filter((e) => e.kind === 'signal').length >= persistedBefore2 + 2,
+      async () => (await h.service.listEvents({ equipmentId: 'welder01' })).filter((e) => e.kind === 'signal').length >= persistedBefore2 + 2,
       8000,
     )
 
@@ -552,21 +555,21 @@ await scenario('T11', '多设备隔离：单台设备断线不影响其它设备
     )
     await settleEvents(h, collector, 4)
 
-    const press1Baseline = h.service.listEvents({ equipmentId: 'press01' }).filter((e) => e.kind === 'signal').length
+    const press1Baseline = (await h.service.listEvents({ equipmentId: 'press01' })).filter((e) => e.kind === 'signal').length
     await h.sims.get('press01')!.stop()
     await waitFor('press01 offline', () => collector.deviceHealth('press01')?.phase === 'offline', 8000)
-    const press2Before = h.repo.counts().signal_event
+    const press2Before = (await h.repo.counts()).signal_event
 
     await playScenario(h.sims.get('press02')!, PRESS_STROKE, { pointIds: ['press02.di01', 'press02.di02'] })
     await waitFor(
       'press02 产生新事件',
-      () => h.repo.counts().signal_event > press2Before || collector.stats().queue.size > 0,
+      async () => (await h.repo.counts()).signal_event > press2Before || collector.stats().queue.size > 0,
       8000,
     )
     await collector.flushOnce()
 
-    const press1Events = h.service.listEvents({ equipmentId: 'press01' }).filter((e) => e.kind === 'signal')
-    const press2Events = h.service.listEvents({ equipmentId: 'press02' }).filter((e) => e.kind === 'signal')
+    const press1Events = (await h.service.listEvents({ equipmentId: 'press01' })).filter((e) => e.kind === 'signal')
+    const press2Events = (await h.service.listEvents({ equipmentId: 'press02' })).filter((e) => e.kind === 'signal')
     assert(
       press1Events.length === press1Baseline,
       `press01 断线后不应新增（基线 ${press1Baseline}，实际 ${press1Events.length}）`,
@@ -576,7 +579,7 @@ await scenario('T11', '多设备隔离：单台设备断线不影响其它设备
       collector.deviceHealth('press01')?.phase === 'offline' && collector.deviceHealth('press02')?.phase === 'online',
       '设备相位不正确',
     )
-    assert(h.service.health('press02').gaps.length === 0, 'press02 不应产生缺口')
+    assert((await h.service.health('press02')).gaps.length === 0, 'press02 不应产生缺口')
 
     return `press01 offline（信号 2 条不变）、press02 online（${press2Events.length} 条，无缺口）`
   } finally {
@@ -597,13 +600,13 @@ await scenario('T12', '短脉冲边界：脉宽 < 轮询周期时如实记录"�
     collector.start()
     await waitFor('press03 online', () => collector.deviceHealth('press03')?.phase === 'online', 8000)
     await collector.flushOnce()
-    const before = h.service.listEvents({ equipmentId: 'press03' }).filter((e) => e.kind === 'signal').length
+    const before = (await h.service.listEvents({ equipmentId: 'press03' })).filter((e) => e.kind === 'signal').length
 
     const pulse = await playShortPulse(h.sims.get('press03')!, { address: 0, pointId: 'press03.di01', widthMs: 20 })
     await sleep(600)
     await collector.flushOnce()
 
-    const after = h.service.listEvents({ equipmentId: 'press03' }).filter((e) => e.kind === 'signal')
+    const after = (await h.service.listEvents({ equipmentId: 'press03' })).filter((e) => e.kind === 'signal')
     const delta = after.length - before
     const truthRises = h.sims.get('press03')!.truth.all().filter((t) => t.level === 1).length
 

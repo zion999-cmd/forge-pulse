@@ -1,6 +1,6 @@
 import { mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { openDatabase, SqliteDatabase, parseSchemaTables } from '../../db/database'
+import { openDatabase, parseSchemaTables, type SqlDatabase } from '../../db/database'
 import { Repository } from '../../db/repository'
 import { PlantRepository } from '../../db/plantRepository'
 import { migrateToP004, snapshotFacts } from '../../db/migration004'
@@ -58,21 +58,21 @@ function freshDbPath(tag: string): string {
 }
 
 interface Ctx {
-  db: SqliteDatabase
+  db: SqlDatabase
   repo: Repository
   plantRepo: PlantRepository
   service: IngestionService
-  close: () => void
+  close: () => Promise<void>
 }
 
-function setup(plant: PlantConfig, at: number): Ctx {
-  const db = openDatabase(freshDbPath('p004'))
+async function setup(plant: PlantConfig, at: number): Promise<Ctx> {
+  const db = await openDatabase(freshDbPath('p004'))
   const repo = new Repository(db)
   const plantRepo = new PlantRepository(db)
-  plantRepo.applyPlantConfig(plant, at)
+  await plantRepo.applyPlantConfig(plant, at)
   const compiled = compilePlant(plant, { at })
   const configs = compiled.equipment.map((c) => c.config)
-  repo.upsertEquipment(configs, at)
+  await repo.upsertEquipment(configs, at)
   const service = new IngestionService(repo, configs)
   return { db, repo, plantRepo, service, close: () => db.close() }
 }
@@ -116,17 +116,17 @@ function comm(equipmentId: string, status: 'online' | 'offline', ts: number): Eq
 /* V1 多工厂 / 多产线                                                  */
 /* ================================================================== */
 
-await scenario('V1', '多工厂多产线：资源层级完整且设备归属按时间解析、互不混淆', () => {
+await scenario('V1', '多工厂多产线：资源层级完整且设备归属按时间解析、互不混淆', async () => {
   const plant = buildMultiPlant()
-  const ctx = setup(plant, T0 + 1000)
+  const ctx = await setup(plant, T0 + 1000)
   try {
     assert(plant.factories.length === 2, `工厂数 ${plant.factories.length}`)
     assert(plant.lines.length === 4, `产线数 ${plant.lines.length}`)
 
     const atT0 = T0 + 1000
-    const lineABefore = ctx.plantRepo.equipmentInLine('line-f1-a', atT0).sort()
-    const lineBBefore = ctx.plantRepo.equipmentInLine('line-f1-b', atT0).sort()
-    const lineC = ctx.plantRepo.equipmentInLine('line-f2-c', atT0).sort()
+    const lineABefore = (await ctx.plantRepo.equipmentInLine('line-f1-a', atT0)).sort()
+    const lineBBefore = (await ctx.plantRepo.equipmentInLine('line-f1-b', atT0)).sort()
+    const lineC = (await ctx.plantRepo.equipmentInLine('line-f2-c', atT0)).sort()
 
     assert(lineABefore.includes('press01') && lineABefore.includes('press02'), `A 线早期应含 press01/02：${lineABefore}`)
     assert(lineBBefore.length === 0, `B 线早期应为空：${lineBBefore}`)
@@ -144,7 +144,7 @@ await scenario('V1', '多工厂多产线：资源层级完整且设备归属按�
 
     return `2 工厂 / 4 产线 / 5 设备；A 线 ${lineABefore.join(',')}；C 线 ${lineC.join(',')}`
   } finally {
-    ctx.close()
+    await ctx.close()
   }
 })
 
@@ -152,9 +152,9 @@ await scenario('V1', '多工厂多产线：资源层级完整且设备归属按�
 /* V2 共享采集端点                                                    */
 /* ================================================================== */
 
-await scenario('V2', '一个采集端点服务两台设备：通道映射到各自逻辑点位与设备', () => {
+await scenario('V2', '一个采集端点服务两台设备：通道映射到各自逻辑点位与设备', async () => {
   const plant = buildMultiPlant()
-  const ctx = setup(plant, T0 + 1000)
+  const ctx = await setup(plant, T0 + 1000)
   try {
     const devices = compileCollectorDevices(plant, 'collector-01', T0 + 1000)
     const shared = devices.filter((d) => d.port === 15121)
@@ -174,9 +174,9 @@ await scenario('V2', '一个采集端点服务两台设备：通道映射到各�
     assert(p1.instanceId === 'press01@ep-shared-1', `实例标识 ${p1.instanceId}`)
 
     // 事件归属：同一端点产生的两个设备事件进入各自设备流
-    ctx.service.ingest([sig('press01', 'press01.di01', 'DI-01', 1, T0 + 2000), sig('press02', 'press02.di01', 'DI-01', 1, T0 + 2000)])
-    const p1Events = ctx.service.listEvents({ equipmentId: 'press01' })
-    const p2Events = ctx.service.listEvents({ equipmentId: 'press02' })
+    await ctx.service.ingest([sig('press01', 'press01.di01', 'DI-01', 1, T0 + 2000), sig('press02', 'press02.di01', 'DI-01', 1, T0 + 2000)])
+    const p1Events = await ctx.service.listEvents({ equipmentId: 'press01' })
+    const p2Events = await ctx.service.listEvents({ equipmentId: 'press02' })
     assert(p1Events.length === 1 && p2Events.length === 1, `事件分流失败：${p1Events.length}/${p2Events.length}`)
 
     const p1Runtime = compileSnapshot(
@@ -188,7 +188,7 @@ await scenario('V2', '一个采集端点服务两台设备：通道映射到各�
 
     return `共享端点 :15121 → press01(${p1.points.map((p) => p.channel).join('/')}) + press02(${p2.points.map((p) => p.channel).join('/')})`
   } finally {
-    ctx.close()
+    await ctx.close()
   }
 })
 
@@ -196,9 +196,9 @@ await scenario('V2', '一个采集端点服务两台设备：通道映射到各�
 /* V3 单设备多采集源                                                  */
 /* ================================================================== */
 
-await scenario('V3', '一台设备从两个采集端点取信号：事件进入同一设备流，各自保留质量与时间', () => {
+await scenario('V3', '一台设备从两个采集端点取信号：事件进入同一设备流，各自保留质量与时间', async () => {
   const plant = buildMultiPlant()
-  const ctx = setup(plant, T0 + 1000)
+  const ctx = await setup(plant, T0 + 1000)
   try {
     const devices = compileCollectorDevices(plant, 'collector-02', T0 + 1000)
     const instances = devices.filter((d) => d.equipmentId === 'press03')
@@ -210,11 +210,11 @@ await scenario('V3', '一台设备从两个采集端点取信号：事件进入�
     const ports = instances.map((d) => d.port).sort((a, b) => a - b)
     assert(ports.join(',') === '15122,15123', `端点端口 ${ports}`)
 
-    ctx.service.ingest([
+    await ctx.service.ingest([
       { ...sig('press03', 'press03.di01', 'DI-01', 1, T0 + 2000), quality: 'good' as const },
       { ...sig('press03', 'press03.di02', 'DI-02', 1, T0 + 2500), quality: 'uncertain' as const },
     ])
-    const events = ctx.service.listEvents({ equipmentId: 'press03' }).filter((e) => e.kind === 'signal')
+    const events = (await ctx.service.listEvents({ equipmentId: 'press03' })).filter((e) => e.kind === 'signal')
     assert(events.length === 2, `设备流事件数 ${events.length}`)
     assert(new Set(events.map((e) => e.pointId)).size === 2, '两个点位应进入同一设备流')
     const q = events.map((e) => e.quality).sort().join(',')
@@ -222,7 +222,7 @@ await scenario('V3', '一台设备从两个采集端点取信号：事件进入�
 
     return `press03 ← :15122 DI-01(good) + :15123 DI-02(uncertain)，同一事件流`
   } finally {
-    ctx.close()
+    await ctx.close()
   }
 })
 
@@ -230,11 +230,11 @@ await scenario('V3', '一台设备从两个采集端点取信号：事件进入�
 /* V4 传感器扩展（2 DI → 3 DI）                                        */
 /* ================================================================== */
 
-await scenario('V4', '压力机从 2 DI 扩到 3 DI：身份不变、历史可查、规则仍按原两路运行', () => {
+await scenario('V4', '压力机从 2 DI 扩到 3 DI：身份不变、历史可查、规则仍按原两路运行', async () => {
   const plant = buildMultiPlant()
   const before = compilePlant(plant, { at: T0 + 1000 })
   const after = compilePlant(plant, { at: T2 + 1000 })
-  const ctx = setup(plant, T2 + 1000)
+  const ctx = await setup(plant, T2 + 1000)
   try {
     const p1Before = before.equipment.find((e) => e.config.id === 'press01')!.config
     const p1After = after.equipment.find((e) => e.config.id === 'press01')!.config
@@ -254,28 +254,29 @@ await scenario('V4', '压力机从 2 DI 扩到 3 DI：身份不变、历史可�
 
     // 历史事件仍可查询；新点位可采集
     const oldTs = T0 + 10_000
-    ctx.service.ingest([
+    await ctx.service.ingest([
       sig('press01', 'press01.di01', 'DI-01', 1, oldTs),
       sig('press01', 'press01.di02', 'DI-02', 1, oldTs + 900),
       sig('press01', 'press01.di02', 'DI-02', 0, oldTs + 1400),
       sig('press01', 'press01.di01', 'DI-01', 0, oldTs + 1750),
       sig('press01', 'press01.di03', 'DI-03', 1, T2 + 5000),
     ])
-    const oldEvents = ctx.service.listEvents({ equipmentId: 'press01', to: T2 }).filter((e) => e.kind === 'signal')
+    const oldEvents = (await ctx.service.listEvents({ equipmentId: 'press01', to: T2 })).filter((e) => e.kind === 'signal')
     assert(oldEvents.length === 4, `历史事件 ${oldEvents.length} ≠ 4`)
-    const newEvents = ctx.service.listEvents({ equipmentId: 'press01', from: T2 }).filter((e) => e.kind === 'signal')
+    const newEvents = (await ctx.service.listEvents({ equipmentId: 'press01', from: T2 })).filter((e) => e.kind === 'signal')
     assert(newEvents.length === 1, `新点位事件 ${newEvents.length}`)
 
-    const cycles = ctx.service.listCycles({ equipmentId: 'press01' })
+    const cycles = await ctx.service.listCycles({ equipmentId: 'press01' })
     assert(cycles.length === 1, `周期数 ${cycles.length}`)
-    const phaseKeys = new Set(ctx.service.recompute(p1After, T2 + 6000).runtime.phases.map((p) => p.phase))
+    const recomputedV4 = await ctx.service.recompute(p1After, T2 + 6000)
+    const phaseKeys = new Set(recomputedV4.runtime.phases.map((p) => p.phase))
     for (const key of phaseKeys) {
       assert(['pressing', 'bottom', 'returning', 'idle'].includes(key), `出现未定义阶段：${key}`)
     }
 
     return `点位 2 → 3（press01.di01/di02 不变，新增 di03），规则角色仍为 start/bottom，历史 4 条事件可查`
   } finally {
-    ctx.close()
+    await ctx.close()
   }
 })
 
@@ -283,10 +284,10 @@ await scenario('V4', '压力机从 2 DI 扩到 3 DI：身份不变、历史可�
 /* V5 新设备类型（无规则实现）                                         */
 /* ================================================================== */
 
-await scenario('V5', '未配置规则的设备类型：可注册采集、存原始事件，但明确无阶段/周期', () => {
+await scenario('V5', '未配置规则的设备类型：可注册采集、存原始事件，但明确无阶段/周期', async () => {
   const plant = buildMultiPlant()
   const at = T0 + 1000
-  const ctx = setup(plant, at)
+  const ctx = await setup(plant, at)
   try {
     const compiled = compilePlant(plant, { at })
     const conveyor = compiled.equipment.find((e) => e.config.id === 'conveyor01')!
@@ -294,14 +295,14 @@ await scenario('V5', '未配置规则的设备类型：可注册采集、存原�
     assert(conveyor.config.rule.type === 'unconfigured', `规则类型 ${conveyor.config.rule.type}`)
 
     // 采集原始事件
-    ctx.service.ingest([
+    await ctx.service.ingest([
       sig('conveyor01', 'conveyor01.di01', 'DI-01', 1, at + 1000),
       sig('conveyor01', 'conveyor01.di02', 'DI-02', 1, at + 2000),
       sig('conveyor01', 'conveyor01.di01', 'DI-01', 0, at + 3000),
     ])
-    const events = ctx.service.listEvents({ equipmentId: 'conveyor01' }).filter((e) => e.kind === 'signal')
+    const events = (await ctx.service.listEvents({ equipmentId: 'conveyor01' })).filter((e) => e.kind === 'signal')
     assert(events.length === 3, `原始事件 ${events.length}`)
-    assert(ctx.service.listCycles({ equipmentId: 'conveyor01' }).length === 0, '未配置规则不应产生周期')
+    assert((await ctx.service.listCycles({ equipmentId: 'conveyor01' })).length === 0, '未配置规则不应产生周期')
 
     const runtime = compileSnapshot(conveyor.config, events, at + 4000).runtime
     assert(runtime.phases.length === 0, `阶段数 ${runtime.phases.length}（应为 0）`)
@@ -312,7 +313,7 @@ await scenario('V5', '未配置规则的设备类型：可注册采集、存原�
 
     return `conveyor01：${events.length} 条原始事件入库，0 周期/0 阶段，state=unknown(uncertain)，电平已记录`
   } finally {
-    ctx.close()
+    await ctx.close()
   }
 })
 
@@ -320,14 +321,14 @@ await scenario('V5', '未配置规则的设备类型：可注册采集、存原�
 /* V6 规则版本切换                                                    */
 /* ================================================================== */
 
-await scenario('V6', '规则版本按生效区间解析；重算结果标注所用版本（历史归属可追溯）', () => {
+await scenario('V6', '规则版本按生效区间解析；重算结果标注所用版本（历史归属可追溯）', async () => {
   const plant = buildMultiPlant()
-  const ctx = setup(plant, T0 + 1000)
+  const ctx = await setup(plant, T0 + 1000)
   try {
     // 时间点解析
-    assert(ctx.plantRepo.ruleVersionAt('press03', T0 + 1000) === 'PRESS-RULE-v1', 'T0 应解析到 v1')
-    assert(ctx.plantRepo.ruleVersionAt('press03', T2 + 1000) === 'PRESS-RULE-v2', 'T2 后应解析到 v2')
-    assert(ctx.plantRepo.ruleVersionAt('press01', T2 + 1000) === 'PRESS-RULE-v1', 'press01 应仍为 v1')
+    assert(await ctx.plantRepo.ruleVersionAt('press03', T0 + 1000) === 'PRESS-RULE-v1', 'T0 应解析到 v1')
+    assert(await ctx.plantRepo.ruleVersionAt('press03', T2 + 1000) === 'PRESS-RULE-v2', 'T2 后应解析到 v2')
+    assert(await ctx.plantRepo.ruleVersionAt('press01', T2 + 1000) === 'PRESS-RULE-v1', 'press01 应仍为 v1')
 
     const v1 = compilePlant(plant, { at: T0 + 1000 }).equipment.find((e) => e.config.id === 'press03')!.config
     const v2 = compilePlant(plant, { at: T2 + 1000 }).equipment.find((e) => e.config.id === 'press03')!.config
@@ -344,7 +345,7 @@ await scenario('V6', '规则版本按生效区间解析；重算结果标注所�
       sig('press03', 'press03.di02', 'DI-02', 0, ts + 1400),
       sig('press03', 'press03.di01', 'DI-01', 0, ts + 1750),
     ]
-    ctx.service.ingest(events, { now: ts + 3000 })
+    await ctx.service.ingest(events, { now: ts + 3000 })
     const cyclesV1 = compileSnapshot(v1, events, ts + 3000).runtime.cycles
     const cyclesV2 = compileSnapshot(v2, events, ts + 3000).runtime.cycles
     assert(cyclesV1.length === 1 && cyclesV2.length === 1, '两版本都应算出 1 个周期')
@@ -354,7 +355,7 @@ await scenario('V6', '规则版本按生效区间解析；重算结果标注所�
 
     return `press03: T0→v1、T2→v2；同一事实重算分别标注 v1/v2，cycleKey 不冲突`
   } finally {
-    ctx.close()
+    await ctx.close()
   }
 })
 
@@ -362,9 +363,9 @@ await scenario('V6', '规则版本按生效区间解析；重算结果标注所�
 /* V7 设备迁移                                                        */
 /* ================================================================== */
 
-await scenario('V7', '设备从 A 线迁至 B 线：历史归属不随当前产线漂移', () => {
+await scenario('V7', '设备从 A 线迁至 B 线：历史归属不随当前产线漂移', async () => {
   const plant = buildMultiPlant()
-  const ctx = setup(plant, T0 + 1000)
+  const ctx = await setup(plant, T0 + 1000)
   try {
     // 迁移前（T0 附近）与迁移后（T1 之后）各产生一个周期
     const beforeTs = T0 + 60_000
@@ -376,16 +377,16 @@ await scenario('V7', '设备从 A 线迁至 B 线：历史归属不随当前产�
       sig('press02', 'press02.di01', 'DI-01', 0, base + 1750),
     ].map((e) => ({ ...e, id: `${e.id}-${seqId}` }))
 
-    ctx.service.ingest(mkCycle(beforeTs, 1), { now: afterTs + 5000 })
-    ctx.service.ingest(mkCycle(afterTs, 2), { now: afterTs + 5000 })
+    await ctx.service.ingest(mkCycle(beforeTs, 1), { now: afterTs + 5000 })
+    await ctx.service.ingest(mkCycle(afterTs, 2), { now: afterTs + 5000 })
 
-    const allCycles = ctx.service.listCycles({ equipmentId: 'press02' })
+    const allCycles = await ctx.service.listCycles({ equipmentId: 'press02' })
     assert(allCycles.length === 2, `周期数 ${allCycles.length}`)
 
-    const lineABefore = ctx.plantRepo.cycleCountByLine('line-f1-a', T0, T1 - 1)
-    const lineBBefore = ctx.plantRepo.cycleCountByLine('line-f1-b', T0, T1 - 1)
-    const lineAAfter = ctx.plantRepo.cycleCountByLine('line-f1-a', T1, T1 + 3600_000)
-    const lineBAfter = ctx.plantRepo.cycleCountByLine('line-f1-b', T1, T1 + 3600_000)
+    const lineABefore = await ctx.plantRepo.cycleCountByLine('line-f1-a', T0, T1 - 1)
+    const lineBBefore = await ctx.plantRepo.cycleCountByLine('line-f1-b', T0, T1 - 1)
+    const lineAAfter = await ctx.plantRepo.cycleCountByLine('line-f1-a', T1, T1 + 3600_000)
+    const lineBAfter = await ctx.plantRepo.cycleCountByLine('line-f1-b', T1, T1 + 3600_000)
 
     assert(lineABefore === 1, `迁移前 A 线应计 1 个，实际 ${lineABefore}`)
     assert(lineBBefore === 0, `迁移前 B 线应计 0，实际 ${lineBBefore}`)
@@ -394,7 +395,7 @@ await scenario('V7', '设备从 A 线迁至 B 线：历史归属不随当前产�
 
     return `press02：T0 周期→A 线（1），T1 后周期→B 线（1）；历史归属未漂移`
   } finally {
-    ctx.close()
+    await ctx.close()
   }
 })
 
@@ -444,16 +445,16 @@ await scenario('V8', 'POC 配置（4 设备/7 点位）编译结果与原运行�
 /* V9 Schema 迁移（P003.1 → P004）                                     */
 /* ================================================================== */
 
-await scenario('V9', '旧库迁移：事实身份/时间戳/幂等键不变，派生可重算一致，重复迁移幂等', () => {
+await scenario('V9', '旧库迁移：事实身份/时间戳/幂等键不变，派生可重算一致，重复迁移幂等', async () => {
   const path = freshDbPath('legacy')
-  const legacy = new SqliteDatabase(path)
-  legacy.exec(LEGACY_SCHEMA)
+  const legacy = await openDatabase(path, { migrate: false })
+  await legacy.exec(LEGACY_SCHEMA)
   const legacyRepo = new Repository(legacy)
-  legacyRepo.upsertEquipment(DEFAULT_EQUIPMENT, T0)
+  await legacyRepo.upsertEquipment(DEFAULT_EQUIPMENT, T0)
   const legacyService = new IngestionService(legacyRepo, DEFAULT_EQUIPMENT)
 
   const ts = T0 + 100_000
-  legacyService.ingest(
+  await legacyService.ingest(
     [
       sig('press01', 'press01.di01', 'DI-01', 1, ts),
       sig('press01', 'press01.di02', 'DI-02', 1, ts + 900),
@@ -467,12 +468,12 @@ await scenario('V9', '旧库迁移：事实身份/时间戳/幂等键不变，�
     { now: ts + 8000 },
   )
 
-  const before = snapshotFacts(legacy)
-  const cyclesBefore = legacyService.listCycles({}).map((c) => [c.cycleKey, Math.round(c.metric.valueMs), c.status])
+  const before = await snapshotFacts(legacy)
+  const cyclesBefore = (await legacyService.listCycles({})).map((c) => [c.cycleKey, Math.round(c.metric.valueMs), c.status])
   assert(before.signal_event === 6 && before.system_event === 2, `事实数 ${before.signal_event}/${before.system_event}`)
   assert(cyclesBefore.length >= 2, `迁移前周期数 ${cyclesBefore.length}`)
 
-  const report = migrateToP004(legacy, SCHEMA_SQLITE, DEFAULT_EQUIPMENT, ts + 9000)
+  const report = await migrateToP004(legacy, SCHEMA_SQLITE, DEFAULT_EQUIPMENT, ts + 9000)
   assert(report.preserved, `事实被改变：${JSON.stringify(report.factsBefore)} → ${JSON.stringify(report.factsAfter)}`)
   assert(report.entityCounts.equipment_type === 2, `设备类型 ${report.entityCounts.equipment_type}`)
   assert(report.entityCounts.acquisition_endpoint === 4, `端点 ${report.entityCounts.acquisition_endpoint}`)
@@ -480,22 +481,22 @@ await scenario('V9', '旧库迁移：事实身份/时间戳/幂等键不变，�
   assert(report.entityCounts.rule_version_def >= 2, `规则版本 ${report.entityCounts.rule_version_def}`)
 
   // 迁移后重算与迁移前一致
-  const cyclesAfter = legacyService.listCycles({}).map((c) => [c.cycleKey, Math.round(c.metric.valueMs), c.status])
+  const cyclesAfter = (await legacyService.listCycles({})).map((c) => [c.cycleKey, Math.round(c.metric.valueMs), c.status])
   assert(JSON.stringify(cyclesAfter) === JSON.stringify(cyclesBefore), '迁移后周期不一致')
-  const recomputed = legacyService.recompute(DEFAULT_EQUIPMENT[0], ts + 9000)
+  const recomputed = await legacyService.recompute(DEFAULT_EQUIPMENT[0], ts + 9000)
   assert(
     recomputed.runtime.cycles.some((c) => Math.round(c.metric.valueMs) === 900),
     '迁移后重算未得到 900ms 下压段',
   )
 
   // 幂等：再迁移一次，实体与事实都不重复
-  const counts1 = new PlantRepository(legacy).counts()
-  migrateToP004(legacy, SCHEMA_SQLITE, DEFAULT_EQUIPMENT, ts + 10_000)
-  const counts2 = new PlantRepository(legacy).counts()
+  const counts1 = await new PlantRepository(legacy).counts()
+  await migrateToP004(legacy, SCHEMA_SQLITE, DEFAULT_EQUIPMENT, ts + 10_000)
+  const counts2 = await new PlantRepository(legacy).counts()
   assert(JSON.stringify(counts1) === JSON.stringify(counts2), '重复迁移产生了重复实体')
-  assert(snapshotFacts(legacy).signal_event === before.signal_event, '重复迁移改变了事实数')
+  assert((await snapshotFacts(legacy)).signal_event === before.signal_event, '重复迁移改变了事实数')
 
-  legacy.close()
+  await legacy.close()
   return `事实 ${before.signal_event}+${before.system_event} 条完好；回填 类型2/端点4/绑定7；重算周期一致；二次迁移幂等`
 })
 
@@ -503,11 +504,11 @@ await scenario('V9', '旧库迁移：事实身份/时间戳/幂等键不变，�
 /* V10 OEE 模型                                                       */
 /* ================================================================== */
 
-await scenario('V10', 'OEE 基础模型可表达班次/上下文/停机/计数，且动作周期≠合格产量', () => {
+await scenario('V10', 'OEE 基础模型可表达班次/上下文/停机/计数，且动作周期≠合格产量', async () => {
   const plant = buildMultiPlant()
-  const ctx = setup(plant, T2 + 1000)
+  const ctx = await setup(plant, T2 + 1000)
   try {
-    const counts = ctx.plantRepo.counts()
+    const counts = await ctx.plantRepo.counts()
     assert(counts.equipment_operating_state === 2, `运行状态记录 ${counts.equipment_operating_state}`)
     assert(counts.downtime_record === 1, `停机记录 ${counts.downtime_record}`)
     assert(counts.count_record === 2, `计数记录 ${counts.count_record}`)
@@ -515,23 +516,24 @@ await scenario('V10', 'OEE 基础模型可表达班次/上下文/停机/计数�
 
     // 动作周期与产量记录是不同实体：不能互相推导
     const ts = T2 + 10_000
-    ctx.service.ingest([
+    await ctx.service.ingest([
       sig('press01', 'press01.di01', 'DI-01', 1, ts),
       sig('press01', 'press01.di02', 'DI-02', 1, ts + 900),
       sig('press01', 'press01.di02', 'DI-02', 0, ts + 1400),
       sig('press01', 'press01.di01', 'DI-01', 0, ts + 1750),
     ])
-    const cycles = ctx.service.listCycles({ equipmentId: 'press01' })
+    const cycles = await ctx.service.listCycles({ equipmentId: 'press01' })
     assert(cycles.length === 1, `周期数 ${cycles.length}`)
 
-    const good = ctx.db.get<{ q: number }>(
+    const goodRow = await ctx.db.get<{ q: number }>(
       "SELECT quantity AS q FROM count_record WHERE equipment_id = 'press01' AND kind = 'good'",
-    )!.q
+    )
+    const good = goodRow!.q
     assert(good === 1180, `合格数 ${good}`)
     assert(good !== (cycles.length as number), '不得把周期数等同于合格产量')
 
     // 运行状态必须带来源，且与工艺阶段分离
-    const states = ctx.db.all<{ state: string; source: string }>(
+    const states = await ctx.db.all<{ state: string; source: string }>(
       "SELECT state, source FROM equipment_operating_state WHERE equipment_id = 'press01'",
     )
     assert(states.every((s) => ['plc', 'sensor', 'rule-derived', 'manual'].includes(s.source)), '运行状态缺少合法来源')
@@ -547,7 +549,7 @@ await scenario('V10', 'OEE 基础模型可表达班次/上下文/停机/计数�
 
     return `班次2/上下文1/运行状态2/停机1/计数2/口径1；周期1 ≠ 合格数1180；缺 planned-time 时 readiness=false`
   } finally {
-    ctx.close()
+    await ctx.close()
   }
 })
 
@@ -555,46 +557,47 @@ await scenario('V10', 'OEE 基础模型可表达班次/上下文/停机/计数�
 /* C1 配置生命周期（草稿→校验→生效→回滚）                              */
 /* ================================================================== */
 
-await scenario('C1', '配置生命周期：非法配置拒绝生效，合法配置可生效并回滚到历史版本', () => {
-  const ctx = setup(buildPocPlant(), T0 + 1000)
+await scenario('C1', '配置生命周期：非法配置拒绝生效，合法配置可生效并回滚到历史版本', async () => {
+  const ctx = await setup(buildPocPlant(), T0 + 1000)
   try {
     const store = new ConfigStore(ctx.db)
     const good = buildPocPlant()
     const bad: PlantConfig = { ...buildMultiPlant(), points: [] }
 
-    const goodRecord = store.saveDraft({ kind: 'plant', version: 'poc-v1', payload: good, issues: [] })
+    const goodRecord = await store.saveDraft({ kind: 'plant', version: 'poc-v1', payload: good, issues: [] })
     assert(goodRecord.status === 'draft', `草稿状态 ${goodRecord.status}`)
 
     const badIssues = validatePlantConfig(bad)
-    const badRecord = store.saveDraft({ kind: 'plant', version: 'broken-v1', payload: bad, issues: badIssues })
+    const badRecord = await store.saveDraft({ kind: 'plant', version: 'broken-v1', payload: bad, issues: badIssues })
     assert(badRecord.status === 'rejected', `非法配置状态 ${badRecord.status}`)
 
     let blocked = false
     try {
-      store.activate(badRecord.configVersionId)
+      await store.activate(badRecord.configVersionId)
     } catch {
       blocked = true
     }
     assert(blocked, '非法配置竟然可以生效')
 
-    const active = store.activate(goodRecord.configVersionId)
+    const active = await store.activate(goodRecord.configVersionId)
     assert(active.status === 'active', `生效状态 ${active.status}`)
-    assert(store.active('plant')?.configVersionId === goodRecord.configVersionId, '当前生效版本不正确')
+    assert((await store.active('plant'))?.configVersionId === goodRecord.configVersionId, '当前生效版本不正确')
 
     // 新版本生效 → 旧版本自动归档
-    const second = store.saveDraft({ kind: 'plant', version: 'poc-v1-1', payload: good, issues: [] })
-    store.activate(second.configVersionId)
-    const archived = store.get(goodRecord.configVersionId)!
-    assert(archived.status === 'archived', `旧版本状态 ${archived.status}`)
+    const second = await store.saveDraft({ kind: 'plant', version: 'poc-v1-1', payload: good, issues: [] })
+    await store.activate(second.configVersionId)
+    const archived = await store.get(goodRecord.configVersionId)
+    assert(archived?.status === 'archived', `旧版本状态 ${archived?.status}`)
 
     // 回滚
-    store.rollback(goodRecord.configVersionId)
-    assert(store.active('plant')?.configVersionId === goodRecord.configVersionId, '回滚未生效')
-    assert(store.list('plant').length === 3, `版本历史 ${store.list('plant').length}`)
+    await store.rollback(goodRecord.configVersionId)
+    assert((await store.active('plant'))?.configVersionId === goodRecord.configVersionId, '回滚未生效')
+    const versions = await store.list('plant')
+    assert(versions.length === 3, `版本历史 ${versions.length}`)
 
     return `非法版本被拒（${badIssues.filter((i) => i.severity === 'error').length} 项错误）且无法生效；生效→归档→回滚链路正确`
   } finally {
-    ctx.close()
+    await ctx.close()
   }
 })
 
@@ -639,7 +642,7 @@ const md = [
   '',
 ].join('\n')
 
-import('node:fs').then((fs) => {
+await await import('node:fs').then((fs) => {
   fs.writeFileSync(resolve(ROOT, 'docs/p004-verification.md'), md, 'utf8')
   console.log(`\n===== P004 验证 ${finalPassed}/${results.length} 通过，${finalFailed.length} 失败 =====`)
   if (finalFailed.length) console.log(finalFailed.map((f) => `- ${f.id} ${f.name} :: ${f.detail}`).join('\n'))
