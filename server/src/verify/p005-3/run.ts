@@ -74,6 +74,24 @@ async function resetTestDb(db: SqlDatabase): Promise<void> {
   }
 }
 
+/** F03：记录只读事务调用次数，证明前置检查失败时未读取事件 */
+function countReads(db: SqlDatabase): { db: SqlDatabase; reads: { count: number } } {
+  const reads = { count: 0 }
+  const proxy = new Proxy(db, {
+    get(target, key, receiver) {
+      if (key === 'readOnly') {
+        return (fn: Parameters<SqlDatabase['readOnly']>[0]) => {
+          reads.count += 1
+          return target.readOnly(fn)
+        }
+      }
+      const value = Reflect.get(target, key, receiver)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+  return { db: proxy, reads }
+}
+
 async function pgCtx(): Promise<{ db: SqlDatabase; repo: Repository; close: () => Promise<void> }> {
   const db = await openDatabase(PG_URL)
   await resetTestDb(db)
@@ -754,6 +772,7 @@ await scenario('R10', '按既有 Manifest 重放：合法补录后检测 INPUT_D
 
     const result = await replayFromManifest({ db: ctx.db, replayRepo: repo }, original.replayId)
     assert(result.drift.detected, '未检测到输入漂移')
+    assert(result.drift.checked === true, '漂移检查应标记为已检查（checked=true）')
     assert(result.drift.actualCount > result.drift.expectedCount, `事件数未变化：${result.drift.expectedCount} → ${result.drift.actualCount}`)
     assert(result.manifest.status === 'failed', `漂移记录状态 ${result.manifest.status}`)
     assert(result.manifest.errorCode === 'INPUT_DRIFT', `漂移错误码 ${result.manifest.errorCode}`)
@@ -1193,6 +1212,7 @@ await scenario('R13', '受控并发补录：replayFromManifest 全路径复用�
       },
     })
     assert(injected, '受控补录未执行')
+    assert(rerun.drift.checked === true, '重跑应完成漂移检查（checked=true）')
     assert(rerun.drift.detected === false, `快照已确定后补录不应判为漂移：${JSON.stringify(rerun.drift)}`)
     assert(rerun.manifest.status === 'completed', `重跑未完成：${rerun.manifest.errorCode}`)
     assert(rerun.report!.input.eventCount === stored.eventCount, `计算输入被并发补录污染：${stored.eventCount} → ${rerun.report!.input.eventCount}`)
@@ -1269,7 +1289,7 @@ await scenario('R14', 'Verify 只校验请求设备：快照含其它设备也�
 /* R15 失败 Replay 保留输入快照                                        */
 /* ================================================================== */
 
-await scenario('R15-1', '执行失败仍保存输入快照：重跑不误判漂移并能完成', async () => {
+await scenario('R15-1', '计算器内部失败仍保存输入快照：重跑不误判漂移并能完成', async () => {
   const ctx = await pgCtx()
   try {
     const now = Date.now()
@@ -1286,28 +1306,37 @@ await scenario('R15-1', '执行失败仍保存输入快照：重跑不误判漂�
       configVersionId: 'test-snapshot',
     }
 
-    // 注入一次真实计算失败（快照建立之后、计算之前抛出）
+    /**
+     * F01：一次性故障注入放在**实际计算器调用位置**（beforeCompute 紧邻
+     * computeReplayForEquipment 调用），而不是计算开始之前的钩子。
+     * 只有第一次调用抛错，重跑时不再注入。
+     */
+    const computeCalls: string[] = []
     const failedRun = await runReplay(
       { db: ctx.db, replayRepo: repo },
       {
         ...request,
         hooks: {
-          afterSnapshotLoaded: () => {
-            throw new Error('注入：计算阶段故障')
+          beforeCompute: (equipmentId) => {
+            computeCalls.push(equipmentId)
+            throw new Error('注入：计算器内部故障（derive 调用点）')
           },
         },
       },
     )
+    assert(computeCalls.length === 1 && computeCalls[0] === 'press03', `计算器未被调用：${JSON.stringify(computeCalls)}`)
     assert(failedRun.manifest.status === 'failed', `应失败，实际 ${failedRun.manifest.status}`)
     const failedStored = (await repo.get(failedRun.manifest.replayId))!
     assert(failedStored.eventCount === 8, `失败记录未保存事件数：${failedStored.eventCount}`)
     assert(failedStored.eventDigest.length === 64, `失败记录未保存摘要：${failedStored.eventDigest}`)
     assert(failedStored.inputSnapshotAt != null, '失败记录缺少输入快照标记')
-    assert(failedStored.errorCode !== 'INPUT_DRIFT', `普通执行失败被伪装成漂移：${failedStored.errorCode}`)
+    assert(failedStored.errorCode === 'REPLAY_EXEC_FAILED', `计算失败错误码应为 REPLAY_EXEC_FAILED，实际 ${failedStored.errorCode}`)
+    assert(/计算器内部故障/.test(failedStored.errorMessage ?? ''), `失败信息未保留计算器异常：${failedStored.errorMessage}`)
 
     // 不修改任何事件，再次重跑 → 不应误判漂移，且能正常完成
     const rerun = await replayFromManifest({ db: ctx.db, replayRepo: repo }, failedStored.replayId)
     assert(rerun.drift.detected === false, `重跑被误判为 INPUT_DRIFT：${JSON.stringify(rerun.drift)}`)
+    assert(rerun.drift.checked === true, '正常重跑应完成漂移检查（checked=true）')
     assert(rerun.manifest.status === 'completed', `重跑未完成：${rerun.manifest.errorCode} ${rerun.manifest.errorMessage}`)
     assert(rerun.manifest.errorCode == null, `重跑残留错误码：${rerun.manifest.errorCode}`)
     const original = (await repo.get(failedStored.replayId))!
@@ -1318,7 +1347,7 @@ await scenario('R15-1', '执行失败仍保存输入快照：重跑不误判漂�
   }
 })
 
-await scenario('R15-2', '快照建立前的失败 → INPUT_SNAPSHOT_UNAVAILABLE（不误报漂移）', async () => {
+await scenario('R15-2', '快照建立前的失败 → REPLAY_SNAPSHOT_UNAVAILABLE（不误报漂移）', async () => {
   const ctx = await pgCtx()
   try {
     const now = Date.now()
@@ -1345,7 +1374,8 @@ await scenario('R15-2', '快照建立前的失败 → INPUT_SNAPSHOT_UNAVAILABLE
 
     const rerun = await replayFromManifest({ db: ctx.db, replayRepo: repo }, stored.replayId)
     assert(rerun.manifest.status === 'failed', '无快照的 Manifest 不应执行')
-    assert(rerun.manifest.errorCode === 'INPUT_SNAPSHOT_UNAVAILABLE', `错误码 ${rerun.manifest.errorCode}（不得为 INPUT_DRIFT）`)
+    assert(rerun.manifest.errorCode === 'REPLAY_SNAPSHOT_UNAVAILABLE', `错误码 ${rerun.manifest.errorCode}（统一为 REPLAY_SNAPSHOT_UNAVAILABLE，不得为 INPUT_DRIFT）`)
+    assert(rerun.drift.checked === false, '未建立快照时漂移检查应为未检查（checked=false）')
     assert(!/漂移/.test(rerun.manifest.errorMessage ?? '') || /无法判定/.test(rerun.manifest.errorMessage ?? ''), `错误信息误报漂移：${rerun.manifest.errorMessage}`)
     return `无快照失败 → 重跑 ${rerun.manifest.errorCode}；未误报 INPUT_DRIFT`
   } finally {
@@ -1357,7 +1387,7 @@ await scenario('R15-2', '快照建立前的失败 → INPUT_SNAPSHOT_UNAVAILABLE
 /* R16 计算引擎版本一致性                                              */
 /* ================================================================== */
 
-await scenario('R16', '引擎版本不一致时拒绝复现（不冒用当前算法），原 Manifest 不变', async () => {
+await scenario('R16-calc', 'calculatorVersion 不一致：拒绝复现、不读事件、原 Manifest 不变', async () => {
   const ctx = await pgCtx()
   try {
     const now = Date.now()
@@ -1378,26 +1408,71 @@ await scenario('R16', '引擎版本不一致时拒绝复现（不冒用当前算
     )
     const base = (await repo.get(first.manifest.replayId))!
 
-    // 正常版本：可复现
+    // 对照组：正常版本可复现
     const ok = await replayFromManifest({ db: ctx.db, replayRepo: repo }, base.replayId)
     assert(ok.manifest.status === 'completed', `正常版本重跑失败：${ok.manifest.errorCode}`)
 
-    // 人为构造旧计算器版本的 Manifest（快照字段完整，仅版本不同）
-    const legacyId = `replay-legacy-engine-${Date.now()}`
+    const legacyId = `replay-legacy-calc-${Date.now()}`
     await repo.insert({ ...base, replayId: legacyId, createdAt: now, calculatorVersion: 'derive-v0-legacy', report: base.report })
-    const legacy = await replayFromManifest({ db: ctx.db, replayRepo: repo }, legacyId)
-    assert(legacy.manifest.status === 'failed', `旧引擎版本不应执行：${legacy.manifest.status}`)
+
+    const { db: counting, reads } = countReads(ctx.db)
+    const legacy = await replayFromManifest({ db: counting, replayRepo: repo }, legacyId)
+    assert(legacy.manifest.status === 'failed', `旧计算器版本不应执行：${legacy.manifest.status}`)
     assert(legacy.manifest.errorCode === 'REPLAY_NOT_REPRODUCIBLE', `错误码 ${legacy.manifest.errorCode}`)
+    assert(legacy.report === null, '不兼容版本仍产生了报告（疑似用当前算法计算）')
     assert(
       /derive-v0-legacy/.test(legacy.manifest.errorMessage ?? '') && new RegExp(base.calculatorVersion).test(legacy.manifest.errorMessage ?? ''),
-      `错误信息未记录原版本与当前版本：${legacy.manifest.errorMessage}`,
+      `错误信息未记录原/当前版本：${legacy.manifest.errorMessage}`,
     )
-    assert(legacy.report === null, '不兼容版本仍产生了报告（疑似用当前算法计算）')
+    assert(legacy.drift.checked === false, '版本不兼容时不应进入漂移检查')
+    assert(reads.count === 0, `版本不兼容仍读取了 ${reads.count} 次原始事件`)
 
     const original = (await repo.get(legacyId))!
     assert(original.calculatorVersion === 'derive-v0-legacy', '原 Manifest 版本被改写')
-    assert(original.reportDigest === base.reportDigest, '原 Manifest 报告被覆盖')
-    return `正常版本 completed；旧引擎 ${original.calculatorVersion} → REPLAY_NOT_REPRODUCIBLE（记录原/当前版本，未执行计算）`
+    assert(original.reportDigest === base.reportDigest, '原 Manifest reportDigest 被覆盖')
+    return `calculator 版本不一致 → REPLAY_NOT_REPRODUCIBLE，未读事件（${reads.count} 次读取），原 Manifest/reportDigest 未变`
+  } finally {
+    await ctx.close()
+  }
+})
+
+await scenario('R16-order', 'orderingVersion 不一致：拒绝复现、不读事件、原 Manifest 不变', async () => {
+  const ctx = await pgCtx()
+  try {
+    const now = Date.now()
+    const switchAt = now - 3_600_000
+    const seeded = await seedPress03(ctx, switchAt)
+    const repo = new ReplayRepository(ctx.db)
+    const first = await runReplay(
+      { db: ctx.db, replayRepo: repo },
+      {
+        mode: 'verify',
+        equipmentIds: ['press03'],
+        from: switchAt - 3_600_000,
+        to: now,
+        evaluationAt: now,
+        configSnapshot: seeded.snapshot,
+        configVersionId: 'test-snapshot',
+      },
+    )
+    const base = (await repo.get(first.manifest.replayId))!
+
+    const legacyId = `replay-legacy-order-${Date.now()}`
+    await repo.insert({ ...base, replayId: legacyId, createdAt: now, orderingVersion: 'ordering-v0-legacy', report: base.report })
+
+    const { db: counting, reads } = countReads(ctx.db)
+    const legacy = await replayFromManifest({ db: counting, replayRepo: repo }, legacyId)
+    assert(legacy.manifest.status === 'failed', `旧排序版本不应执行：${legacy.manifest.status}`)
+    assert(legacy.manifest.errorCode === 'REPLAY_NOT_REPRODUCIBLE', `错误码 ${legacy.manifest.errorCode}`)
+    assert(/ordering-v0-legacy/.test(legacy.manifest.errorMessage ?? ''), `错误信息未记录原排序版本：${legacy.manifest.errorMessage}`)
+    assert(legacy.report === null, '排序不兼容仍产生了报告')
+    assert(legacy.drift.checked === false, '排序不兼容时不应进入漂移检查')
+    assert(reads.count === 0, `排序不兼容仍读取了 ${reads.count} 次原始事件`)
+
+    const original = (await repo.get(legacyId))!
+    assert(original.orderingVersion === 'ordering-v0-legacy', '原 Manifest 排序版本被改写')
+    assert(original.reportDigest === base.reportDigest, '原 Manifest reportDigest 被覆盖')
+    return `ordering 版本不一致 → REPLAY_NOT_REPRODUCIBLE，未读事件（${reads.count} 次读取），原 Manifest/reportDigest 未变`
   } finally {
     await ctx.close()
   }

@@ -61,7 +61,11 @@ export interface ReplayRequest {
    */
   preloadedEvents?: EquipmentEvent[]
   /** 测试用受控钩子：事件快照载入后、计算前调用（生产不设置） */
-  hooks?: { afterSnapshotLoaded?: () => Promise<void> | void }
+  hooks?: {
+    afterSnapshotLoaded?: () => Promise<void> | void
+    /** F01：在实际计算器调用位置注入（用于验证计算失败时输入快照仍可靠） */
+    beforeCompute?: (equipmentId: string) => void
+  }
 }
 
 export interface ReplayDeps {
@@ -324,6 +328,7 @@ export async function runReplay(deps: ReplayDeps, request: ReplayRequest): Promi
       const ownEvents = perEquipmentEvents[entry.equipmentId] ?? []
       if (!request.equipmentIds.includes(entry.equipmentId)) continue
       try {
+        request.hooks?.beforeCompute?.(entry.equipmentId)
         const runtime = computeReplayForEquipment(entry, ownEvents, request.evaluationAt)
         results.push({ ...summarizeCycles(runtime), eventCount: ownEvents.length })
       } catch (err) {
@@ -584,6 +589,8 @@ export function buildConfigSnapshot(
 /* ------------------------------------------------------------------ */
 
 export interface InputDrift {
+  /** F03：区分"尚未检查"与"检查后无漂移" */
+  checked: boolean
   detected: boolean
   expectedCount: number
   actualCount: number
@@ -621,23 +628,18 @@ export async function replayFromManifest(
   const source = await deps.replayRepo.get(replayId)
   if (!source) throw new ReplayNotFoundError(replayId)
 
-  // 只读加载当前事实
-  const events = await deps.db.readOnly(async (ro) => {
-    const repo = new Repository(ro)
-    const all: EquipmentEvent[] = []
-    for (const id of source.equipmentIds) {
-      all.push(...(await repo.loadEvents({ equipmentId: id, from: source.rangeFrom, to: source.rangeTo })))
-    }
-    return all
-  })
-  const sorted = sortEventsDeterministic(events)
-  const actualDigest = digestEvents(sorted)
-  const drift: InputDrift = {
-    detected: sorted.length !== source.eventCount || actualDigest !== source.eventDigest,
+  /**
+   * F03：复现前置检查顺序固定为
+   * Manifest → calculatorVersion → orderingVersion → inputSnapshotAt → 读事件 → 摘要 → 漂移 → 计算。
+   * 前置检查未通过时**不读取任何事件**，也不进入计算。
+   */
+  const driftNotChecked: InputDrift = {
+    checked: false,
+    detected: false,
     expectedCount: source.eventCount,
-    actualCount: sorted.length,
+    actualCount: 0,
     expectedDigest: source.eventDigest,
-    actualDigest,
+    actualDigest: '',
   }
 
   /**
@@ -645,9 +647,7 @@ export async function replayFromManifest(
    * Manifest 记录了 calculatorVersion / orderingVersion，但重跑必须校验——
    * 若不一致，绝不使用当前算法"冒充"历史复现。
    */
-  const versionMismatch =
-    source.calculatorVersion !== CALCULATOR_VERSION || source.orderingVersion !== ORDERING_VERSION
-  if (versionMismatch) {
+  if (source.calculatorVersion !== CALCULATOR_VERSION) {
     const now = (deps.now ?? (() => Date.now()))()
     const message =
       `计算引擎不兼容：manifest calculator=${source.calculatorVersion}/ordering=${source.orderingVersion}，` +
@@ -682,7 +682,43 @@ export async function replayFromManifest(
       manifestOrderingVersion: source.orderingVersion,
       currentOrderingVersion: ORDERING_VERSION,
     })
-    return { sourceReplayId: replayId, drift, manifest: failed, report: null }
+    return { sourceReplayId: replayId, drift: driftNotChecked, manifest: failed, report: null }
+  }
+
+  if (source.orderingVersion !== ORDERING_VERSION) {
+    const now = (deps.now ?? (() => Date.now()))()
+    const message =
+      `排序引擎不兼容：manifest ordering=${source.orderingVersion}，当前 ordering=${ORDERING_VERSION}；` +
+      `不使用当前排序冒充历史复现`
+    const failed: ReplayManifest = {
+      ...source,
+      replayId: `replay-notrepro-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: now,
+      startedAt: now,
+      finishedAt: now,
+      durationMs: 0,
+      status: 'failed',
+      errorCode: 'REPLAY_NOT_REPRODUCIBLE',
+      errorMessage: message,
+      report: null,
+      reportDigest: null,
+      verificationStatus: 'unknown',
+      driftOf: replayId,
+      actor: overrides.actor ?? 'system:replay-rerun',
+      source: overrides.source ?? 'replay:rerun',
+    }
+    await deps.replayRepo.insert(failed)
+    await deps.replayRepo.fail(failed.replayId, 'REPLAY_NOT_REPRODUCIBLE', message, now, null)
+    inc(METRIC.replayRuns, 1, { status: 'failed', mode: source.mode })
+    log().error('replay.ordering_version_mismatch', '排序引擎与 Manifest 不一致，拒绝复现', {
+      component: 'replay',
+      replayId: failed.replayId,
+      driftOf: replayId,
+      errorCode: 'REPLAY_NOT_REPRODUCIBLE',
+      manifestOrderingVersion: source.orderingVersion,
+      currentOrderingVersion: ORDERING_VERSION,
+    })
+    return { sourceReplayId: replayId, drift: driftNotChecked, manifest: failed, report: null }
   }
 
   /**
@@ -702,7 +738,7 @@ export async function replayFromManifest(
       finishedAt: now,
       durationMs: 0,
       status: 'failed',
-      errorCode: 'INPUT_SNAPSHOT_UNAVAILABLE',
+      errorCode: 'REPLAY_SNAPSHOT_UNAVAILABLE',
       errorMessage: message,
       report: null,
       reportDigest: null,
@@ -712,7 +748,7 @@ export async function replayFromManifest(
       source: overrides.source ?? 'replay:rerun',
     }
     await deps.replayRepo.insert(failed)
-    await deps.replayRepo.fail(failed.replayId, 'INPUT_SNAPSHOT_UNAVAILABLE', message, now, null)
+    await deps.replayRepo.fail(failed.replayId, 'REPLAY_SNAPSHOT_UNAVAILABLE', message, now, null)
     inc(METRIC.replayRuns, 1, { status: 'failed', mode: source.mode })
     log().warn('replay.snapshot_unavailable', 'Manifest 未建立输入快照', {
       component: 'replay',
@@ -720,7 +756,27 @@ export async function replayFromManifest(
       driftOf: replayId,
       errorCode: 'REPLAY_SNAPSHOT_UNAVAILABLE',
     })
-    return { sourceReplayId: replayId, drift, manifest: failed, report: null }
+    return { sourceReplayId: replayId, drift: driftNotChecked, manifest: failed, report: null }
+  }
+
+  // F03：前置检查（版本 / 快照）全部通过后，才读取原始事件并计算摘要
+  const events = await deps.db.readOnly(async (ro) => {
+    const repo = new Repository(ro)
+    const all: EquipmentEvent[] = []
+    for (const id of source.equipmentIds) {
+      all.push(...(await repo.loadEvents({ equipmentId: id, from: source.rangeFrom, to: source.rangeTo })))
+    }
+    return all
+  })
+  const sorted = sortEventsDeterministic(events)
+  const actualDigest = digestEvents(sorted)
+  const drift: InputDrift = {
+    checked: true,
+    detected: sorted.length !== source.eventCount || actualDigest !== source.eventDigest,
+    expectedCount: source.eventCount,
+    actualCount: sorted.length,
+    expectedDigest: source.eventDigest,
+    actualDigest,
   }
 
   if (drift.detected) {
