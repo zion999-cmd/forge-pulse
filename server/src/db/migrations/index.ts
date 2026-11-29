@@ -29,7 +29,7 @@ export interface MigrationResult {
   baselineDetected: boolean
 }
 
-const MIGRATION_LOCK_KEY = 0x5046_5035 // "PFP5"：仅用于本项目的迁移互斥
+// 迁移互斥锁 ID 由 PostgresDatabase.withMigrationLock 使用（会话级 advisory lock）
 
 /**
  * SQLite 为单写库：同一进程内并发调用 runMigrations 时，
@@ -108,15 +108,15 @@ export async function runMigrations(
   const skipped: string[] = []
   let baselineDetected = false
 
-  const lockAndRun = async () => {
-    await ensureRegistry(db)
-    const done = await appliedVersions(db)
+  const applyAll = async (exec: SqlDatabase) => {
+    await ensureRegistry(exec)
+    const done = await appliedVersions(exec)
 
     // 基线识别：已有业务表但无迁移记录 → 视为 001_baseline 已应用（数据保留）
-    const hasBusiness = (await tableCount(db)) > 1 // 除 schema_migrations 之外还有表
+    const hasBusiness = (await tableCount(exec)) > 1 // 除 schema_migrations 之外还有表
     if (!done.has('001_baseline')) {
       if (hasBusiness) {
-        await db.run(
+        await exec.run(
           `INSERT INTO schema_migrations (version, name, checksum, applied_at_ms, baseline)
            VALUES (?,?,?,?,?) ON CONFLICT(version) DO NOTHING`,
           ['001_baseline', '既有库基线（P004/P005 早期建表）', 'pre-existing', Date.now(), true],
@@ -143,7 +143,7 @@ export async function runMigrations(
         if (!baselineDetected) skipped.push(`${migration.version} (已应用)`)
         continue
       }
-      await db.transaction(async (tx) => {
+      await exec.transaction(async (tx) => {
         await migration.up(tx)
         await tx.run(
           `INSERT INTO schema_migrations (version, name, checksum, applied_at_ms, baseline)
@@ -155,14 +155,25 @@ export async function runMigrations(
     }
   }
 
+  /**
+   * F03：锁与被保护的操作必须在**同一连接/事务边界**内。
+   * - PG：由 PostgresDatabase.withMigrationLock 检出单连接并持有会话级 advisory lock，
+   *   迁移的账本读取、DDL 与账本写入全部走该连接（每个迁移在该连接上独立事务）；
+   *   因此 `max=1` 的连接池也不会自等待。
+   * - SQLite：单写库 + 进程内串行队列（跨进程由 busy_timeout 兜底）。
+   */
+  const lockable = db as unknown as {
+    withMigrationLock?: <T>(fn: (tx: SqlDatabase) => Promise<T>) => Promise<T>
+  }
   if (db.dialect === 'postgres') {
-    // 并发启动：获取事务级 advisory lock，保证同一时刻只有一个进程在迁移
-    await db.transaction(async (tx) => {
-      await tx.exec(`SELECT pg_advisory_xact_lock(${MIGRATION_LOCK_KEY})`)
-      await lockAndRun()
+    if (typeof lockable.withMigrationLock !== 'function') {
+      throw new Error('PostgreSQL 迁移需要 withMigrationLock 支持，当前执行器缺少该能力')
+    }
+    await lockable.withMigrationLock(async (exec) => {
+      await applyAll(exec)
     })
   } else {
-    await withSqliteMigrationLock(lockAndRun)
+    await withSqliteMigrationLock(() => applyAll(db))
   }
 
   return { applied, skipped, baselineDetected }

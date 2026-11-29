@@ -14,6 +14,9 @@ import type { SqlDatabase, SqlResult } from './database'
  *  - 事务：**从连接池检出单个 Client**，事务内所有 SQL 走该 Client（禁止 pool.query 混用）。
  */
 
+/** 迁移互斥锁 ID（与 migrations/index.ts 保持一致） */
+const MIGRATION_LOCK_ID = 0x5046_5035 // "PFP5"
+
 // int8 → number（时间戳、行数都在 Number 安全范围内；超过 2^53 会被截断，本项目不使用）
 pg.types.setTypeParser(20, (value: string) => Number(value))
 // numeric → number
@@ -84,12 +87,15 @@ class PgExecutor implements SqlDatabase {
     return result.rows[0] as T | undefined
   }
 
-  /** 已在事务里（PoolClient）时禁止嵌套；只有 Pool 版本可以开事务 */
+  /**
+   * 事务执行。
+   * - Pool 版：检出连接 → BEGIN → fn(tx) → COMMIT/ROLLBACK → 归还；
+   * - 专用 Client 版（迁移持锁会话）：在**同一连接**上 BEGIN/COMMIT，
+   *   不允许嵌套（嵌套会破坏"每个迁移独立事务"的边界）。
+   */
   async transaction<T>(fn: (tx: SqlDatabase) => Promise<T>): Promise<T> {
-    if (!(this.client instanceof pg.Pool)) {
-      throw new Error('嵌套事务不受支持：请在事务回调内使用传入的 tx 执行器')
-    }
-    const client = await this.client.connect()
+    const ownsConnection = this.client instanceof pg.Pool
+    const client = ownsConnection ? await (this.client as pg.Pool).connect() : (this.client as pg.PoolClient)
     try {
       await client.query('BEGIN')
       const tx = new PgExecutor(client)
@@ -104,7 +110,7 @@ class PgExecutor implements SqlDatabase {
       }
       throw err
     } finally {
-      client.release()
+      if (ownsConnection) (client as pg.PoolClient).release()
     }
   }
 
@@ -143,6 +149,35 @@ export class PostgresDatabase extends PgExecutor {
     )
     if (!row) throw new Error('PostgreSQL 连接异常：无法读取版本信息')
     return row
+  }
+
+  /**
+   * 迁移专用独占会话（F03）：
+   *  - 从池中检出**一条**连接，获取会话级 `pg_advisory_lock`；
+   *  - 迁移的读账本、版本判断、DDL 与账本写入全部在这条连接上执行；
+   *  - 每个迁移用 `transaction()` 在该连接上独立提交；
+   *  - 结束后解锁并归还连接。
+   *
+   * 这样 `max=1` 的连接池也不会出现"持锁等连接"的自等待。
+   */
+  async withMigrationLock<T>(fn: (tx: SqlDatabase) => Promise<T>): Promise<T> {
+    const client = await this.pool.connect()
+    const exec = new PgExecutor(client)
+    let locked = false
+    try {
+      await client.query('SELECT pg_advisory_lock($1)', [MIGRATION_LOCK_ID])
+      locked = true
+      return await fn(exec)
+    } finally {
+      if (locked) {
+        try {
+          await client.query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_ID])
+        } catch {
+          /* 解锁失败不应掩盖迁移异常；连接归还时池会回收 */
+        }
+      }
+      client.release()
+    }
   }
 
   /** 建表（幂等；DDL 使用 IF NOT EXISTS） */

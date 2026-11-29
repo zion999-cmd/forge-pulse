@@ -60,12 +60,15 @@ if (plantConfigPath) {
   const plantRepo = new PlantRepository(db)
   await plantRepo.applyPlantConfig(loaded.plant, Date.now())
   configs = loaded.equipment
+  // F01：把编译结果里的规则时间线接入正式 IngestionService（历史周期按生效版本归属）
+  timelines = Object.fromEntries(loaded.compiled.map((item) => [item.config.id, item.ruleTimeline]))
   await repo.upsertEquipment(configs, Date.now())
   console.log(
     `[forge-pulse] 已加载配置 ${loaded.plant.configVersion}（${plantConfigPath}）：设备 ${configs.length} 台` +
       (loaded.intentionalUnruled.length
         ? `；声明为仅采集（无规则）：${loaded.intentionalUnruled.join(',')}`
-        : ''),
+        : '') +
+      `；规则时间线 ${Object.values(timelines).reduce((a, t) => a + t.length, 0)} 段`,
   )
 } else {
   configs = seedConfigs()

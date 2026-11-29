@@ -22,7 +22,8 @@
     "config": "tsx server/src/config/cli.ts",
     "verify:p004.1": "tsx server/src/verify/p004-1/run.ts",
     "verify:p005": "tsx server/src/verify/p005/run.ts",
-    "verify:p005.1": "tsx server/src/verify/p005-1/run.ts"
+    "verify:p005.1": "tsx server/src/verify/p005-1/run.ts",
+    "verify:p005.2": "tsx server/src/verify/p005-2/run.ts"
   },
   "dependencies": {
     "echarts": "^6.1.0",

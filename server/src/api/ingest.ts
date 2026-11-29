@@ -327,8 +327,8 @@ export async function handleIngest(
     )
 
     // 逐条结果：以服务端实际写入集合 + 批内去重共同判定
-    // 规范键与服务端归一化使用同一函数（R03：不采信客户端值）
-    const canonicalKey = (ev: EquipmentEvent) => ev.dedupeKey ?? eventDedupeKey(ev)
+    // F02：ACK 一律使用服务端规范键（即使事件对象上残留客户端 dedupeKey 也不采信）
+    const canonicalKey = (ev: EquipmentEvent) => eventDedupeKey(ev)
     const insertedKeys = new Set(result.insertedEvents.map(canonicalKey))
     const seenInBatch = new Set<string>()
     const results: IngestItemResult[] = []
