@@ -27,10 +27,24 @@ const db = await openDatabase(process.env.DATABASE_URL ?? dbFile)
 const repo = new Repository(db)
 
 /**
- * 设备配置来源（P004）：
+ * 设备配置来源（P004 / P005.1 R06）：
  *  - 设置 PLANT_CONFIG 时从正式配置包加载（严格校验，失败即退出）；
- *  - 未设置时使用 POC 默认配置（`src/mock/equipmentConfig.ts`，仅作演示默认）。
+ *  - 未设置时：
+ *      · SQLite（本地开发）→ 允许 POC 默认配置；
+ *      · PostgreSQL（正式运行）→ **拒绝启动**，除非显式声明演示模式 FORGEPULSE_DEMO=1。
+ *    生产库自动加载 4 台演示设备会造成"假数据入库"，因此必须显式配置。
  */
+if (db.dialect === 'postgres' && !plantConfigPath && process.env.FORGEPULSE_DEMO !== '1') {
+  console.error(
+    '[forge-pulse] 拒绝启动：PostgreSQL 正式运行必须显式提供 PLANT_CONFIG（正式设备配置）。\n' +
+      '  如确需在该库运行演示数据，请显式设置 FORGEPULSE_DEMO=1。',
+  )
+  await db.close()
+  process.exit(1)
+}
+if (!plantConfigPath && db.dialect === 'postgres') {
+  console.warn('[forge-pulse] 警告：PostgreSQL 处于演示模式（FORGEPULSE_DEMO=1），加载的是 POC 演示设备，请勿用于生产。')
+}
 let configs
 let timelines: Record<string, import('../../../src/models/domain/plantConfig').RuleTimelineEntry[]> = {}
 if (plantConfigPath) {

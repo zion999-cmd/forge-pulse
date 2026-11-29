@@ -2,6 +2,7 @@ import { readFileSync, mkdirSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { createPostgresDatabase, type PostgresOptions } from './postgresDatabase'
+import { runMigrations } from './migrations'
 
 /**
  * 统一数据库接口（P005：**异步原生**）
@@ -55,6 +56,8 @@ export class SqliteDatabase implements SqlDatabase {
     this.db = new DatabaseSync(file)
     this.db.exec('PRAGMA journal_mode = WAL')
     this.db.exec('PRAGMA foreign_keys = ON')
+    // 并发写入/迁移时等待锁释放，而不是立即抛 database is locked
+    this.db.exec('PRAGMA busy_timeout = 5000')
   }
 
   async exec(sql: string): Promise<void> {
@@ -121,12 +124,12 @@ export async function openDatabase(
 
   if (dialect === 'postgres') {
     const db = await createPostgresDatabase(target, options.postgres)
-    if (options.migrate !== false) await db.migrate()
+    if (options.migrate !== false) await runMigrations(db)
     return db
   }
 
   const db = new SqliteDatabase(target)
-  if (options.migrate !== false) await db.migrate()
+  if (options.migrate !== false) await runMigrations(db)
   return db
 }
 

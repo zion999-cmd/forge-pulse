@@ -18,7 +18,8 @@
 | P003.1 | 可靠性修复（F01–F05） | **已完成**：15/15 新增用例，三套回归全绿 | `docs/handoffs/P003.1.md`、`docs/p003-1-verification.md` |
 | P004 | 产品领域模型 / 配置体系 / 规则架构 | **已完成**：V1–V10 + C1 + S1 = 12/12 | `docs/handoffs/P004.md`、`docs/p004-verification.md`、`docs/architecture/domain-model.md` |
 | P004.1 | 独立审查修复（R01–R04） | **已完成**：9/9 新增回归 | `docs/handoffs/P004.1.md`、`docs/p004-1-verification.md`、`docs/architecture/pg-async-boundary.md` |
-| P005 | PostgreSQL 异步持久化 / 端到端验证 | **已完成**：真实 PG16 上 10/10；全套回归无回退 | `docs/handoffs/P005.md`、`docs/p005-verification.md`、`docs/deployment-postgres.md` |
+| P005 | PostgreSQL 异步持久化 / 端到端验证 | **已完成**：真实 PG16 上 10/10 | `docs/handoffs/P005.md`、`docs/p005-verification.md`、`docs/deployment-postgres.md` |
+| P005.1 | 生产运行安全与一致性收口（R01–R06） | **已完成**：13/13；七套回归全绿 | `docs/handoffs/P005.1.md`、`docs/p005-1-verification.md` |
 
 > P000 的「P001 待独立核验」已于 2026-11-28 在干净克隆完成，结论见 `docs/handoffs/P001.md` §2。
 
@@ -38,6 +39,7 @@
 | 领域模型验证 `npm run verify:p004` | ✅ **12/12**（`docs/p004-verification.md`） |
 | 审查修复验证 `npm run verify:p004.1` | ✅ **9/9**（`docs/p004-1-verification.md`） |
 | PostgreSQL 验收 `npm run verify:p005` | ✅ **10/10**（真实 PG 16.16，`docs/p005-verification.md`） |
+| 生产安全收口 `npm run verify:p005.1` | ✅ **13/13**（测试库护栏/幂等键/事务/迁移/启动保护，`docs/p005-1-verification.md`） |
 | 配置 CLI `npm run config` | ✅ validate / activate / list / rollback 手工验证通过 |
 | 服务端类型检查 `npm run typecheck:server` | ✅ 通过 |
 | 后端服务 `npm run server` | 可用（`http://127.0.0.1:8090`；设置 `INGEST_TOKEN` 后开放写入） |
@@ -119,6 +121,8 @@
 | `docs/deployment-postgres.md` | PostgreSQL 初始化/迁移/备份恢复/排障 |
 | `docs/p005-verification.md` | P005 真实 PG 验收记录（10 项） |
 | `docs/handoffs/P005.md` | P005 执行交接（架构、用例、限制、P006 入口） |
+| `docs/p005-1-verification.md` | P005.1 审查修复验证（R01–R06，13 项） |
+| `docs/handoffs/P005.1.md` | P005.1 执行交接（逐项修复与证据） |
 | `docs/p004-verification.md` | P004 架构验证记录（V1–V10 + C1 + S1） |
 | `docs/handoffs/P004.md` | P004 执行交接（决策、V1–V10、风险、P005 入口） |
 | `docs/architecture/backend-design.md` | 代码审查结论、路线 A/B/A′ 选型、可靠性矩阵、P003–P007 计划 |
@@ -153,6 +157,7 @@
 | 2026-11-28 | P004 完成：资源层级/采集资源/规则编排/OEE 基础模型 + 配置校验与生命周期 + P003.1→P004 幂等迁移；V1–V10 12/12，四套既有回归全绿；PostgreSQL 驱动顺延 P005（`P00x.md` 范围） |
 | 2026-11-28 | P004.1 审查修复：R01 产线按配置声明回填、R02 编译错误阻断生产配置、R03 异步边界方案 + worker 过渡桥验证、R04 设备类型身份（unclassified 不落 press）；9/9 新增用例 |
 | 2026-11-28 | P005 完成：`SqlDatabase` 异步原生化 + `pg` 驱动（占位符/BOOL/BIGINT/事务单连接）+ 真实 PG16 端到端验收 10/10；规则版本按区间固定、产线 ID 显式映射；六套回归全绿 |
+| 2026-11-29 | P005.1 完成：测试库护栏（只允许 forgepulse_test，失败即终止）、规则时间线经真实 API 验证、服务端重算幂等键、事实+账本同事务、`schema_migrations` 版本化迁移（含既有库基线识别与并发保护）、PG 未配置 PLANT_CONFIG 拒绝启动；13/13 |
 
 ---
 

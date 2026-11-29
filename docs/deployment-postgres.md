@@ -69,9 +69,19 @@ FORGEPULSE_PG_DEV_URL=postgres://forgepulse:<password>@localhost:5433/forgepulse
 
 ---
 
-## 4. 建表与迁移
+## 4. 建表与迁移（版本化）
 
-建表由应用启动/ `openDatabase()` 自动完成（DDL 全部 `IF NOT EXISTS`，幂等）：
+建表由 `runMigrations()` 完成（P005.1 R05），会维护 `schema_migrations` 账本：
+
+- 全新库：登记 `001_baseline` 并建 35 张业务表；
+- 既有库（早期 P002–P005 建的库）：检测到业务表但无账本 → 登记为基线（`baseline=true`），**不重建、不删数据**；
+- 并发启动：PG 用 `pg_advisory_xact_lock` 串行化，SQLite 进程内串行 + `busy_timeout`。
+
+```bash
+DATABASE_URL=postgres://forgepulse:<pw>@localhost:5433/forgepulse_dev npm run server
+```
+
+> 迁移**不会**删除或重建业务事实表；升级前仍建议备份。
 
 ```bash
 DATABASE_URL=postgres://forgepulse:<pw>@localhost:5433/forgepulse_dev npm run server
@@ -87,6 +97,12 @@ SQLite → PostgreSQL 的历史数据导入（保留 eventId / dedupeKey / 时�
 > 已有 SQLite 数据不要删除；P005 不破坏本地 SQLite 文件。
 
 ---
+
+## 4.1 正式启动必须提供配置（R06）
+
+- PostgreSQL：**必须**设置 `PLANT_CONFIG`，否则拒绝启动（退出码 1），避免把 POC 演示设备写进生产库；
+- 需要在 PG 上跑演示数据时，显式 `FORGEPULSE_DEMO=1`（会打印警告）；
+- SQLite（本地开发）无需配置。
 
 ## 5. 启动服务
 
@@ -131,6 +147,8 @@ docker exec -i postgres pg_restore -U forgepulse -d forgepulse_dev --clean --if-
 | 写入 503 `storage_unavailable` | 数据库不可用或事务失败；采集端会保留队列并重试（幂等） |
 | 周期/阶段缺失 | 检查 `rule_definition` 是否存在对应版本（配置切换后旧版本也会写入，见 P6） |
 | `verify:p005` 提示未配置 URL | 设置 `FORGEPULSE_PG_URL` 或创建 `.env.pg` |
+| `verify:p005` 退出码 2 | URL 未指向 `forgepulse_test`（保护机制，见 R01） |
+| PG 启动即退出并提示 PLANT_CONFIG | 正式运行需要正式配置（R06） |
 
 ---
 

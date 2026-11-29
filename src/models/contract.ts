@@ -83,7 +83,8 @@ export function normalizeEvent(
   ctx: { receivedAt: number; collectorId: CollectorId; sequence?: number },
 ): EquipmentEvent {
   const observedAt = observedAtOf(ev)
-  const dedupeKey = ev.dedupeKey ?? eventDedupeKey(ev)
+  // R03：幂等键由服务端按事实重算，客户端传入值一律忽略（防止伪造/复用导致错误合并）
+  const dedupeKey = eventDedupeKey(ev)
   return {
     ...ev,
     schemaVersion: ev.schemaVersion ?? CONTRACT_VERSION,

@@ -143,7 +143,7 @@ export function validateEvent(
     quality: quality as EquipmentEvent['quality'],
     kind,
     schemaVersion: 1,
-    dedupeKey: typeof ev.dedupeKey === 'string' ? ev.dedupeKey : undefined,
+    // R03：不透传客户端 dedupeKey，统一由 normalizeEvent 重算
     sequence: Number.isFinite(Number(ev.sequence)) ? Number(ev.sequence) : undefined,
     collectorId: typeof ev.collectorId === 'string' ? ev.collectorId : undefined,
   }
@@ -327,7 +327,7 @@ export async function handleIngest(
     )
 
     // 逐条结果：以服务端实际写入集合 + 批内去重共同判定
-    // 客户端可能未携带 dedupeKey，这里与服务端归一化逻辑使用同一函数计算规范键
+    // 规范键与服务端归一化使用同一函数（R03：不采信客户端值）
     const canonicalKey = (ev: EquipmentEvent) => ev.dedupeKey ?? eventDedupeKey(ev)
     const insertedKeys = new Set(result.insertedEvents.map(canonicalKey))
     const seenInBatch = new Set<string>()

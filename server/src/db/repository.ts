@@ -617,6 +617,7 @@ export class Repository {
    * 保证事务内所有 SQL 不分散到不同连接。
    */
   async transaction<T>(fn: (repo: Repository) => Promise<T>): Promise<T> {
-    return this.db.transaction(async (tx) => fn(new Repository(tx)))
+    const Ctor = this.constructor as new (db: SqlDatabase) => Repository
+    return this.db.transaction(async (tx) => fn(new Ctor(tx)))
   }
 }

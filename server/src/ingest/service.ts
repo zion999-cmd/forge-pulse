@@ -77,19 +77,24 @@ export class IngestionService {
     )
     const outOfOrder = findOutOfOrder(normalized)
 
-    const { inserted, duplicates, insertedEvents } = await this.repo.transaction((repo) =>
-      repo.insertEvents(normalized),
-    )
-
-    await this.repo.recordBatch({
-      batchId,
-      collectorId,
-      receivedAt,
-      eventCount: normalized.length,
-      insertedCount: inserted,
-      duplicateCount: duplicates,
-      outOfOrderCount: outOfOrder.length,
-      note: outOfOrder.length ? '存在乱序事件，已按 observedAt 稳定排序重算' : '',
+    /**
+     * R04：事实写入与批次账本在**同一事务**内完成。
+     * 账本写入失败 → 事实一并回滚（不会出现"有事实、无账本"的半成品）。
+     * 派生计算仍在独立事务中（可重放），不参与事实事务。
+     */
+    const { inserted, duplicates, insertedEvents } = await this.repo.transaction(async (repo) => {
+      const result = await repo.insertEvents(normalized)
+      await repo.recordBatch({
+        batchId,
+        collectorId,
+        receivedAt,
+        eventCount: normalized.length,
+        insertedCount: result.inserted,
+        duplicateCount: result.duplicates,
+        outOfOrderCount: outOfOrder.length,
+        note: outOfOrder.length ? '存在乱序事件，已按 observedAt 稳定排序重算' : '',
+      })
+      return result
     })
 
     const derived = opts.recompute === false ? [] : await this.recomputeAll(opts.now ?? receivedAt)

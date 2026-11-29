@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { openDatabase } from '../../db/database'
+import { runMigrations } from '../../db/migrations'
 import type { SqlDatabase } from '../../db/database'
 import { Repository } from '../../db/repository'
 import { PlantRepository } from '../../db/plantRepository'
@@ -61,9 +62,37 @@ async function scenario(id: string, name: string, fn: () => Promise<string>) {
 
 /* ---------------- 工具 ---------------- */
 
+/**
+ * R01：破坏性测试的数据库护栏。
+ * 只允许 `forgepulse_test`：任何清空/迁移操作前必须通过此检查，
+ * 防止误把 forgepulse_dev / mydb 当成测试库清理。
+ */
+const SAFE_TEST_DATABASES = new Set(['forgepulse_test'])
+const SAFE_TEST_DATABASE_URL = /\/(forgepulse_test)(\?|$)/
+
+async function assertSafeTestDatabase(db: SqlDatabase): Promise<string> {
+  const row = await db.get<{ database: string }>('SELECT current_database() AS database')
+  const name = row?.database ?? ''
+  if (!SAFE_TEST_DATABASES.has(name)) {
+    throw new Error(
+      `拒绝执行：当前数据库为 "${name}"，破坏性测试只允许 forgepulse_test（见 P005.1 R01）`,
+    )
+  }
+  return name
+}
+
+/** 连接串预检：在建立连接/清库之前就拒绝明显错误的 URL */
+function assertSafeTestUrl(url: string): void {
+  if (!SAFE_TEST_DATABASE_URL.test(url)) {
+    throw new Error(`拒绝执行：FORGEPULSE_PG_URL 必须指向 forgepulse_test（见 P005.1 R01）`)
+  }
+}
+
 async function truncateAll(db: SqlDatabase): Promise<void> {
+  await assertSafeTestDatabase(db)
   const rows = await db.all<{ tablename: string }>(
-    "SELECT tablename FROM pg_tables WHERE schemaname = 'public'",
+    // 迁移账本不参与清空（P005.1 R05：迁移记录需要保留）
+    "SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename <> 'schema_migrations'",
   )
   if (rows.length === 0) return
   const list = rows.map((r) => `"${r.tablename}"`).join(', ')
@@ -100,6 +129,7 @@ interface PgCtx {
 
 async function pgSetup(): Promise<PgCtx> {
   const db = await openDatabase(PG_URL)
+  await assertSafeTestDatabase(db)
   await truncateAll(db)
   const repo = new Repository(db)
   const plantRepo = new PlantRepository(db)
@@ -112,6 +142,17 @@ async function pgSetup(): Promise<PgCtx> {
 /* ================================================================== */
 
 let pgVersion = ''
+
+// R01：进程级预检（P1 失败必须终止整个测试进程，不能继续跑破坏性用例）
+try {
+  assertSafeTestUrl(PG_URL)
+  const probe = await openDatabase(PG_URL)
+  await assertSafeTestDatabase(probe)
+  await probe.close()
+} catch (err) {
+  console.error(`[P005] 安全预检失败，终止：${String(err instanceof Error ? err.message : err)}`)
+  process.exit(2)
+}
 
 await scenario('P1', '连接真实 PostgreSQL 16 并记录版本', async () => {
   const db = await openDatabase(PG_URL)
@@ -134,16 +175,21 @@ await scenario('P2', '目标 Schema 在 PG 上创建成功（表/索引数量）
   const ctx = await pgSetup()
   try {
     const tables = await ctx.db.get<{ c: number }>(
-      "SELECT COUNT(*)::int AS c FROM pg_tables WHERE schemaname='public'",
+      "SELECT COUNT(*)::int AS c FROM pg_tables WHERE schemaname='public' AND tablename <> 'schema_migrations'",
     )
     const indexes = await ctx.db.get<{ c: number }>(
       "SELECT COUNT(*)::int AS c FROM pg_indexes WHERE schemaname='public'",
     )
-    assert(Number(tables!.c) === 35, `表数量 ${tables!.c} ≠ 35`)
+    const migrations = await ctx.db.get<{ c: number }>(
+      "SELECT COUNT(*)::int AS c FROM schema_migrations",
+    )
+    // 35 张业务表 + schema_migrations（迁移账本，P005.1 R05）
+    assert(Number(tables!.c) === 35, `业务表数量 ${tables!.c} ≠ 35`)
+    assert(Number(migrations!.c) >= 1, '迁移账本为空')
     assert(Number(indexes!.c) >= 20, `索引数量 ${indexes!.c} 偏少`)
     // 幂等：再次 migrate 不报错
-    await (ctx.db as unknown as { migrate: () => Promise<void> }).migrate?.()
-    return `${tables!.c} 张表 / ${indexes!.c} 个索引（含 PK），migrate 幂等`
+    await runMigrations(ctx.db)
+    return `${tables!.c} 张业务表 / ${indexes!.c} 个索引 / ${migrations!.c} 条迁移记录，migrate 幂等`
   } finally {
     await ctx.close()
   }
