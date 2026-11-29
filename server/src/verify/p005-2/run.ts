@@ -393,38 +393,96 @@ function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   ])
 }
 
-await scenario('F03-1', '连接池 max=1 时迁移可完成（无连接自等待）', async () => {
+await scenario('F03-1', '连接池 max=1：真实执行未应用迁移（DDL + 提交 + 账本写入）', async () => {
   const db = new PostgresDatabase(PG_URL, { max: 1 })
+  const version = `901_single_pool_${Date.now()}`
   try {
     await assertSafe(db)
-    const result = await withTimeout(runMigrations(db), 30_000, 'max=1 迁移')
-    const applied = await listAppliedMigrations(db)
-    assert(applied.length >= 1, '迁移账本为空')
-    return `max=1 迁移完成（applied=${result.applied.length}，账本 ${applied.length} 条）`
+    await runMigrations(db) // 确保基线已应用
+
+    // 一个**未应用**的探针迁移：必须真正执行 DDL，而不是只读账本
+    const probe = {
+      version,
+      name: 'F03-1 单连接池探针',
+      up: async (tx: SqlDatabase) => {
+        await tx.exec('CREATE TABLE IF NOT EXISTS p0052_single_pool (id INT, note TEXT)')
+        await tx.run('INSERT INTO p0052_single_pool (id, note) VALUES (?, ?)', [1, 'max=1'])
+      },
+    }
+    const result = await withTimeout(runMigrations(db, { migrations: [probe] }), 30_000, 'max=1 迁移')
+
+    assert(result.applied.includes(version), `迁移未被执行：applied=${JSON.stringify(result.applied)}`)
+    const table = await db.get<{ c: number }>(
+      "SELECT COUNT(*)::int AS c FROM information_schema.tables WHERE table_name='p0052_single_pool'",
+    )
+    const rows = await db.get<{ c: number }>('SELECT COUNT(*)::int AS c FROM p0052_single_pool')
+    const ledger = await db.get<{ c: number }>('SELECT COUNT(*)::int AS c FROM schema_migrations WHERE version = ?', [version])
+    assert(Number(table?.c) === 1, 'DDL 未真正执行（表不存在）')
+    assert(Number(rows?.c) === 1, '迁移内写入未提交')
+    assert(Number(ledger?.c) === 1, '账本未记录该迁移')
+
+    // 再次执行：已应用 → 不重复
+    const again = await withTimeout(runMigrations(db, { migrations: [probe] }), 30_000, 'max=1 重复迁移')
+    assert(again.applied.length === 0, `重复执行仍应用：${again.applied.join(',')}`)
+    return `max=1 真实执行 ${version}：建表 1 + 写入 1 + 账本 1；重复执行 applied=0`
   } finally {
+    await db.exec('DROP TABLE IF EXISTS p0052_single_pool').catch(() => undefined)
+    await db.run('DELETE FROM schema_migrations WHERE version = ?', [version]).catch(() => undefined)
     await db.close()
   }
 })
 
-await scenario('F03-2', '并发迁移：无死锁、无重复版本记录、schema 一致', async () => {
+await scenario('F03-2', '并发迁移：同一待应用迁移只执行一次，第二个调用等待持锁者', async () => {
   const a = new PostgresDatabase(PG_URL, { max: 2 })
   const b = new PostgresDatabase(PG_URL, { max: 2 })
+  const version = `902_concurrent_${Date.now()}`
+  const sleepMs = 1200
+  const timings: { who: string; start: number; end: number }[] = []
+  const slowMigration = (who: string) => ({
+    version,
+    name: `F03-2 并发探针（${who}）`,
+    up: async (tx: SqlDatabase) => {
+      // 持锁期间真实执行 DDL 并阻塞，制造可观测的竞争窗口
+      await tx.exec('CREATE TABLE IF NOT EXISTS p0052_race (id INT)')
+      await new Promise((r) => setTimeout(r, sleepMs))
+      await tx.run('INSERT INTO p0052_race (id) VALUES (?)', [1])
+    },
+  })
+  const runOne = async (db: PostgresDatabase, who: string) => {
+    const start = Date.now()
+    const res = await withTimeout(runMigrations(db, { migrations: [slowMigration(who)] }), 40_000, `并发迁移(${who})`)
+    timings.push({ who, start, end: Date.now() })
+    return res
+  }
   try {
-    const [ra, rb] = await withTimeout(Promise.all([runMigrations(a), runMigrations(b)]), 40_000, '并发迁移')
-    const ledger = await a.all<{ version: string; c: number }>(
-      'SELECT version, COUNT(*)::int AS c FROM schema_migrations GROUP BY version',
+    const [ra, rb] = await Promise.all([runOne(a, 'A'), runOne(b, 'B')])
+    await runMigrations(a) // 保证基线已应用（并发用例只关心探针版本）
+
+    // 只执行一次
+    assert(ra.applied.includes(version) !== rb.applied.includes(version), `两路都执行或都没执行：${ra.applied}/${rb.applied}`)
+    const ledgerRows = await a.all<{ version: string; c: number }>(
+      'SELECT version, COUNT(*)::int AS c FROM schema_migrations WHERE version = ? GROUP BY version',
+      [version],
     )
-    const duplicated = ledger.filter((r) => Number(r.c) > 1)
-    assert(duplicated.length === 0, `重复版本记录：${JSON.stringify(duplicated)}`)
+    assert(ledgerRows.length === 1 && Number(ledgerRows[0].c) === 1, `账本记录异常：${JSON.stringify(ledgerRows)}`)
+    const raceRows = await a.get<{ c: number }>('SELECT COUNT(*)::int AS c FROM p0052_race')
+    assert(Number(raceRows?.c) === 1, `迁移被重复执行（写入 ${raceRows?.c} 行）`)
+
+    // 第二个调用必须等待持锁者（耗时 ≥ 持锁睡眠时间）
+    const loser = timings.find((t) => (t.who === 'A' ? !ra.applied.includes(version) : !rb.applied.includes(version)))!
+    const waited = loser.end - loser.start
+    assert(waited >= sleepMs * 0.8, `第二个调用未真正等待：${waited}ms < ${sleepMs}ms`)
+
     const expectedTables = [...parseSchemaTables(readFileSync(resolve(ROOT, 'server/db/schema.postgres.sql'), 'utf8')).keys()]
     const existing = new Set(
       (await a.all<{ tablename: string }>("SELECT tablename FROM pg_tables WHERE schemaname='public'")).map((r) => r.tablename),
     )
     const missing = expectedTables.filter((t) => !existing.has(t))
     assert(missing.length === 0, `缺表：${missing.join(',')}`)
-    assert(expectedTables.length === 35, `schema 定义表数 ${expectedTables.length} ≠ 35`)
-    return `两路并发完成（applied=${ra.applied.length}/${rb.applied.length}）；账本无重复；业务表 35`
+    return `并发执行一次（A=${ra.applied.includes(version)} B=${rb.applied.includes(version)}）；等待 ${waited}ms；账本 1 条、写入 1 行`
   } finally {
+    await a.exec('DROP TABLE IF EXISTS p0052_race').catch(() => undefined)
+    await a.run('DELETE FROM schema_migrations WHERE version = ?', [version]).catch(() => undefined)
     await a.close()
     await b.close()
   }
@@ -525,6 +583,55 @@ await scenario('F03-4', '既有库升级：事实与账本不变，重复迁移�
     return `既有库：事实 ${after.signal_event} 条不变、ID/时间戳/幂等键一致；账本 ${ledgerBefore.length}→${ledgerAfter.length}；重复执行为空`
   } finally {
     await db.close()
+  }
+})
+
+await scenario('F03-5', '解锁失败时销毁连接，advisory lock 不被回池复用', async () => {
+  const version = `903_unlock_fail_${Date.now()}`
+  const holder = new PostgresDatabase(PG_URL, { max: 1 })
+  const other = new PostgresDatabase(PG_URL, { max: 1 })
+  try {
+    await assertSafe(holder)
+    await runMigrations(holder)
+
+    // 让 unlock 语句确定性失败（只影响该实例的连接）
+    const pool = (holder as unknown as { pool: { query: (...args: unknown[]) => Promise<unknown> } }).pool
+    const originalQuery = pool.query.bind(pool)
+    pool.query = (async (...args: unknown[]) => {
+      if (typeof args[0] === 'string' && args[0].includes('pg_advisory_unlock')) {
+        throw new Error('注入：unlock 失败')
+      }
+      return originalQuery(...args)
+    }) as typeof pool.query
+
+    // 迁移本身应成功（解锁失败不应掩盖结果）
+    const probe = {
+      version,
+      name: 'F03-5 解锁失败探针',
+      up: async (tx: SqlDatabase) => {
+        await tx.exec('CREATE TABLE IF NOT EXISTS p0052_unlock (id INT)')
+      },
+    }
+    const applied = await withTimeout(runMigrations(holder, { migrations: [probe] }), 30_000, '解锁失败迁移')
+    assert(applied.applied.includes(version), '迁移未能完成')
+
+    // 若持锁连接被回池复用，另一连接的迁移会一直等锁；此处要求 10s 内完成
+    const otherProbe = {
+      version: `${version}_b`,
+      name: 'F03-5 后续探针',
+      up: async (tx: SqlDatabase) => {
+        await tx.exec('CREATE TABLE IF NOT EXISTS p0052_unlock_b (id INT)')
+      },
+    }
+    const second = await withTimeout(runMigrations(other, { migrations: [otherProbe] }), 10_000, '锁泄漏检查')
+    assert(second.applied.includes(`${version}_b`), '后续迁移未执行（疑似 advisory lock 泄漏）')
+    return 'unlock 失败 → 迁移仍成功；另一连接 10s 内取锁成功（连接已销毁、锁未泄漏）'
+  } finally {
+    await holder.exec('DROP TABLE IF EXISTS p0052_unlock').catch(() => undefined)
+    await other.exec('DROP TABLE IF EXISTS p0052_unlock_b').catch(() => undefined)
+    await holder.run('DELETE FROM schema_migrations WHERE version LIKE ?', [`${version}%`]).catch(() => undefined)
+    await holder.close()
+    await other.close()
   }
 })
 

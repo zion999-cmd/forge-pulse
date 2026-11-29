@@ -9,7 +9,8 @@ import type { SqlDatabase } from '../database'
  *  - `schema_migrations(version PK, name, applied_at_ms, checksum)` 记录已应用版本；
  *  - 迁移按 version 升序执行，**每个迁移一个事务**；
  *  - 迁移内部全部使用 `IF NOT EXISTS`，因此重复执行安全；
- *  - PG 上用 `pg_advisory_xact_lock` 串行化并发启动；SQLite 用 `BEGIN IMMEDIATE`；
+ *  - PG 用**会话级** `pg_advisory_lock`（由 PostgresDatabase.withMigrationLock 在
+ *    单条专用连接上获取/释放），迁移语句与锁同连接；SQLite 用进程内串行 + busy_timeout；
  *  - **不删除/重建业务事实表**；`baseline` 只补齐缺失对象。
  *
  * 基线识别：已有业务表但没有迁移记录（P004/P005 早期创建的库）→ 记录 `001_baseline`
@@ -34,6 +35,7 @@ export interface MigrationResult {
 /**
  * SQLite 为单写库：同一进程内并发调用 runMigrations 时，
  * 用模块级串行队列避免 "database is locked"（跨进程仍由 busy_timeout 兜底）。
+ * PG 不使用该队列——由数据库会话锁串行化，跨进程同样有效。
  */
 let sqliteMigrationChain: Promise<unknown> = Promise.resolve()
 function withSqliteMigrationLock<T>(fn: () => Promise<T>): Promise<T> {

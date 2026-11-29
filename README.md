@@ -228,7 +228,7 @@ npm run verify:p004      # 领域模型与配置体系：多工厂/共享端点/
 npm run verify:p004.1    # 审查修复回归：产线归属/配置激活门槛/异步边界/设备类型身份（9 项）
 npm run verify:p005      # 真实 PostgreSQL 16 验收：schema/幂等/并发/规则版本/端到端/性能（10 项）
 npm run verify:p005.1    # 生产安全收口：测试库护栏/幂等键/事务/版本化迁移/启动保护（13 项）
-npm run verify:p005.2    # 正式入口/ACK/迁移并发：子进程 API 规则时间线、单连接池迁移（8 项）
+npm run verify:p005.2    # 正式入口/ACK/迁移并发：子进程 API、ACK 键一致、单连接池真实迁移与并发竞争（9 项）
 npm run config:examples  # 由代码夹具重新生成 server/config/plant.*.json
 npm run config -- validate server/config/plant.multi.json   # 配置校验
 npm run config -- activate server/config/plant.multi.json   # 生效（旧版本自动归档）

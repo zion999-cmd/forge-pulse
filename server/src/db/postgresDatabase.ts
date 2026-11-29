@@ -164,19 +164,26 @@ export class PostgresDatabase extends PgExecutor {
     const client = await this.pool.connect()
     const exec = new PgExecutor(client)
     let locked = false
+    /** 解锁失败或锁状态未知时，销毁连接，避免持锁连接回到池中被复用 */
+    let destroyConnection = false
     try {
       await client.query('SELECT pg_advisory_lock($1)', [MIGRATION_LOCK_ID])
       locked = true
       return await fn(exec)
+    } catch (err) {
+      // 取锁本身失败时无法确认会话状态，同样按"销毁"处理
+      if (!locked) destroyConnection = true
+      throw err
     } finally {
       if (locked) {
         try {
           await client.query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_ID])
         } catch {
-          /* 解锁失败不应掩盖迁移异常；连接归还时池会回收 */
+          // 解锁失败：连接可能仍持有 advisory lock，绝不可回池复用
+          destroyConnection = true
         }
       }
-      client.release()
+      client.release(destroyConnection)
     }
   }
 
