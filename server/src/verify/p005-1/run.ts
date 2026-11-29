@@ -12,6 +12,10 @@ import { signalDedupeKey } from '../../../../src/models/contract'
 import type { SignalEvent } from '../../../../src/models/types'
 import { buildMultiPlant, T0 } from '../p004/fixtures'
 
+import { silenceVerifyLogs } from '../support/quiet'
+
+silenceVerifyLogs()
+
 /**
  * P005.1 审查修复验证（R01–R06）
  * 复现：npm run verify:p005.1
@@ -325,10 +329,11 @@ await scenario('R05-1', '全新库：迁移账本记录基线，重复执行为�
   const result = await runMigrations(db)
   const after = await listAppliedMigrations(db)
   await db.close()
-  assert(applied.length === 1 && applied[0].version === '001_baseline', `账本 ${JSON.stringify(applied)}`)
+  assert(applied.some((m) => m.version === '001_baseline'), `账本缺少基线：${JSON.stringify(applied)}`)
+  assert(new Set(applied.map((m) => m.version)).size === applied.length, '账本存在重复版本')
   assert(result.applied.length === 0, `重复迁移仍执行了 ${result.applied.join(',')}`)
   assert(after.length === applied.length, '重复迁移产生了新记录')
-  return `基线 1 条；二次迁移 applied=0（幂等）`
+  return `账本 ${applied.length} 条（含基线）；二次迁移 applied=0（幂等）`
 })
 
 await scenario('R05-2', '既有库（有业务表、无账本）：登记基线且事实不丢', async () => {

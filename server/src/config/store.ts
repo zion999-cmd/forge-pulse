@@ -1,4 +1,7 @@
 import type { SqlDatabase } from '../db/database'
+import { ConfigAuditRepository, type AuditOperation } from '../replay/repository'
+import { log, currentContext, newId } from '../observability/logger'
+import { inc, METRIC } from '../observability/metrics'
 
 /**
  * 配置生命周期（P004 §10）：草稿 → 校验 → 生效 → 历史版本 → 回滚
@@ -27,6 +30,36 @@ export interface ConfigVersionRecord {
 export class ConfigStore {
   constructor(private readonly db: SqlDatabase) {}
 
+  /** 审计写入（失败抛出，由调用方决定是否阻止生效） */
+  protected async audit(input: {
+    operation: AuditOperation
+    targetId: string
+    fromVersion?: string | null
+    toVersion?: string | null
+    actor: string
+    result: 'success' | 'failure'
+    errorCode?: string | null
+    detail?: Record<string, unknown>
+    db?: SqlDatabase
+  }): Promise<void> {
+    const repo = new ConfigAuditRepository(input.db ?? this.db)
+    await repo.record({
+      auditId: newId('audit'),
+      at: Date.now(),
+      operation: input.operation,
+      targetKind: 'plant',
+      targetId: input.targetId,
+      fromVersion: input.fromVersion ?? null,
+      toVersion: input.toVersion ?? null,
+      actor: input.actor,
+      result: input.result,
+      errorCode: input.errorCode ?? null,
+      detail: input.detail ?? {},
+      requestId: (currentContext().requestId as string) ?? null,
+      traceId: (currentContext().traceId as string) ?? null,
+    })
+  }
+
   async saveDraft(input: {
     kind: ConfigKind
     version: string
@@ -54,6 +87,26 @@ export class ConfigStore {
     )
     const created = await this.get(id)
     if (!created) throw new Error(`配置版本写入失败：${id}`)
+    try {
+      await this.audit({
+        operation: hasErrors ? 'config.validate' : 'config.draft',
+        targetId: input.kind,
+        toVersion: input.version,
+        actor: input.note?.includes('system') ? input.note : 'system:config-store',
+        result: hasErrors ? 'failure' : 'success',
+        errorCode: hasErrors ? 'CONFIG_INVALID' : null,
+        detail: { configVersionId: id, issues: (input.issues ?? []).length },
+      })
+    } catch (err) {
+      // 审计失败不回滚草稿，但必须留下可观测证据
+      inc(METRIC.dbTxFailed, 1)
+      log().error('config.audit_failed', '草稿审计写入失败', {
+        component: 'config',
+        errorCode: 'CONFIG_AUDIT_FAILED',
+        configVersionId: id,
+        err,
+      })
+    }
     return created
   }
 
@@ -86,6 +139,17 @@ export class ConfigStore {
       if (!record) throw new Error(`配置版本不存在：${id}`)
       if (record.status === 'rejected') throw new Error(`该版本校验未通过，不能生效：${id}`)
       const now = Date.now()
+      // 审计与生效在同一事务：审计写失败 → 生效回滚（不允许静默丢失审计证据）
+      await this.audit({
+        operation: 'config.activate',
+        targetId: record.kind,
+        fromVersion: record.version,
+        toVersion: record.version,
+        actor: 'system:config-store',
+        result: 'success',
+        detail: { configVersionId: id, previousStatus: record.status },
+        db: tx,
+      })
       await tx.run("UPDATE config_version SET status = 'archived' WHERE kind = ? AND status = 'active'", [record.kind])
       await tx.run("UPDATE config_version SET status = 'active', activated_at_ms = ? WHERE config_version_id = ?", [now, id])
       const updated = await store.get(id)
@@ -96,7 +160,15 @@ export class ConfigStore {
 
   /** 回滚：把历史版本重新生效（语义与 activate 相同，单独命名以表达意图） */
   async rollback(id: string): Promise<ConfigVersionRecord> {
-    return this.activate(id)
+    const record = await this.get(id)
+    const activated = await this.activate(id)
+    log().info('config.rollback', '配置已回滚', {
+      component: 'config',
+      configVersionId: id,
+      event: 'config.rollback',
+      fromVersion: record?.version,
+    })
+    return activated
   }
 
   async markRejected(id: string, issues: { severity: string; code: string; message: string }[]): Promise<void> {

@@ -2,6 +2,9 @@ import type { CommEvent, DataQuality, SignalEvent } from '../../../../src/models
 import { signalDedupeKey } from '../../../../src/models/contract'
 import type { CollectorDeviceConfig, CollectorPointConfig } from './config'
 import { ModbusTcpClient } from './client'
+import { METRIC, gauge, inc, observe } from '../../observability/metrics'
+import { classifyModbusError } from '../../observability/errors'
+import { log } from '../../observability/logger'
 
 /**
  * 设备轮询器：轮询 → 电平判定 → 去抖 → 变化检测 → 事件生成 → 通信健康。
@@ -120,6 +123,8 @@ export class DevicePoller {
     if (this.busy || this.stopped) return
     this.busy = true
     this.totalPolls += 1
+    inc(METRIC.pollTotal, 1, { equipmentId: this.device.equipmentId })
+    const pollStartedAt = Date.now()
     try {
       if (!this.client.isConnected) {
         try {
@@ -130,6 +135,7 @@ export class DevicePoller {
         }
       }
       const { readings, latencyMs } = await this.client.readAll()
+      observe(METRIC.pollDuration, Date.now() - pollStartedAt, { equipmentId: this.device.equipmentId })
       this.onSuccess(this.now(), readings, latencyMs)
     } catch (err) {
       this.client.close()
@@ -175,13 +181,29 @@ export class DevicePoller {
     this.lastFailureAt = at
     this.lastError = String(err instanceof Error ? err.message : err)
 
+    inc(METRIC.pollFailedTotal, 1, { equipmentId: this.device.equipmentId })
     if (this.phase !== 'offline' && this.consecutiveFailures >= this.device.failureThreshold) {
       this.phase = 'offline'
+      log().error('collector.offline', '通信中断', {
+        component: 'modbus',
+        errorCode: 'ACQ_COMM_OFFLINE',
+        equipmentId: this.device.equipmentId,
+        endpointId: this.device.instanceId ?? this.device.equipmentId,
+        consecutiveFailures: this.consecutiveFailures,
+        err: this.lastError,
+      })
       this.sink.comm(this.commEvent(at, 'offline', `Modbus 读取连续失败 ${this.consecutiveFailures} 次：${this.lastError}`))
     } else if (this.phase === 'online' && this.consecutiveFailures === 1) {
       // 仅在首次失败时提示质量下降，避免轮询失败刷屏
+      log().warn('collector.read_failed', 'Modbus 读取失败', {
+        component: 'modbus',
+        errorCode: classifyModbusError(this.lastError),
+        equipmentId: this.device.equipmentId,
+        err: this.lastError,
+      })
       this.sink.comm(this.commEvent(at, 'degraded', `Modbus 读取失败（第 1 次）：${this.lastError}`))
     }
+    gauge(METRIC.collectorUptime, Math.round(process.uptime()), { equipmentId: this.device.equipmentId })
     this.sink.health(this.health())
   }
 

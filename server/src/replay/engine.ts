@@ -1,0 +1,479 @@
+import { Repository } from '../db/repository'
+import type { SqlDatabase } from '../db/database'
+import type { EquipmentConfig, EquipmentEvent, EquipmentRuntime } from '../../../src/models/types'
+import { sortEventsDeterministic } from '../../../src/models/contract'
+import { computeWithRuleTimeline } from '../domain/engine'
+import { METRIC, inc, observe } from '../observability/metrics'
+import { log } from '../observability/logger'
+import {
+  CALCULATOR_VERSION,
+  ORDERING_VERSION,
+  REPORT_SCHEMA_VERSION,
+  canonicalJson,
+  compareCycleSets,
+  digestEvents,
+  sha256,
+  summarizeCycles,
+  type CompareModeResult,
+  type ConfigSnapshotEntry,
+  type EquipmentReplayResult,
+  type ReplayError,
+  type ReplayManifest,
+  type ReplayMode,
+  type ReplayReport,
+} from './manifest'
+import { ReplayRepository } from './repository'
+
+/**
+ * 确定性 Replay Engine（P005.3 工作包 E）
+ *
+ * 原则：
+ *  - **唯一计算实现**：调用 `computeWithRuleTimeline`（derive.ts 的权威适配），不重写算法；
+ *  - **只读隔离**：所有读取都在 `db.readOnly()` 内完成，写操作会被数据库拒绝；
+ *  - **不注入当前时间**：`evaluationAt` 由请求显式给出，计算过程不读取系统时钟；
+ *  - **确定性**：事件规范排序 + 规范 JSON + SHA-256 摘要；
+ *  - **不写生产派生表**：Replay 只写 `replay_manifest`。
+ */
+
+/** 单次 Replay 的事件上限（有界资源） */
+export const MAX_REPLAY_EVENTS = 20_000
+
+export interface ReplayRequest {
+  mode: ReplayMode
+  equipmentIds: string[]
+  from: number
+  to: number
+  /** 求值时刻（必填，避免偷偷使用当前时间） */
+  evaluationAt: number
+  /** compare 模式：同一事件集下的两个规则版本 */
+  compare?: { baselineRuleVersion: string; candidateRuleVersion: string }
+  /** 配置快照（编译结果），由调用方从正式 PlantConfig 构建 */
+  configSnapshot: ConfigSnapshotEntry[]
+  configVersionId?: string | null
+  source?: string
+  actor?: string
+}
+
+export interface ReplayDeps {
+  db: SqlDatabase
+  replayRepo: ReplayRepository
+  /** 时钟（仅用于记录 created/started/finished，不进入计算） */
+  now?: () => number
+}
+
+export interface RunReplayResult {
+  manifest: ReplayManifest
+  report: ReplayReport | null
+}
+
+const MAX_RANGE_MS = 7 * 24 * 3600 * 1000
+
+function configOf(entry: ConfigSnapshotEntry): EquipmentConfig {
+  return entry.config as unknown as EquipmentConfig
+}
+
+function timelineOf(entry: ConfigSnapshotEntry) {
+  return entry.ruleTimeline.map((s) => ({
+    from: s.from,
+    to: s.to,
+    ruleVersionId: s.ruleVersionId,
+    rule: s.rule as unknown as EquipmentConfig['rule'],
+  }))
+}
+
+/**
+ * 纯计算：不访问数据库，供 runReplay 与测试（乱序/确定性验证）共用。
+ * 事件会先做规范排序，因此输入顺序不影响结果。
+ */
+export function computeReplayForEquipment(
+  entry: ConfigSnapshotEntry,
+  events: EquipmentEvent[],
+  evaluationAt: number,
+): EquipmentRuntime {
+  const config = configOf(entry)
+  const sorted = sortEventsDeterministic(events)
+  const { runtime } = computeWithRuleTimeline(config, sorted, evaluationAt, timelineOf(entry))
+  return runtime
+}
+
+function digestReport(report: Omit<ReplayReport, 'digest'>): string {
+  return sha256(canonicalJson(report))
+}
+
+function timeQualityOf(events: EquipmentEvent[]): ReplayReport['timeQuality'] {
+  const observed = events.map((e) => e.observedAt ?? e.ts)
+  const received = events.map((e) => e.receivedAt ?? e.observedAt ?? e.ts)
+  const lags = events.map((e) => Math.max(0, (e.receivedAt ?? e.ts) - (e.observedAt ?? e.ts)))
+  return {
+    observedAtRange: {
+      first: observed.length ? Math.min(...observed) : null,
+      last: observed.length ? Math.max(...observed) : null,
+    },
+    receivedAtRange: {
+      first: received.length ? Math.min(...received) : null,
+      last: received.length ? Math.max(...received) : null,
+    },
+    maxReceiveLagMs: lags.length ? Math.max(...lags) : null,
+    clockSource: 'collector-host-clock (Modbus 无硬件时间戳)',
+    trusted: true,
+    note: 'observedAt 为轮询观测时刻，不等于物理动作发生时刻；跨端点时钟偏差需单独评估',
+  }
+}
+
+/** 比较两种规则版本的输出（A/B） */
+function compareVersions(
+  entry: ConfigSnapshotEntry,
+  events: EquipmentEvent[],
+  evaluationAt: number,
+  baselineRuleVersion: string,
+  candidateRuleVersion: string,
+): CompareModeResult {
+  const pick = (version: string) => {
+    const segment = entry.ruleTimeline.find((s) => s.ruleVersionId === version)
+    if (!segment) return null
+    return { ...entry, ruleTimeline: [{ ...segment, from: Number.MIN_SAFE_INTEGER, to: null }] }
+  }
+  const baselineEntry = pick(baselineRuleVersion)
+  const candidateEntry = pick(candidateRuleVersion)
+  if (!baselineEntry || !candidateEntry) {
+    return {
+      baselineRuleVersion,
+      candidateRuleVersion,
+      differences: [],
+      onlyInBaseline: [],
+      onlyInCandidate: [],
+      baselineCycles: 0,
+      candidateCycles: 0,
+    }
+  }
+  const baseline = computeReplayForEquipment(baselineEntry, events, evaluationAt)
+  const candidate = computeReplayForEquipment(candidateEntry, events, evaluationAt)
+  // cycleKey 含规则版本，A/B 必须用"与版本无关"的动作起点作为匹配键
+  const keyOf = (c: { equipmentId: string; startAt: number }) => `${c.equipmentId}@${Math.round(c.startAt)}`
+  const baseMap = new Map(baseline.cycles.map((c) => [keyOf(c), c]))
+  const candMap = new Map(candidate.cycles.map((c) => [keyOf(c), c]))
+  const differences: CompareModeResult['differences'] = []
+  const onlyInBaseline: string[] = []
+  const onlyInCandidate: string[] = []
+
+  for (const [key, baseCycle] of baseMap) {
+    const candCycle = candMap.get(key)
+    if (!candCycle) {
+      onlyInBaseline.push(key)
+      continue
+    }
+    const fields: [string, unknown, unknown][] = [
+      ['metricMs', Math.round(baseCycle.metric.valueMs), Math.round(candCycle.metric.valueMs)],
+      ['status', baseCycle.status, candCycle.status],
+      ['quality', baseCycle.quality, candCycle.quality],
+    ]
+    for (const [field, a, b] of fields) {
+      if (canonicalJson(a) !== canonicalJson(b)) {
+        differences.push({ cycleKey: key, field, baseline: a, candidate: b })
+      }
+    }
+  }
+  for (const key of candMap.keys()) if (!baseMap.has(key)) onlyInCandidate.push(key)
+
+  return {
+    baselineRuleVersion,
+    candidateRuleVersion,
+    differences: differences.sort((a, b) => (a.cycleKey + a.field).localeCompare(b.cycleKey + b.field)),
+    onlyInBaseline: onlyInBaseline.sort(),
+    onlyInCandidate: onlyInCandidate.sort(),
+    baselineCycles: baseline.cycles.length,
+    candidateCycles: candidate.cycles.length,
+  }
+}
+
+export async function runReplay(deps: ReplayDeps, request: ReplayRequest): Promise<RunReplayResult> {
+  const now = deps.now ?? (() => Date.now())
+  const createdAt = now()
+  const replayId = `replay-${createdAt.toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+  const logCtx = log().child({ component: 'replay', replayId })
+  const startedAt = now()
+  const timer = log().time('replay.run', { replayId, mode: request.mode })
+
+  const manifest: ReplayManifest = {
+    replayId,
+    createdAt,
+    source: request.source ?? 'api',
+    mode: request.mode,
+    equipmentIds: [...request.equipmentIds],
+    rangeFrom: request.from,
+    rangeTo: request.to,
+    eventCount: 0,
+    eventDigest: '',
+    configVersionId: request.configVersionId ?? null,
+    configSnapshot: request.configSnapshot,
+    ruleVersions: request.configSnapshot
+      .flatMap((e) => e.ruleTimeline.map((s) => s.ruleVersionId))
+      .filter((v, i, arr) => arr.indexOf(v) === i)
+      .sort(),
+    calculatorVersion: CALCULATOR_VERSION,
+    orderingVersion: ORDERING_VERSION,
+    evaluationAt: request.evaluationAt,
+    status: 'running',
+    startedAt,
+    finishedAt: null,
+    durationMs: null,
+    errorCode: null,
+    errorMessage: null,
+    report: null,
+    reportDigest: null,
+    actor: request.actor ?? 'system:api',
+  }
+
+  // 参数校验（失败也要留下 failed 记录，作为证据）
+  const invalidReason = validate(request, manifest.ruleVersions)
+  await deps.replayRepo.insert(manifest)
+  if (invalidReason) {
+    const finishedAt = now()
+    await deps.replayRepo.fail(replayId, invalidReason.code, invalidReason.message, finishedAt, null)
+    logCtx.error(invalidReason.event, invalidReason.message, {
+      errorCode: 'REPLAY_INVALID_REQUEST',
+      event: invalidReason.event,
+    })
+    inc(METRIC.replayRuns, 1, { status: 'failed' })
+    timer('replay failed (invalid)', { status: 'failed' })
+    return {
+      manifest: { ...manifest, status: 'failed', finishedAt, errorCode: invalidReason.code, errorMessage: invalidReason.message },
+      report: null,
+    }
+  }
+
+  await deps.replayRepo.markRunning(replayId, startedAt)
+  const errors: ReplayError[] = []
+
+  try {
+    // 只读加载事件（数据库级只读事务）
+    const { events, perEquipmentEvents } = await deps.db.readOnly(async (ro) => {
+      const repo = new Repository(ro)
+      const loaded: Record<string, EquipmentEvent[]> = {}
+      for (const id of request.equipmentIds) {
+        loaded[id] = await repo.loadEvents({ equipmentId: id, from: request.from, to: request.to })
+      }
+      const merged = Object.values(loaded).flat()
+      return { events: merged, perEquipmentEvents: loaded }
+    })
+
+    if (events.length > MAX_REPLAY_EVENTS) {
+      const finishedAt = now()
+      await deps.replayRepo.fail(
+        replayId,
+        'REPLAY_RANGE_TOO_LARGE',
+        `事件数 ${events.length} 超过上限 ${MAX_REPLAY_EVENTS}`,
+        finishedAt,
+        null,
+      )
+      inc(METRIC.replayRuns, 1, { status: 'failed' })
+      timer('replay failed (range)', { status: 'failed' })
+      return {
+        manifest: { ...manifest, status: 'failed', finishedAt, errorCode: 'REPLAY_RANGE_TOO_LARGE' },
+        report: null,
+      }
+    }
+
+    const sortedEvents = sortEventsDeterministic(events)
+    const eventDigest = digestEvents(sortedEvents)
+    const results: EquipmentReplayResult[] = []
+    let compareResult: CompareModeResult | null = null
+
+    for (const entry of request.configSnapshot) {
+      const ownEvents = perEquipmentEvents[entry.equipmentId] ?? []
+      if (!request.equipmentIds.includes(entry.equipmentId)) continue
+      try {
+        const runtime = computeReplayForEquipment(entry, ownEvents, request.evaluationAt)
+        results.push({ ...summarizeCycles(runtime), eventCount: ownEvents.length })
+      } catch (err) {
+        errors.push({
+          code: 'REPLAY_EXEC_FAILED',
+          message: `设备 ${entry.equipmentId} 计算失败：${String(err instanceof Error ? err.message : err)}`,
+          evidence: { equipmentId: entry.equipmentId },
+        })
+      }
+    }
+
+    if (request.mode === 'compare') {
+      const baseline = request.compare?.baselineRuleVersion
+      const candidate = request.compare?.candidateRuleVersion
+      const entry = request.configSnapshot[0]
+      if (!baseline || !candidate || !entry) {
+        errors.push({ code: 'REPLAY_INVALID_REQUEST', message: 'compare 模式需要 baseline/candidate 规则版本与配置快照' })
+      } else {
+        compareResult = compareVersions(entry, perEquipmentEvents[entry.equipmentId] ?? [], request.evaluationAt, baseline, candidate)
+      }
+    }
+
+    // verify 模式：与线上派生结果对比（只读）
+    let liveComparison = {
+      compared: false,
+      liveCycles: 0,
+      replayCycles: results.reduce((a, r) => a + r.cycles, 0),
+      matched: 0,
+      onlyInLive: [] as string[],
+      onlyInReplay: [] as string[],
+      changed: [] as { cycleKey: string; field: string; live: unknown; replay: unknown }[],
+    }
+
+    if (request.mode === 'verify') {
+      const liveCycles = await deps.db.readOnly(async (ro) => {
+        const repo = new Repository(ro)
+        const all = []
+        for (const id of request.equipmentIds) {
+          all.push(...(await repo.loadCycles({ equipmentId: id, from: request.from, to: request.to })))
+        }
+        return all
+      })
+      const replayCycles = request.configSnapshot.flatMap((entry) =>
+        computeReplayForEquipment(entry, perEquipmentEvents[entry.equipmentId] ?? [], request.evaluationAt).cycles,
+      )
+      liveComparison = compareCycleSets(liveCycles, replayCycles)
+    }
+
+    const baseReport: Omit<ReplayReport, 'digest'> = {
+      schemaVersion: REPORT_SCHEMA_VERSION,
+      mode: request.mode,
+      status: errors.length > 0 ? 'failed' : 'completed',
+      input: {
+        equipmentIds: request.equipmentIds,
+        rangeFrom: request.from,
+        rangeTo: request.to,
+        eventCount: sortedEvents.length,
+        eventDigest,
+        evaluationAt: request.evaluationAt,
+        calculatorVersion: CALCULATOR_VERSION,
+        orderingVersion: ORDERING_VERSION,
+        configVersionId: request.configVersionId ?? null,
+        ruleVersions: manifest.ruleVersions,
+      },
+      equipment: results.sort((a, b) => a.equipmentId.localeCompare(b.equipmentId)),
+      live: liveComparison,
+      compare: compareResult,
+      timeQuality: timeQualityOf(sortedEvents),
+      errors,
+    }
+    const report: ReplayReport = { ...baseReport, digest: digestReport(baseReport) }
+    const finishedAt = now()
+
+    if (errors.length > 0) {
+      await deps.replayRepo.fail(replayId, errors[0].code, errors[0].message, finishedAt, report)
+      inc(METRIC.replayRuns, 1, { status: 'failed' })
+      timer('replay failed (exec)', { status: 'failed' })
+      logCtx.error('replay.failed', errors[0].message, { errorCode: 'REPLAY_EXEC_FAILED' })
+      return {
+        manifest: { ...manifest, status: 'failed', finishedAt, durationMs: finishedAt - createdAt, report, reportDigest: report.digest, errorCode: errors[0].code, errorMessage: errors[0].message },
+        report,
+      }
+    }
+
+    await deps.replayRepo.complete(replayId, report, finishedAt, report.digest)
+    inc(METRIC.replayRuns, 1, { status: 'completed', mode: request.mode })
+    observe(METRIC.replayDuration, finishedAt - startedAt)
+    timer('replay completed', {
+      status: 'completed',
+      eventCount: sortedEvents.length,
+      cycles: report.equipment.reduce((a, e) => a + e.cycles, 0),
+    })
+    logCtx.info('replay.completed', 'Replay 完成', {
+      eventCount: sortedEvents.length,
+      cycles: report.equipment.reduce((a, e) => a + e.cycles, 0),
+      digest: report.digest.slice(0, 16),
+    })
+
+    return {
+      manifest: {
+        ...manifest,
+        status: 'completed',
+        eventCount: sortedEvents.length,
+        eventDigest,
+        finishedAt,
+        durationMs: finishedAt - createdAt,
+        report,
+        reportDigest: report.digest,
+      },
+      report,
+    }
+  } catch (err) {
+    const finishedAt = now()
+    const message = String(err instanceof Error ? err.message : err)
+    const isIsolation = /readonly|read-only|query_only|cannot execute/i.test(message)
+    const code = isIsolation ? 'REPLAY_ISOLATION_BROKEN' : 'REPLAY_EXEC_FAILED'
+    await deps.replayRepo.fail(replayId, code, message, finishedAt, null)
+    inc(METRIC.replayRuns, 1, { status: 'failed' })
+    timer('replay failed (exception)', { status: 'failed' })
+    logCtx.error('replay.exception', message, {
+      errorCode: code,
+    })
+    return {
+      manifest: { ...manifest, status: 'failed', finishedAt, errorCode: code, errorMessage: message },
+      report: null,
+    }
+  }
+}
+
+function validate(
+  request: ReplayRequest,
+  knownRuleVersions: string[],
+): { code: string; message: string; event: string } | null {
+  if (!request.equipmentIds?.length) {
+    return { code: 'REPLAY_INVALID_REQUEST', message: 'equipmentIds 不能为空', event: 'replay.invalid.equipment' }
+  }
+  if (!Number.isFinite(request.from) || !Number.isFinite(request.to) || request.to <= request.from) {
+    return { code: 'REPLAY_INVALID_REQUEST', message: `事件范围非法：${request.from}..${request.to}`, event: 'replay.invalid.range' }
+  }
+  if (request.to - request.from > MAX_RANGE_MS) {
+    return { code: 'REPLAY_RANGE_TOO_LARGE', message: '事件范围超过 7 天', event: 'replay.invalid.range' }
+  }
+  if (!Number.isFinite(request.evaluationAt)) {
+    return { code: 'REPLAY_INVALID_REQUEST', message: '必须显式提供 evaluationAt', event: 'replay.invalid.evaluation' }
+  }
+  if (request.mode !== 'verify' && request.mode !== 'compare') {
+    return { code: 'REPLAY_INVALID_REQUEST', message: `不支持的 mode：${String(request.mode)}`, event: 'replay.invalid.mode' }
+  }
+  if (request.mode === 'compare') {
+    const { baselineRuleVersion, candidateRuleVersion } = request.compare ?? {}
+    if (!baselineRuleVersion || !candidateRuleVersion) {
+      return {
+        code: 'REPLAY_INVALID_REQUEST',
+        message: 'compare 模式必须提供 baselineRuleVersion 与 candidateRuleVersion',
+        event: 'replay.invalid.compare',
+      }
+    }
+    for (const version of [baselineRuleVersion, candidateRuleVersion]) {
+      if (!knownRuleVersions.includes(version)) {
+        return {
+          code: 'REPLAY_INVALID_REQUEST',
+          message: `规则版本不在配置快照中：${version}`,
+          event: 'replay.invalid.compare',
+        }
+      }
+    }
+  }
+  const snapshotIds = new Set(request.configSnapshot.map((e) => e.equipmentId))
+  const missing = request.equipmentIds.filter((id) => !snapshotIds.has(id))
+  if (missing.length > 0) {
+    return {
+      code: 'REPLAY_INVALID_REQUEST',
+      message: `配置快照缺少设备：${missing.join(',')}`,
+      event: 'replay.invalid.snapshot',
+    }
+  }
+  return null
+}
+
+/** 构建配置快照（由 API/CLI 从正式 PlantConfig 编译结果转换） */
+export function buildConfigSnapshot(
+  compiled: { config: EquipmentConfig; ruleTimeline: { from: number; to: number | null; ruleVersionId: string; rule: EquipmentConfig['rule'] }[] }[],
+): ConfigSnapshotEntry[] {
+  return compiled.map((item) => ({
+    equipmentId: item.config.id,
+    config: item.config as unknown as Record<string, unknown>,
+    ruleTimeline: item.ruleTimeline.map((segment) => ({
+      from: segment.from,
+      to: segment.to,
+      ruleVersionId: segment.ruleVersionId,
+      rule: segment.rule as unknown as Record<string, unknown>,
+    })),
+  }))
+}

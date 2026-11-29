@@ -9,6 +9,14 @@ import type { IngestionService } from '../ingest/service'
 import { computeSnapshot } from '../domain/engine'
 import { cycleToDto, equipmentToDto, healthToDto, phaseToDto, signalEventToDto, stateToDto } from './dto'
 import { handleIngest, type IngestOptions } from './ingest'
+import { IncomingMessage } from 'node:http'
+import { currentContext, newId, runWithContext } from '../observability/logger'
+import { log } from '../observability/logger'
+import { METRIC, gauge, inc, snapshot as metricsSnapshot, toPrometheus } from '../observability/metrics'
+import { runReplay, buildConfigSnapshot } from '../replay/engine'
+import { ReplayRepository } from '../replay/repository'
+import { ConfigAuditRepository } from '../replay/repository'
+import type { SqlDatabase } from '../db/database'
 import { encodeEventCursor, type EventHub, type HubMessage } from './hub'
 
 const MAX_RANGE_MS = 7 * 24 * 60 * 60 * 1000
@@ -27,6 +35,11 @@ interface Ctx {
   /** 故障注入（验证用） */
   faults?: { storageUnavailable: boolean }
   heartbeatMs?: number
+  /** P005.3：Replay 需要只读访问与配置快照 */
+  db?: SqlDatabase
+  replaySnapshotFactory?: () => { configSnapshot: ReturnType<typeof buildConfigSnapshot>; configVersionId: string | null }
+  /** 生命周期：停机中置 false，readiness 立刻反映 */
+  readyForTraffic?: boolean
 }
 
 export interface ApiServerOptions extends Ctx {
@@ -38,6 +51,42 @@ const envelope = (data: unknown, extra: Record<string, unknown> = {}) => ({
   data,
   meta: { contractVersion: CONTRACT_VERSION, generatedAt: new Date().toISOString(), ...extra },
 })
+
+function apiMeta(extra: Record<string, unknown> = {}) {
+  return { contractVersion: CONTRACT_VERSION, generatedAt: new Date().toISOString(), ...extra }
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
+  res.end(JSON.stringify(payload))
+}
+
+async function readJsonBody(req: IncomingMessage, limit = 1024 * 1024): Promise<unknown | null> {
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length
+    if (size > limit) throw Object.assign(new Error('payload too large'), { code: 'payload_too_large' })
+    chunks.push(chunk as Buffer)
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } catch {
+    return null
+  }
+}
+
+/** PG 连接池指标（当前驱动可合理获取的部分） */
+async function postgresPoolStats(db: SqlDatabase): Promise<Record<string, unknown>> {
+  const pool = (db as unknown as { pool?: { totalCount?: number; idleCount?: number; waitingCount?: number } }).pool
+  const total = pool?.totalCount ?? 0
+  const idle = pool?.idleCount ?? 0
+  const waiting = pool?.waitingCount ?? 0
+  gauge(METRIC.dbPoolTotal, total)
+  gauge(METRIC.dbPoolIdle, idle)
+  gauge(METRIC.dbPoolWaiting, waiting)
+  return { dialect: 'postgres', pool: { total, idle, waiting } }
+}
 
 function fail(res: ServerResponse, status: number, code: ApiErrorCode, message: string, details?: Record<string, unknown>) {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8' })
@@ -86,7 +135,11 @@ function decodeCursor(cursor: string): { observedAt: number; id: string } | null
 export function createApiServer(opts: ApiServerOptions) {
   const { repo, service, configs, hub } = opts
 
-  const server = createServer(async (req, res) => {
+  /**
+   * P005.3：每次请求建立/透传关联标识（requestId / traceId），
+   * 该请求内所有日志自动带上（AsyncLocalStorage），并回写到响应头。
+   */
+  const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = new URL(req.url ?? '/', 'http://localhost')
     const path = url.pathname.replace(/\/+$/, '') || '/'
 
@@ -135,10 +188,29 @@ export function createApiServer(opts: ApiServerOptions) {
             ),
           )
         }
+        // P005.3：区分 liveness / readiness / acquisition / dataQuality
+        const acquisitionHealthy = perEquipment.every((e) => e.commStatus === 'online')
+        const dataQualityHealthy = perEquipment.every((e) => e.quality === 'good')
+        const ready = opts.readyForTraffic !== false
         ok(res, {
-          status: 'ok',
+          status: acquisitionHealthy && dataQualityHealthy ? 'ok' : 'degraded',
           counts,
           equipment: perEquipment,
+          checks: {
+            liveness: { ok: true, note: '进程存活且 HTTP 可响应' },
+            readiness: {
+              ok: Boolean(ready),
+              note: opts.readyForTraffic === false ? '正在停机：不再接收新请求' : '可提供服务',
+            },
+            acquisition: {
+              ok: acquisitionHealthy,
+              note: acquisitionHealthy ? '所有设备通信正常' : '存在通信中断设备，数据可能不完整',
+            },
+            dataQuality: {
+              ok: dataQualityHealthy,
+              note: dataQualityHealthy ? '当前数据质量正常' : '存在存疑/异常数据（见各设备 quality）',
+            },
+          },
         })
         return
       }
@@ -433,10 +505,169 @@ export function createApiServer(opts: ApiServerOptions) {
         return
       }
 
+      // ---------------- P005.3 运行指标 ----------------
+      if (path === '/api/v1/metrics/runtime' && req.method === 'GET') {
+        const snapshot = metricsSnapshot()
+        ok(res, {
+          ...snapshot,
+          database: opts.db?.dialect === 'postgres' ? await postgresPoolStats(opts.db) : { dialect: 'sqlite' },
+        })
+        return
+      }
+
+      if (path === '/metrics' && req.method === 'GET') {
+        res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8' })
+        res.end(toPrometheus())
+        return
+      }
+
+      // ---------------- P005.3 Replay ----------------
+      if (path === '/api/v1/replays' && req.method === 'GET') {
+        if (!opts.db) return fail(res, 503, 'unsupported_query', 'Replay 未启用（缺少数据库连接）')
+        const replayRepo = new ReplayRepository(opts.db)
+        const list = await replayRepo.list(Number(url.searchParams.get('limit') ?? 20))
+        ok(res, list, { count: list.length })
+        return
+      }
+
+      if (path === '/api/v1/replays' && req.method === 'POST') {
+        if (!opts.db) return fail(res, 503, 'unsupported_query', 'Replay 未启用（缺少数据库连接）')
+        if (!opts.replaySnapshotFactory) return fail(res, 503, 'unsupported_query', 'Replay 未启用（缺少配置快照来源）')
+        const body = (await readJsonBody(req)) as Record<string, unknown> | null
+        if (!body) return fail(res, 400, 'invalid_argument', '请求体必须是 JSON')
+        const snapshot = opts.replaySnapshotFactory()
+        const mode = body.mode === 'compare' ? 'compare' : 'verify'
+        const { manifest, report } = await runReplay(
+          { db: opts.db, replayRepo: new ReplayRepository(opts.db) },
+          {
+            mode,
+            equipmentIds: Array.isArray(body.equipmentIds) ? (body.equipmentIds as string[]) : [],
+            from: Number(body.from),
+            to: Number(body.to),
+            evaluationAt: Number(body.evaluationAt ?? Date.now()),
+            compare: body.compare as { baselineRuleVersion: string; candidateRuleVersion: string } | undefined,
+            configSnapshot: snapshot.configSnapshot,
+            configVersionId: snapshot.configVersionId,
+            source: 'api',
+            actor: `system:api:${currentContext().requestId ?? 'unknown'}`,
+          },
+        )
+        const status = manifest.status === 'completed' ? 200 : manifest.errorCode === 'REPLAY_RANGE_TOO_LARGE' ? 413 : 422
+        sendJson(res, status, { data: { manifest, report }, meta: apiMeta() })
+        return
+      }
+
+      const replayMatch = path.match(/^\/api\/v1\/replays\/([^/]+)$/)
+      if (replayMatch && req.method === 'GET') {
+        if (!opts.db) return fail(res, 503, 'unsupported_query', 'Replay 未启用（缺少数据库连接）')
+        const replay = await new ReplayRepository(opts.db).get(decodeURIComponent(replayMatch[1]))
+        if (!replay) return fail(res, 404, 'not_found', `未找到 Replay：${replayMatch[1]}`)
+        ok(res, replay)
+        return
+      }
+
+      // ---------------- P005.3 配置审计 ----------------
+      if (path === '/api/v1/config/audit' && req.method === 'GET') {
+        if (!opts.db) return fail(res, 503, 'unsupported_query', '审计未启用（缺少数据库连接）')
+        const entries = await new ConfigAuditRepository(opts.db).list({
+          targetKind: url.searchParams.get('targetKind') ?? undefined,
+          targetId: url.searchParams.get('targetId') ?? undefined,
+          limit: Number(url.searchParams.get('limit') ?? 50),
+        })
+        ok(res, entries, { count: entries.length })
+        return
+      }
+
+      // ---------------- P005.3 投递证据 ----------------
+      if (path === '/api/v1/diagnostics/delivery' && req.method === 'GET') {
+        if (!opts.db) return fail(res, 503, 'unsupported_query', '诊断未启用（缺少数据库连接）')
+        const batches = await opts.db.all<Record<string, unknown>>(
+          'SELECT * FROM ingest_batch ORDER BY received_at_ms DESC LIMIT 20',
+        )
+        const gaps = await opts.db.all<Record<string, unknown>>('SELECT * FROM data_gap ORDER BY from_at_ms DESC LIMIT 20')
+        ok(res, {
+          batches: batches.map((b) => ({
+            batchId: String(b.batch_id),
+            collectorId: String(b.collector_id),
+            receivedAt: Number(b.received_at_ms),
+            eventCount: Number(b.event_count),
+            inserted: Number(b.inserted_count),
+            duplicates: Number(b.duplicate_count),
+            outOfOrder: Number(b.out_of_order_count),
+            note: String(b.note ?? ''),
+          })),
+          gaps: gaps.map((g) => ({
+            equipmentId: String(g.equipment_id),
+            fromAt: Number(g.from_at_ms),
+            toAt: g.to_at_ms == null ? null : Number(g.to_at_ms),
+            reason: String(g.reason),
+          })),
+          states: {
+            persisted: 'ingest_batch.inserted_count → 服务端已持久化',
+            duplicate: 'ingest_batch.duplicate_count → 重复提交（幂等）',
+            rejected: 'HTTP results[].outcome=rejected → 明确拒绝，不入库',
+            unacked: 'Collector 队列中未出队的事件（见 collector 指标 queue_unacked）',
+            unrecoverableGap: 'data_gap → 断线期间不可恢复的事实缺口',
+          },
+        })
+        return
+      }
+
+      // ---------------- P005.3 时间质量 ----------------
+      if (path === '/api/v1/diagnostics/time' && req.method === 'GET') {
+        if (!opts.db) return fail(res, 503, 'unsupported_query', '诊断未启用（缺少数据库连接）')
+        const rows = await opts.db.all<{ equipment_id: string; max_lag: number | null; last_observed: number | null }>(
+          'SELECT equipment_id, MAX(received_at_ms - observed_at_ms) AS max_lag, MAX(observed_at_ms) AS last_observed FROM signal_event GROUP BY equipment_id',
+        )
+        const now = Date.now()
+        ok(res, {
+          clockSource: 'collector-host-clock',
+          serverTime: now,
+          equipment: rows.map((r) => ({
+            equipmentId: String(r.equipment_id),
+            maxReceiveLagMs: r.max_lag == null ? null : Number(r.max_lag),
+            lastObservedAt: r.last_observed == null ? null : Number(r.last_observed),
+            ageMs: r.last_observed == null ? null : now - Number(r.last_observed),
+            trusted: r.last_observed != null && now - Number(r.last_observed) < 60_000,
+          })),
+          note: 'observedAt 为轮询观测时刻，不等于物理动作发生的精确时间',
+        })
+        return
+      }
+
       fail(res, 404, 'not_found', `未找到接口 ${req.method} ${path}`)
     } catch (err) {
+      inc(METRIC.http5xx, 1, { path })
+      log().error('http.error', `未处理异常：${req.method} ${path}`, {
+        component: 'http',
+        errorCode: 'API_INVALID_REQUEST',
+        err,
+      })
       fail(res, 500, 'internal', '服务内部错误', { message: String(err) })
     }
+  }
+
+  const server = createServer((req, res) => {
+    const requestId = String(req.headers['x-request-id'] ?? '') || newId('req')
+    const traceId = String(req.headers['x-trace-id'] ?? '') || requestId
+    res.setHeader('x-request-id', requestId)
+    res.setHeader('x-trace-id', traceId)
+    const startedAt = Date.now()
+    const url = new URL(req.url ?? '/', 'http://localhost')
+    void runWithContext({ requestId, traceId }, () => handleRequest(req, res)).finally(() => {
+      const durationMs = Date.now() - startedAt
+      const statusCode = res.statusCode
+      if (statusCode >= 500) inc(METRIC.http5xx, 1, { path: url.pathname })
+      log().info('http.request', `${req.method} ${url.pathname} ${statusCode}`, {
+        component: 'http',
+        requestId,
+        traceId,
+        method: req.method,
+        path: url.pathname,
+        statusCode,
+        durationMs,
+      })
+    })
   })
 
   return {

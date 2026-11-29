@@ -16,6 +16,10 @@ import { Collector, HttpIngestTransport } from '../../modbus/collector/collector
 import type { EquipmentEvent, SignalEvent } from '../../../../src/models/types'
 import { buildMultiPlant, T0 } from '../p004/fixtures'
 
+import { silenceVerifyLogs } from '../support/quiet'
+
+silenceVerifyLogs()
+
 /**
  * P005.2 审查修复验证（F01–F03）
  * 复现：npm run verify:p005.2

@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import pg from 'pg'
 import type { SqlDatabase, SqlResult } from './database'
+import { METRIC, inc } from '../observability/metrics'
 
 /**
  * PostgreSQL 16 驱动（P005）
@@ -69,22 +70,42 @@ class PgExecutor implements SqlDatabase {
   }
 
   async exec(sql: string): Promise<void> {
-    await this.target.query(toPgSql(sql))
+    try {
+      await this.target.query(toPgSql(sql))
+    } catch (err) {
+      inc(METRIC.dbQueryFailed, 1, { op: 'exec' })
+      throw err
+    }
   }
 
   async run(sql: string, params: unknown[] = []): Promise<SqlResult> {
-    const result = await this.target.query(toPgSql(sql), params as never[])
-    return { changes: result.rowCount ?? 0 }
+    try {
+      const result = await this.target.query(toPgSql(sql), params as never[])
+      return { changes: result.rowCount ?? 0 }
+    } catch (err) {
+      inc(METRIC.dbQueryFailed, 1, { op: 'run' })
+      throw err
+    }
   }
 
   async all<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T[]> {
-    const result = await this.target.query(toPgSql(sql), params as never[])
-    return result.rows as T[]
+    try {
+      const result = await this.target.query(toPgSql(sql), params as never[])
+      return result.rows as T[]
+    } catch (err) {
+      inc(METRIC.dbQueryFailed, 1, { op: 'all' })
+      throw err
+    }
   }
 
   async get<T = Record<string, unknown>>(sql: string, params: unknown[] = []): Promise<T | undefined> {
-    const result = await this.target.query(toPgSql(sql), params as never[])
-    return result.rows[0] as T | undefined
+    try {
+      const result = await this.target.query(toPgSql(sql), params as never[])
+      return result.rows[0] as T | undefined
+    } catch (err) {
+      inc(METRIC.dbQueryFailed, 1, { op: 'get' })
+      throw err
+    }
   }
 
   /**
@@ -101,6 +122,31 @@ class PgExecutor implements SqlDatabase {
       const tx = new PgExecutor(client)
       const result = await fn(tx)
       await client.query('COMMIT')
+      return result
+    } catch (err) {
+      try {
+        await client.query('ROLLBACK')
+      } catch {
+        /* 回滚失败不掩盖原始异常 */
+      }
+      throw err
+    } finally {
+      if (ownsConnection) (client as pg.PoolClient).release()
+    }
+  }
+
+  /**
+   * 只读事务：BEGIN TRANSACTION READ ONLY …
+   * 保证 Replay 即使在代码路径上出错也无法写生产表。
+   */
+  async readOnly<T>(fn: (ro: SqlDatabase) => Promise<T>): Promise<T> {
+    const ownsConnection = this.client instanceof pg.Pool
+    const client = ownsConnection ? await (this.client as pg.Pool).connect() : (this.client as pg.PoolClient)
+    try {
+      await client.query('BEGIN TRANSACTION READ ONLY')
+      const ro = new PgExecutor(client)
+      const result = await fn(ro)
+      await client.query('ROLLBACK')
       return result
     } catch (err) {
       try {

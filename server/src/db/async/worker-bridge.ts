@@ -112,6 +112,10 @@ export class WorkerBackedSqlDatabase implements SqlDatabase {
     }
   }
 
+  async readOnly<T>(_fn: (ro: import('../database').SqlDatabase) => Promise<T>): Promise<T> {
+    throw new Error('WorkerBackedSqlDatabase 仅用于诊断，不支持只读事务')
+  }
+
   async migrate(): Promise<void> {
     throw new Error('WorkerBackedSqlDatabase 仅用于诊断，不支持 migrate')
   }

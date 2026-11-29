@@ -17,6 +17,10 @@ import { buildCollectorConfig } from '../p003/harness'
 import type { EquipmentEvent, SignalEvent } from '../../../../src/models/types'
 import { signalDedupeKey } from '../../../../src/models/contract'
 
+import { silenceVerifyLogs } from '../support/quiet'
+
+silenceVerifyLogs()
+
 /**
  * P003.1 审查修复验证（F01–F05）
  *

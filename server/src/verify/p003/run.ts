@@ -18,6 +18,10 @@ import {
 } from './harness'
 import { WELDER_ARC, playScenario, playShortPulse } from '../../modbus/sim/scenarios'
 
+import { silenceVerifyLogs } from '../support/quiet'
+
+silenceVerifyLogs()
+
 /**
  * P003 集成验收：Modbus TCP 模拟从站 → 采集端 → IngestionService → 持久化 → API / SSE
  *

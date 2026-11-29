@@ -21,7 +21,7 @@
 | P005 | PostgreSQL 异步持久化 / 端到端验证 | **已完成**：真实 PG16 上 10/10 | `docs/handoffs/P005.md`、`docs/p005-verification.md`、`docs/deployment-postgres.md` |
 | P005.1 | 生产运行安全与一致性收口（R01–R06） | **已完成**：13/13 | `docs/handoffs/P005.1.md`、`docs/p005-1-verification.md` |
 | P005.2 | 正式入口 / ACK 幂等键 / 迁移并发修复（F01–F03） | **已完成（含复审收口）**：9/9；八套回归全绿 | `docs/handoffs/P005.2.md`、`docs/p005-2-verification.md` |
-| P005.3 | Observability / Replay & Recovery Engineering Foundation | **提案已收到，待实施**（`docs/proposals/P005.3.md`） | — |
+| P005.3 | Observability / Replay & Recovery Engineering Foundation | **已完成**：14/14 验收；八套回归全绿 | `docs/handoffs/P005.3.md`、`docs/p005-3-verification.md`、`docs/architecture/observability.md` |
 
 > P000 的「P001 待独立核验」已于 2026-11-28 在干净克隆完成，结论见 `docs/handoffs/P001.md` §2。
 
@@ -43,6 +43,7 @@
 | PostgreSQL 验收 `npm run verify:p005` | ✅ **10/10**（真实 PG 16.16，`docs/p005-verification.md`） |
 | 生产安全收口 `npm run verify:p005.1` | ✅ **13/13**（测试库护栏/幂等键/事务/迁移/启动保护，`docs/p005-1-verification.md`） |
 | 正式入口与迁移并发 `npm run verify:p005.2` | ✅ **9/9**（子进程 API 时间线、ACK 键一致、单连接池真实迁移、确定性并发、解锁失败销毁连接） |
+| 可观测性与 Replay `npm run verify:p005.3` | ✅ **14/14**（日志/指标/关联/Replay 确定性/隔离/失败/审计/生命周期，`docs/p005-3-verification.md`） |
 | 配置 CLI `npm run config` | ✅ validate / activate / list / rollback 手工验证通过 |
 | 服务端类型检查 `npm run typecheck:server` | ✅ 通过 |
 | 后端服务 `npm run server` | 可用（`http://127.0.0.1:8090`；设置 `INGEST_TOKEN` 后开放写入） |
@@ -83,15 +84,14 @@
 | 2 | 旧 HTML 原型（`README.txt` / `dashboard/` / `dashboard.zip`） | **确认弃用，不归档**（用户：老版本无用） | P000 §4 的删除限制解除；`docs/handoffs/P000.md` §7-② 记为已结案，无待办 |
 | 3 | P001 提案路径与勾选 | **按实际情况修订** | `docs/proposals/P001.md` §4 已更新为新目录路径与实测证据，§5 清单已勾选并补“仓库与提交”表 |
 
-## 6. 下一步（P005.3 范围）
+## 6. 下一步（P005.3.1 / P006）
 
 | 项 | 说明 |
 | --- | --- |
-| Observability | 结构化日志、指标、健康检查与追踪 |
-| Replay & Recovery | 事件重放、派生重建、故障恢复流程 |
-| 工程基线 | 以 P005.2 的迁移/事务/锁语义为前置，不重设计数据库架构 |
-
-历史遗留（P006 再处理）：SQLite→PG 导入工具、增量重算与对账、旧兼容列退役、OEE 指标口径。
+| P005.3.1 | 独立业务验证体系（用户已决定在该阶段实施，不在 P005.3 展开） |
+| Replay 断点续跑 | 当前失败只能整体重跑（有界、幂等）；续跑需设计检查点 |
+| 时钟质量 | 跨主机 NTP 偏差校准（当前仅接收滞后诊断） |
+| P006 历史遗留 | SQLite→PG 导入工具、增量重算与对账、旧兼容列退役、OEE 指标口径 |
 
 ## 6.1 P006 范围（后续）
 
@@ -138,6 +138,11 @@
 | `docs/handoffs/P005.1.md` | P005.1 执行交接（逐项修复与证据） |
 | `docs/p005-2-verification.md` | P005.2 审查修复验证（F01–F03，8 项） |
 | `docs/handoffs/P005.2.md` | P005.2 执行交接（根因、改动、证据、风险） |
+| `docs/architecture/observability.md` | 日志/指标/健康分层/Replay Manifest 与引擎/审计设计 |
+| `docs/operations.md` | 运维手册：启动停止、日志与指标、Replay 用法、故障排查与恢复 |
+| `docs/p005-3-verification.md` | P005.3 验证记录（14 项） |
+| `docs/handoffs/P005.3.md` | P005.3 执行交接（工作包、真实/模拟边界、风险） |
+| `AGENTS.md` | 工程规范（新增模块准入清单） |
 | `docs/p004-verification.md` | P004 架构验证记录（V1–V10 + C1 + S1） |
 | `docs/handoffs/P004.md` | P004 执行交接（决策、V1–V10、风险、P005 入口） |
 | `docs/architecture/backend-design.md` | 代码审查结论、路线 A/B/A′ 选型、可靠性矩阵、P003–P007 计划 |
@@ -174,6 +179,7 @@
 | 2026-11-28 | P005 完成：`SqlDatabase` 异步原生化 + `pg` 驱动（占位符/BOOL/BIGINT/事务单连接）+ 真实 PG16 端到端验收 10/10；规则版本按区间固定、产线 ID 显式映射；六套回归全绿 |
 | 2026-11-29 | P005.1 完成：测试库护栏（只允许 forgepulse_test，失败即终止）、规则时间线经真实 API 验证、服务端重算幂等键、事实+账本同事务、`schema_migrations` 版本化迁移（含既有库基线识别与并发保护）、PG 未配置 PLANT_CONFIG 拒绝启动；13/13 |
 | 2026-11-29 | P005.2 完成：正式入口真正接线 `ruleTimeline`（子进程验证 + 重启不漂移）、HTTP ACK 一律使用服务端规范键（伪造/复用键用例）、PG 迁移改为单连接会话锁 + 同连接逐迁移事务（max=1 无自等待、并发/回滚/既有库升级均验证）；8/8 |
+| 2026-11-29 | P005.3 完成：pino 结构化日志（字段/错误分类/脱敏/AsyncLocalStorage 关联）、运行指标与分层健康检查、Replay Manifest/Engine（只读隔离、确定性摘要、verify/compare、有界）、投递与时间质量诊断、配置审计（与生效同事务）、SIGTERM 优雅停机、AGENTS.md 工程规范；14/14 |
 
 ---
 

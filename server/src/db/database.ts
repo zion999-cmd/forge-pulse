@@ -29,6 +29,12 @@ export interface SqlDatabase {
   all<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>
   get<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T | undefined>
   transaction<T>(fn: (tx: SqlDatabase) => Promise<T>): Promise<T>
+  /**
+   * 只读执行边界（P005.3 Replay 隔离）：
+   * SQLite 用 `PRAGMA query_only`，PG 用 `BEGIN TRANSACTION READ ONLY`；
+   * 事务内任何写操作都会被数据库拒绝，而不是靠调用方自律。
+   */
+  readOnly<T>(fn: (ro: SqlDatabase) => Promise<T>): Promise<T>
   /** 建表/迁移（幂等） */
   migrate(): Promise<void>
   close(): Promise<void>
@@ -86,6 +92,15 @@ export class SqliteDatabase implements SqlDatabase {
     } catch (err) {
       this.db.exec('ROLLBACK')
       throw err
+    }
+  }
+
+  async readOnly<T>(fn: (ro: SqlDatabase) => Promise<T>): Promise<T> {
+    this.db.exec('PRAGMA query_only = ON')
+    try {
+      return await fn(this)
+    } finally {
+      this.db.exec('PRAGMA query_only = OFF')
     }
   }
 

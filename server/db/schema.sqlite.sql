@@ -511,3 +511,56 @@ CREATE TABLE IF NOT EXISTS config_version (
 
 CREATE INDEX IF NOT EXISTS idx_config_version_kind
   ON config_version (kind, status, created_at_ms DESC);
+
+-- =============================================================================
+-- P005.3 Replay Manifest 与配置审计（与 migrations/003 同源，幂等）
+-- =============================================================================
+
+CREATE TABLE IF NOT EXISTS replay_manifest (
+  replay_id          TEXT PRIMARY KEY,
+  created_at_ms      INTEGER NOT NULL,
+  source             TEXT NOT NULL,
+  replay_mode        TEXT NOT NULL CHECK (replay_mode IN ('verify', 'compare')),
+  equipment_ids      TEXT NOT NULL DEFAULT '[]',
+  range_from_ms      INTEGER NOT NULL,
+  range_to_ms        INTEGER NOT NULL,
+  event_count        INTEGER NOT NULL DEFAULT 0,
+  event_digest       TEXT NOT NULL DEFAULT '',
+  config_version_id  TEXT,
+  config_snapshot    TEXT NOT NULL DEFAULT '{}',
+  rule_versions      TEXT NOT NULL DEFAULT '[]',
+  calculator_version TEXT NOT NULL,
+  ordering_version   TEXT NOT NULL,
+  evaluation_at_ms   INTEGER NOT NULL,
+  status             TEXT NOT NULL CHECK (status IN ('created', 'running', 'completed', 'failed', 'cancelled')),
+  started_at_ms      INTEGER,
+  finished_at_ms     INTEGER,
+  duration_ms        INTEGER,
+  error_code         TEXT,
+  error_message      TEXT,
+  report             TEXT NOT NULL DEFAULT '{}',
+  report_digest      TEXT,
+  actor              TEXT NOT NULL DEFAULT 'system'
+);
+
+CREATE INDEX IF NOT EXISTS idx_replay_manifest_created ON replay_manifest (created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_replay_manifest_status ON replay_manifest (status, created_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS config_audit (
+  audit_id     TEXT PRIMARY KEY,
+  at_ms        INTEGER NOT NULL,
+  operation    TEXT NOT NULL,
+  target_kind  TEXT NOT NULL,
+  target_id    TEXT NOT NULL,
+  from_version TEXT,
+  to_version   TEXT,
+  actor        TEXT NOT NULL,
+  result       TEXT NOT NULL CHECK (result IN ('success', 'failure')),
+  error_code   TEXT,
+  detail       TEXT NOT NULL DEFAULT '{}',
+  request_id   TEXT,
+  trace_id     TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_config_audit_target ON config_audit (target_kind, target_id, at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_config_audit_time ON config_audit (at_ms DESC);

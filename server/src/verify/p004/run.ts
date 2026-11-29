@@ -16,6 +16,10 @@ import { signalDedupeKey } from '../../../../src/models/contract'
 import type { EquipmentEvent, SignalEvent } from '../../../../src/models/types'
 import { T0, T1, T2, buildMultiPlant, buildPocPlant } from './fixtures'
 
+import { silenceVerifyLogs } from '../support/quiet'
+
+silenceVerifyLogs()
+
 /**
  * P004 架构验证（V1–V10 + 配置生命周期）
  *

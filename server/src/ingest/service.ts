@@ -10,7 +10,8 @@ import {
 import type { AcquisitionHealthRecord, DataGap } from '../../../src/models/contract'
 import type { Repository } from '../db/repository'
 import type { RuleTimelineEntry } from '../../../src/models/domain/plantConfig'
-import { computeSnapshot } from '../domain/engine'
+import { computeWithRuleTimeline } from '../domain/engine'
+import { METRIC, observe } from '../observability/metrics'
 
 export interface IngestResult {
   batchId: string
@@ -134,8 +135,9 @@ export class IngestionService {
   }
 
   async recompute(config: EquipmentConfig, now: number): Promise<RecomputeResult> {
+    const startedAt = Date.now()
     const events = await this.repo.loadEvents({ equipmentId: config.id })
-    const { runtime, comm } = this.computeWithTimeline(config, events, now)
+    const { runtime, comm } = computeWithRuleTimeline(config, events, now, this.options.timelines?.[config.id] ?? [])
 
     const health = buildAcquisitionHealth({
       equipmentId: config.id,
@@ -166,6 +168,7 @@ export class IngestionService {
       await repo.replaceGaps(config.id, gaps)
     })
 
+    observe(METRIC.recomputeDuration, Date.now() - startedAt, { equipmentId: config.id })
     return {
       equipmentId: config.id,
       runtime,
@@ -174,57 +177,6 @@ export class IngestionService {
       storedCycles: runtime.cycles.length,
       storedPhases: runtime.phases.length,
     }
-  }
-
-  /**
-   * 按规则版本时间线计算（P005 §7，消除版本漂移）：
-   *  - 每个版本区间用**当时的规则**跑同一套 derive.ts（无第二套算法）；
-   *  - 周期/阶段按"起点所在区间"归属，因此跨版本周期不会套用最新版本；
-   *  - 状态（当前阶段/质量）取最后一个区间（当前生效版本）。
-   */
-  private computeWithTimeline(config: EquipmentConfig, events: EquipmentEvent[], now: number) {
-    const timeline = this.options.timelines?.[config.id]?.filter((t) => t.rule.type !== 'unconfigured') ?? []
-    if (timeline.length <= 1) return computeSnapshot(config, events, now)
-
-    const sorted = [...timeline].sort((a, b) => a.from - b.from)
-    type Snapshot = ReturnType<typeof computeSnapshot>
-    const cycles: Snapshot['runtime']['cycles'] = []
-    const phases: Snapshot['runtime']['phases'] = []
-    const anomalies: Snapshot['runtime']['anomalies'] = []
-    let lastRuntime: ReturnType<typeof computeSnapshot>['runtime'] | null = null
-    let comm: ReturnType<typeof computeSnapshot>['comm'] | null = null
-
-    for (const [index, segment] of sorted.entries()) {
-      const segmentConfig: EquipmentConfig = { ...config, rule: segment.rule }
-      const snapshot = computeSnapshot(segmentConfig, events, now)
-      const from = segment.from
-      const to = segment.to ?? Number.POSITIVE_INFINITY
-      const nextFrom = sorted[index + 1]?.from ?? Number.POSITIVE_INFINITY
-      const upper = Math.min(to, nextFrom)
-      for (const cycle of snapshot.runtime.cycles) {
-        if (cycle.startAt >= from && cycle.startAt < upper) cycles.push(cycle)
-      }
-      for (const phase of snapshot.runtime.phases) {
-        if (phase.enteredAt >= from && phase.enteredAt < upper) phases.push(phase)
-      }
-      anomalies.push(...snapshot.runtime.anomalies)
-      lastRuntime = snapshot.runtime
-      comm = snapshot.comm
-    }
-
-    if (!lastRuntime || !comm) return computeSnapshot(config, events, now)
-
-    // 去重（同一条异常可能被多个区间重复产出）
-    const seen = new Set<string>()
-    const dedupedAnomalies = anomalies.filter((a) => (seen.has(a.id) ? false : (seen.add(a.id), true)))
-
-    const runtime: typeof lastRuntime = {
-      ...lastRuntime,
-      cycles: [...cycles].sort((a, b) => b.startAt - a.startAt),
-      phases,
-      anomalies: dedupedAnomalies.sort((a, b) => b.ts - a.ts),
-    }
-    return { runtime, comm }
   }
 
   /* ---------------- 查询（供 API 与验证脚本） ---------------- */

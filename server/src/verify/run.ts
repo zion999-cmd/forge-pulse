@@ -17,6 +17,10 @@ import {
   welderTooLong,
 } from './fixtures'
 
+import { silenceVerifyLogs } from './support/quiet'
+
+silenceVerifyLogs()
+
 /* ================================================================== */
 /* 断言工具                                                            */
 /* ================================================================== */

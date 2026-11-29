@@ -2,6 +2,8 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, 
 import { dirname, resolve } from 'node:path'
 import type { EquipmentEvent } from '../../../../src/models/types'
 import { eventDedupeKey } from '../../../../src/models/contract'
+import { log } from '../../observability/logger'
+import { METRIC, inc } from '../../observability/metrics'
 
 /**
  * 有界、可恢复的事件缓存（P003 / P003.1 F01+F02）。
@@ -113,6 +115,13 @@ export class PersistentEventQueue {
         this.writable = false
       }
     }
+    log().error('queue.corrupted', '队列文件损坏，已隔离', {
+      component: 'queue',
+      errorCode: 'QUEUE_CORRUPTED',
+      path: this.path,
+      quarantinePath: moved,
+      err,
+    })
     this.corruption = {
       detectedAt,
       originalPath: this.path,
@@ -181,6 +190,13 @@ export class PersistentEventQueue {
     } catch (err) {
       this.persistFailures += 1
       this.lastPersistError = String(err instanceof Error ? err.message : err)
+      log().error('queue.persist_failed', '队列写盘失败', {
+        component: 'queue',
+        errorCode: 'QUEUE_PERSIST_FAILED',
+        path: this.path,
+        persistFailures: this.persistFailures,
+        err,
+      })
       try {
         rmSync(tmp, { force: true })
       } catch {
@@ -205,6 +221,13 @@ export class PersistentEventQueue {
         this.events.shift()
         this.dropped += 1
         dropped += 1
+        inc(METRIC.queueDropped, 1)
+        log().warn('queue.overflow', '队列溢出，丢弃最旧事件', {
+          component: 'queue',
+          errorCode: 'QUEUE_OVERFLOW',
+          path: this.path,
+          droppedTotal: this.dropped,
+        })
       }
       this.events.push(ev)
       this.enqueued += 1

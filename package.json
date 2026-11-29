@@ -23,12 +23,15 @@
     "verify:p004.1": "tsx server/src/verify/p004-1/run.ts",
     "verify:p005": "tsx server/src/verify/p005/run.ts",
     "verify:p005.1": "tsx server/src/verify/p005-1/run.ts",
-    "verify:p005.2": "tsx server/src/verify/p005-2/run.ts"
+    "verify:p005.2": "tsx server/src/verify/p005-2/run.ts",
+    "replay": "tsx server/src/replay/cli.ts",
+    "verify:p005.3": "tsx server/src/verify/p005-3/run.ts"
   },
   "dependencies": {
     "echarts": "^6.1.0",
     "modbus-serial": "^8.0.25",
     "pg": "^8.23.1",
+    "pino": "^10.4.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-router-dom": "^7.18.6",

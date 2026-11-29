@@ -2,6 +2,9 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { EquipmentConfig, EquipmentEvent, SignalEvent } from '../../../src/models/types'
 import { CONTRACT_VERSION, eventDedupeKey, observedAtOf } from '../../../src/models/contract'
 import type { IngestionService } from '../ingest/service'
+import { METRIC, inc, observe } from '../observability/metrics'
+import { log } from '../observability/logger'
+import { classifyDatabaseError } from '../observability/errors'
 
 /**
  * POST /api/v1/ingest
@@ -226,7 +229,9 @@ export async function handleIngest(
   deps: IngestHandlerDeps,
 ): Promise<void> {
   const now = deps.now ? deps.now() : Date.now()
+  const startedAt = Date.now()
   const { options } = deps
+  inc(METRIC.ingestRequests, 1)
 
   if (!options.token) {
     send(res, 503, errorPayload('ingest_disabled', '服务端未配置 INGEST_TOKEN，写入接口已关闭', { retryable: false }))
@@ -310,6 +315,7 @@ export async function handleIngest(
   }
 
   if (deps.faults?.storageUnavailable || options.faults?.storageUnavailable) {
+    inc(METRIC.ingestFailed, 1, { reason: 'storage_unavailable' })
     // 故障注入：模拟数据库不可用 → 可重试失败（客户端必须保留队列）
     send(res, 503, errorPayload('storage_unavailable', '存储暂时不可用，请稍后重试同一批事件', { retryable: true }))
     return
@@ -352,19 +358,48 @@ export async function handleIngest(
     }
     results.sort((a, b) => a.index - b.index)
 
+    const inserted = results.filter((r) => r.outcome === 'persisted').length
+    const duplicates = results.filter((r) => r.outcome === 'duplicate').length
+    inc(METRIC.ingestInserted, inserted)
+    inc(METRIC.ingestDuplicates, duplicates)
+    if (rejected.length > 0) inc(METRIC.ingestRejected, rejected.length)
+    observe(METRIC.ingestDuration, Date.now() - startedAt)
+    log().info('ingest.persisted', '批次已持久化', {
+      component: 'ingest',
+      batchId: result.batchId,
+      collectorId,
+      eventCount: accepted.length,
+      inserted,
+      duplicates,
+      rejected: rejected.length,
+      durationMs: Date.now() - startedAt,
+    })
+
     send(res, 200, {
       data: {
         batchId: result.batchId,
         status: rejected.length ? 'persisted_with_rejections' : 'persisted',
         accepted: accepted.length,
-        inserted: results.filter((r) => r.outcome === 'persisted').length,
-        duplicates: results.filter((r) => r.outcome === 'duplicate').length,
+        inserted,
+        duplicates,
         rejected,
         results,
       },
       meta: meta({ persistedAt: new Date().toISOString(), retryable: false }),
     })
   } catch (err) {
+    const errorCode = classifyDatabaseError(err)
+    inc(METRIC.ingestFailed, 1, { reason: errorCode })
+    inc(METRIC.dbTxFailed, 1)
+    log().error('ingest.failed', '批次写入失败（可重试）', {
+      component: 'ingest',
+      errorCode,
+      batchId: typeof body.batchId === 'string' ? body.batchId : undefined,
+      collectorId,
+      eventCount: accepted.length,
+      durationMs: Date.now() - startedAt,
+      err,
+    })
     send(res, 503, errorPayload('storage_unavailable', `存储写入失败：${String(err)}`, { retryable: true }))
   }
 }

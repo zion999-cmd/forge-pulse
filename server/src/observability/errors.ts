@@ -1,0 +1,99 @@
+/**
+ * 错误分类（P005.3 工作包 A3）
+ *
+ * 每个错误码都有稳定语义：
+ *  - retryable：是否可自动重试（采集端队列会保留重投）
+ *  - affectsData：是否影响事实/派生数据的完整性
+ *  - needsHuman：是否需要人工介入（而不是自动恢复）
+ *
+ * 约定：日志里只写 `errorCode` 与短消息，敏感细节（连接串、令牌）不进日志。
+ */
+
+export type ErrorDomain =
+  | 'acquisition.comm'
+  | 'acquisition.data'
+  | 'queue'
+  | 'database'
+  | 'rule'
+  | 'config'
+  | 'replay'
+  | 'lifecycle'
+  | 'api'
+
+export interface ErrorDefinition {
+  domain: ErrorDomain
+  retryable: boolean
+  affectsData: boolean
+  needsHuman: boolean
+  description: string
+}
+
+export const ERROR_CATALOG = {
+  // 采集通信
+  ACQ_COMM_TIMEOUT: { domain: 'acquisition.comm', retryable: true, affectsData: true, needsHuman: false, description: 'Modbus 读取超时' },
+  ACQ_COMM_REFUSED: { domain: 'acquisition.comm', retryable: true, affectsData: true, needsHuman: false, description: '端点拒绝连接' },
+  ACQ_COMM_EXCEPTION: { domain: 'acquisition.comm', retryable: true, affectsData: true, needsHuman: false, description: '从站返回异常响应' },
+  ACQ_COMM_OFFLINE: { domain: 'acquisition.comm', retryable: true, affectsData: true, needsHuman: true, description: '连续失败判定为通信中断' },
+  ACQ_SIGNAL_FLICKER: { domain: 'acquisition.data', retryable: false, affectsData: true, needsHuman: false, description: '信号抖动（已去抖）' },
+  ACQ_SIGNAL_UNBOUND: { domain: 'acquisition.data', retryable: false, affectsData: true, needsHuman: true, description: '点位缺少活动绑定' },
+
+  // 队列
+  QUEUE_CORRUPTED: { domain: 'queue', retryable: false, affectsData: true, needsHuman: true, description: '队列文件损坏（已隔离）' },
+  QUEUE_PERSIST_FAILED: { domain: 'queue', retryable: true, affectsData: true, needsHuman: true, description: '队列写盘失败' },
+  QUEUE_OVERFLOW: { domain: 'queue', retryable: false, affectsData: true, needsHuman: true, description: '队列容量溢出丢弃事件' },
+  QUEUE_FLUSH_FAILED: { domain: 'queue', retryable: true, affectsData: true, needsHuman: false, description: '批次投递失败（保留重试）' },
+  QUEUE_ACK_MISSING: { domain: 'queue', retryable: true, affectsData: true, needsHuman: false, description: '服务端未返回逐条确认' },
+
+  // 数据库
+  DB_UNAVAILABLE: { domain: 'database', retryable: true, affectsData: true, needsHuman: true, description: '数据库不可用' },
+  DB_TX_FAILED: { domain: 'database', retryable: true, affectsData: true, needsHuman: false, description: '事务提交/回滚失败' },
+  DB_CONSTRAINT: { domain: 'database', retryable: false, affectsData: false, needsHuman: false, description: '唯一/外键约束冲突（幂等或配置错误）' },
+  DB_MIGRATION_FAILED: { domain: 'database', retryable: false, affectsData: false, needsHuman: true, description: '迁移执行失败' },
+
+  // 规则
+  RULE_BUILD_FAILED: { domain: 'rule', retryable: false, affectsData: false, needsHuman: true, description: '规则构造失败（配置不可用）' },
+  RULE_EXEC_FAILED: { domain: 'rule', retryable: false, affectsData: true, needsHuman: true, description: '规则计算异常' },
+
+  // 配置
+  CONFIG_INVALID: { domain: 'config', retryable: false, affectsData: false, needsHuman: true, description: '配置校验失败' },
+  CONFIG_ACTIVATE_FAILED: { domain: 'config', retryable: false, affectsData: false, needsHuman: true, description: '配置生效失败' },
+  CONFIG_AUDIT_FAILED: { domain: 'config', retryable: false, affectsData: false, needsHuman: true, description: '配置审计写入失败（已阻止生效）' },
+
+  // Replay
+  REPLAY_INVALID_REQUEST: { domain: 'replay', retryable: false, affectsData: false, needsHuman: false, description: 'Replay 参数非法' },
+  REPLAY_NOT_FOUND: { domain: 'replay', retryable: false, affectsData: false, needsHuman: false, description: 'Replay 不存在' },
+  REPLAY_RANGE_TOO_LARGE: { domain: 'replay', retryable: false, affectsData: false, needsHuman: false, description: 'Replay 事件范围超出上限' },
+  REPLAY_ISOLATION_BROKEN: { domain: 'replay', retryable: false, affectsData: true, needsHuman: true, description: 'Replay 试图写入生产数据（已阻断）' },
+  REPLAY_EXEC_FAILED: { domain: 'replay', retryable: true, affectsData: false, needsHuman: true, description: 'Replay 执行失败' },
+
+  // 生命周期 / API
+  LIFE_SHUTDOWN: { domain: 'lifecycle', retryable: false, affectsData: false, needsHuman: false, description: '进程收到退出信号' },
+  LIFE_DEPENDENCY_UNHEALTHY: { domain: 'lifecycle', retryable: true, affectsData: false, needsHuman: true, description: '启动依赖检查失败' },
+  API_INVALID_REQUEST: { domain: 'api', retryable: false, affectsData: false, needsHuman: false, description: '请求参数非法' },
+} as const satisfies Record<string, ErrorDefinition>
+
+export type ErrorCode = keyof typeof ERROR_CATALOG
+
+export function describeError(code: ErrorCode): ErrorDefinition {
+  return ERROR_CATALOG[code]
+}
+
+/** 从驱动异常推断稳定错误码（只做保守映射，未知一律 DB_TX_FAILED / ACQ_COMM_TIMEOUT） */
+export function classifyDatabaseError(err: unknown): ErrorCode {
+  const text = String((err as Error)?.message ?? err).toLowerCase()
+  const pgCode = (err as { code?: string })?.code
+  if (pgCode === '23505' || pgCode === '23503' || pgCode === '23514') return 'DB_CONSTRAINT'
+  if (text.includes('econnrefused') || text.includes('connection terminated') || text.includes('timeout') || text.includes('server closed')) {
+    return 'DB_UNAVAILABLE'
+  }
+  if (text.includes('password authentication') || text.includes('does not exist')) return 'DB_UNAVAILABLE'
+  return 'DB_TX_FAILED'
+}
+
+export function classifyModbusError(err: unknown): ErrorCode {
+  const text = String((err as Error)?.message ?? err).toLowerCase()
+  if (text.includes('exception')) return 'ACQ_COMM_EXCEPTION'
+  if (text.includes('econnrefused') || text.includes('refused')) return 'ACQ_COMM_REFUSED'
+  if (text.includes('timeout') || text.includes('timed out')) return 'ACQ_COMM_TIMEOUT'
+  return 'ACQ_COMM_TIMEOUT'
+}

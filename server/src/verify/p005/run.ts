@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { openDatabase } from '../../db/database'
+import { openDatabase, parseSchemaTables } from '../../db/database'
 import { runMigrations } from '../../db/migrations'
 import type { SqlDatabase } from '../../db/database'
 import { Repository } from '../../db/repository'
@@ -17,6 +17,10 @@ import { Collector } from '../../modbus/collector/collector'
 import { PersistentEventQueue } from '../../modbus/collector/queue'
 import { compileCollectorConfig } from '../../domain/plant'
 import { buildMultiPlant, buildPocPlant, T0, T1, T2 } from '../p004/fixtures'
+
+import { silenceVerifyLogs } from '../support/quiet'
+
+silenceVerifyLogs()
 
 /**
  * P005：真实 PostgreSQL 16 验收
@@ -183,8 +187,9 @@ await scenario('P2', '目标 Schema 在 PG 上创建成功（表/索引数量）
     const migrations = await ctx.db.get<{ c: number }>(
       "SELECT COUNT(*)::int AS c FROM schema_migrations",
     )
-    // 35 张业务表 + schema_migrations（迁移账本，P005.1 R05）
-    assert(Number(tables!.c) === 35, `业务表数量 ${tables!.c} ≠ 35`)
+    // 以 schema 文件为权威（当前 37 张：35 业务表 + replay_manifest + config_audit）
+    const expected = parseSchemaTables(readFileSync(resolve(ROOT, 'server/db/schema.postgres.sql'), 'utf8')).size
+    assert(Number(tables!.c) === expected, `业务表数量 ${tables!.c} ≠ schema 定义 ${expected}`)
     assert(Number(migrations!.c) >= 1, '迁移账本为空')
     assert(Number(indexes!.c) >= 20, `索引数量 ${indexes!.c} 偏少`)
     // 幂等：再次 migrate 不报错

@@ -14,6 +14,10 @@ import { signalDedupeKey } from '../../../../src/models/contract'
 import type { SignalEvent } from '../../../../src/models/types'
 import { T0, buildMultiPlant, buildPocPlant } from '../p004/fixtures'
 
+import { silenceVerifyLogs } from '../support/quiet'
+
+silenceVerifyLogs()
+
 /**
  * P004.1 独立审查修复验证（R01–R04）
  *

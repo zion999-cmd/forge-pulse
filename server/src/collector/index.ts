@@ -1,4 +1,7 @@
 import { loadCollectorConfig } from '../modbus/collector/config'
+import { createLogger, setRootLogger } from '../observability/logger'
+
+setRootLogger(createLogger({ service: 'collector' }))
 import { Collector } from '../modbus/collector/collector'
 
 /**

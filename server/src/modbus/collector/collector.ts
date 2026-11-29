@@ -1,5 +1,7 @@
 import type { EquipmentEvent, SignalEvent } from '../../../../src/models/types'
 import { eventDedupeKey } from '../../../../src/models/contract'
+import { METRIC, gauge, inc } from '../../observability/metrics'
+import { log } from '../../observability/logger'
 import type { CollectorConfig } from './config'
 import { DevicePoller, type DeviceHealth } from './poller'
 import { PersistentEventQueue } from './queue'
@@ -258,6 +260,7 @@ export class Collector {
           }
 
           const ackedNow = this.queue.ackKeys(confirmedKeys)
+          if (ackedNow > 0) inc(METRIC.queueAcked, ackedNow, { collectorId: this.config.collectorId })
           const discardedNow = this.queue.discardKeys(rejectedKeys)
           const unconfirmed = batch.length - ackedNow - discardedNow
           if (unconfirmed > 0) {
@@ -274,6 +277,7 @@ export class Collector {
 
           this.flushedBatches += 1
           this.lastFlushAt = Date.now()
+          this.publishQueueMetrics()
           if (ackedNow + discardedNow === 0) {
             throw Object.assign(new Error('服务端未确认任何事件，整批保留重试'), { retryable: true })
           }
@@ -292,6 +296,16 @@ export class Collector {
             break
           }
           this.retries += 1
+          inc(METRIC.queueRetries, 1, { collectorId: this.config.collectorId })
+          log().warn('collector.flush_retry', '批次投递失败，保留重试', {
+            component: 'collector',
+            errorCode: 'QUEUE_FLUSH_FAILED',
+            collectorId: this.config.collectorId,
+            batchId,
+            eventCount: batch.length,
+            queueSize: this.queue.size(),
+            err: this.lastError,
+          })
           await this.sleep(Math.min(this.config.retry.maxDelayMs, this.config.retry.baseDelayMs * 2 ** (attempts - 1)))
         }
       }
@@ -300,7 +314,18 @@ export class Collector {
 
   /* ---------------- 观测 ---------------- */
 
+  /** 队列与运行时长指标（供 /metrics 抓取；采集端为独立进程，也可由 CLI 打印） */
+  publishQueueMetrics(): void {
+    const stats = this.queue.stats()
+    gauge(METRIC.queueSize, stats.size, { collectorId: this.config.collectorId })
+    gauge(METRIC.queueCapacity, stats.capacity, { collectorId: this.config.collectorId })
+    gauge(METRIC.queueUnacked, stats.size, { collectorId: this.config.collectorId })
+    gauge(METRIC.queueDropped, stats.dropped, { collectorId: this.config.collectorId })
+    gauge(METRIC.collectorUptime, Math.round(process.uptime()), { collectorId: this.config.collectorId })
+  }
+
   stats(): CollectorStats {
+    this.publishQueueMetrics()
     return {
       collectorId: this.config.collectorId,
       running: this.running,

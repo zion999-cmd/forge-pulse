@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { SqlDatabase } from '../database'
+import { log } from '../../observability/logger'
+import { inc, METRIC } from '../../observability/metrics'
 
 /**
  * 版本化迁移（P005.1 R05）
@@ -138,6 +140,13 @@ export async function runMigrations(
           await d.exec(sql)
         },
       },
+      {
+        version: '003_replay_audit',
+        name: 'P005.3：Replay Manifest 与配置审计表（幂等）',
+        up: async (d) => {
+          await d.exec(replayAuditDdl(d.dialect))
+        },
+      },
     ]
 
     for (const migration of migrations.sort((a, b) => a.version.localeCompare(b.version))) {
@@ -146,7 +155,18 @@ export async function runMigrations(
         continue
       }
       await exec.transaction(async (tx) => {
-        await migration.up(tx)
+        try {
+          await migration.up(tx)
+        } catch (err) {
+          inc(METRIC.dbTxFailed, 1)
+          log().error('migration.failed', `迁移 ${migration.version} 失败`, {
+            component: 'migration',
+            errorCode: 'DB_MIGRATION_FAILED',
+            version: migration.version,
+            err,
+          })
+          throw err
+        }
         await tx.run(
           `INSERT INTO schema_migrations (version, name, checksum, applied_at_ms, baseline)
            VALUES (?,?,?,?,?) ON CONFLICT(version) DO NOTHING`,
@@ -178,7 +198,82 @@ export async function runMigrations(
     await withSqliteMigrationLock(() => applyAll(db))
   }
 
+  if (applied.length > 0) {
+    log().info('migration.applied', '迁移已应用', {
+      component: 'migration',
+      event: 'migration.applied',
+      applied,
+      baselineDetected,
+    })
+  }
   return { applied, skipped, baselineDetected }
+}
+
+/**
+ * P005.3 表结构（两方言同一套语义）：
+ *  - replay_manifest：每次 Replay 的输入快照、版本、状态与报告（不可变输入引用）
+ *  - config_audit：配置/规则关键操作的审计记录（与业务事实分离，但持久化）
+ */
+function replayAuditDdl(dialect: 'sqlite' | 'postgres'): string {
+  const big = dialect === 'postgres' ? 'BIGINT' : 'INTEGER'
+  const text = dialect === 'postgres' ? 'JSONB' : 'TEXT'
+  const defaultJson = dialect === 'postgres' ? "'{}'::jsonb" : "'{}'"
+  const defaultArray = dialect === 'postgres' ? "'[]'::jsonb" : "'[]'"
+
+  return `
+    CREATE TABLE IF NOT EXISTS replay_manifest (
+      replay_id          TEXT PRIMARY KEY,
+      created_at_ms      ${big} NOT NULL,
+      source             TEXT NOT NULL,
+      replay_mode        TEXT NOT NULL CHECK (replay_mode IN ('verify', 'compare')),
+      equipment_ids      ${text} NOT NULL DEFAULT ${defaultArray},
+      range_from_ms      ${big} NOT NULL,
+      range_to_ms        ${big} NOT NULL,
+      event_count        INTEGER NOT NULL DEFAULT 0,
+      event_digest       TEXT NOT NULL DEFAULT '',
+      config_version_id  TEXT,
+      config_snapshot    ${text} NOT NULL DEFAULT ${defaultJson},
+      rule_versions      ${text} NOT NULL DEFAULT ${defaultArray},
+      calculator_version TEXT NOT NULL,
+      ordering_version   TEXT NOT NULL,
+      evaluation_at_ms   ${big} NOT NULL,
+      status             TEXT NOT NULL CHECK (status IN ('created', 'running', 'completed', 'failed', 'cancelled')),
+      started_at_ms      ${big},
+      finished_at_ms     ${big},
+      duration_ms        ${big},
+      error_code         TEXT,
+      error_message      TEXT,
+      report             ${text} NOT NULL DEFAULT ${defaultJson},
+      report_digest      TEXT,
+      actor              TEXT NOT NULL DEFAULT 'system'
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_replay_manifest_created
+      ON replay_manifest (created_at_ms DESC);
+    CREATE INDEX IF NOT EXISTS idx_replay_manifest_status
+      ON replay_manifest (status, created_at_ms DESC);
+
+    CREATE TABLE IF NOT EXISTS config_audit (
+      audit_id        TEXT PRIMARY KEY,
+      at_ms           ${big} NOT NULL,
+      operation       TEXT NOT NULL,
+      target_kind     TEXT NOT NULL,
+      target_id       TEXT NOT NULL,
+      from_version    TEXT,
+      to_version      TEXT,
+      actor           TEXT NOT NULL,
+      result          TEXT NOT NULL CHECK (result IN ('success', 'failure')),
+      error_code      TEXT,
+      detail          ${text} NOT NULL DEFAULT ${defaultJson},
+      request_id      TEXT,
+      trace_id        TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_config_audit_target
+      ON config_audit (target_kind, target_id, at_ms DESC);
+    CREATE INDEX IF NOT EXISTS idx_config_audit_time
+      ON config_audit (at_ms DESC);
+  `
 }
 
 /** 供启动自检：返回已应用版本列表 */

@@ -6,6 +6,9 @@ import { loadPlant } from '../domain/plant'
 import { PlantRepository } from '../db/plantRepository'
 import { EventHub } from './hub'
 import { createApiServer } from './server'
+import { createLogger, log, setRootLogger } from '../observability/logger'
+import { buildConfigSnapshot } from '../replay/engine'
+import { DEFAULT_EQUIPMENT } from '../../../src/mock/equipmentConfig'
 
 /**
  * 后端服务入口。
@@ -16,6 +19,9 @@ import { createApiServer } from './server'
  * INGEST_TOKEN 未设置时 POST /api/v1/ingest 返回 503（写入接口关闭），
  * 避免在无认证情况下暴露写入面。
  */
+setRootLogger(createLogger({ service: 'api' }))
+const logApi = log().child({ component: 'bootstrap' })
+
 const port = Number(process.env.PORT ?? 8090)
 const host = process.env.HOST ?? '127.0.0.1'
 const dbFile = process.env.P002_DB ?? '.data/p002.sqlite'
@@ -47,6 +53,8 @@ if (!plantConfigPath && db.dialect === 'postgres') {
 }
 let configs
 let timelines: Record<string, import('../../../src/models/domain/plantConfig').RuleTimelineEntry[]> = {}
+let replaySnapshot: ReturnType<typeof buildConfigSnapshot> = []
+let replayConfigVersionId: string | null = null
 if (plantConfigPath) {
   let loaded
   try {
@@ -62,6 +70,9 @@ if (plantConfigPath) {
   configs = loaded.equipment
   // F01：把编译结果里的规则时间线接入正式 IngestionService（历史周期按生效版本归属）
   timelines = Object.fromEntries(loaded.compiled.map((item) => [item.config.id, item.ruleTimeline]))
+  // Replay 使用**编译结果快照**（不可变引用），不依赖可变的配置文件路径
+  replaySnapshot = buildConfigSnapshot(loaded.compiled)
+  replayConfigVersionId = loaded.plant.configVersion
   await repo.upsertEquipment(configs, Date.now())
   console.log(
     `[forge-pulse] 已加载配置 ${loaded.plant.configVersion}（${plantConfigPath}）：设备 ${configs.length} 台` +
@@ -72,7 +83,15 @@ if (plantConfigPath) {
   )
 } else {
   configs = seedConfigs()
+  replaySnapshot = buildConfigSnapshot(
+    configs.map((c) => ({
+      config: c,
+      ruleTimeline: [{ from: 0, to: null, ruleVersionId: c.rule.version, rule: c.rule }],
+    })),
+  )
+  replayConfigVersionId = 'demo-default'
   await repo.upsertEquipment(configs, Date.now())
+  void DEFAULT_EQUIPMENT
 }
 
 const hub = new EventHub()
@@ -85,15 +104,56 @@ const service = new IngestionService(repo, configs, {
   },
 })
 
-const api = createApiServer({ repo, service, configs, hub, ingest: { token: ingestToken }, port, host })
+const lifecycle = { readyForTraffic: true as boolean }
+const api = createApiServer({
+  repo,
+  service,
+  configs,
+  hub,
+  ingest: { token: ingestToken },
+  port,
+  host,
+  db,
+  // getter：停机时立即反映到 readiness（不重建 server）
+  get readyForTraffic() {
+    return lifecycle.readyForTraffic
+  },
+  replaySnapshotFactory: () => ({ configSnapshot: replaySnapshot, configVersionId: replayConfigVersionId }),
+})
 const actual = await api.listen()
+logApi.info('lifecycle.started', 'API 已启动', {
+  event: 'lifecycle.started',
+  port: actual,
+  dialect: db.dialect,
+  deviceCount: configs.length,
+})
 console.log(`[forge-pulse] API 已启动 http://${host}:${actual}  (db=${dbFile})`)
 console.log(`[forge-pulse] 写入接口：${ingestToken ? '已启用（Bearer Token）' : '已关闭（未设置 INGEST_TOKEN）'}`)
 
+let shuttingDown = false
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.on(signal, async () => {
-    await api.close()
-    await db.close()
+    if (shuttingDown) return
+    shuttingDown = true
+    // 生命周期：先摘掉 readiness，再关闭监听与连接池（不接收新请求）
+    Object.assign(api, { readyForTraffic: false })
+    lifecycle.readyForTraffic = false
+    logApi.info('lifecycle.shutdown_begin', '开始优雅停机', {
+      event: 'lifecycle.shutdown_begin',
+      errorCode: 'LIFE_SHUTDOWN',
+      signal,
+    })
+    try {
+      await api.close()
+      await db.close()
+      logApi.info('lifecycle.stopped', '已停止并关闭数据库连接', { event: 'lifecycle.stopped' })
+    } catch (err) {
+      logApi.error('lifecycle.shutdown_failed', '停机过程出错', {
+        event: 'lifecycle.shutdown_failed',
+        errorCode: 'LIFE_SERVICE_SHUTDOWN_FAILED' as never,
+        err,
+      })
+    }
     process.exit(0)
   })
 }

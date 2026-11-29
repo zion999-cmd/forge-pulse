@@ -229,6 +229,8 @@ npm run verify:p004.1    # 审查修复回归：产线归属/配置激活门槛/
 npm run verify:p005      # 真实 PostgreSQL 16 验收：schema/幂等/并发/规则版本/端到端/性能（10 项）
 npm run verify:p005.1    # 生产安全收口：测试库护栏/幂等键/事务/版本化迁移/启动保护（13 项）
 npm run verify:p005.2    # 正式入口/ACK/迁移并发：子进程 API、ACK 键一致、单连接池真实迁移与并发竞争（9 项）
+npm run verify:p005.3    # 可观测性/Replay/恢复：日志、指标、关联、确定性重放、隔离、审计、生命周期（14 项）
+npm run replay -- --config <plant.json> --equipment <id> --from <ms> --to <ms> --mode verify
 npm run config:examples  # 由代码夹具重新生成 server/config/plant.*.json
 npm run config -- validate server/config/plant.multi.json   # 配置校验
 npm run config -- activate server/config/plant.multi.json   # 生效（旧版本自动归档）
@@ -268,7 +270,16 @@ Modbus TCP 模拟从站(7 DI)  →  采集端(轮询/去抖/队列)  →  POST /
 **已接入**：真实 Modbus TCP 协议链路（对模拟从站，P003）；产品级领域模型与配置体系（P004）。
 **已接入**：PostgreSQL 16（异步驱动 + 真实库验收，P005）。**未接入**：真实工业硬件、前端 Live Provider（P006）。
 
-## 9. 项目治理文档
+## 9. 可观测性与运维
+
+- 日志：pino JSON Lines → stdout（`LOG_LEVEL` 控制级别），字段与错误码见 [`docs/architecture/observability.md`](docs/architecture/observability.md)
+- 指标：`GET /api/v1/metrics/runtime`（JSON）与 `GET /metrics`（Prometheus 文本）
+- 健康：`/api/v1/health` 分层 `liveness / readiness / acquisition / dataQuality`
+- 诊断：`/api/v1/diagnostics/delivery`（投递与缺口）、`/api/v1/diagnostics/time`（时间质量）
+- Replay：`npm run replay` 或 `POST /api/v1/replays`（只读、确定性、有界 7 天/20k 事件）
+- 运维手册：[`docs/operations.md`](docs/operations.md)；工程规范：[`AGENTS.md`](AGENTS.md)
+
+## 10. 项目治理文档
 
 | 文件 | 内容 |
 | --- | --- |
@@ -276,7 +287,7 @@ Modbus TCP 模拟从站(7 DI)  →  采集端(轮询/去抖/队列)  →  POST /
 | [`docs/proposals/`](docs/proposals/) | P000 工程基线、P001 Dashboard 追溯归档、P002 后端架构提案（提案原文） |
 | [`docs/handoffs/`](docs/handoffs/) | 各阶段执行证据与交接（含真实 commit、环境实测、逐条验收对照） |
 
-## 10. 已知限制 / 后续工作
+## 11. 已知限制 / 后续工作
 
 1. 未接入真实 Modbus TCP 采集模块；`MockEquipmentProvider` 为唯一数据源实现。
 2. 运行率类指标仅按演示口径展示（活动时长 / 观测窗口），不作为标准 OEE；未采集产量、合格率相关数据，故不展示。
