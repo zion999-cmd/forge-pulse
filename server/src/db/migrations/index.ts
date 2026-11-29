@@ -141,6 +141,14 @@ export async function runMigrations(
         },
       },
       {
+        version: '005_replay_compare_params',
+        name: 'P005.3 R12：Replay Compare 参数持久化（幂等补列）',
+        up: async (d) => {
+          await addColumnIfMissing(d, 'replay_manifest', 'compare_baseline_rule', 'TEXT')
+          await addColumnIfMissing(d, 'replay_manifest', 'compare_candidate_rule', 'TEXT')
+        },
+      },
+      {
         version: '004_replay_verification',
         name: 'P005.3 修复：Replay 验证结果与输入漂移标记（幂等补列）',
         up: async (d) => {

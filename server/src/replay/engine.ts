@@ -55,6 +55,13 @@ export interface ReplayRequest {
   actor?: string
   /** 本次是由哪个既有 Manifest 重放而来（不覆盖原记录） */
   driftOf?: string
+  /**
+   * R13：已加载的事件快照。提供时，摘要校验与计算都使用**同一份**事件，
+   * 避免"先校验后重查"之间发生补录导致结果与证据不一致。
+   */
+  preloadedEvents?: EquipmentEvent[]
+  /** 测试用受控钩子：事件快照载入后、计算前调用（生产不设置） */
+  hooks?: { afterSnapshotLoaded?: () => Promise<void> | void }
 }
 
 export interface ReplayDeps {
@@ -226,6 +233,8 @@ export async function runReplay(deps: ReplayDeps, request: ReplayRequest): Promi
     reportDigest: null,
     verificationStatus: 'not-applicable',
     driftOf: request.driftOf ?? null,
+    compareBaselineRule: request.compare?.baselineRuleVersion ?? null,
+    compareCandidateRule: request.compare?.candidateRuleVersion ?? null,
     actor: request.actor ?? 'system:api',
   }
 
@@ -251,16 +260,35 @@ export async function runReplay(deps: ReplayDeps, request: ReplayRequest): Promi
   const errors: ReplayError[] = []
 
   try {
-    // 只读加载事件（数据库级只读事务）
-    const { events, perEquipmentEvents } = await deps.db.readOnly(async (ro) => {
-      const repo = new Repository(ro)
-      const loaded: Record<string, EquipmentEvent[]> = {}
-      for (const id of request.equipmentIds) {
-        loaded[id] = await repo.loadEvents({ equipmentId: id, from: request.from, to: request.to })
-      }
-      const merged = Object.values(loaded).flat()
-      return { events: merged, perEquipmentEvents: loaded }
-    })
+    /**
+     * R13：事件快照只取一次。
+     * 若调用方已加载（replayFromManifest 的漂移校验），直接复用同一份数组，
+     * 保证"校验用的摘要"与"计算用的输入"完全一致。
+     */
+    const { events, perEquipmentEvents } = request.preloadedEvents
+      ? {
+          events: request.preloadedEvents,
+          perEquipmentEvents: Object.fromEntries(
+            request.equipmentIds.map((id) => [
+              id,
+              request.preloadedEvents!.filter(
+                (e) => e.equipmentId === id && (e.observedAt ?? e.ts) >= request.from && (e.observedAt ?? e.ts) <= request.to,
+              ),
+            ]),
+          ),
+        }
+      : await deps.db.readOnly(async (ro) => {
+          const repo = new Repository(ro)
+          const loaded: Record<string, EquipmentEvent[]> = {}
+          for (const id of request.equipmentIds) {
+            loaded[id] = await repo.loadEvents({ equipmentId: id, from: request.from, to: request.to })
+          }
+          const merged = Object.values(loaded).flat()
+          return { events: merged, perEquipmentEvents: loaded }
+        })
+
+    // 受控并发窗口（仅测试使用）：快照载入后、摘要与计算之前
+    await request.hooks?.afterSnapshotLoaded?.()
 
     if (events.length > MAX_REPLAY_EVENTS) {
       const finishedAt = now()
@@ -333,9 +361,12 @@ export async function runReplay(deps: ReplayDeps, request: ReplayRequest): Promi
         }
         return all
       })
-      const replayCycles = request.configSnapshot.flatMap((entry) =>
-        computeReplayForEquipment(entry, perEquipmentEvents[entry.equipmentId] ?? [], request.evaluationAt).cycles,
-      )
+      // R14：只计算请求中指定的设备（快照可含其他设备，但不得参与本次校验）
+      const replayCycles = request.configSnapshot
+        .filter((entry) => request.equipmentIds.includes(entry.equipmentId))
+        .flatMap((entry) =>
+          computeReplayForEquipment(entry, perEquipmentEvents[entry.equipmentId] ?? [], request.evaluationAt).cycles,
+        )
       liveComparison = compareCycleSets(liveCycles, replayCycles)
       if (liveComparison.liveCycles === 0 && liveComparison.replayCycles === 0) {
         liveComparison = { ...liveComparison, status: 'unknown' }
@@ -410,7 +441,15 @@ export async function runReplay(deps: ReplayDeps, request: ReplayRequest): Promi
       }
     }
 
-    await deps.replayRepo.complete(replayId, report, finishedAt, report.digest, verification.status)
+    await deps.replayRepo.complete(
+      replayId,
+      report,
+      finishedAt,
+      report.digest,
+      verification.status,
+      sortedEvents.length,
+      eventDigest,
+    )
     inc(METRIC.replayRuns, 1, { status: 'completed', mode: request.mode })
     observe(METRIC.replayDuration, finishedAt - startedAt)
     timer('replay completed', {
@@ -626,6 +665,41 @@ export async function replayFromManifest(
     return { sourceReplayId: replayId, drift, manifest: failed, report: null }
   }
 
+  /**
+   * R12：compare 模式必须能恢复不可变请求参数。
+   * 旧 Manifest 未持久化参数时**不得猜测**，直接返回不可复现错误。
+   */
+  if (source.mode === 'compare' && (!source.compareBaselineRule || !source.compareCandidateRule)) {
+    const now = (deps.now ?? (() => Date.now()))()
+    const notReproducible: ReplayManifest = {
+      ...source,
+      replayId: `replay-nonrepro-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: now,
+      startedAt: now,
+      finishedAt: now,
+      durationMs: 0,
+      status: 'failed',
+      errorCode: 'REPLAY_NOT_REPRODUCIBLE',
+      errorMessage: '该 Compare Manifest 未持久化 baseline/candidate 规则版本，无法可靠复现（不猜测参数）',
+      report: null,
+      reportDigest: null,
+      verificationStatus: 'unknown',
+      driftOf: replayId,
+      actor: overrides.actor ?? 'system:replay-rerun',
+      source: overrides.source ?? 'replay:rerun',
+    }
+    await deps.replayRepo.insert(notReproducible)
+    await deps.replayRepo.fail(notReproducible.replayId, 'REPLAY_NOT_REPRODUCIBLE', notReproducible.errorMessage!, now, null)
+    inc(METRIC.replayRuns, 1, { status: 'failed', mode: 'compare' })
+    log().error('replay.not_reproducible', 'Compare Manifest 缺少规则版本参数', {
+      component: 'replay',
+      replayId: notReproducible.replayId,
+      driftOf: replayId,
+      errorCode: 'REPLAY_NOT_REPRODUCIBLE',
+    })
+    return { sourceReplayId: replayId, drift, manifest: notReproducible, report: null }
+  }
+
   const rerun = await runReplay(deps, {
     mode: source.mode,
     equipmentIds: source.equipmentIds,
@@ -634,10 +708,16 @@ export async function replayFromManifest(
     evaluationAt: source.evaluationAt,
     configSnapshot: source.configSnapshot,
     configVersionId: source.configVersionId,
-    compare: source.mode === 'compare' ? undefined : undefined,
+    // R12：按 Manifest 持久化的参数恢复 Compare
+    compare:
+      source.mode === 'compare' && source.compareBaselineRule && source.compareCandidateRule
+        ? { baselineRuleVersion: source.compareBaselineRule, candidateRuleVersion: source.compareCandidateRule }
+        : undefined,
     source: overrides.source ?? 'replay:rerun',
     actor: overrides.actor ?? 'system:replay-rerun',
     driftOf: replayId,
+    // R13：复用漂移校验时的同一份事件快照
+    preloadedEvents: sorted,
   })
 
   return { sourceReplayId: replayId, drift, manifest: rerun.manifest, report: rerun.report }

@@ -587,6 +587,8 @@ CREATE TABLE IF NOT EXISTS replay_manifest (
   report_digest      TEXT,
   verification_status TEXT NOT NULL DEFAULT 'not-applicable',
   drift_of           TEXT,
+  compare_baseline_rule TEXT,
+  compare_candidate_rule TEXT,
   actor              TEXT NOT NULL DEFAULT 'system'
 );
 

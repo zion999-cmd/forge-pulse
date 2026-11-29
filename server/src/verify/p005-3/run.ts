@@ -11,7 +11,7 @@ import { METRIC, resetMetrics, snapshot as metricsSnapshot } from '../../observa
 import { classifyDatabaseError } from '../../observability/errors'
 import { buildConfigSnapshot, computeReplayForEquipment, replayFromManifest, runReplay } from '../../replay/engine'
 import { ReplayRepository, ConfigAuditRepository } from '../../replay/repository'
-import { summarizeCycles, type ConfigSnapshotEntry } from '../../replay/manifest'
+import { canonicalJson, summarizeCycles, type ConfigSnapshotEntry } from '../../replay/manifest'
 import { ConfigStore } from '../../config/store'
 import { DEFAULT_EQUIPMENT } from '../../../../src/mock/equipmentConfig'
 import { signalDedupeKey } from '../../../../src/models/contract'
@@ -797,6 +797,11 @@ await scenario('R11', 'Compare 仅单设备：多设备拒绝、快照顺序不�
     assert(multi.manifest.errorCode === 'REPLAY_INVALID_REQUEST', `错误码 ${multi.manifest.errorCode}`)
     assert(/单设备/.test(multi.manifest.errorMessage ?? ''), `错误信息未说明范围：${multi.manifest.errorMessage}`)
 
+    // 构造**非零差异**：2600ms 下压段在 v1(上限2400) 为 anomaly，在 v2(上限3000) 为 ok
+    await seeded.service.ingest([...stroke('press03', 'press03.di01', 'press03.di02', switchAt + 1_500_000, 2600)], {
+      now: now - 30_000,
+    })
+
     // 快照顺序颠倒（目标设备不在第 0 位）→ 结果必须相同
     const other = demoSymbol().find((e) => e.equipmentId === 'press01')!
     const forward = await runReplay(
@@ -808,11 +813,21 @@ await scenario('R11', 'Compare 仅单设备：多设备拒绝、快照顺序不�
       { ...base, equipmentIds: ['press03'], configSnapshot: [seeded.snapshot[0], other] },
     )
     assert(forward.manifest.status === 'completed' && reversed.manifest.status === 'completed', '单设备 compare 未完成')
+    const forwardCompare = forward.report!.compare!
+    assert(forwardCompare.differences.length > 0, '对照用例未产生差异，无法验证设备定位')
     assert(
-      JSON.stringify(forward.report!.compare) === JSON.stringify(reversed.report!.compare),
+      JSON.stringify(forwardCompare) === JSON.stringify(reversed.report!.compare),
       '快照顺序改变了 compare 结果（可能错用了 configSnapshot[0]）',
     )
-    return `多设备 → failed/REPLAY_INVALID_REQUEST（提示单设备）；快照顺序颠倒结果一致（差异 ${forward.report!.compare!.differences.length} 项）`
+    // 结果必须来自目标设备 press03（键为 equipmentId@startAt）
+    const foreignKeys = [
+      ...forwardCompare.onlyInBaseline,
+      ...forwardCompare.onlyInCandidate,
+      ...forwardCompare.differences.map((d) => d.cycleKey),
+    ].filter((key) => !key.startsWith('press03@'))
+    assert(foreignKeys.length === 0, `compare 结果混入其它设备：${foreignKeys.slice(0, 3)}`)
+    assert(forwardCompare.differences.some((d) => d.field === 'status'), '差异中缺少 status 字段变化')
+    return `多设备 → failed/REPLAY_INVALID_REQUEST；单设备差异 ${forwardCompare.differences.length} 项（status），顺序颠倒结果一致且全部来自 press03`
   } finally {
     await ctx.close()
   }
@@ -1063,6 +1078,188 @@ await scenario('L1', '生命周期：启动→摄入→SIGTERM 优雅停机→�
     return `SIGTERM 退出码 0（含停机日志）；重启后周期 1 个、readiness ok`
   } finally {
     second.child.kill('SIGKILL')
+  }
+})
+
+/* ================================================================== */
+/* R12 Compare Manifest 重跑参数（F02/R12）                             */
+/* ================================================================== */
+
+await scenario('R12', 'Compare 重跑：参数从 Manifest 恢复；旧记录缺参数时报不可复现', async () => {
+  const ctx = await pgCtx()
+  try {
+    const now = Date.now()
+    const switchAt = now - 3_600_000
+    const seeded = await seedPress03(ctx, switchAt)
+    await seeded.service.ingest([...stroke('press03', 'press03.di01', 'press03.di02', switchAt + 1_500_000, 2600)], {
+      now: now - 30_000,
+    })
+    const repo = new ReplayRepository(ctx.db)
+    const request = {
+      mode: 'compare' as const,
+      equipmentIds: ['press03'],
+      from: switchAt - 3_600_000,
+      to: now,
+      evaluationAt: now,
+      configSnapshot: seeded.snapshot,
+      configVersionId: 'test-snapshot',
+      compare: { baselineRuleVersion: 'PRESS-RULE-v1', candidateRuleVersion: 'PRESS-RULE-v2' },
+    }
+    const first = await runReplay({ db: ctx.db, replayRepo: repo }, request)
+    assert(first.manifest.status === 'completed', '首次 compare 未完成')
+    const stored = (await repo.get(first.manifest.replayId))!
+    assert(stored.compareBaselineRule === 'PRESS-RULE-v1', `baseline 未持久化：${stored.compareBaselineRule}`)
+    assert(stored.compareCandidateRule === 'PRESS-RULE-v2', `candidate 未持久化：${stored.compareCandidateRule}`)
+    assert(stored.report!.compare!.differences.length > 0, '首次 compare 应包含差异')
+
+    const rerun = await replayFromManifest({ db: ctx.db, replayRepo: repo }, stored.replayId)
+    assert(rerun.manifest.status === 'completed', `Compare 重跑失败：${rerun.manifest.errorCode} ${rerun.manifest.errorMessage}`)
+    assert(rerun.drift.detected === false, '未补录时不应判定漂移')
+    assert(rerun.report?.compare, 'Compare 重跑未恢复 compare 参数')
+    assert(
+      rerun.report!.compare!.baselineRuleVersion === 'PRESS-RULE-v1' &&
+        rerun.report!.compare!.candidateRuleVersion === 'PRESS-RULE-v2',
+      `重跑参数不正确：${JSON.stringify(rerun.report!.compare)}`,
+    )
+    // 对象字段插入顺序不同，按规范 JSON 比较（值必须完全一致）
+    assert(
+      canonicalJson(rerun.report!.compare) === canonicalJson(stored.report!.compare),
+      `Compare 重跑结果与原记录不一致：orig=${canonicalJson(stored.report!.compare).slice(0, 240)} rerun=${canonicalJson(rerun.report!.compare).slice(0, 240)}`,
+    )
+    assert(rerun.manifest.driftOf === stored.replayId, '重跑记录未指回原 Manifest')
+
+    // 旧式 Manifest（无 compare 参数）→ 明确不可复现，不猜测
+    const legacyId = `replay-legacy-${Date.now()}`
+    await repo.insert({
+      ...stored,
+      replayId: legacyId,
+      createdAt: now,
+      compareBaselineRule: null,
+      compareCandidateRule: null,
+      report: stored.report,
+    })
+    const legacy = await replayFromManifest({ db: ctx.db, replayRepo: repo }, legacyId)
+    assert(legacy.manifest.status === 'failed', `旧式 Compare 重跑应失败：${legacy.manifest.status}`)
+    assert(legacy.manifest.errorCode === 'REPLAY_NOT_REPRODUCIBLE', `错误码 ${legacy.manifest.errorCode}`)
+    assert(/不猜测/.test(legacy.manifest.errorMessage ?? ''), '错误信息未说明不猜测参数')
+    return `参数持久化 v1/v2 → 重跑结果一致；缺参数的旧记录 → REPLAY_NOT_REPRODUCIBLE（不猜测）`
+  } finally {
+    await ctx.close()
+  }
+})
+
+/* ================================================================== */
+/* R13 校验与计算使用同一事件快照（F02/R13）                            */
+/* ================================================================== */
+
+await scenario('R13', '受控并发补录：摘要校验与计算使用同一事件快照', async () => {
+  const ctx = await pgCtx()
+  try {
+    const now = Date.now()
+    const switchAt = now - 3_600_000
+    const seeded = await seedPress03(ctx, switchAt)
+    const repo = new ReplayRepository(ctx.db)
+
+    const request = {
+      mode: 'verify' as const,
+      equipmentIds: ['press03'],
+      from: switchAt - 3_600_000,
+      to: now,
+      evaluationAt: now,
+      configSnapshot: seeded.snapshot,
+      configVersionId: 'test-snapshot',
+    }
+    // 基线快照（与重跑时一致）
+    const baseline = await runReplay({ db: ctx.db, replayRepo: repo }, request)
+    const snapshotCount = baseline.report!.input.eventCount
+
+    // 受控并发：快照载入后、计算前插入一条历史事件
+    let injected = false
+    const concurrent = await runReplay(
+      { db: ctx.db, replayRepo: repo },
+      {
+        ...request,
+        hooks: {
+          afterSnapshotLoaded: async () => {
+            await seeded.service.ingest([sig('press03', 'press03.di01', 'DI-01', 1, switchAt - 1_500_000)], {
+              now: now - 10_000,
+            })
+            injected = true
+          },
+        },
+      },
+    )
+    assert(injected, '受控补录未执行')
+    const totalAfter = (await ctx.db.get<{ c: number }>(
+      'SELECT COUNT(*)::int AS c FROM signal_event WHERE equipment_id = ?',
+      ['press03'],
+    ))!
+    assert(
+      concurrent.report!.input.eventCount === snapshotCount,
+      `计算输入包含并发补录：${snapshotCount} → ${concurrent.report!.input.eventCount}`,
+    )
+    assert(
+      concurrent.report!.input.eventDigest === baseline.report!.input.eventDigest,
+      '并发补录改变了计算摘要（校验与计算未使用同一快照）',
+    )
+    assert(Number(totalAfter.c) > snapshotCount, '库中事件数未增加，并发场景未构造成功')
+    return `并发补录后仍按 ${snapshotCount} 条快照计算（库中已达 ${totalAfter.c} 条），摘要与校验一致`
+  } finally {
+    await ctx.close()
+  }
+})
+
+/* ================================================================== */
+/* R14 Verify 严格限定请求设备（F02/R14）                               */
+/* ================================================================== */
+
+await scenario('R14', 'Verify 只校验请求设备：快照含其它设备也不得参与', async () => {
+  const ctx = await pgCtx()
+  try {
+    const now = Date.now()
+    const switchAt = now - 3_600_000
+    const seeded = await seedPress03(ctx, switchAt)
+
+    // press01 也产生周期，并把它的快照混入本次 Replay 快照
+    const press01Snapshot = demoSymbol().find((e) => e.equipmentId === 'press01')!
+    await ctx.repo.upsertEquipment([press01Snapshot.config as unknown as EquipmentConfig], T0)
+    const press01Service = new IngestionService(
+      ctx.repo,
+      [press01Snapshot.config as unknown as EquipmentConfig],
+      { timelines: { press01: press01Snapshot.ruleTimeline as never } },
+    )
+    await press01Service.ingest(stroke('press01', 'press01.di01', 'press01.di02', switchAt - 1_000_000), {
+      now: now - 60_000,
+    })
+
+    const { report } = await runReplay(
+      { db: ctx.db, replayRepo: new ReplayRepository(ctx.db) },
+      {
+        mode: 'verify',
+        equipmentIds: ['press03'],
+        from: switchAt - 3_600_000,
+        to: now,
+        evaluationAt: now,
+        configSnapshot: [press01Snapshot, seeded.snapshot[0]],
+        configVersionId: 'test-snapshot',
+      },
+    )
+    assert(JSON.stringify(report!.input.equipmentIds) === JSON.stringify(['press03']), '报告设备范围被扩大')
+    assert(report!.equipment.length === 1 && report!.equipment[0].equipmentId === 'press03', `报告混入其它设备：${report!.equipment.map((e) => e.equipmentId)}`)
+    const press01Cycles = (await ctx.repo.loadCycles({ equipmentId: 'press01' })).length
+    assert(press01Cycles > 0, 'press01 未产生周期，范围隔离用例不成立')
+    assert(
+      report!.live.replayCycles === report!.equipment[0].cycles,
+      `Replay 周期数 ${report!.live.replayCycles} ≠ press03 周期 ${report!.equipment[0].cycles}（含其它设备）`,
+    )
+    const foreign = [...report!.live.onlyInLive, ...report!.live.onlyInReplay, ...report!.live.changed.map((c) => c.cycleKey)].filter(
+      (key) => !key.startsWith('press03@'),
+    )
+    assert(foreign.length === 0, `校验混入其它设备周期：${foreign.slice(0, 3)}`)
+    assert(report!.verification.status === 'consistent', `范围应一致，实际 ${report!.verification.status}`)
+    return `快照含 press01（${press01Cycles} 个周期）但仅校验 press03：replayCycles=${report!.live.replayCycles}，verification=consistent`
+  } finally {
+    await ctx.close()
   }
 })
 

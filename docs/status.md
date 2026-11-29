@@ -21,7 +21,7 @@
 | P005 | PostgreSQL 异步持久化 / 端到端验证 | **已完成**：真实 PG16 上 10/10 | `docs/handoffs/P005.md`、`docs/p005-verification.md`、`docs/deployment-postgres.md` |
 | P005.1 | 生产运行安全与一致性收口（R01–R06） | **已完成**：13/13 | `docs/handoffs/P005.1.md`、`docs/p005-1-verification.md` |
 | P005.2 | 正式入口 / ACK 幂等键 / 迁移并发修复（F01–F03） | **已完成（含复审收口）**：9/9；八套回归全绿 | `docs/handoffs/P005.2.md`、`docs/p005-2-verification.md` |
-| P005.3 | Observability / Replay & Recovery Engineering Foundation | **已完成（含 F01–F05 复审修收）**：19/19 验收；八套回归全绿 | `docs/handoffs/P005.3.md`、`docs/p005-3-verification.md`、`docs/architecture/observability.md` |
+| P005.3 | Observability / Replay & Recovery Engineering Foundation | **已完成（含 F01–F05 与 R12–R14 修收）**：22/22 验收；八套回归全绿 | `docs/handoffs/P005.3.md`、`docs/p005-3-verification.md`、`docs/architecture/observability.md` |
 
 > P000 的「P001 待独立核验」已于 2026-11-28 在干净克隆完成，结论见 `docs/handoffs/P001.md` §2。
 
@@ -43,7 +43,7 @@
 | PostgreSQL 验收 `npm run verify:p005` | ✅ **10/10**（真实 PG 16.16，`docs/p005-verification.md`） |
 | 生产安全收口 `npm run verify:p005.1` | ✅ **13/13**（测试库护栏/幂等键/事务/迁移/启动保护，`docs/p005-1-verification.md`） |
 | 正式入口与迁移并发 `npm run verify:p005.2` | ✅ **9/9**（子进程 API 时间线、ACK 键一致、单连接池真实迁移、确定性并发、解锁失败销毁连接） |
-| 可观测性与 Replay `npm run verify:p005.3` | ✅ **19/19**（日志/指标/关联/Replay 一致性与漂移/隔离/审计/健康未知/生命周期） |
+| 可观测性与 Replay `npm run verify:p005.3` | ✅ **22/22**（日志/指标/关联/Replay 一致性与漂移/Compare 复现/隔离/审计/健康未知/生命周期） |
 | 配置 CLI `npm run config` | ✅ validate / activate / list / rollback 手工验证通过 |
 | 服务端类型检查 `npm run typecheck:server` | ✅ 通过 |
 | 后端服务 `npm run server` | 可用（`http://127.0.0.1:8090`；设置 `INGEST_TOKEN` 后开放写入） |
@@ -180,7 +180,8 @@
 | 2026-11-29 | P005.1 完成：测试库护栏（只允许 forgepulse_test，失败即终止）、规则时间线经真实 API 验证、服务端重算幂等键、事实+账本同事务、`schema_migrations` 版本化迁移（含既有库基线识别与并发保护）、PG 未配置 PLANT_CONFIG 拒绝启动；13/13 |
 | 2026-11-29 | P005.2 完成：正式入口真正接线 `ruleTimeline`（子进程验证 + 重启不漂移）、HTTP ACK 一律使用服务端规范键（伪造/复用键用例）、PG 迁移改为单连接会话锁 + 同连接逐迁移事务（max=1 无自等待、并发/回滚/既有库升级均验证）；8/8 |
 | 2026-11-29 | P005.3 完成：pino 结构化日志（字段/错误分类/脱敏/AsyncLocalStorage 关联）、运行指标与分层健康检查、Replay Manifest/Engine（只读隔离、确定性摘要、verify/compare、有界）、投递与时间质量诊断、配置审计（与生效同事务）、SIGTERM 优雅停机、AGENTS.md 工程规范；14/14 |
-| 2026-11-29 | P005.3 复审修收 F01–F05：验证结果与执行状态分离（verification.status）、Manifest 输入漂移检测（INPUT_DRIFT 且不覆盖原记录）、Compare 限定单设备并按 equipmentId 定位快照、健康未知语义（healthSource=unknown 不伪造 online/good）、回滚独立 config.rollback 审计且与切换同事务；19/19 |
+| 2026-11-29 | P005.3 复审修收 F01–F05：验证结果与执行状态分离、Manifest 输入漂移检测、Compare 限定单设备、健康未知语义、回滚独立审计；19/19 |
+| 2026-11-29 | P005.3 复审修收 R12–R14：Compare 参数持久化与不可复现错误、漂移校验与计算共用同一事件快照、Verify 严格限定请求设备；并修复 manifest 未回写 event_count/event_digest 导致重跑误判漂移；22/22 |
 
 ---
 

@@ -62,6 +62,9 @@ export interface ReplayManifest {
   verificationStatus: VerificationStatus
   /** 若本次是"按既有 Manifest 重放"，记录原始 replayId（不覆盖原记录） */
   driftOf: string | null
+  /** compare 模式的不可变请求参数（R12：重跑必须能恢复，不猜测） */
+  compareBaselineRule: string | null
+  compareCandidateRule: string | null
   actor: string
 }
 

@@ -26,6 +26,8 @@ export interface ReplayRepositoryContract {
     finishedAt: number,
     digest: string,
     verificationStatus: VerificationStatus,
+    eventCount: number,
+    eventDigest: string,
   ): Promise<void>
   fail(replayId: string, errorCode: string, message: string, finishedAt: number, report: ReplayReport | null): Promise<void>
   get(replayId: string): Promise<ReplayManifest | null>
@@ -52,8 +54,8 @@ export class ReplayRepository implements ReplayRepositoryContract {
          event_count, event_digest, config_version_id, config_snapshot, rule_versions,
          calculator_version, ordering_version, evaluation_at_ms, status, started_at_ms,
          finished_at_ms, duration_ms, error_code, error_message, report, report_digest,
-         verification_status, drift_of, actor)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         verification_status, drift_of, compare_baseline_rule, compare_candidate_rule, actor)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       [
         manifest.replayId,
         manifest.createdAt,
@@ -80,6 +82,8 @@ export class ReplayRepository implements ReplayRepositoryContract {
         manifest.reportDigest,
         manifest.verificationStatus,
         manifest.driftOf,
+        manifest.compareBaselineRule,
+        manifest.compareCandidateRule,
         manifest.actor,
       ],
     )
@@ -98,14 +102,17 @@ export class ReplayRepository implements ReplayRepositoryContract {
     finishedAt: number,
     digest: string,
     verificationStatus: VerificationStatus,
+    eventCount: number,
+    eventDigest: string,
   ): Promise<void> {
     await this.db.run(
       `UPDATE replay_manifest
        SET status = 'completed', finished_at_ms = ?, duration_ms = ? - created_at_ms,
            report = ?, report_digest = ?, verification_status = ?,
+           event_count = ?, event_digest = ?,
            error_code = NULL, error_message = NULL
        WHERE replay_id = ?`,
-      [finishedAt, finishedAt, JSON.stringify(report), digest, verificationStatus, replayId],
+      [finishedAt, finishedAt, JSON.stringify(report), digest, verificationStatus, eventCount, eventDigest, replayId],
     )
   }
 
@@ -164,6 +171,8 @@ export class ReplayRepository implements ReplayRepositoryContract {
       reportDigest: row.report_digest == null ? null : String(row.report_digest),
       verificationStatus: (row.verification_status ?? 'not-applicable') as VerificationStatus,
       driftOf: row.drift_of == null ? null : String(row.drift_of),
+      compareBaselineRule: row.compare_baseline_rule == null ? null : String(row.compare_baseline_rule),
+      compareCandidateRule: row.compare_candidate_rule == null ? null : String(row.compare_candidate_rule),
       actor: String(row.actor ?? 'system'),
     }
   }
