@@ -110,8 +110,34 @@ export function stateToDto(runtime: EquipmentRuntime): EquipmentStateDto {
   }
 }
 
-export function healthToDto(health: AcquisitionHealthRecord, gaps: DataGap[]): HealthDto {
+/**
+ * 采集健康 DTO。
+ * `health === null` 表示**没有采集健康记录**（Collector 未上报 / 服务刚启动）：
+ * 此时必须返回 unknown，不得默认 online/good（P005.3 F04）。
+ */
+export function healthToDto(
+  health: AcquisitionHealthRecord | null,
+  gaps: DataGap[],
+  unknown?: { equipmentId: string; reason: string },
+): HealthDto {
   const openGap = gaps.find((g) => g.toAt == null) ?? null
+  if (!health) {
+    return {
+      equipmentId: unknown?.equipmentId ?? '',
+      commStatus: 'unknown',
+      lastSuccessAt: null,
+      lastSignalAt: null,
+      latencyMs: null,
+      consecutiveFailures: 0,
+      quality: 'unknown',
+      gapStartedAt: null,
+      updatedAt: 0,
+      updatedAtIso: new Date(0).toISOString(),
+      gap: null,
+      healthSource: 'none',
+      unknownReason: unknown?.reason ?? '尚无采集健康记录',
+    }
+  }
   return {
     ...health,
     updatedAtIso: new Date(health.updatedAt).toISOString(),
@@ -123,6 +149,7 @@ export function healthToDto(health: AcquisitionHealthRecord, gaps: DataGap[]): H
           reason: openGap.reason,
         }
       : null,
+    healthSource: 'record',
   }
 }
 

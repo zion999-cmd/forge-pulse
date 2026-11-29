@@ -21,6 +21,7 @@ import {
   type ReplayManifest,
   type ReplayMode,
   type ReplayReport,
+  type VerificationResult,
 } from './manifest'
 import { ReplayRepository } from './repository'
 
@@ -52,6 +53,8 @@ export interface ReplayRequest {
   configVersionId?: string | null
   source?: string
   actor?: string
+  /** 本次是由哪个既有 Manifest 重放而来（不覆盖原记录） */
+  driftOf?: string
 }
 
 export interface ReplayDeps {
@@ -221,6 +224,8 @@ export async function runReplay(deps: ReplayDeps, request: ReplayRequest): Promi
     errorMessage: null,
     report: null,
     reportDigest: null,
+    verificationStatus: 'not-applicable',
+    driftOf: request.driftOf ?? null,
     actor: request.actor ?? 'system:api',
   }
 
@@ -297,17 +302,20 @@ export async function runReplay(deps: ReplayDeps, request: ReplayRequest): Promi
     if (request.mode === 'compare') {
       const baseline = request.compare?.baselineRuleVersion
       const candidate = request.compare?.candidateRuleVersion
-      const entry = request.configSnapshot[0]
+      // F03：本阶段 compare 仅支持单设备；按 equipmentIds[0] 精确取快照（不得用 configSnapshot[0] 代替）
+      const targetEquipmentId = request.equipmentIds[0]
+      const entry = request.configSnapshot.find((e) => e.equipmentId === targetEquipmentId)
       if (!baseline || !candidate || !entry) {
-        errors.push({ code: 'REPLAY_INVALID_REQUEST', message: 'compare 模式需要 baseline/candidate 规则版本与配置快照' })
+        errors.push({ code: 'REPLAY_INVALID_REQUEST', message: 'compare 模式需要 baseline/candidate 规则版本与目标设备的配置快照' })
       } else {
-        compareResult = compareVersions(entry, perEquipmentEvents[entry.equipmentId] ?? [], request.evaluationAt, baseline, candidate)
+        compareResult = compareVersions(entry, perEquipmentEvents[targetEquipmentId] ?? [], request.evaluationAt, baseline, candidate)
       }
     }
 
     // verify 模式：与线上派生结果对比（只读）
-    let liveComparison = {
+    let liveComparison: ReplayReport['live'] = {
       compared: false,
+      status: 'not-compared',
       liveCycles: 0,
       replayCycles: results.reduce((a, r) => a + r.cycles, 0),
       matched: 0,
@@ -329,7 +337,41 @@ export async function runReplay(deps: ReplayDeps, request: ReplayRequest): Promi
         computeReplayForEquipment(entry, perEquipmentEvents[entry.equipmentId] ?? [], request.evaluationAt).cycles,
       )
       liveComparison = compareCycleSets(liveCycles, replayCycles)
+      if (liveComparison.liveCycles === 0 && liveComparison.replayCycles === 0) {
+        liveComparison = { ...liveComparison, status: 'unknown' }
+      }
     }
+
+    /**
+     * F01：验证结论与作业执行状态分离。
+     * - completed 只表示"Replay 跑完了"，不代表"结果与线上一致"；
+     * - verify 模式下若存在 onlyInLive / onlyInReplay / changed，则必须标为 inconsistent。
+     */
+    const verification: VerificationResult =
+      request.mode === 'compare'
+        ? {
+            status: 'not-applicable',
+            compared: false,
+            mismatchCount: 0,
+            onlyInLive: [],
+            onlyInReplay: [],
+            changed: [],
+            note: 'compare 模式不校验线上派生结果，只看两个规则版本之间的差异',
+          }
+        : {
+            status: liveComparison.status === 'not-compared' ? 'unknown' : liveComparison.status,
+            compared: liveComparison.compared,
+            mismatchCount: liveComparison.onlyInLive.length + liveComparison.onlyInReplay.length + liveComparison.changed.length,
+            onlyInLive: liveComparison.onlyInLive,
+            onlyInReplay: liveComparison.onlyInReplay,
+            changed: liveComparison.changed,
+            note:
+              liveComparison.status === 'inconsistent'
+                ? '历史周期与 Replay 结果不一致（执行成功，但验证不一致）'
+                : liveComparison.status === 'unknown'
+                  ? '线上与 Replay 均无周期，无法判定一致性'
+                  : '历史周期与 Replay 结果一致',
+          }
 
     const baseReport: Omit<ReplayReport, 'digest'> = {
       schemaVersion: REPORT_SCHEMA_VERSION,
@@ -349,6 +391,7 @@ export async function runReplay(deps: ReplayDeps, request: ReplayRequest): Promi
       },
       equipment: results.sort((a, b) => a.equipmentId.localeCompare(b.equipmentId)),
       live: liveComparison,
+      verification,
       compare: compareResult,
       timeQuality: timeQualityOf(sortedEvents),
       errors,
@@ -367,7 +410,7 @@ export async function runReplay(deps: ReplayDeps, request: ReplayRequest): Promi
       }
     }
 
-    await deps.replayRepo.complete(replayId, report, finishedAt, report.digest)
+    await deps.replayRepo.complete(replayId, report, finishedAt, report.digest, verification.status)
     inc(METRIC.replayRuns, 1, { status: 'completed', mode: request.mode })
     observe(METRIC.replayDuration, finishedAt - startedAt)
     timer('replay completed', {
@@ -379,6 +422,8 @@ export async function runReplay(deps: ReplayDeps, request: ReplayRequest): Promi
       eventCount: sortedEvents.length,
       cycles: report.equipment.reduce((a, e) => a + e.cycles, 0),
       digest: report.digest.slice(0, 16),
+      verificationStatus: verification.status,
+      mismatchCount: verification.mismatchCount,
     })
 
     return {
@@ -391,6 +436,7 @@ export async function runReplay(deps: ReplayDeps, request: ReplayRequest): Promi
         durationMs: finishedAt - createdAt,
         report,
         reportDigest: report.digest,
+        verificationStatus: verification.status,
       },
       report,
     }
@@ -432,6 +478,14 @@ function validate(
     return { code: 'REPLAY_INVALID_REQUEST', message: `不支持的 mode：${String(request.mode)}`, event: 'replay.invalid.mode' }
   }
   if (request.mode === 'compare') {
+    // F03：本阶段 compare 只支持单设备（避免扩大范围与交叉设备口径）
+    if (request.equipmentIds.length !== 1) {
+      return {
+        code: 'REPLAY_INVALID_REQUEST',
+        message: `compare 模式仅支持单设备，当前 ${request.equipmentIds.length} 台；请分别执行`,
+        event: 'replay.invalid.compare_scope',
+      }
+    }
     const { baselineRuleVersion, candidateRuleVersion } = request.compare ?? {}
     if (!baselineRuleVersion || !candidateRuleVersion) {
       return {
@@ -476,4 +530,115 @@ export function buildConfigSnapshot(
       rule: segment.rule as unknown as Record<string, unknown>,
     })),
   }))
+}
+
+/* ------------------------------------------------------------------ */
+/* F02：从既有 Manifest 重新执行 + 输入漂移检测                          */
+/* ------------------------------------------------------------------ */
+
+export interface InputDrift {
+  detected: boolean
+  expectedCount: number
+  actualCount: number
+  expectedDigest: string
+  actualDigest: string
+}
+
+export interface ReplayFromManifestResult {
+  sourceReplayId: string
+  drift: InputDrift
+  /** 无论是否漂移都会产生**新**的 manifest（原记录保持不变） */
+  manifest: ReplayManifest
+  report: ReplayReport | null
+}
+
+export class ReplayNotFoundError extends Error {
+  constructor(replayId: string) {
+    super(`未找到 Replay：${replayId}`)
+    this.name = 'ReplayNotFoundError'
+  }
+}
+
+/**
+ * 按既有 Manifest 重放：
+ *  1. 从 manifest 恢复输入（设备、范围、求值时刻、配置快照、模式）；
+ *  2. 重新加载原始事件并核对 `eventCount` / `eventDigest`；
+ *  3. 输入变化 → 返回 INPUT_DRIFT，**不修改原 Manifest / 原报告**，另记一条失败记录；
+ *  4. 输入未变 → 正常重算，新记录通过 `driftOf` 指回原 Manifest。
+ */
+export async function replayFromManifest(
+  deps: ReplayDeps,
+  replayId: string,
+  overrides: { actor?: string; source?: string } = {},
+): Promise<ReplayFromManifestResult> {
+  const source = await deps.replayRepo.get(replayId)
+  if (!source) throw new ReplayNotFoundError(replayId)
+
+  // 只读加载当前事实
+  const events = await deps.db.readOnly(async (ro) => {
+    const repo = new Repository(ro)
+    const all: EquipmentEvent[] = []
+    for (const id of source.equipmentIds) {
+      all.push(...(await repo.loadEvents({ equipmentId: id, from: source.rangeFrom, to: source.rangeTo })))
+    }
+    return all
+  })
+  const sorted = sortEventsDeterministic(events)
+  const actualDigest = digestEvents(sorted)
+  const drift: InputDrift = {
+    detected: sorted.length !== source.eventCount || actualDigest !== source.eventDigest,
+    expectedCount: source.eventCount,
+    actualCount: sorted.length,
+    expectedDigest: source.eventDigest,
+    actualDigest,
+  }
+
+  if (drift.detected) {
+    const now = (deps.now ?? (() => Date.now()))()
+    const failed: ReplayManifest = {
+      ...source,
+      replayId: `replay-drift-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: now,
+      startedAt: now,
+      finishedAt: now,
+      durationMs: 0,
+      status: 'failed',
+      errorCode: 'INPUT_DRIFT',
+      errorMessage: `输入已漂移：事件数 ${source.eventCount} → ${sorted.length}，摘要 ${source.eventDigest.slice(0, 12)} → ${actualDigest.slice(0, 12)}`,
+      report: null,
+      reportDigest: null,
+      verificationStatus: 'unknown',
+      driftOf: replayId,
+      actor: overrides.actor ?? 'system:replay-rerun',
+      source: overrides.source ?? 'replay:rerun',
+    }
+    await deps.replayRepo.insert(failed)
+    await deps.replayRepo.fail(failed.replayId, 'INPUT_DRIFT', failed.errorMessage!, now, null)
+    inc(METRIC.replayRuns, 1, { status: 'failed', mode: source.mode })
+    log().error('replay.input_drift', 'Replay 输入与 Manifest 不一致', {
+      component: 'replay',
+      replayId: failed.replayId,
+      driftOf: replayId,
+      errorCode: 'REPLAY_INPUT_DRIFT',
+      expectedCount: drift.expectedCount,
+      actualCount: drift.actualCount,
+    })
+    return { sourceReplayId: replayId, drift, manifest: failed, report: null }
+  }
+
+  const rerun = await runReplay(deps, {
+    mode: source.mode,
+    equipmentIds: source.equipmentIds,
+    from: source.rangeFrom,
+    to: source.rangeTo,
+    evaluationAt: source.evaluationAt,
+    configSnapshot: source.configSnapshot,
+    configVersionId: source.configVersionId,
+    compare: source.mode === 'compare' ? undefined : undefined,
+    source: overrides.source ?? 'replay:rerun',
+    actor: overrides.actor ?? 'system:replay-rerun',
+    driftOf: replayId,
+  })
+
+  return { sourceReplayId: replayId, drift, manifest: rerun.manifest, report: rerun.report }
 }

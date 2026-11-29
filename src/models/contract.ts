@@ -313,9 +313,22 @@ export interface EquipmentStateDto {
   activeCycle: { cycleKey: string; startedAt: TimePair; elapsedMs: number } | null
 }
 
-export interface HealthDto extends AcquisitionHealthRecord {
+export interface HealthDto {
+  equipmentId: string
+  /** unknown 表示"没有采集健康记录"，不得与 online/good 混为一谈（P005.3 F04） */
+  commStatus: CommStatus | 'unknown'
+  lastSuccessAt: number | null
+  lastSignalAt: number | null
+  latencyMs: number | null
+  consecutiveFailures: number
+  quality: DataQuality | 'unknown'
+  gapStartedAt: number | null
+  updatedAt: number
   updatedAtIso: string
   gap: { id: string; fromAt: string; toAt: string | null; reason: GapReason } | null
+  /** record：有真实采集健康记录；none：未知（未上报） */
+  healthSource: 'record' | 'none'
+  unknownReason?: string
 }
 
 /**

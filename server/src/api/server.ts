@@ -13,7 +13,7 @@ import { IncomingMessage } from 'node:http'
 import { currentContext, newId, runWithContext } from '../observability/logger'
 import { log } from '../observability/logger'
 import { METRIC, gauge, inc, snapshot as metricsSnapshot, toPrometheus } from '../observability/metrics'
-import { runReplay, buildConfigSnapshot } from '../replay/engine'
+import { runReplay, buildConfigSnapshot, replayFromManifest, ReplayNotFoundError } from '../replay/engine'
 import { ReplayRepository } from '../replay/repository'
 import { ConfigAuditRepository } from '../replay/repository'
 import type { SqlDatabase } from '../db/database'
@@ -171,25 +171,23 @@ export function createApiServer(opts: ApiServerOptions) {
         const perEquipment: ReturnType<typeof healthToDto>[] = []
         for (const c of configs) {
           const { health, gaps } = await service.health(c.id)
+          // F04：无采集健康记录时**不得**伪造 online/good —— 未知就是未知
           perEquipment.push(
             healthToDto(
-            health ?? {
-              equipmentId: c.id,
-              commStatus: 'online',
-              lastSuccessAt: null,
-              lastSignalAt: null,
-              latencyMs: null,
-              consecutiveFailures: 0,
-              quality: 'good',
-              gapStartedAt: null,
-              updatedAt: Date.now(),
-            },
-            gaps,
+              health ?? null,
+              gaps,
+              {
+                equipmentId: c.id,
+                reason: '尚无采集健康记录（Collector 未上报或服务刚启动）',
+              },
             ),
           )
         }
-        // P005.3：区分 liveness / readiness / acquisition / dataQuality
+        const knownDevices = perEquipment.filter((e) => e.healthSource === 'record')
+        const unknownDevices = perEquipment.filter((e) => e.healthSource === 'none').map((e) => e.equipmentId)
+        // acquisition：只有"有记录且在线"才算正常；未知不算正常，但也不是断线
         const acquisitionHealthy = perEquipment.every((e) => e.commStatus === 'online')
+        const acquisitionUnknown = unknownDevices.length > 0
         const dataQualityHealthy = perEquipment.every((e) => e.quality === 'good')
         const ready = opts.readyForTraffic !== false
         ok(res, {
@@ -203,12 +201,20 @@ export function createApiServer(opts: ApiServerOptions) {
               note: opts.readyForTraffic === false ? '正在停机：不再接收新请求' : '可提供服务',
             },
             acquisition: {
-              ok: acquisitionHealthy,
-              note: acquisitionHealthy ? '所有设备通信正常' : '存在通信中断设备，数据可能不完整',
+              ok: acquisitionHealthy && !acquisitionUnknown,
+              state: acquisitionUnknown ? 'unknown' : acquisitionHealthy ? 'healthy' : 'unhealthy',
+              knownDevices: knownDevices.length,
+              unknownDevices,
+              note: acquisitionUnknown
+                ? `存在未上报采集健康的设备（${unknownDevices.join(',')}）；HTTP 存活不代表采集正常`
+                : acquisitionHealthy
+                  ? '所有设备通信正常'
+                  : '存在通信中断设备，数据可能不完整',
             },
             dataQuality: {
-              ok: dataQualityHealthy,
-              note: dataQualityHealthy ? '当前数据质量正常' : '存在存疑/异常数据（见各设备 quality）',
+              ok: dataQualityHealthy && !acquisitionUnknown,
+              state: acquisitionUnknown ? 'unknown' : dataQualityHealthy ? 'healthy' : 'degraded',
+              note: acquisitionUnknown ? '部分设备数据质量未知' : dataQualityHealthy ? '当前数据质量正常' : '存在存疑/异常数据（见各设备 quality）',
             },
           },
         })
@@ -554,6 +560,22 @@ export function createApiServer(opts: ApiServerOptions) {
         )
         const status = manifest.status === 'completed' ? 200 : manifest.errorCode === 'REPLAY_RANGE_TOO_LARGE' ? 413 : 422
         sendJson(res, status, { data: { manifest, report }, meta: apiMeta() })
+        return
+      }
+
+      const rerunMatch = path.match(/^\/api\/v1\/replays\/([^/]+)\/rerun$/)
+      if (rerunMatch && req.method === 'POST') {
+        if (!opts.db) return fail(res, 503, 'unsupported_query', 'Replay 未启用（缺少数据库连接）')
+        try {
+          const result = await replayFromManifest({ db: opts.db, replayRepo: new ReplayRepository(opts.db) }, decodeURIComponent(rerunMatch[1]), {
+            actor: `system:api:${currentContext().requestId ?? 'unknown'}`,
+          })
+          const status = result.drift.detected ? 409 : result.manifest.status === 'completed' ? 200 : 422
+          sendJson(res, status, { data: result, meta: apiMeta({ inputDrift: result.drift.detected }) })
+        } catch (err) {
+          if (err instanceof ReplayNotFoundError) return fail(res, 404, 'not_found', err.message)
+          throw err
+        }
         return
       }
 

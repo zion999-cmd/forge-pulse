@@ -585,6 +585,8 @@ CREATE TABLE IF NOT EXISTS replay_manifest (
   error_message      TEXT,
   report             JSONB NOT NULL DEFAULT '{}'::jsonb,
   report_digest      TEXT,
+  verification_status TEXT NOT NULL DEFAULT 'not-applicable',
+  drift_of           TEXT,
   actor              TEXT NOT NULL DEFAULT 'system'
 );
 

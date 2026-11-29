@@ -1,5 +1,12 @@
 import type { SqlDatabase } from '../db/database'
-import type { ReplayError, ReplayManifest, ReplayMode, ReplayReport, ReplayStatus } from './manifest'
+import type {
+  ReplayError,
+  ReplayManifest,
+  ReplayMode,
+  ReplayReport,
+  ReplayStatus,
+  VerificationStatus,
+} from './manifest'
 import { canonicalJson, sha256 } from './manifest'
 
 /**
@@ -13,7 +20,13 @@ import { canonicalJson, sha256 } from './manifest'
 export interface ReplayRepositoryContract {
   insert(manifest: ReplayManifest): Promise<void>
   markRunning(replayId: string, startedAt: number): Promise<void>
-  complete(replayId: string, report: ReplayReport, finishedAt: number, digest: string): Promise<void>
+  complete(
+    replayId: string,
+    report: ReplayReport,
+    finishedAt: number,
+    digest: string,
+    verificationStatus: VerificationStatus,
+  ): Promise<void>
   fail(replayId: string, errorCode: string, message: string, finishedAt: number, report: ReplayReport | null): Promise<void>
   get(replayId: string): Promise<ReplayManifest | null>
   list(limit: number): Promise<ReplayManifest[]>
@@ -38,8 +51,9 @@ export class ReplayRepository implements ReplayRepositoryContract {
          replay_id, created_at_ms, source, replay_mode, equipment_ids, range_from_ms, range_to_ms,
          event_count, event_digest, config_version_id, config_snapshot, rule_versions,
          calculator_version, ordering_version, evaluation_at_ms, status, started_at_ms,
-         finished_at_ms, duration_ms, error_code, error_message, report, report_digest, actor)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         finished_at_ms, duration_ms, error_code, error_message, report, report_digest,
+         verification_status, drift_of, actor)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       [
         manifest.replayId,
         manifest.createdAt,
@@ -64,6 +78,8 @@ export class ReplayRepository implements ReplayRepositoryContract {
         manifest.errorMessage,
         JSON.stringify(manifest.report ?? {}),
         manifest.reportDigest,
+        manifest.verificationStatus,
+        manifest.driftOf,
         manifest.actor,
       ],
     )
@@ -76,13 +92,20 @@ export class ReplayRepository implements ReplayRepositoryContract {
     )
   }
 
-  async complete(replayId: string, report: ReplayReport, finishedAt: number, digest: string): Promise<void> {
+  async complete(
+    replayId: string,
+    report: ReplayReport,
+    finishedAt: number,
+    digest: string,
+    verificationStatus: VerificationStatus,
+  ): Promise<void> {
     await this.db.run(
       `UPDATE replay_manifest
        SET status = 'completed', finished_at_ms = ?, duration_ms = ? - created_at_ms,
-           report = ?, report_digest = ?, error_code = NULL, error_message = NULL
+           report = ?, report_digest = ?, verification_status = ?,
+           error_code = NULL, error_message = NULL
        WHERE replay_id = ?`,
-      [finishedAt, finishedAt, JSON.stringify(report), digest, replayId],
+      [finishedAt, finishedAt, JSON.stringify(report), digest, verificationStatus, replayId],
     )
   }
 
@@ -139,6 +162,8 @@ export class ReplayRepository implements ReplayRepositoryContract {
       errorMessage: row.error_message == null ? null : String(row.error_message),
       report: parse<ReplayReport | null>(row.report, null),
       reportDigest: row.report_digest == null ? null : String(row.report_digest),
+      verificationStatus: (row.verification_status ?? 'not-applicable') as VerificationStatus,
+      driftOf: row.drift_of == null ? null : String(row.drift_of),
       actor: String(row.actor ?? 'system'),
     }
   }

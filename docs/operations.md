@@ -84,7 +84,10 @@ curl -s localhost:8090/api/v1/diagnostics/delivery | jq '.data.states'
 - `liveness`：进程活着；
 - `readiness`：可服务（停机中为 false，用于负载均衡摘流）；
 - `acquisition`：采集链路正常（断线设备会让它变 false，**即使 HTTP 仍 200**）；
-- `dataQuality`：数据可信。
+  - `state=unknown` 表示设备**尚未上报采集健康**（Collector 未启动/刚启动），
+    此时设备条目为 `commStatus:"unknown"`、`quality:"unknown"`、`healthSource:"none"`，
+    **不会**被伪造成 online/good；
+- `dataQuality`：数据可信（`state=unknown` 同上）。
 
 ---
 
@@ -107,6 +110,21 @@ npm run replay -- --config server/config/plant.multi.json --equipment press03 \
 - `report.digest` 相同 → 同一输入重复 Replay 结果确定。
 
 安全边界：Replay 只读（PG `READ ONLY` 事务），不写生产派生表、不发布 SSE、不激活配置。
+
+**按既有 Manifest 重放（输入漂移检测）**
+
+```bash
+npm run replay -- --replay-id <replayId> --out /tmp/rerun.json
+curl -X POST localhost:8090/api/v1/replays/<replayId>/rerun
+```
+
+- 输入事件数与摘要与 Manifest 一致 → 正常重算（新记录 `driftOf` 指回原记录）；
+- 不一致（例如补录了历史事件）→ HTTP 409 / CLI 退出码 3，新记录 `errorCode=INPUT_DRIFT`；
+- **原 Manifest 与报告不会被覆盖**。
+
+**结果解读**：`manifest.status=completed` 只表示执行完成；是否与线上一致看
+`report.verification.status`（`consistent` / `inconsistent`）。`inconsistent` 时报告里给出
+`onlyInLive / onlyInReplay / changed` 明细。
 
 ---
 

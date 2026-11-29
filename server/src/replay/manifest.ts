@@ -58,6 +58,10 @@ export interface ReplayManifest {
   errorMessage: string | null
   report: ReplayReport | null
   reportDigest: string | null
+  /** 验证结论（冗余到列上，便于查询；权威值在 report.verification.status） */
+  verificationStatus: VerificationStatus
+  /** 若本次是"按既有 Manifest 重放"，记录原始 replayId（不覆盖原记录） */
+  driftOf: string | null
   actor: string
 }
 
@@ -151,6 +155,8 @@ export interface EquipmentReplayResult {
 
 export interface LiveComparison {
   compared: boolean
+  /** 线上对比是否可判定（无线上派生数据时为 unknown） */
+  status: 'consistent' | 'inconsistent' | 'unknown' | 'not-compared'
   liveCycles: number
   replayCycles: number
   matched: number
@@ -175,6 +181,20 @@ export interface ReplayError {
   evidence?: Record<string, unknown>
 }
 
+export type VerificationStatus = 'consistent' | 'inconsistent' | 'not-applicable' | 'unknown'
+
+export interface VerificationResult {
+  /** 验证结论（与作业执行状态分离）：执行成功不代表验证一致 */
+  status: VerificationStatus
+  /** 是否真的与线上派生结果做了比对（compare 模式为 not-applicable） */
+  compared: boolean
+  mismatchCount: number
+  onlyInLive: string[]
+  onlyInReplay: string[]
+  changed: { cycleKey: string; field: string; live: unknown; replay: unknown }[]
+  note: string
+}
+
 export interface ReplayReport {
   schemaVersion: number
   mode: ReplayMode
@@ -193,6 +213,7 @@ export interface ReplayReport {
   }
   equipment: EquipmentReplayResult[]
   live: LiveComparison
+  verification: VerificationResult
   compare: CompareModeResult | null
   timeQuality: {
     observedAtRange: { first: number | null; last: number | null }
@@ -295,8 +316,10 @@ export function compareCycleSets(
     if (!liveMap.has(key)) onlyInReplay.push(key)
   }
 
+  const mismatch = onlyInLive.length + onlyInReplay.length + changed.length
   return {
     compared: true,
+    status: mismatch === 0 ? 'consistent' : 'inconsistent',
     liveCycles: live.length,
     replayCycles: replay.length,
     matched,

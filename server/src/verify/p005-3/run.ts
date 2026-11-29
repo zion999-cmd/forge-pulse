@@ -9,7 +9,7 @@ import { createApiServer } from '../../api/server'
 import { createLogger, setRootLogger, type Logger } from '../../observability/logger'
 import { METRIC, resetMetrics, snapshot as metricsSnapshot } from '../../observability/metrics'
 import { classifyDatabaseError } from '../../observability/errors'
-import { buildConfigSnapshot, computeReplayForEquipment, runReplay } from '../../replay/engine'
+import { buildConfigSnapshot, computeReplayForEquipment, replayFromManifest, runReplay } from '../../replay/engine'
 import { ReplayRepository, ConfigAuditRepository } from '../../replay/repository'
 import { summarizeCycles, type ConfigSnapshotEntry } from '../../replay/manifest'
 import { ConfigStore } from '../../config/store'
@@ -366,6 +366,82 @@ await scenario('O4', '数据库异常：只读越权被拒绝且可分类定位'
 })
 
 /* ================================================================== */
+/* O5 健康未知语义（F04）                                              */
+/* ================================================================== */
+
+await scenario('O5', '无采集健康记录 → unknown（不伪造 online/good），采集后转 known', async () => {
+  const ctx = await pgCtx()
+  try {
+    // 全新库：设备主数据存在，但**没有任何** acquisition_health 记录
+    await ctx.repo.upsertEquipment(DEFAULT_EQUIPMENT, T0)
+    const hub = new EventHub()
+    const service = new IngestionService(ctx.repo, DEFAULT_EQUIPMENT, { onPersisted: (e) => hub.publish(e) })
+    const api = createApiServer({
+      repo: ctx.repo,
+      service,
+      configs: DEFAULT_EQUIPMENT,
+      hub,
+      ingest: { token: 'p0053' },
+      port: 0,
+      db: ctx.db,
+      heartbeatMs: 10_000,
+    })
+    const port = await api.listen()
+    try {
+      const fresh = (await (await fetch(`http://127.0.0.1:${port}/api/v1/health`)).json()) as {
+        data: {
+          checks: {
+            liveness: { ok: boolean }
+            readiness: { ok: boolean }
+            acquisition: { ok: boolean; state: string; unknownDevices: string[] }
+            dataQuality: { ok: boolean; state: string }
+          }
+          equipment: { equipmentId: string; commStatus: string; quality: string; healthSource: string }[]
+        }
+      }
+      assert(fresh.data.checks.liveness.ok, 'liveness 应为 true')
+      assert(fresh.data.checks.readiness.ok, 'readiness 应仍可服务（HTTP 存活）')
+      assert(fresh.data.checks.acquisition.ok === false, '无健康记录时 acquisition 不应为 ok')
+      assert(fresh.data.checks.acquisition.state === 'unknown', `acquisition.state=${fresh.data.checks.acquisition.state}`)
+      assert(fresh.data.checks.dataQuality.state === 'unknown', `dataQuality.state=${fresh.data.checks.dataQuality.state}`)
+      const unknownDevice = fresh.data.equipment.find((e) => e.equipmentId === 'press01')!
+      assert(unknownDevice.commStatus === 'unknown', `未上报设备 commStatus=${unknownDevice.commStatus}`)
+      assert(unknownDevice.quality === 'unknown', `未上报设备 quality=${unknownDevice.quality}`)
+      assert(unknownDevice.healthSource === 'none', `healthSource=${unknownDevice.healthSource}`)
+
+      // 摄入 + 重算 → 产生真实健康记录 → 转为 known
+      const t = Date.now() - 120_000
+      const ingestRes = await fetch(`http://127.0.0.1:${port}/api/v1/ingest`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer p0053' },
+        body: JSON.stringify({ collectorId: 'p53', events: stroke('press01', 'press01.di01', 'press01.di02', t) }),
+      })
+      assert(ingestRes.status === 200, `O5 摄入失败 ${ingestRes.status}`)
+      const known = (await (await fetch(`http://127.0.0.1:${port}/api/v1/health`)).json()) as {
+        data: { equipment: { equipmentId: string; commStatus: string; healthSource: string }[] }
+      }
+      const press01 = known.data.equipment.find((e) => e.equipmentId === 'press01')!
+      assert(press01.healthSource === 'record', '摄入后仍无健康记录')
+      assert(press01.commStatus !== 'unknown', '摄入后通信状态仍未知')
+
+      // 模拟断线：comm offline 事件 → 已知且非 online
+      await service.ingest([comm('press01', 'offline', Date.now() - 60_000)], { now: Date.now() })
+      const offline = (await (await fetch(`http://127.0.0.1:${port}/api/v1/health`)).json()) as {
+        data: { checks: { acquisition: { ok: boolean; state: string } }; equipment: { equipmentId: string; commStatus: string }[] }
+      }
+      const pressOffline = offline.data.equipment.find((e) => e.equipmentId === 'press01')!
+      assert(pressOffline.commStatus === 'offline', `断线后 commStatus=${pressOffline.commStatus}`)
+      assert(offline.data.checks.acquisition.state === 'unhealthy', `断线后 acquisition.state=${offline.data.checks.acquisition.state}`)
+      return '无记录 → unknown/unknown（acquisition.ok=false）；摄入后 known；断线后 offline/unhealthy'
+    } finally {
+      await api.close()
+    }
+  } finally {
+    await ctx.close()
+  }
+})
+
+/* ================================================================== */
 /* R1 相同输入重复 Replay                                              */
 /* ================================================================== */
 
@@ -600,6 +676,149 @@ await scenario('R6', 'Replay 隔离：不改事实/派生/状态，也不发布 
 })
 
 /* ================================================================== */
+/* R9 Verify 结果语义（F01）                                            */
+/* ================================================================== */
+
+await scenario('R9', 'Verify 不一致：作业 completed 但验证标记 inconsistent', async () => {
+  const ctx = await pgCtx()
+  try {
+    const now = Date.now()
+    const switchAt = now - 3_600_000
+    const seeded = await seedPress03(ctx, switchAt)
+    const request = {
+      mode: 'verify' as const,
+      equipmentIds: ['press03'],
+      from: switchAt - 3_600_000,
+      to: now,
+      evaluationAt: now,
+      configSnapshot: seeded.snapshot,
+      configVersionId: 'test-snapshot',
+    }
+    const repo = new ReplayRepository(ctx.db)
+    const clean = await runReplay({ db: ctx.db, replayRepo: repo }, request)
+    assert(clean.report!.verification.status === 'consistent', `干净数据应为 consistent：${clean.report!.verification.status}`)
+    assert(clean.manifest.verificationStatus === 'consistent', 'manifest 未冗余验证结论')
+
+    // 仅在测试库中篡改线上派生结果（模拟"为什么结果不同"）
+    const target = await ctx.db.get<{ cycle_key: string; metric_value_ms: number }>(
+      'SELECT cycle_key, metric_value_ms FROM cycle_record ORDER BY started_at_ms LIMIT 1',
+    )
+    await ctx.db.run('UPDATE cycle_record SET metric_value_ms = metric_value_ms + 111 WHERE cycle_key = ?', [target!.cycle_key])
+
+    const tampered = await runReplay({ db: ctx.db, replayRepo: repo }, request)
+    assert(tampered.manifest.status === 'completed', `作业状态应为 completed，实际 ${tampered.manifest.status}`)
+    const verification = tampered.report!.verification
+    assert(verification.status === 'inconsistent', `验证结论应为 inconsistent：${verification.status}`)
+    assert(verification.mismatchCount > 0, '未统计不一致数量')
+    assert(
+      verification.changed.some((c) => c.field === 'metricMs'),
+      `缺少字段级差异：${JSON.stringify(verification.changed)}`,
+    )
+    assert(tampered.manifest.verificationStatus === 'inconsistent', 'manifest.verificationStatus 未标记不一致')
+    return `干净→consistent；篡改线上周期→completed 但 verification=inconsistent（${verification.mismatchCount} 处差异）`
+  } finally {
+    await ctx.close()
+  }
+})
+
+/* ================================================================== */
+/* R10 输入漂移（F02）                                                 */
+/* ================================================================== */
+
+await scenario('R10', '按既有 Manifest 重放：合法补录后检测 INPUT_DRIFT 且不覆盖原记录', async () => {
+  const ctx = await pgCtx()
+  try {
+    const now = Date.now()
+    const switchAt = now - 3_600_000
+    const seeded = await seedPress03(ctx, switchAt)
+    const repo = new ReplayRepository(ctx.db)
+    const first = await runReplay(
+      { db: ctx.db, replayRepo: repo },
+      {
+        mode: 'verify',
+        equipmentIds: ['press03'],
+        from: switchAt - 3_600_000,
+        to: now,
+        evaluationAt: now,
+        configSnapshot: seeded.snapshot,
+        configVersionId: 'test-snapshot',
+      },
+    )
+    assert(first.manifest.status === 'completed', '首次 Replay 未完成')
+    const original = (await repo.get(first.manifest.replayId))!
+
+    // 合法补录一条范围内、未重复的历史事件（模拟迟到数据）
+    await seeded.service.ingest([sig('press03', 'press03.di01', 'DI-01', 1, switchAt - 1_000_000)], {
+      now: now - 60_000,
+    })
+
+    const result = await replayFromManifest({ db: ctx.db, replayRepo: repo }, original.replayId)
+    assert(result.drift.detected, '未检测到输入漂移')
+    assert(result.drift.actualCount > result.drift.expectedCount, `事件数未变化：${result.drift.expectedCount} → ${result.drift.actualCount}`)
+    assert(result.manifest.status === 'failed', `漂移记录状态 ${result.manifest.status}`)
+    assert(result.manifest.errorCode === 'INPUT_DRIFT', `漂移错误码 ${result.manifest.errorCode}`)
+    assert(result.manifest.driftOf === original.replayId, '漂移记录未指回原 Manifest')
+
+    const after = (await repo.get(original.replayId))!
+    assert(after.reportDigest === original.reportDigest, '原报告摘要被覆盖')
+    assert(after.eventCount === original.eventCount && after.eventDigest === original.eventDigest, '原 Manifest 输入被覆盖')
+    assert(after.status === 'completed', '原 Manifest 状态被改动')
+    return `补录后 drift=true（${result.drift.expectedCount} → ${result.drift.actualCount}）；新记录 INPUT_DRIFT；原记录 reportDigest 不变`
+  } finally {
+    await ctx.close()
+  }
+})
+
+/* ================================================================== */
+/* R11 Compare 范围与快照定位（F03）                                    */
+/* ================================================================== */
+
+await scenario('R11', 'Compare 仅单设备：多设备拒绝、快照顺序不影响结果', async () => {
+  const ctx = await pgCtx()
+  try {
+    const now = Date.now()
+    const switchAt = now - 3_600_000
+    const seeded = await seedPress03(ctx, switchAt)
+    const repo = new ReplayRepository(ctx.db)
+    const base = {
+      mode: 'compare' as const,
+      from: switchAt - 3_600_000,
+      to: now,
+      evaluationAt: now,
+      compare: { baselineRuleVersion: 'PRESS-RULE-v1', candidateRuleVersion: 'PRESS-RULE-v2' },
+      configVersionId: 'test-snapshot',
+    }
+
+    const multi = await runReplay(
+      { db: ctx.db, replayRepo: repo },
+      { ...base, equipmentIds: ['press03', 'press01'], configSnapshot: demoSymbol().concat(seeded.snapshot) },
+    )
+    assert(multi.manifest.status === 'failed', `多设备 compare 未被拒绝：${multi.manifest.status}`)
+    assert(multi.manifest.errorCode === 'REPLAY_INVALID_REQUEST', `错误码 ${multi.manifest.errorCode}`)
+    assert(/单设备/.test(multi.manifest.errorMessage ?? ''), `错误信息未说明范围：${multi.manifest.errorMessage}`)
+
+    // 快照顺序颠倒（目标设备不在第 0 位）→ 结果必须相同
+    const other = demoSymbol().find((e) => e.equipmentId === 'press01')!
+    const forward = await runReplay(
+      { db: ctx.db, replayRepo: repo },
+      { ...base, equipmentIds: ['press03'], configSnapshot: [other, seeded.snapshot[0]] },
+    )
+    const reversed = await runReplay(
+      { db: ctx.db, replayRepo: repo },
+      { ...base, equipmentIds: ['press03'], configSnapshot: [seeded.snapshot[0], other] },
+    )
+    assert(forward.manifest.status === 'completed' && reversed.manifest.status === 'completed', '单设备 compare 未完成')
+    assert(
+      JSON.stringify(forward.report!.compare) === JSON.stringify(reversed.report!.compare),
+      '快照顺序改变了 compare 结果（可能错用了 configSnapshot[0]）',
+    )
+    return `多设备 → failed/REPLAY_INVALID_REQUEST（提示单设备）；快照顺序颠倒结果一致（差异 ${forward.report!.compare!.differences.length} 项）`
+  } finally {
+    await ctx.close()
+  }
+})
+
+/* ================================================================== */
 /* R7 Replay 失败                                                      */
 /* ================================================================== */
 
@@ -699,7 +918,8 @@ await scenario('A1', '配置审计：生效/回滚可追溯；审计写入失败
     const audits = await new ConfigAuditRepository(ctx.db).list({ targetKind: 'plant', limit: 20 })
     const ops = audits.map((a) => a.operation)
     assert(ops.includes('config.draft'), `缺少草稿审计：${ops}`)
-    assert(ops.filter((o) => o === 'config.activate').length >= 2, `缺少生效审计：${ops}`)
+    assert(ops.includes('config.activate'), `缺少生效审计：${ops}`)
+    assert(ops.includes('config.rollback'), `缺少回滚审计：${ops}`)
     assert(audits.every((a) => a.actor.startsWith('system:')), `审计 actor 不是系统来源：${audits.map((a) => a.actor)}`)
 
     // 审计写入失败 → 生效必须被阻止（事务回滚）
@@ -720,6 +940,52 @@ await scenario('A1', '配置审计：生效/回滚可追溯；审计写入失败
     const after = await store.get(draft.configVersionId)
     assert(after?.status === 'draft', `审计失败后状态变为 ${after?.status}`)
     return `审计 ${audits.length} 条（draft/activate/rollback，actor=system:*）；审计失败 → 生效被阻止，状态仍为 draft`
+  } finally {
+    await ctx.close()
+  }
+})
+
+/* ================================================================== */
+/* A2 回滚审计（F05）                                                  */
+/* ================================================================== */
+
+await scenario('A2', '回滚产生独立 config.rollback 审计（from/to 真实版本），审计失败则整体失败', async () => {
+  const ctx = await pgCtx()
+  try {
+    const store = new ConfigStore(ctx.db)
+    const v1 = await store.saveDraft({ kind: 'plant', version: 'rb-v1', payload: { v: 1 }, issues: [] })
+    const v2 = await store.saveDraft({ kind: 'plant', version: 'rb-v2', payload: { v: 2 }, issues: [] })
+    await store.activate(v1.configVersionId)
+    await store.activate(v2.configVersionId) // 当前激活 v2
+
+    const rolled = await store.rollback(v1.configVersionId)
+    assert(rolled.status === 'active', `回滚后状态 ${rolled.status}`)
+    assert((await store.active('plant'))?.configVersionId === v1.configVersionId, '回滚未生效')
+
+    const audits = await new ConfigAuditRepository(ctx.db).list({ targetKind: 'plant', limit: 50 })
+    const rollbackAudit = audits.find((a) => a.operation === 'config.rollback' && a.toVersion === 'rb-v1')
+    assert(rollbackAudit, `缺少 config.rollback 审计：${audits.map((a) => a.operation)}`)
+    assert(rollbackAudit!.fromVersion === 'rb-v2', `审计 from 版本=${rollbackAudit!.fromVersion}（应为 rb-v2）`)
+    assert(rollbackAudit!.result === 'success', '审计结果不是 success')
+
+    // 审计失败 → 回滚整体失败，配置保持 v1 激活不变（不被静默改走）
+    class FailingAuditStore extends ConfigStore {
+      protected override async audit(): Promise<void> {
+        throw new Error('注入：回滚审计失败')
+      }
+    }
+    const failing = new FailingAuditStore(ctx.db)
+    let blocked = false
+    try {
+      await failing.rollback(v2.configVersionId)
+    } catch {
+      blocked = true
+    }
+    assert(blocked, '审计失败时回滚仍然成功（不可接受）')
+    assert((await store.active('plant'))?.configVersionId === v1.configVersionId, '审计失败后配置被改动')
+    const afterFail = await store.get(v2.configVersionId)
+    assert(afterFail?.status === 'archived', `审计失败后 v2 状态 ${afterFail?.status}`)
+    return `回滚审计 from=rb-v2 → to=rb-v1；审计失败 → 回滚报错且激活版本仍为 rb-v1`
   } finally {
     await ctx.close()
   }

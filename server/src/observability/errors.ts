@@ -64,6 +64,7 @@ export const ERROR_CATALOG = {
   REPLAY_NOT_FOUND: { domain: 'replay', retryable: false, affectsData: false, needsHuman: false, description: 'Replay 不存在' },
   REPLAY_RANGE_TOO_LARGE: { domain: 'replay', retryable: false, affectsData: false, needsHuman: false, description: 'Replay 事件范围超出上限' },
   REPLAY_ISOLATION_BROKEN: { domain: 'replay', retryable: false, affectsData: true, needsHuman: true, description: 'Replay 试图写入生产数据（已阻断）' },
+  REPLAY_INPUT_DRIFT: { domain: 'replay', retryable: false, affectsData: false, needsHuman: true, description: 'Replay 输入事件与 Manifest 不一致（已保留原记录）' },
   REPLAY_EXEC_FAILED: { domain: 'replay', retryable: true, affectsData: false, needsHuman: true, description: 'Replay 执行失败' },
 
   // 生命周期 / API

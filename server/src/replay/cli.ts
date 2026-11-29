@@ -2,7 +2,7 @@ import { resolve } from 'node:path'
 import { openDatabase } from '../db/database'
 import { loadPlant } from '../domain/plant'
 import { seedConfigs } from '../domain/equipment'
-import { buildConfigSnapshot, runReplay } from './engine'
+import { buildConfigSnapshot, replayFromManifest, runReplay } from './engine'
 import { ReplayRepository } from './repository'
 import { createLogger, setRootLogger } from '../observability/logger'
 import { inc, METRIC } from '../observability/metrics'
@@ -27,14 +27,15 @@ function arg(name: string, fallback?: string): string | undefined {
 const configPath = arg('config') ?? process.env.PLANT_CONFIG
 const mode = (arg('mode', 'verify') as ReplayMode) ?? 'verify'
 const equipmentArg = arg('equipment')
+const replayId = arg('replay-id')
 const from = Number(arg('from') ?? Date.now() - 3_600_000)
 const to = Number(arg('to') ?? Date.now())
 const evaluationAt = Number(arg('evaluationAt') ?? to)
 const compareBaseline = arg('baseline')
 const compareCandidate = arg('candidate')
 
-if (!equipmentArg) {
-  console.error('缺少 --equipment（可逗号分隔多个设备 ID）')
+if (!replayId && !equipmentArg) {
+  console.error('缺少 --equipment（或使用 --replay-id 按既有 Manifest 重放）')
   process.exit(2)
 }
 
@@ -58,7 +59,32 @@ if (configPath) {
   configVersionId = 'demo-default'
 }
 
-const equipmentIds = equipmentArg.split(',').map((s) => s.trim())
+const equipmentIds = (equipmentArg ?? '').split(',').map((s) => s.trim()).filter(Boolean)
+
+// F02：按既有 Manifest 重放（输入漂移时返回 INPUT_DRIFT，不覆盖原记录）
+if (replayId) {
+  const result = await replayFromManifest(
+    { db, replayRepo: new ReplayRepository(db) },
+    replayId,
+    { actor: 'system:cli', source: 'replay:cli-rerun' },
+  )
+  const outPathRerun = arg('out')
+  const payload = JSON.stringify(result, null, 2)
+  if (outPathRerun) {
+    const { writeFileSync, mkdirSync } = await import('node:fs')
+    const target = resolve(outPathRerun)
+    mkdirSync(resolve(target, '..'), { recursive: true })
+    writeFileSync(target, payload + '\n', 'utf8')
+    console.log(`重放结果已写入 ${target}`)
+  } else {
+    console.log(payload)
+  }
+  console.log(
+    `\nReplay(重放) source=${result.sourceReplayId} drift=${result.drift.detected} status=${result.manifest.status} error=${result.manifest.errorCode ?? '-'}`,
+  )
+  await db.close()
+  process.exit(result.drift.detected ? 3 : result.manifest.status === 'completed' ? 0 : 1)
+}
 
 const { manifest, report } = await runReplay(
   { db, replayRepo: new ReplayRepository(db) },

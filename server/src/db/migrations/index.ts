@@ -141,6 +141,14 @@ export async function runMigrations(
         },
       },
       {
+        version: '004_replay_verification',
+        name: 'P005.3 修复：Replay 验证结果与输入漂移标记（幂等补列）',
+        up: async (d) => {
+          await addColumnIfMissing(d, 'replay_manifest', 'verification_status', "TEXT NOT NULL DEFAULT 'not-applicable'")
+          await addColumnIfMissing(d, 'replay_manifest', 'drift_of', 'TEXT')
+        },
+      },
+      {
         version: '003_replay_audit',
         name: 'P005.3：Replay Manifest 与配置审计表（幂等）',
         up: async (d) => {
@@ -274,6 +282,17 @@ function replayAuditDdl(dialect: 'sqlite' | 'postgres'): string {
     CREATE INDEX IF NOT EXISTS idx_config_audit_time
       ON config_audit (at_ms DESC);
   `
+}
+
+/** 幂等补列（SQLite 无 IF NOT EXISTS 语法；PG 用 ADD COLUMN IF NOT EXISTS） */
+async function addColumnIfMissing(db: SqlDatabase, table: string, column: string, ddl: string): Promise<void> {
+  if (db.dialect === 'postgres') {
+    await db.exec(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${column} ${ddl}`)
+    return
+  }
+  const cols = await db.all<{ name: string }>(`PRAGMA table_info(${table})`)
+  if (cols.some((c) => c.name === column)) return
+  await db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`)
 }
 
 /** 供启动自检：返回已应用版本列表 */

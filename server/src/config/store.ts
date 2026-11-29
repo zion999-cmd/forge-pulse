@@ -159,16 +159,67 @@ export class ConfigStore {
   }
 
   /** 回滚：把历史版本重新生效（语义与 activate 相同，单独命名以表达意图） */
+  /**
+   * 回滚：把历史版本重新激活。
+   *
+   * F05：
+   *  - 审计类型必须是 `config.rollback`（而不是复用 activate 的审计）；
+   *  - 审计记录**实际的前一激活版本**与目标版本；
+   *  - 审计写入与状态切换在**同一事务**：审计失败 → 整体失败，配置保持原状。
+   */
   async rollback(id: string): Promise<ConfigVersionRecord> {
-    const record = await this.get(id)
-    const activated = await this.activate(id)
-    log().info('config.rollback', '配置已回滚', {
-      component: 'config',
-      configVersionId: id,
-      event: 'config.rollback',
-      fromVersion: record?.version,
+    return this.db.transaction(async (tx) => {
+      const store = new ConfigStore(tx)
+      const target = await store.get(id)
+      if (!target) throw new Error(`配置版本不存在：${id}`)
+      if (target.status === 'rejected') throw new Error(`该版本校验未通过，不能回滚：${id}`)
+
+      const currentRow = await tx.get<{ config_version_id: string; version: string }>(
+        "SELECT config_version_id, version FROM config_version WHERE kind = ? AND status = 'active' LIMIT 1",
+        [target.kind],
+      )
+      if (currentRow?.config_version_id === id) {
+        // 已是当前激活版本：不改变状态，但仍留一条审计（幂等回滚）
+        await this.audit({
+          operation: 'config.rollback',
+          targetId: target.kind,
+          fromVersion: currentRow.version,
+          toVersion: target.version,
+          actor: 'system:config-store',
+          result: 'success',
+          detail: { configVersionId: id, noop: true },
+          db: tx,
+        })
+        const same = await store.get(id)
+        if (!same) throw new Error(`配置版本丢失：${id}`)
+        return same
+      }
+
+      const now = Date.now()
+      await this.audit({
+        operation: 'config.rollback',
+        targetId: target.kind,
+        fromVersion: currentRow?.version ?? null,
+        toVersion: target.version,
+        actor: 'system:config-store',
+        result: 'success',
+        detail: { configVersionId: id, fromConfigVersionId: currentRow?.config_version_id ?? null },
+        db: tx,
+      })
+      await tx.run("UPDATE config_version SET status = 'archived' WHERE kind = ? AND status = 'active'", [target.kind])
+      await tx.run("UPDATE config_version SET status = 'active', activated_at_ms = ? WHERE config_version_id = ?", [now, id])
+
+      const updated = await store.get(id)
+      if (!updated) throw new Error(`配置版本在回滚后丢失：${id}`)
+      log().info('config.rollback', '配置已回滚', {
+        component: 'config',
+        configVersionId: id,
+        event: 'config.rollback',
+        fromVersion: currentRow?.version ?? null,
+        toVersion: target.version,
+      })
+      return updated
     })
-    return activated
   }
 
   async markRejected(id: string, issues: { severity: string; code: string; message: string }[]): Promise<void> {
