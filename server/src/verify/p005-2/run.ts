@@ -389,7 +389,7 @@ await scenario('F02-3', '混合批次：逐条结果正确、拒绝项不被确�
 function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
   return Promise.race([
     p,
-    new Promise<T>((_, reject) => setTimeout(() => reject(new Error(`${label} 超时 ${ms}ms（疑似连接自等待）`)), ms).unref?.()),
+    new Promise<T>((_, reject) => setTimeout(() => reject(new Error(`${label} 超时 ${ms}ms（疑似连接自等待）`)), ms)),
   ])
 }
 
@@ -586,52 +586,95 @@ await scenario('F03-4', '既有库升级：事实与账本不变，重复迁移�
   }
 })
 
-await scenario('F03-5', '解锁失败时销毁连接，advisory lock 不被回池复用', async () => {
+await scenario('F03-5', '解锁失败时销毁连接（release(true)），advisory lock 不被回池复用', async () => {
   const version = `903_unlock_fail_${Date.now()}`
   const holder = new PostgresDatabase(PG_URL, { max: 1 })
-  const other = new PostgresDatabase(PG_URL, { max: 1 })
   try {
     await assertSafe(holder)
     await runMigrations(holder)
 
-    // 让 unlock 语句确定性失败（只影响该实例的连接）
-    const pool = (holder as unknown as { pool: { query: (...args: unknown[]) => Promise<unknown> } }).pool
-    const originalQuery = pool.query.bind(pool)
-    pool.query = (async (...args: unknown[]) => {
-      if (typeof args[0] === 'string' && args[0].includes('pg_advisory_unlock')) {
-        throw new Error('注入：unlock 失败')
+    /**
+     * 受控故障注入点：**实际执行解锁的 PoolClient.query**。
+     * withMigrationLock 使用 pool.connect() 检出的 client.query（不是 pool.query），
+     * 因此必须在检出后的 client 上注入，才能命中解锁失败分支。
+     * 同时记录 release(destroy?) 实参，用于断言连接被销毁而非归还。
+     */
+    const rawPool = (holder as unknown as { pool: { connect: () => Promise<Record<string, any>> } }).pool
+    const originalConnect = rawPool.connect.bind(rawPool)
+    const unlockCalls: string[] = []
+    const releaseCalls: (boolean | undefined)[] = []
+
+    rawPool.connect = async () => {
+      const client = (await originalConnect()) as Record<string, any>
+      const originalQuery = client.query.bind(client)
+      client.query = (...args: unknown[]) => {
+        const text = typeof args[0] === 'string' ? args[0] : ''
+        if (text.includes('pg_advisory_unlock')) {
+          unlockCalls.push(text)
+          return Promise.reject(new Error('注入：unlock 失败'))
+        }
+        return originalQuery(...args)
       }
-      return originalQuery(...args)
-    }) as typeof pool.query
-
-    // 迁移本身应成功（解锁失败不应掩盖结果）
-    const probe = {
-      version,
-      name: 'F03-5 解锁失败探针',
-      up: async (tx: SqlDatabase) => {
-        await tx.exec('CREATE TABLE IF NOT EXISTS p0052_unlock (id INT)')
-      },
+      const originalRelease = client.release.bind(client)
+      client.release = (destroy?: boolean) => {
+        releaseCalls.push(destroy)
+        return originalRelease(destroy)
+      }
+      return client
     }
-    const applied = await withTimeout(runMigrations(holder, { migrations: [probe] }), 30_000, '解锁失败迁移')
-    assert(applied.applied.includes(version), '迁移未能完成')
 
-    // 若持锁连接被回池复用，另一连接的迁移会一直等锁；此处要求 10s 内完成
-    const otherProbe = {
-      version: `${version}_b`,
-      name: 'F03-5 后续探针',
-      up: async (tx: SqlDatabase) => {
-        await tx.exec('CREATE TABLE IF NOT EXISTS p0052_unlock_b (id INT)')
-      },
+    let appliedOk = false
+    try {
+      const applied = await withTimeout(
+        runMigrations(holder, {
+          migrations: [
+            {
+              version,
+              name: 'F03-5 解锁失败探针',
+              up: async (tx: SqlDatabase) => {
+                await tx.exec('CREATE TABLE IF NOT EXISTS p0052_unlock (id INT)')
+              },
+            },
+          ],
+        }),
+        30_000,
+        '解锁失败迁移',
+      )
+      appliedOk = applied.applied.includes(version)
+    } finally {
+      // 恢复连接获取逻辑，避免影响后续清理
+      rawPool.connect = originalConnect
     }
-    const second = await withTimeout(runMigrations(other, { migrations: [otherProbe] }), 10_000, '锁泄漏检查')
-    assert(second.applied.includes(`${version}_b`), '后续迁移未执行（疑似 advisory lock 泄漏）')
-    return 'unlock 失败 → 迁移仍成功；另一连接 10s 内取锁成功（连接已销毁、锁未泄漏）'
+
+    // 断言 1：解锁异常分支确实被命中（在 PoolClient.query 层注入）
+    assert(unlockCalls.length >= 1, `未命中解锁分支：unlock 调用 ${unlockCalls.length} 次`)
+    // 断言 2：解锁失败不得掩盖迁移结果
+    assert(appliedOk, '迁移未能完成（解锁失败不应影响迁移结果）')
+    // 断言 3：该连接以 release(true) 销毁，而不是正常归还
+    assert(releaseCalls.includes(true), `连接未销毁，release 实参：${JSON.stringify(releaseCalls)}`)
+    assert(!releaseCalls.includes(false), `连接被正常归还（锁会回池）：${JSON.stringify(releaseCalls)}`)
+
+    // 断言 4：独立连接（不复用池）仍能立即取到同一 advisory lock → 锁已随连接销毁而释放
+    const { Client } = await import('pg')
+    const probeClient = new Client({ connectionString: PG_URL })
+    await probeClient.connect()
+    let lockWaitMs = 0
+    try {
+      await probeClient.query("SET statement_timeout = '5000'")
+      const startedAt = Date.now()
+      await probeClient.query('SELECT pg_advisory_lock($1)', [0x5046_5035])
+      lockWaitMs = Date.now() - startedAt
+      await probeClient.query('SELECT pg_advisory_unlock($1)', [0x5046_5035])
+    } finally {
+      await probeClient.end()
+    }
+    assert(lockWaitMs < 5000, `取锁等待 ${lockWaitMs}ms（疑似锁泄漏）`)
+
+    return `解锁命中 ${unlockCalls.length} 次 → release(${releaseCalls.join(',')})；独立连接 ${lockWaitMs}ms 取锁成功`
   } finally {
     await holder.exec('DROP TABLE IF EXISTS p0052_unlock').catch(() => undefined)
-    await other.exec('DROP TABLE IF EXISTS p0052_unlock_b').catch(() => undefined)
     await holder.run('DELETE FROM schema_migrations WHERE version LIKE ?', [`${version}%`]).catch(() => undefined)
-    await holder.close()
-    await other.close()
+    await holder.close().catch(() => undefined)
   }
 })
 
