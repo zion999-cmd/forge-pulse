@@ -235,6 +235,7 @@ export async function runReplay(deps: ReplayDeps, request: ReplayRequest): Promi
     driftOf: request.driftOf ?? null,
     compareBaselineRule: request.compare?.baselineRuleVersion ?? null,
     compareCandidateRule: request.compare?.candidateRuleVersion ?? null,
+    inputSnapshotAt: null,
     actor: request.actor ?? 'system:api',
   }
 
@@ -287,8 +288,6 @@ export async function runReplay(deps: ReplayDeps, request: ReplayRequest): Promi
           return { events: merged, perEquipmentEvents: loaded }
         })
 
-    // 受控并发窗口（仅测试使用）：快照载入后、摘要与计算之前
-    await request.hooks?.afterSnapshotLoaded?.()
 
     if (events.length > MAX_REPLAY_EVENTS) {
       const finishedAt = now()
@@ -309,6 +308,15 @@ export async function runReplay(deps: ReplayDeps, request: ReplayRequest): Promi
 
     const sortedEvents = sortEventsDeterministic(events)
     const eventDigest = digestEvents(sortedEvents)
+    /**
+     * R15：快照一旦确定就立即落库。
+     * 之后无论计算失败、超范围还是异常，input 快照都不会丢失；
+     * 也不会出现"失败记录 event_count=0 → 重跑误判 INPUT_DRIFT"。
+     */
+    await deps.replayRepo.saveInputSnapshot(replayId, sortedEvents.length, eventDigest, now())
+
+    // 受控并发窗口（仅测试使用）：快照已落库、计算之前
+    await request.hooks?.afterSnapshotLoaded?.()
     const results: EquipmentReplayResult[] = []
     let compareResult: CompareModeResult | null = null
 
@@ -608,7 +616,7 @@ export class ReplayNotFoundError extends Error {
 export async function replayFromManifest(
   deps: ReplayDeps,
   replayId: string,
-  overrides: { actor?: string; source?: string } = {},
+  overrides: { actor?: string; source?: string; hooks?: { afterSnapshotLoaded?: () => Promise<void> | void } } = {},
 ): Promise<ReplayFromManifestResult> {
   const source = await deps.replayRepo.get(replayId)
   if (!source) throw new ReplayNotFoundError(replayId)
@@ -630,6 +638,89 @@ export async function replayFromManifest(
     actualCount: sorted.length,
     expectedDigest: source.eventDigest,
     actualDigest,
+  }
+
+  /**
+   * R16：引擎版本一致性。
+   * Manifest 记录了 calculatorVersion / orderingVersion，但重跑必须校验——
+   * 若不一致，绝不使用当前算法"冒充"历史复现。
+   */
+  const versionMismatch =
+    source.calculatorVersion !== CALCULATOR_VERSION || source.orderingVersion !== ORDERING_VERSION
+  if (versionMismatch) {
+    const now = (deps.now ?? (() => Date.now()))()
+    const message =
+      `计算引擎不兼容：manifest calculator=${source.calculatorVersion}/ordering=${source.orderingVersion}，` +
+      `当前 calculator=${CALCULATOR_VERSION}/ordering=${ORDERING_VERSION}；不使用当前算法冒充历史复现`
+    const failed: ReplayManifest = {
+      ...source,
+      replayId: `replay-notrepro-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: now,
+      startedAt: now,
+      finishedAt: now,
+      durationMs: 0,
+      status: 'failed',
+      errorCode: 'REPLAY_NOT_REPRODUCIBLE',
+      errorMessage: message,
+      report: null,
+      reportDigest: null,
+      verificationStatus: 'unknown',
+      driftOf: replayId,
+      actor: overrides.actor ?? 'system:replay-rerun',
+      source: overrides.source ?? 'replay:rerun',
+    }
+    await deps.replayRepo.insert(failed)
+    await deps.replayRepo.fail(failed.replayId, 'REPLAY_NOT_REPRODUCIBLE', message, now, null)
+    inc(METRIC.replayRuns, 1, { status: 'failed', mode: source.mode })
+    log().error('replay.engine_version_mismatch', '引擎版本与 Manifest 不一致，拒绝复现', {
+      component: 'replay',
+      replayId: failed.replayId,
+      driftOf: replayId,
+      errorCode: 'REPLAY_NOT_REPRODUCIBLE',
+      manifestCalculatorVersion: source.calculatorVersion,
+      currentCalculatorVersion: CALCULATOR_VERSION,
+      manifestOrderingVersion: source.orderingVersion,
+      currentOrderingVersion: ORDERING_VERSION,
+    })
+    return { sourceReplayId: replayId, drift, manifest: failed, report: null }
+  }
+
+  /**
+   * R15：快照尚未建立（事件未加载就失败）与"输入漂移"必须区分。
+   * 旧版/失败 Manifest 若没有 input_snapshot_at_ms，说明当时未确定输入，
+   * 不能据此报告 INPUT_DRIFT。
+   */
+  if (source.inputSnapshotAt == null || !source.eventDigest) {
+    const now = (deps.now ?? (() => Date.now()))()
+    const message =
+      `该 Manifest 未建立输入快照（input_snapshot_at 为空），无法判定是否为输入漂移；请重新执行 Replay`
+    const failed: ReplayManifest = {
+      ...source,
+      replayId: `replay-nosnapshot-${now.toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: now,
+      startedAt: now,
+      finishedAt: now,
+      durationMs: 0,
+      status: 'failed',
+      errorCode: 'INPUT_SNAPSHOT_UNAVAILABLE',
+      errorMessage: message,
+      report: null,
+      reportDigest: null,
+      verificationStatus: 'unknown',
+      driftOf: replayId,
+      actor: overrides.actor ?? 'system:replay-rerun',
+      source: overrides.source ?? 'replay:rerun',
+    }
+    await deps.replayRepo.insert(failed)
+    await deps.replayRepo.fail(failed.replayId, 'INPUT_SNAPSHOT_UNAVAILABLE', message, now, null)
+    inc(METRIC.replayRuns, 1, { status: 'failed', mode: source.mode })
+    log().warn('replay.snapshot_unavailable', 'Manifest 未建立输入快照', {
+      component: 'replay',
+      replayId: failed.replayId,
+      driftOf: replayId,
+      errorCode: 'REPLAY_SNAPSHOT_UNAVAILABLE',
+    })
+    return { sourceReplayId: replayId, drift, manifest: failed, report: null }
   }
 
   if (drift.detected) {
@@ -718,6 +809,7 @@ export async function replayFromManifest(
     driftOf: replayId,
     // R13：复用漂移校验时的同一份事件快照
     preloadedEvents: sorted,
+    hooks: overrides.hooks,
   })
 
   return { sourceReplayId: replayId, drift, manifest: rerun.manifest, report: rerun.report }

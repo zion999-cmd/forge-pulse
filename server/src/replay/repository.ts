@@ -29,6 +29,8 @@ export interface ReplayRepositoryContract {
     eventCount: number,
     eventDigest: string,
   ): Promise<void>
+  /** R15：快照确定后立即持久化，后续失败不得丢失 */
+  saveInputSnapshot(replayId: string, eventCount: number, eventDigest: string, at: number): Promise<void>
   fail(replayId: string, errorCode: string, message: string, finishedAt: number, report: ReplayReport | null): Promise<void>
   get(replayId: string): Promise<ReplayManifest | null>
   list(limit: number): Promise<ReplayManifest[]>
@@ -54,8 +56,8 @@ export class ReplayRepository implements ReplayRepositoryContract {
          event_count, event_digest, config_version_id, config_snapshot, rule_versions,
          calculator_version, ordering_version, evaluation_at_ms, status, started_at_ms,
          finished_at_ms, duration_ms, error_code, error_message, report, report_digest,
-         verification_status, drift_of, compare_baseline_rule, compare_candidate_rule, actor)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         verification_status, drift_of, compare_baseline_rule, compare_candidate_rule, input_snapshot_at_ms, actor)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       [
         manifest.replayId,
         manifest.createdAt,
@@ -84,6 +86,7 @@ export class ReplayRepository implements ReplayRepositoryContract {
         manifest.driftOf,
         manifest.compareBaselineRule,
         manifest.compareCandidateRule,
+        manifest.inputSnapshotAt,
         manifest.actor,
       ],
     )
@@ -113,6 +116,15 @@ export class ReplayRepository implements ReplayRepositoryContract {
            error_code = NULL, error_message = NULL
        WHERE replay_id = ?`,
       [finishedAt, finishedAt, JSON.stringify(report), digest, verificationStatus, eventCount, eventDigest, replayId],
+    )
+  }
+
+  async saveInputSnapshot(replayId: string, eventCount: number, eventDigest: string, at: number): Promise<void> {
+    await this.db.run(
+      `UPDATE replay_manifest
+       SET event_count = ?, event_digest = ?, input_snapshot_at_ms = ?
+       WHERE replay_id = ?`,
+      [eventCount, eventDigest, at, replayId],
     )
   }
 
@@ -173,6 +185,7 @@ export class ReplayRepository implements ReplayRepositoryContract {
       driftOf: row.drift_of == null ? null : String(row.drift_of),
       compareBaselineRule: row.compare_baseline_rule == null ? null : String(row.compare_baseline_rule),
       compareCandidateRule: row.compare_candidate_rule == null ? null : String(row.compare_candidate_rule),
+      inputSnapshotAt: row.input_snapshot_at_ms == null ? null : Number(row.input_snapshot_at_ms),
       actor: String(row.actor ?? 'system'),
     }
   }

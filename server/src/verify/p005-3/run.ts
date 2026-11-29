@@ -826,7 +826,10 @@ await scenario('R11', 'Compare 仅单设备：多设备拒绝、快照顺序不�
       ...forwardCompare.differences.map((d) => d.cycleKey),
     ].filter((key) => !key.startsWith('press03@'))
     assert(foreignKeys.length === 0, `compare 结果混入其它设备：${foreignKeys.slice(0, 3)}`)
-    assert(forwardCompare.differences.some((d) => d.field === 'status'), '差异中缺少 status 字段变化')
+    const statusDiff = forwardCompare.differences.find((d) => d.field === 'status')
+    assert(statusDiff, '差异中缺少 status 字段变化')
+    assert(statusDiff!.baseline === 'anomaly', `baseline.status 应为 anomaly，实际 ${String(statusDiff!.baseline)}`)
+    assert(statusDiff!.candidate === 'ok', `candidate.status 应为 ok，实际 ${String(statusDiff!.candidate)}`)
     return `多设备 → failed/REPLAY_INVALID_REQUEST；单设备差异 ${forwardCompare.differences.length} 项（status），顺序颠倒结果一致且全部来自 press03`
   } finally {
     await ctx.close()
@@ -1152,7 +1155,7 @@ await scenario('R12', 'Compare 重跑：参数从 Manifest 恢复；旧记录缺
 /* R13 校验与计算使用同一事件快照（F02/R13）                            */
 /* ================================================================== */
 
-await scenario('R13', '受控并发补录：摘要校验与计算使用同一事件快照', async () => {
+await scenario('R13', '受控并发补录：replayFromManifest 全路径复用同一事件快照', async () => {
   const ctx = await pgCtx()
   try {
     const now = Date.now()
@@ -1160,50 +1163,49 @@ await scenario('R13', '受控并发补录：摘要校验与计算使用同一事
     const seeded = await seedPress03(ctx, switchAt)
     const repo = new ReplayRepository(ctx.db)
 
-    const request = {
-      mode: 'verify' as const,
-      equipmentIds: ['press03'],
-      from: switchAt - 3_600_000,
-      to: now,
-      evaluationAt: now,
-      configSnapshot: seeded.snapshot,
-      configVersionId: 'test-snapshot',
-    }
-    // 基线快照（与重跑时一致）
-    const baseline = await runReplay({ db: ctx.db, replayRepo: repo }, request)
-    const snapshotCount = baseline.report!.input.eventCount
-
-    // 受控并发：快照载入后、计算前插入一条历史事件
-    let injected = false
-    const concurrent = await runReplay(
+    const first = await runReplay(
       { db: ctx.db, replayRepo: repo },
       {
-        ...request,
-        hooks: {
-          afterSnapshotLoaded: async () => {
-            await seeded.service.ingest([sig('press03', 'press03.di01', 'DI-01', 1, switchAt - 1_500_000)], {
-              now: now - 10_000,
-            })
-            injected = true
-          },
-        },
+        mode: 'verify',
+        equipmentIds: ['press03'],
+        from: switchAt - 3_600_000,
+        to: now,
+        evaluationAt: now,
+        configSnapshot: seeded.snapshot,
+        configVersionId: 'test-snapshot',
       },
     )
+    assert(first.manifest.status === 'completed', '基线 Replay 未完成')
+    const stored = (await repo.get(first.manifest.replayId))!
+    assert(stored.inputSnapshotAt != null, 'Manifest 未记录输入快照时间')
+    assert(stored.eventCount === 8, `基线事件数 ${stored.eventCount} ≠ 8`)
+
+    // 受控并发：重跑在"快照载入后、计算前"插入一条历史事件
+    let injected = false
+    const rerun = await replayFromManifest({ db: ctx.db, replayRepo: repo }, stored.replayId, {
+      hooks: {
+        afterSnapshotLoaded: async () => {
+          await seeded.service.ingest([sig('press03', 'press03.di01', 'DI-01', 1, switchAt - 1_500_000)], {
+            now: now - 10_000,
+          })
+          injected = true
+        },
+      },
+    })
     assert(injected, '受控补录未执行')
-    const totalAfter = (await ctx.db.get<{ c: number }>(
+    assert(rerun.drift.detected === false, `快照已确定后补录不应判为漂移：${JSON.stringify(rerun.drift)}`)
+    assert(rerun.manifest.status === 'completed', `重跑未完成：${rerun.manifest.errorCode}`)
+    assert(rerun.report!.input.eventCount === stored.eventCount, `计算输入被并发补录污染：${stored.eventCount} → ${rerun.report!.input.eventCount}`)
+    assert(
+      rerun.report!.input.eventDigest === stored.eventDigest,
+      '重跑摘要与 Manifest 不一致（校验与计算未使用同一快照）',
+    )
+    const dbCount = (await ctx.db.get<{ c: number }>(
       'SELECT COUNT(*)::int AS c FROM signal_event WHERE equipment_id = ?',
       ['press03'],
     ))!
-    assert(
-      concurrent.report!.input.eventCount === snapshotCount,
-      `计算输入包含并发补录：${snapshotCount} → ${concurrent.report!.input.eventCount}`,
-    )
-    assert(
-      concurrent.report!.input.eventDigest === baseline.report!.input.eventDigest,
-      '并发补录改变了计算摘要（校验与计算未使用同一快照）',
-    )
-    assert(Number(totalAfter.c) > snapshotCount, '库中事件数未增加，并发场景未构造成功')
-    return `并发补录后仍按 ${snapshotCount} 条快照计算（库中已达 ${totalAfter.c} 条），摘要与校验一致`
+    assert(Number(dbCount.c) > stored.eventCount, `库中事件未增加（${dbCount.c}），并发场景未构造成功`)
+    return `replayFromManifest 全路径：补录后库中 ${dbCount.c} 条，仍按快照 ${stored.eventCount} 条计算且摘要一致`
   } finally {
     await ctx.close()
   }
@@ -1258,6 +1260,144 @@ await scenario('R14', 'Verify 只校验请求设备：快照含其它设备也�
     assert(foreign.length === 0, `校验混入其它设备周期：${foreign.slice(0, 3)}`)
     assert(report!.verification.status === 'consistent', `范围应一致，实际 ${report!.verification.status}`)
     return `快照含 press01（${press01Cycles} 个周期）但仅校验 press03：replayCycles=${report!.live.replayCycles}，verification=consistent`
+  } finally {
+    await ctx.close()
+  }
+})
+
+/* ================================================================== */
+/* R15 失败 Replay 保留输入快照                                        */
+/* ================================================================== */
+
+await scenario('R15-1', '执行失败仍保存输入快照：重跑不误判漂移并能完成', async () => {
+  const ctx = await pgCtx()
+  try {
+    const now = Date.now()
+    const switchAt = now - 3_600_000
+    const seeded = await seedPress03(ctx, switchAt)
+    const repo = new ReplayRepository(ctx.db)
+    const request = {
+      mode: 'verify' as const,
+      equipmentIds: ['press03'],
+      from: switchAt - 3_600_000,
+      to: now,
+      evaluationAt: now,
+      configSnapshot: seeded.snapshot,
+      configVersionId: 'test-snapshot',
+    }
+
+    // 注入一次真实计算失败（快照建立之后、计算之前抛出）
+    const failedRun = await runReplay(
+      { db: ctx.db, replayRepo: repo },
+      {
+        ...request,
+        hooks: {
+          afterSnapshotLoaded: () => {
+            throw new Error('注入：计算阶段故障')
+          },
+        },
+      },
+    )
+    assert(failedRun.manifest.status === 'failed', `应失败，实际 ${failedRun.manifest.status}`)
+    const failedStored = (await repo.get(failedRun.manifest.replayId))!
+    assert(failedStored.eventCount === 8, `失败记录未保存事件数：${failedStored.eventCount}`)
+    assert(failedStored.eventDigest.length === 64, `失败记录未保存摘要：${failedStored.eventDigest}`)
+    assert(failedStored.inputSnapshotAt != null, '失败记录缺少输入快照标记')
+    assert(failedStored.errorCode !== 'INPUT_DRIFT', `普通执行失败被伪装成漂移：${failedStored.errorCode}`)
+
+    // 不修改任何事件，再次重跑 → 不应误判漂移，且能正常完成
+    const rerun = await replayFromManifest({ db: ctx.db, replayRepo: repo }, failedStored.replayId)
+    assert(rerun.drift.detected === false, `重跑被误判为 INPUT_DRIFT：${JSON.stringify(rerun.drift)}`)
+    assert(rerun.manifest.status === 'completed', `重跑未完成：${rerun.manifest.errorCode} ${rerun.manifest.errorMessage}`)
+    assert(rerun.manifest.errorCode == null, `重跑残留错误码：${rerun.manifest.errorCode}`)
+    const original = (await repo.get(failedStored.replayId))!
+    assert(original.status === 'failed' && original.errorCode === failedStored.errorCode, '原始失败证据被覆盖')
+    return `失败记录保留 8 条/摘要；重跑 drift=false 且 completed；原失败记录未被覆盖`
+  } finally {
+    await ctx.close()
+  }
+})
+
+await scenario('R15-2', '快照建立前的失败 → INPUT_SNAPSHOT_UNAVAILABLE（不误报漂移）', async () => {
+  const ctx = await pgCtx()
+  try {
+    const now = Date.now()
+    const seeded = await seedPress03(ctx, now - 3_600_000)
+    const repo = new ReplayRepository(ctx.db)
+
+    // 参数非法（range 反序）→ 在任何事件加载之前失败
+    const invalid = await runReplay(
+      { db: ctx.db, replayRepo: repo },
+      {
+        mode: 'verify',
+        equipmentIds: ['press03'],
+        from: now,
+        to: now - 1000,
+        evaluationAt: now,
+        configSnapshot: seeded.snapshot,
+        configVersionId: 'test-snapshot',
+      },
+    )
+    assert(invalid.manifest.status === 'failed', '非法范围未失败')
+    const stored = (await repo.get(invalid.manifest.replayId))!
+    assert(stored.inputSnapshotAt == null, '未建立快照却写入了 snapshot 标记')
+    assert(stored.eventCount === 0 && stored.eventDigest === '', '未建立快照却写入数量/摘要')
+
+    const rerun = await replayFromManifest({ db: ctx.db, replayRepo: repo }, stored.replayId)
+    assert(rerun.manifest.status === 'failed', '无快照的 Manifest 不应执行')
+    assert(rerun.manifest.errorCode === 'INPUT_SNAPSHOT_UNAVAILABLE', `错误码 ${rerun.manifest.errorCode}（不得为 INPUT_DRIFT）`)
+    assert(!/漂移/.test(rerun.manifest.errorMessage ?? '') || /无法判定/.test(rerun.manifest.errorMessage ?? ''), `错误信息误报漂移：${rerun.manifest.errorMessage}`)
+    return `无快照失败 → 重跑 ${rerun.manifest.errorCode}；未误报 INPUT_DRIFT`
+  } finally {
+    await ctx.close()
+  }
+})
+
+/* ================================================================== */
+/* R16 计算引擎版本一致性                                              */
+/* ================================================================== */
+
+await scenario('R16', '引擎版本不一致时拒绝复现（不冒用当前算法），原 Manifest 不变', async () => {
+  const ctx = await pgCtx()
+  try {
+    const now = Date.now()
+    const switchAt = now - 3_600_000
+    const seeded = await seedPress03(ctx, switchAt)
+    const repo = new ReplayRepository(ctx.db)
+    const first = await runReplay(
+      { db: ctx.db, replayRepo: repo },
+      {
+        mode: 'verify',
+        equipmentIds: ['press03'],
+        from: switchAt - 3_600_000,
+        to: now,
+        evaluationAt: now,
+        configSnapshot: seeded.snapshot,
+        configVersionId: 'test-snapshot',
+      },
+    )
+    const base = (await repo.get(first.manifest.replayId))!
+
+    // 正常版本：可复现
+    const ok = await replayFromManifest({ db: ctx.db, replayRepo: repo }, base.replayId)
+    assert(ok.manifest.status === 'completed', `正常版本重跑失败：${ok.manifest.errorCode}`)
+
+    // 人为构造旧计算器版本的 Manifest（快照字段完整，仅版本不同）
+    const legacyId = `replay-legacy-engine-${Date.now()}`
+    await repo.insert({ ...base, replayId: legacyId, createdAt: now, calculatorVersion: 'derive-v0-legacy', report: base.report })
+    const legacy = await replayFromManifest({ db: ctx.db, replayRepo: repo }, legacyId)
+    assert(legacy.manifest.status === 'failed', `旧引擎版本不应执行：${legacy.manifest.status}`)
+    assert(legacy.manifest.errorCode === 'REPLAY_NOT_REPRODUCIBLE', `错误码 ${legacy.manifest.errorCode}`)
+    assert(
+      /derive-v0-legacy/.test(legacy.manifest.errorMessage ?? '') && new RegExp(base.calculatorVersion).test(legacy.manifest.errorMessage ?? ''),
+      `错误信息未记录原版本与当前版本：${legacy.manifest.errorMessage}`,
+    )
+    assert(legacy.report === null, '不兼容版本仍产生了报告（疑似用当前算法计算）')
+
+    const original = (await repo.get(legacyId))!
+    assert(original.calculatorVersion === 'derive-v0-legacy', '原 Manifest 版本被改写')
+    assert(original.reportDigest === base.reportDigest, '原 Manifest 报告被覆盖')
+    return `正常版本 completed；旧引擎 ${original.calculatorVersion} → REPLAY_NOT_REPRODUCIBLE（记录原/当前版本，未执行计算）`
   } finally {
     await ctx.close()
   }

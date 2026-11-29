@@ -65,6 +65,11 @@ export interface ReplayManifest {
   /** compare 模式的不可变请求参数（R12：重跑必须能恢复，不猜测） */
   compareBaselineRule: string | null
   compareCandidateRule: string | null
+  /**
+   * 输入快照建立时间（R15）：
+   * null = 快照尚未建立（事件未加载），与"快照为 0 条事件"必须区分。
+   */
+  inputSnapshotAt: number | null
   actor: string
 }
 

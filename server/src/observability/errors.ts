@@ -65,6 +65,7 @@ export const ERROR_CATALOG = {
   REPLAY_RANGE_TOO_LARGE: { domain: 'replay', retryable: false, affectsData: false, needsHuman: false, description: 'Replay 事件范围超出上限' },
   REPLAY_ISOLATION_BROKEN: { domain: 'replay', retryable: false, affectsData: true, needsHuman: true, description: 'Replay 试图写入生产数据（已阻断）' },
   REPLAY_NOT_REPRODUCIBLE: { domain: 'replay', retryable: false, affectsData: false, needsHuman: true, description: 'Manifest 缺少重跑所需参数（不猜测）' },
+  REPLAY_SNAPSHOT_UNAVAILABLE: { domain: 'replay', retryable: false, affectsData: false, needsHuman: true, description: 'Manifest 未建立输入快照，无法判定漂移' },
   REPLAY_INPUT_DRIFT: { domain: 'replay', retryable: false, affectsData: false, needsHuman: true, description: 'Replay 输入事件与 Manifest 不一致（已保留原记录）' },
   REPLAY_EXEC_FAILED: { domain: 'replay', retryable: true, affectsData: false, needsHuman: true, description: 'Replay 执行失败' },
 

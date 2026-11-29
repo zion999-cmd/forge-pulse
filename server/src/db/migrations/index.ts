@@ -141,6 +141,13 @@ export async function runMigrations(
         },
       },
       {
+        version: '006_replay_input_snapshot',
+        name: 'P005.3 R15：输入快照建立标记（幂等补列）',
+        up: async (d) => {
+          await addColumnIfMissing(d, 'replay_manifest', 'input_snapshot_at_ms', 'BIGINT')
+        },
+      },
+      {
         version: '005_replay_compare_params',
         name: 'P005.3 R12：Replay Compare 参数持久化（幂等补列）',
         up: async (d) => {

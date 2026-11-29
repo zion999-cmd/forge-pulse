@@ -544,6 +544,7 @@ CREATE TABLE IF NOT EXISTS replay_manifest (
   drift_of           TEXT,
   compare_baseline_rule TEXT,
   compare_candidate_rule TEXT,
+  input_snapshot_at_ms INTEGER,
   actor              TEXT NOT NULL DEFAULT 'system'
 );
 
