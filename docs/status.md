@@ -24,6 +24,7 @@
 | P005.3 | Observability / Replay & Recovery Engineering Foundation | **已完成（含 F01–F05、R12–R14、R15–R16、F01–F03 复审修正）**：26/26 验收；八套回归全绿 | `docs/handoffs/P005.3.md`、`docs/p005-3-verification.md`、`docs/architecture/observability.md` |
 | P005.3.1 | Independent Business Validation & Evidence | **Gate 1 ✅ / Gate 2 ✅ / Gate 3 ✅ / Gate 4 已交付待审**：独立工艺定义 + 20 冻结案例 + 真实链路比对（PASS 5 / FAIL 14 / BLOCKED 1，114 条差异）+ 测试有效性审计 8 项发现 + 工作包 E/F/H（时间精度模型、OEE 可计算性矩阵 17 项、产品方向输入）+ 22 项现场待确认；OEE/Availability/Performance/Quality 当前**不可计算** |
 | P006 | Standard Business Capability & Configurable Process Architecture | **已完成（架构侧技术验收 PASS，批准技术结案）**：Gate 1 冻结（摘要未变）/ Gate 2 通过 / Gate 3 决策收口（ADAPT·REJECT·INTEGRATE）/ Gate 4 实施架构归档（`23299a90…`）；交付物为**架构设计与实施规划**，无生产功能实现；项目负责人批准仍待签署；**P007 尚未启动** | `docs/handoffs/P006.md`、`docs/P006-GATE1-FREEZE.md`、`docs/P006-GATE3-DECISION.md`、`docs/P006-GATE4-FREEZE.md` |
+| P007 | 通用工艺配置契约与编译器 | **已实施，待独立审查**：`src/models/process/`（schema/canonical/compiler/fixtures） + `npm run verify:p007` **34/34**（H1 摘要自检 + V01–V26 + AC-01/02/03/04/05/11/12）；设备无关（无 press/welder 分支）、确定性摘要、结构化 17 错误码；未接入生产派生、未改 DB/Replay/Golden Case；旧回归全绿（P005.3.1 Gate 2 仍 5/14/0/1、114 条差异、证据哈希不变） |`docs/handoffs/P007.md`、`docs/p007-verification.md`、`src/models/process/` |
 
 > P000 的「P001 待独立核验」已于 2026-11-28 在干净克隆完成，结论见 `docs/handoffs/P001.md` §2。
 
@@ -188,6 +189,7 @@
 | 2026-11-29 | P005.3 完成：pino 结构化日志（字段/错误分类/脱敏/AsyncLocalStorage 关联）、运行指标与分层健康检查、Replay Manifest/Engine（只读隔离、确定性摘要、verify/compare、有界）、投递与时间质量诊断、配置审计（与生效同事务）、SIGTERM 优雅停机、AGENTS.md 工程规范；14/14 |
 | 2026-11-29 | P005.3 复审修收 F01–F05：验证结果与执行状态分离、Manifest 输入漂移检测、Compare 限定单设备、健康未知语义、回滚独立审计；19/19 |
 | 2026-11-29 | P005.3 复审修收 R12–R14：Compare 参数持久化与不可复现错误、漂移校验与计算共用同一事件快照、Verify 严格限定请求设备；并修复 manifest 未回写 event_count/event_digest 导致重跑误判漂移；22/22 |
+| 2026-11-30 | P007 实施：新增设备无关工艺配置契约与编译器（`src/models/process/`），17 个结构/引用/DAG/时间线/策略类错误码、确定性 SHA-256 摘要（注入式）、10 类条件判别联合；`verify:p007` 34/34；AC-05 第三类设备零专用代码；未接入生产派生，旧回归与 P005.3.1 冻结证据无变化 |
 | 2026-11-30 | P006 最终状态收口：架构侧独立审查 **P006 PASS，批准技术结案**（审查基线 `4ffdd5b`）；Gate 4 冻结记录登记技术验收通过、项目负责人批准仍待签署；Handoff 统一 Gate 1–4 为完成并说明"架构设计与实施规划交付，非生产功能实现"；P007 尚未启动 |
 | 2026-11-30 | P006 Gate 4 归档：实施架构原样入库（`0c75fa2`，逐字节一致）并出冻结记录（摘要 `23299a90…`、待架构侧最终验收）；Handoff 状态整理、残留 `TimeCategory`「11 档」更正为 10 档（保留 CORR-01）、阶段交付清单更新；Gate 1 四份摘要不变；未改代码/DB/Replay/Golden Case/依赖；P007 未启动 |
 | 2026-11-30 | P006 Gate 3 决策收口：架构侧裁决 Point85=ADAPT / json-logic-js=REJECT / ERPNext=INTEGRATE，形成独立决策台账（含实现约束与许可边界）；CORR-01 经固定 SHA 复核把 `TimeCategory` 11→**10**（`TimeLoss`10/`OeeComponent`5/`OeeEventType`7 复核一致），仅更正事实、不改决策；未触碰 Gate 1 冻结文件、实验记录、代码与依赖 |
