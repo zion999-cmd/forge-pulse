@@ -170,7 +170,7 @@ export interface LogicalEvent {
   effectiveAt: number
   /** 原始观测时刻（原样保留，不回写） */
   rawObservedAt: number
-  /** 确认时刻（timestampPolicy=raw-observed 时等于 rawObservedAt） */
+  /** 实际确认观测时刻（与 timestampPolicy 无关；策略只影响 effectiveAt） */
   confirmedAt: number
   /** 布尔电平；数值/枚举测量为 null（不改 DI 语义） */
   level: 0 | 1 | null
