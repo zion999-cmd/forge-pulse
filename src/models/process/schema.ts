@@ -128,6 +128,13 @@ interface ConditionBase {
   onUnknown: OnUnknownPolicy
   schemaVersion: number
   description?: string
+  /**
+   * P006 M1 允许的可选质量要求。P008 需要它来决定"质量不足时是否可判定"。
+   * 结构在 M1 未细化，P008 采用最小可校验形态：`minQuality` 为允许的最低事件质量。
+   */
+  qualityRequirement?: { minQuality?: 'good' | 'uncertain' }
+  /** P006 M1 允许的可选时钟域；与执行策略声明不一致时执行期返回 UNKNOWN。 */
+  clockDomain?: string
 }
 
 export interface EdgeCondition extends ConditionBase {
@@ -348,6 +355,12 @@ export interface CompiledCondition {
   referencedRoles: readonly string[]
   /** 规范化后的参数（已通过结构校验） */
   arguments: Readonly<Record<string, unknown>>
+  /** P008：UNKNOWN 处理策略必须进入执行计划（P006 M1 必需字段） */
+  onUnknown: OnUnknownPolicy
+  /** P008：M1 可选质量要求（未声明时为 null） */
+  qualityRequirement: { minQuality: 'good' | 'uncertain' } | null
+  /** P008：M1 可选时钟域（未声明时为 null） */
+  clockDomain: string | null
 }
 
 export interface CompiledPhase {
@@ -517,6 +530,36 @@ function validateCondition(raw: unknown, path: string, out: IssueCollector): Con
       ISSUE_CODES.PROFILE_SCHEMA_UNSUPPORTED,
       `${path}.schemaVersion`,
       `条件 schemaVersion ${String(raw.schemaVersion)} 不受支持`,
+      id ?? undefined,
+    )
+  }
+
+  // P008：M1 可选字段的结构校验（不丢失、不放宽）
+  if (raw.qualityRequirement !== undefined) {
+    if (!isObject(raw.qualityRequirement)) {
+      out.error(
+        ISSUE_CODES.CONDITION_ARGUMENT_INVALID,
+        `${path}.qualityRequirement`,
+        'qualityRequirement 必须是对象（如 { minQuality: "good" }）',
+        id ?? undefined,
+      )
+    } else {
+      const minQuality = raw.qualityRequirement.minQuality
+      if (minQuality !== undefined && !oneOf(['good', 'uncertain'] as const, minQuality)) {
+        out.error(
+          ISSUE_CODES.CONDITION_ARGUMENT_INVALID,
+          `${path}.qualityRequirement.minQuality`,
+          'minQuality 必须是 good 或 uncertain',
+          id ?? undefined,
+        )
+      }
+    }
+  }
+  if (raw.clockDomain !== undefined && !isNonEmptyString(raw.clockDomain)) {
+    out.error(
+      ISSUE_CODES.CONDITION_ARGUMENT_INVALID,
+      `${path}.clockDomain`,
+      'clockDomain 必须是非空字符串',
       id ?? undefined,
     )
   }

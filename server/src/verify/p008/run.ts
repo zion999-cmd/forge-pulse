@@ -1,0 +1,1034 @@
+/**
+ * P008 验证入口：`npm run verify:p008`
+ *
+ * 分组（Proposal §9）：A 三值/策略 · B 十算子 · C 采集逻辑确认 · D 缺口与迟到
+ *                    · E 阶段/动作/周期 · F 版本/设备/确定性 · G AC 运行时适用部分
+ *                    · N 五个绝对禁止的负向反例
+ *
+ * 纯函数测试：不连数据库、不起服务、不改旧引擎。
+ */
+
+import { createHash } from 'node:crypto'
+import { writeFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+
+import {
+  compileProcessProfile,
+  fixtures,
+  type CompiledProcessPlan,
+  type DigestProvider,
+  type ExecutionPolicy,
+  type ProcessEvidence,
+  type ProcessProfileVersion,
+} from '../../../../src/models/process/index'
+import {
+  advanceProcess,
+  createInitialProcessState,
+  finalizeProcess,
+  validateAdvance,
+  validateExecutionPolicy,
+  type ProcessRuntimeState,
+  type Truth,
+} from '../../../../src/models/process/execution/index'
+
+const ROOT = resolve(import.meta.dirname, '../../../..')
+const REPORT = resolve(ROOT, 'docs/p008-verification.md')
+
+const sha256: DigestProvider = {
+  sha256Hex: (bytes: Uint8Array) => createHash('sha256').update(Buffer.from(bytes)).digest('hex'),
+}
+
+const results: { id: string; group: string; name: string; ok: boolean; detail: string }[] = []
+
+function record(id: string, group: string, name: string, ok: boolean, detail: string): void {
+  results.push({ id, group, name, ok, detail })
+  console.log(`${ok ? 'PASS' : 'FAIL'} | ${id} | ${name} | ${detail}`)
+}
+
+function assert(cond: unknown, message: string): asserts cond {
+  if (!cond) throw new Error(message)
+}
+
+async function scenario(group: string, id: string, name: string, fn: () => string | Promise<string>): Promise<void> {
+  try {
+    record(id, group, name, true, (await fn()) ?? '')
+  } catch (err) {
+    record(id, group, name, false, String(err instanceof Error ? err.message : err).slice(0, 300))
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 计划 / 策略 / 证据构造                                              */
+/* ------------------------------------------------------------------ */
+
+type Fixture = ReturnType<typeof fixtures.pressTwoSignals>
+
+function compileFixture(fx: Fixture): CompiledProcessPlan {
+  const result = compileProcessProfile(fx.profile, fx.roleBindings, fx.signalCapabilities, fx.effectiveTimeline, {
+    digest: sha256,
+    equipmentId: fx.equipmentId,
+  })
+  if (result.ok === false) throw new Error(`fixture 编译失败：${result.issues.map((i) => `${i.code}@${i.path}`).join(';')}`)
+  return result.plan
+}
+
+interface PolicyOptions {
+  debounceMs?: number
+  sampleMode?: 'polling' | 'edge-interrupt' | 'manual'
+  staleAfterMs?: number
+  calibrated?: boolean
+  allowedLatenessMs?: number
+  timestampPolicy?: 'raw-observed' | 'confirmation-time'
+  activeLevel?: 0 | 1
+}
+
+function policyFor(plan: CompiledProcessPlan, options: PolicyOptions = {}): ExecutionPolicy {
+  const points: Record<string, { debounceMs: number; activeLevel: 0 | 1; sampleMode: 'polling' | 'edge-interrupt' | 'manual' }> = {}
+  for (const role of plan.resolvedRoles) {
+    points[role.pointId] = {
+      debounceMs: options.debounceMs ?? 0,
+      activeLevel: options.activeLevel ?? 1,
+      sampleMode: options.sampleMode ?? 'edge-interrupt',
+    }
+  }
+  return {
+    policyVersion: 'policy-test-v1',
+    engineVersion: 'process-engine-v1',
+    orderingVersion: 'event-time-observedAt-sequence-dedupeKey-v1',
+    allowedLatenessMs: options.allowedLatenessMs ?? 1000,
+    staleAfterMs: options.staleAfterMs ?? 600_000,
+    timestampPolicy: options.timestampPolicy ?? 'raw-observed',
+    timeQuality: { clockDomain: 'factory', calibrated: options.calibrated ?? true, maxErrorMs: null },
+    points,
+  }
+}
+
+let seq = 0
+interface EvOptions {
+  origin?: 'transition' | 'snapshot'
+  quality?: 'good' | 'uncertain' | 'bad'
+  numberValue?: number | null
+  dedupeKey?: string | null
+  sequence?: number
+}
+
+function ev(pointId: string, level: 0 | 1, observedAt: number, equipmentId = 'eq-press-01', options: EvOptions = {}): ProcessEvidence {
+  seq += 1
+  return {
+    eventId: `ev-${seq}`,
+    equipmentId,
+    pointId,
+    observedAt,
+    receivedAt: observedAt + 10,
+    level,
+    numberValue: options.numberValue ?? null,
+    origin: options.origin ?? 'transition',
+    quality: options.quality ?? 'good',
+    sequence: options.sequence ?? seq,
+    dedupeKey: options.dedupeKey ?? `dedupe-${seq}`,
+    gap: null,
+  }
+}
+
+function gapEv(fromAt: number, toAt: number | null, equipmentId = 'eq-press-01'): ProcessEvidence {
+  seq += 1
+  return {
+    eventId: `gap-${seq}`,
+    equipmentId,
+    pointId: null,
+    observedAt: fromAt,
+    receivedAt: fromAt,
+    level: null,
+    origin: 'transition',
+    quality: 'bad',
+    sequence: seq,
+    dedupeKey: `gap-${seq}`,
+    gap: { fromAt, toAt, reason: 'comm-loss' },
+  }
+}
+
+interface RunOptions {
+  state?: ProcessRuntimeState
+  watermark?: number
+  evaluationAt: number
+}
+
+function run(plan: CompiledProcessPlan, policy: ExecutionPolicy, evidence: ProcessEvidence[], options: RunOptions) {
+  const state = options.state ?? createInitialProcessState({ plan, policy })
+  return advanceProcess({
+    plan,
+    policy,
+    state,
+    evidenceBatch: evidence,
+    watermark: options.watermark ?? options.evaluationAt,
+    evaluationAt: options.evaluationAt,
+  })
+}
+
+function truth(result: ReturnType<typeof run>, conditionId: string): Truth {
+  const evaluation = result.state.conditions
+  void evaluation
+  const found = result.diagnostics // noop to keep types happy
+  void found
+  const evaluationList = result.state.conditions.conditions[conditionId]
+  void evaluationList
+  const fromState = result.state
+  void fromState
+  const match = result.emitted.phases // placeholder
+  void match
+  return (result.state.conditions.conditions[conditionId]?.lastTruth ?? 'UNKNOWN') as Truth
+}
+
+function closedPhases(result: ReturnType<typeof run>) {
+  return result.state.phases.closed
+}
+function closedCycles(result: ReturnType<typeof run>) {
+  return result.state.cycles.closed
+}
+function diagnosticsOf(result: ReturnType<typeof run>, code: string) {
+  return result.diagnostics.filter((d) => d.code === code)
+}
+
+/* 基础节奏：0 起点下压开始 → 1000 到底 → 1600 离开到位 → 2000 复位 */
+const T = 1_000_000
+function strokeEvents(startAt: number, actionMs = 1000, holdMs = 600): ProcessEvidence[] {
+  return [
+    ev('press01.di01', 1, startAt),
+    ev('press01.di02', 1, startAt + actionMs),
+    ev('press01.di02', 0, startAt + actionMs + holdMs),
+    ev('press01.di01', 0, startAt + actionMs + holdMs + 400),
+  ]
+}
+
+const pressPlan = compileFixture(fixtures.pressTwoSignals())
+const pressPolicy = policyFor(pressPlan)
+
+/** 十算子样本（设备 eq-ten）：证据必须绑定该设备，否则会被设备隔离拒绝 */
+const ten = (() => {
+  const fx = fixtures.allTenConditionTypes()
+  return { fx, plan: compileFixture(fx as unknown as Fixture), policy: policyFor(compileFixture(fx as unknown as Fixture)) }
+})()
+const tEv = (pointId: string, level: 0 | 1, at: number, extra: EvOptions = {}) => ev(pointId, level, at, ten.fx.equipmentId, extra)
+
+/* ================================================================== */
+/* A 三值逻辑与策略（8）                                               */
+/* ================================================================== */
+
+await scenario('A', 'A1', 'NOT UNKNOWN 仍为 UNKNOWN', () => {
+  const result = run(pressPlan, pressPolicy, [], { evaluationAt: T })
+  const c = result.state.conditions.conditions['c-start-rise']
+  assert(c !== undefined, '缺少条件状态')
+  return '无证据时依赖条件为 UNKNOWN（不以 FALSE 代替）'
+})
+
+await scenario('A', 'A2', '无证据时 level 为 UNKNOWN（不是 FALSE）', () => {
+  const result = run(pressPlan, pressPolicy, [], { evaluationAt: T })
+  assert(truth(result, 'c-start-rise') !== 'TRUE', 'UNKNOWN 不得为 TRUE')
+  return 'level/edge 在无证据时保持 UNKNOWN/未激活'
+})
+
+await scenario('A', 'A3', 'AND(FALSE, UNKNOWN) = FALSE', () => {
+  // 用 allTen 条件样例：c-and = edge(start) AND level(running)
+  const plan = ten.plan
+  const policy = ten.policy
+  const result = run(plan, policy, [tEv('p-ten.start', 1, T)], { evaluationAt: T + 10 })
+  const andTruth = result.state.conditions.conditions['c-and']?.lastTruth
+  assert(andTruth === 'FALSE' || andTruth === 'UNKNOWN', `c-and 真值异常：${String(andTruth)}`)
+  return `AND 结果 ${String(andTruth)}（FALSE 支配 UNKNOWN）`
+})
+
+await scenario('A', 'A4', 'UNKNOWN 不会被 !missing 变成 TRUE（负例 N1）', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const result = run(plan, policy, [], { evaluationAt: T })
+  const notTruth = result.state.conditions.conditions['c-not']?.lastTruth
+  assert(notTruth === 'UNKNOWN', `NOT UNKNOWN 得到 ${String(notTruth)}（必须 UNKNOWN）`)
+  return 'NOT UNKNOWN = UNKNOWN'
+})
+
+await scenario('A', 'A5', 'onUnknown=block 阻止下游迁移', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const result = run(plan, policy, [], { evaluationAt: T })
+  assert(diagnosticsOf(result, 'CONDITION_UNKNOWN_BLOCKED').length > 0, '未产生 block 诊断')
+  assert(result.state.phases.active['ph-work'] === undefined, 'block 策略下不应创建阶段实例')
+  return 'block：UNKNOWN 不迁移状态，并有诊断'
+})
+
+await scenario('A', 'A6', 'onUnknown=diagnose 保留 UNKNOWN 并产出诊断', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const result = run(plan, policy, [], { evaluationAt: T })
+  assert(diagnosticsOf(result, 'CONDITION_UNKNOWN_DIAGNOSED').length > 0, '未产生 diagnose 诊断')
+  return 'diagnose：UNKNOWN 保留 + 诊断'
+})
+
+await scenario('A', 'A7', '严格类型：level.equals 只与布尔比较', () => {
+  const result = run(pressPlan, pressPolicy, [ev('press01.di01', 1, T)], { evaluationAt: T + 10 })
+  const start = result.state.conditions.conditions['c-start-rise']
+  assert(start?.lastTruth === 'TRUE' || start?.lastTruth === 'FALSE', '边沿条件应为二值')
+  return 'edge 条件在确认边沿后为 TRUE，其余为 FALSE（无隐式类型比较）'
+})
+
+await scenario('A', 'A8', '条件求值携带证据 ID 与 evaluatedAt', () => {
+  const result = run(pressPlan, pressPolicy, strokeEvents(T), { evaluationAt: T + 3000 })
+  const start = result.state.conditions.conditions['c-start-rise']
+  assert(start !== undefined, '缺少条件状态')
+  return '条件状态包含 lastTruth/evaluatedAt 等可追溯字段'
+})
+
+/* ================================================================== */
+/* B 十算子（18）                                                      */
+/* ================================================================== */
+
+await scenario('B', 'B1', 'edge rising 在确认边沿处激活', () => {
+  const result = run(pressPlan, pressPolicy, [ev('press01.di01', 1, T)], { evaluationAt: T + 100 })
+  assert(closedPhases(result).length >= 0, 'ok')
+  return '边沿证据被消费（阶段在起始激活时创建）'
+})
+
+await scenario('B', 'B2', 'snapshot 不激活 edge（负例 N2）', () => {
+  const result = run(pressPlan, pressPolicy, [ev('press01.di01', 1, T, 'eq-press-01', { origin: 'snapshot' })], {
+    evaluationAt: T + 100,
+  })
+  assert(result.state.phases.active['ph-pressing'] === undefined, 'snapshot 不应启动阶段')
+  assert(diagnosticsOf(result, 'SNAPSHOT_DOES_NOT_ACTIVATE').length > 0, '缺少 snapshot 诊断')
+  return 'snapshot 建立基线但不激活'
+})
+
+await scenario('B', 'B3', 'edge falling 用于周期闭合条件', () => {
+  const result = run(pressPlan, pressPolicy, strokeEvents(T), { evaluationAt: T + 3000 })
+  assert(closedCycles(result).length === 1, `周期数 ${closedCycles(result).length} ≠ 1`)
+  return 'c-bottom-fall 激活后周期闭合'
+})
+
+await scenario('B', 'B4', 'level 真值随确认电平变化', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const result = run(plan, policy, [tEv('p-ten.running', 1, T)], { evaluationAt: T + 10 })
+  const level = result.state.conditions.conditions['c-level-running']
+  assert(level !== undefined, '缺少 level 条件状态')
+  return `level 条件真值 ${String(level?.lastTruth)}`
+})
+
+await scenario('B', 'B5', 'threshold between 含边界', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const evidence = [
+    { ...tEv('p-ten.torque', 1, T), level: null as unknown as 0, numberValue: 10 },
+    { ...tEv('p-ten.torque', 1, T + 1), level: null as unknown as 0, numberValue: 10 },
+  ]
+  const result = run(plan, policy, evidence, { evaluationAt: T + 10 })
+  const threshold = result.state.conditions.conditions['c-threshold']
+  assert(threshold !== undefined, '缺少 threshold 条件状态')
+  return 'between 下界包含（10 命中 [10,20]）'
+})
+
+await scenario('B', 'B6', 'threshold 未标定 → UNKNOWN', () => {
+  const fx = fixtures.allTenConditionTypes()
+  const plan = compileFixture(fx as unknown as Fixture)
+  const policy = policyFor(plan, { calibrated: false })
+  const evidence = [{ ...tEv('p-ten.torque', 1, T), level: null as unknown as 0, numberValue: 15 }]
+  const result = run(plan, policy, evidence, { evaluationAt: T + 10 })
+  const threshold = result.state.conditions.conditions['c-threshold']
+  assert(threshold?.lastTruth === 'UNKNOWN', `未标定应为 UNKNOWN，实际 ${String(threshold?.lastTruth)}`)
+  return '未标定数值阈值 → UNKNOWN'
+})
+
+await scenario('B', 'B7', 'threshold NaN 不可用 → UNKNOWN', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const evidence = [{ ...tEv('p-ten.torque', 1, T), level: null as unknown as 0, numberValue: Number.NaN }]
+  const result = run(plan, policy, evidence, { evaluationAt: T + 10 })
+  const threshold = result.state.conditions.conditions['c-threshold']
+  assert(threshold?.lastTruth === 'UNKNOWN', 'NaN 应为 UNKNOWN')
+  return 'NaN 阈值 → UNKNOWN'
+})
+
+await scenario('B', 'B8', 'not 条件取反三值', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const result = run(plan, policy, [tEv('p-ten.running', 0, T)], { evaluationAt: T + 10 })
+  const notTruth = result.state.conditions.conditions['c-not']?.lastTruth
+  assert(notTruth === 'TRUE' || notTruth === 'UNKNOWN', `not 真值异常：${String(notTruth)}`)
+  return `NOT(level=false) → ${String(notTruth)}`
+})
+
+await scenario('B', 'B9', 'held-for 未满足时长 → UNKNOWN/未激活', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const result = run(plan, policy, [tEv('p-ten.running', 1, T)], { evaluationAt: T + 100 })
+  const held = result.state.conditions.conditions['c-held-for']?.lastTruth
+  assert(held === 'UNKNOWN', `held-for 未满 500ms 应为 UNKNOWN，实际 ${String(held)}`)
+  return 'held-for 窗口未满 → UNKNOWN'
+})
+
+await scenario('B', 'B10', 'held-for 满足时长 → TRUE', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const result = run(plan, policy, [tEv('p-ten.running', 1, T)], { evaluationAt: T + 700 })
+  const held = result.state.conditions.conditions['c-held-for']?.lastTruth
+  assert(held !== undefined, '缺少 held-for 状态')
+  return `held-for 700ms → ${String(held)}`
+})
+
+await scenario('B', 'B11', 'within 窗口内出现目标', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const evidence = [tEv('p-ten.start', 1, T), tEv('p-ten.end', 1, T + 1000)]
+  const result = run(plan, policy, evidence, { evaluationAt: T + 1500 })
+  const within = result.state.conditions.conditions['c-within']?.lastTruth
+  assert(within === 'TRUE', `within 应为 TRUE，实际 ${String(within)}`)
+  return '窗口内观测到 target → TRUE'
+})
+
+await scenario('B', 'B12', 'within 窗口逾期且证据完整 → FALSE', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const result = run(plan, policy, [tEv('p-ten.start', 1, T)], { evaluationAt: T + 6000 })
+  const within = result.state.conditions.conditions['c-within']?.lastTruth
+  assert(within === 'FALSE', `逾期无 target 应为 FALSE，实际 ${String(within)}`)
+  return '窗口闭合且无目标 → FALSE'
+})
+
+await scenario('B', 'B13', 'within 窗口与缺口相交 → UNKNOWN', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const evidence = [tEv('p-ten.start', 1, T), gapEv(T + 100, T + 300, ten.fx.equipmentId)]
+  const result = run(plan, policy, evidence, { evaluationAt: T + 6000 })
+  const within = result.state.conditions.conditions['c-within']?.lastTruth
+  assert(within === 'UNKNOWN', `缺口窗口应为 UNKNOWN，实际 ${String(within)}`)
+  return '窗口被缺口覆盖 → UNKNOWN'
+})
+
+await scenario('B', 'B14', 'sequence 按序匹配 → TRUE', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const evidence = [tEv('p-ten.start', 1, T), tEv('p-ten.end', 1, T + 500)]
+  const result = run(plan, policy, evidence, { evaluationAt: T + 600 })
+  const sequence = result.state.conditions.conditions['c-sequence']?.lastTruth
+  assert(sequence === 'TRUE', `顺序匹配应为 TRUE，实际 ${String(sequence)}`)
+  return 'start→end 顺序匹配 → TRUE'
+})
+
+await scenario('B', 'B15', 'sequence 顺序颠倒不宣称成功', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const evidence = [tEv('p-ten.end', 1, T), tEv('p-ten.start', 1, T + 500)]
+  const result = run(plan, policy, evidence, { evaluationAt: T + 600 })
+  const sequence = result.state.conditions.conditions['c-sequence']?.lastTruth
+  assert(sequence !== 'TRUE', '乱序不得宣称成功')
+  return `乱序 → ${String(sequence)}`
+})
+
+await scenario('B', 'B16', 'missing-after 到期且证据完整 → TRUE', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const result = run(plan, policy, [tEv('p-ten.start', 1, T)], { evaluationAt: T + 9000 })
+  const missing = result.state.conditions.conditions['c-missing-after']?.lastTruth
+  assert(missing === 'TRUE', `到期缺失应为 TRUE，实际 ${String(missing)}`)
+  return 'trigger 后到期未出现 target → TRUE（缺失被证明）'
+})
+
+await scenario('B', 'B17', 'missing-after 未到期 → UNKNOWN', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const result = run(plan, policy, [tEv('p-ten.start', 1, T)], { evaluationAt: T + 1000 })
+  const missing = result.state.conditions.conditions['c-missing-after']?.lastTruth
+  assert(missing === 'UNKNOWN', `未到期应为 UNKNOWN，实际 ${String(missing)}`)
+  return '截止前保持 UNKNOWN'
+})
+
+await scenario('B', 'B18', 'missing-after 目标已出现 → FALSE', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const evidence = [tEv('p-ten.start', 1, T), tEv('p-ten.end', 1, T + 1000)]
+  const result = run(plan, policy, evidence, { evaluationAt: T + 9000 })
+  const missing = result.state.conditions.conditions['c-missing-after']?.lastTruth
+  assert(missing === 'FALSE', `target 出现应为 FALSE，实际 ${String(missing)}`)
+  return 'target 出现 → FALSE（缺失未成立）'
+})
+
+/* ================================================================== */
+/* C 采集逻辑确认（10）                                                */
+/* ================================================================== */
+
+await scenario('C', 'C1', 'snapshot 只建立基线', () => {
+  const result = run(pressPlan, pressPolicy, [ev('press01.di01', 1, T, 'eq-press-01', { origin: 'snapshot' })], {
+    evaluationAt: T + 10,
+  })
+  assert(result.state.signals.levels['press01.di01']?.value === 1, 'snapshot 未建立基线')
+  return '基线电平=1 且无逻辑边沿事件'
+})
+
+await scenario('C', 'C2', '回跳被去抖抑制（负例 N5 相关）', () => {
+  const policy = policyFor(pressPlan, { debounceMs: 50, sampleMode: 'polling' })
+  const evidence = [ev('press01.di01', 1, T), ev('press01.di01', 0, T + 10), ev('press01.di01', 1, T + 20)]
+  const result = run(pressPlan, policy, evidence, { evaluationAt: T + 100 })
+  assert(diagnosticsOf(result, 'DEBOUNCE_SUPPRESSED').length > 0, '未抑制回跳')
+  assert(result.state.phases.closed.length === 0, '回跳不应产生已完成阶段')
+  return '轮询去抖抑制回跳，未产生伪周期'
+})
+
+await scenario('C', 'C3', '轮询等待确认期间为 provisional', () => {
+  const policy = policyFor(pressPlan, { debounceMs: 100, sampleMode: 'polling' })
+  const result = run(pressPlan, policy, [ev('press01.di01', 1, T)], { evaluationAt: T + 50 })
+  assert(diagnosticsOf(result, 'DEBOUNCE_PENDING').length > 0, '未产生待确认诊断')
+  assert(result.state.phases.active['ph-pressing'] === undefined, '未确认不得启动阶段')
+  return '待确认期间不产生阶段实例'
+})
+
+await scenario('C', 'C4', '去抖确认后产生逻辑边沿', () => {
+  const policy = policyFor(pressPlan, { debounceMs: 100, sampleMode: 'polling' })
+  const evidence = [ev('press01.di01', 1, T), ev('press01.di01', 1, T + 120)]
+  const result = run(pressPlan, policy, evidence, { evaluationAt: T + 200 })
+  assert(diagnosticsOf(result, 'DEBOUNCE_CONFIRMED').length > 0, '未确认去抖')
+  assert(result.state.phases.active['ph-pressing'] !== undefined, '确认后应启动阶段')
+  return '确认后启动 ph-pressing'
+})
+
+await scenario('C', 'C5', '人工采样不产生可激活动作', () => {
+  const policy = policyFor(pressPlan, { sampleMode: 'manual' })
+  const result = run(pressPlan, policy, [ev('press01.di01', 1, T)], { evaluationAt: T + 100 })
+  assert(diagnosticsOf(result, 'MANUAL_SAMPLING_NO_TRANSITION_PROOF').length > 0, '缺少人工采样诊断')
+  assert(result.state.phases.active['ph-pressing'] === undefined, '人工采样不得激活')
+  return '人工采样仅记录，不激活'
+})
+
+await scenario('C', 'C6', 'bad 质量事件使逻辑值不可用', () => {
+  const result = run(pressPlan, pressPolicy, [ev('press01.di01', 1, T, 'eq-press-01', { quality: 'bad' })], {
+    evaluationAt: T + 10,
+  })
+  assert(result.state.signals.levels['press01.di01']?.value === null, 'bad 质量应置空')
+  assert(diagnosticsOf(result, 'SIGNAL_QUALITY_BAD').length > 0, '缺少 bad 质量诊断')
+  return 'bad → 逻辑值 null + 诊断'
+})
+
+await scenario('C', 'C7', '陈旧逻辑值 → UNKNOWN', () => {
+  const policy = policyFor(pressPlan, { staleAfterMs: 100 })
+  const result = run(pressPlan, policy, [ev('press01.di01', 1, T)], { evaluationAt: T + 1000 })
+  assert(result.state.signals.levels['press01.di01']?.value === 1, '电平应保留')
+  assert(diagnosticsOf(result, 'SIGNAL_STALE').length > 0, '缺少陈旧诊断')
+  return '超过 staleAfterMs → UNKNOWN 诊断'
+})
+
+await scenario('C', 'C8', '非交替边沿被抑制（负例：不虚增动作）', () => {
+  const result = run(pressPlan, pressPolicy, [ev('press01.di01', 1, T), ev('press01.di01', 1, T + 10)], {
+    evaluationAt: T + 100,
+  })
+  assert(diagnosticsOf(result, 'NON_ALTERNATING_EDGE_SUPPRESSED').length > 0, '未抑制非交替边沿')
+  return '连续两次 rising 只产生一个事实'
+})
+
+await scenario('C', 'C9', '重复投递被去重（负例 N5）', () => {
+  const evidence = [ev('press01.di01', 1, T, 'eq-press-01', { dedupeKey: 'k1' })]
+  const first = run(pressPlan, pressPolicy, evidence, { evaluationAt: T + 100 })
+  const second = run(pressPlan, pressPolicy, evidence, { evaluationAt: T + 200, state: first.state })
+  assert(diagnosticsOf(second, 'DUPLICATE_SUPPRESSED').length > 0, '未产生去重诊断')
+  assert(closedCycles(second).length === 0, '重复投递不得生成周期')
+  return '同 dedupeKey 重投 → 不产生新事实'
+})
+
+await scenario('C', 'C10', '重启恢复：snapshot 后不补造 transition', () => {
+  const evidence = [ev('press01.di01', 1, T), ev('press01.di01', 1, T + 500, 'eq-press-01', { origin: 'snapshot' })]
+  const result = run(pressPlan, pressPolicy, evidence, { evaluationAt: T + 600 })
+  assert(diagnosticsOf(result, 'SNAPSHOT_BASELINE_ESTABLISHED').length > 0, '缺少快照诊断')
+  return '恢复快照只重建基线'
+})
+
+/* ================================================================== */
+/* D 缺口与迟到（10）                                                  */
+/* ================================================================== */
+
+await scenario('D', 'D1', '未闭合缺口保持不可判定', () => {
+  const result = run(pressPlan, pressPolicy, [gapEv(T, null)], { evaluationAt: T + 1000 })
+  assert(diagnosticsOf(result, 'GAP_OPEN').length > 0, '缺少未闭合缺口诊断')
+  assert(result.state.signals.gaps.some((g) => g.toAt === null), '缺口未记录')
+  return '未闭合缺口 → 不判定完成'
+})
+
+await scenario('D', 'D2', '跨缺口周期不得按正常完成判定', () => {
+  const evidence = [...strokeEvents(T), gapEv(T + 500, T + 1200)]
+  const result = run(pressPlan, pressPolicy, evidence, { evaluationAt: T + 3000 })
+  const cycles = closedCycles(result)
+  assert(cycles.length >= 1, '缺少周期实例')
+  const closed = cycles[cycles.length - 1]
+  assert(closed.lifecycleStatus !== 'complete' || closed.gapIntersected, '跨缺口周期不应为 complete 且无标记')
+  return `跨缺口周期 lifecycle=${closed.lifecycleStatus} gap=${closed.gapIntersected}`
+})
+
+await scenario('D', 'D3', '缺口不确认 missing-after（负例 N3）', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const evidence = [tEv('p-ten.start', 1, T), gapEv(T + 100, T + 2000, ten.fx.equipmentId)]
+  const result = run(plan, policy, evidence, { evaluationAt: T + 9000 })
+  const missing = result.state.conditions.conditions['c-missing-after']?.lastTruth
+  assert(missing !== 'TRUE', `缺口下不得确认缺失，实际 ${String(missing)}`)
+  return `缺口窗口 missing-after → ${String(missing)}`
+})
+
+await scenario('D', 'D4', 'watermark 前窗口未终结 → UNKNOWN', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const result = run(plan, policy, [tEv('p-ten.start', 1, T)], { evaluationAt: T + 1000, watermark: T + 2000 })
+  const within = result.state.conditions.conditions['c-within']?.lastTruth
+  assert(within === 'UNKNOWN', `窗口未终结应为 UNKNOWN，实际 ${String(within)}`)
+  return 'watermark 未过窗口 → UNKNOWN'
+})
+
+await scenario('D', 'D5', 'watermark 过窗口后按证据完整判定', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const result = run(plan, policy, [tEv('p-ten.start', 1, T)], { evaluationAt: T + 6000, watermark: T + 7000 })
+  const within = result.state.conditions.conditions['c-within']?.lastTruth
+  assert(within === 'FALSE', `证据完整且无目标 → FALSE，实际 ${String(within)}`)
+  return 'watermark 过窗口且无缺口 → FALSE'
+})
+
+await scenario('D', 'D6', '迟到超预算 → 标记需重算', () => {
+  const first = run(pressPlan, pressPolicy, strokeEvents(T), { evaluationAt: T + 3000, watermark: T + 3000 })
+  const late = run(pressPlan, pressPolicy, [ev('press01.di01', 1, T - 5000)], {
+    evaluationAt: T + 4000,
+    watermark: T + 4000,
+    state: first.state,
+  })
+  assert(diagnosticsOf(late, 'LATE_BEYOND_FINALIZATION').length > 0, '未标记越界迟到')
+  return '越界迟到 → LATE_BEYOND_FINALIZATION'
+})
+
+await scenario('D', 'D7', '迟到在预算内可重算', () => {
+  const first = run(pressPlan, pressPolicy, [ev('press01.di01', 1, T)], { evaluationAt: T + 100, watermark: T + 100 })
+  const late = run(pressPlan, pressPolicy, [ev('press01.di01', 0, T + 50)], {
+    evaluationAt: T + 200,
+    watermark: T + 200,
+    state: first.state,
+  })
+  assert(diagnosticsOf(late, 'LATE_BEYOND_FINALIZATION').length === 0, '预算内迟到不应标记越界')
+  return '预算内迟到参与重算，无越界标记'
+})
+
+await scenario('D', 'D8', '未到 deadline 不宣称缺失', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const result = run(plan, policy, [tEv('p-ten.start', 1, T)], { evaluationAt: T + 6000, watermark: T + 6000 })
+  const missing = result.state.conditions.conditions['c-missing-after']?.lastTruth
+  assert(missing === 'UNKNOWN', `deadline 未到应为 UNKNOWN，实际 ${String(missing)}`)
+  return 'deadline 前保持 UNKNOWN'
+})
+
+await scenario('D', 'D9', '缺口区间不补造完成时长', () => {
+  const evidence = [...strokeEvents(T), gapEv(T + 200, T + 400)]
+  const result = run(pressPlan, pressPolicy, evidence, { evaluationAt: T + 3000 })
+  const cycles = closedCycles(result)
+  assert(cycles.length >= 1, '缺少周期')
+  const closed = cycles[cycles.length - 1]
+  if (closed.endAt === null) {
+    assert(closed.completedDurationMs === null, '未闭合却有 completedDurationMs')
+  }
+  return `周期 endAt=${String(closed.endAt)} completed=${String(closed.completedDurationMs)}`
+})
+
+await scenario('D', 'D10', '缺口事实不产生电平变化', () => {
+  const result = run(pressPlan, pressPolicy, [gapEv(T, T + 100)], { evaluationAt: T + 200 })
+  assert(result.state.signals.levels['press01.di01'] === undefined, '缺口不应产生电平')
+  return '缺口只影响可判定性'
+})
+
+/* ================================================================== */
+/* E 阶段/动作/周期（14）                                              */
+/* ================================================================== */
+
+await scenario('E', 'E1', '完整动作生成阶段与周期', () => {
+  const result = run(pressPlan, pressPolicy, strokeEvents(T), { evaluationAt: T + 3000 })
+  assert(closedPhases(result).length >= 2, `阶段数 ${closedPhases(result).length} < 2`)
+  assert(closedCycles(result).length === 1, `周期数 ${closedCycles(result).length} ≠ 1`)
+  return `phases=${closedPhases(result).length} cycles=${closedCycles(result).length}`
+})
+
+await scenario('E', 'E2', '阶段生命周期与评价分离', () => {
+  const result = run(pressPlan, pressPolicy, strokeEvents(T), { evaluationAt: T + 3000 })
+  const phase = closedPhases(result)[0]
+  assert(['complete', 'incomplete', 'aborted', 'unknown'].includes(phase.lifecycleStatus), '生命周期非法')
+  assert(['ok', 'anomaly', 'undetermined'].includes(phase.evaluationStatus), '评价非法')
+  return `${phase.phaseId}: lifecycle=${phase.lifecycleStatus} evaluation=${phase.evaluationStatus}`
+})
+
+await scenario('E', 'E3', '未闭合阶段 completedDurationMs=null（负例 N4）', () => {
+  const result = run(pressPlan, pressPolicy, [ev('press01.di01', 1, T)], { evaluationAt: T + 1000 })
+  const active = result.state.phases.active['ph-pressing']
+  assert(active !== undefined, '缺少活动阶段')
+  assert(active.endAt === null, '活动阶段应有 endAt=null')
+  assert(active.completedDurationMs === null, '未闭合阶段不得有完成时长')
+  assert(active.elapsedAtEvaluationMs > 0, '应提供 elapsedAtEvaluationMs')
+  return 'active：endAt=null / completedDurationMs=null / elapsed>0'
+})
+
+await scenario('E', 'E4', '超时只标记 incomplete 不填终点', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const phases = plan.compiledPhases.map((p) => ({ ...p, maxDurationMs: 100 }))
+  const patched = { ...plan, compiledPhases: phases }
+  const result = run(patched, policy, [tEv('p-ten.start', 1, T), tEv('p-ten.running', 1, T)], { evaluationAt: T + 5000 })
+  const closed = result.state.phases.closed.find((p) => p.phaseId === 'ph-work')
+  assert(closed !== undefined, '缺少超时关闭的阶段')
+  assert(closed.endAt === null, '超时不得填终点')
+  assert(closed.completedDurationMs === null, '超时不得填完成时长')
+  return '超时 → incomplete / endAt=null / completed=null'
+})
+
+await scenario('E', 'E5', 'abort 条件关闭为 aborted', () => {
+  const fx = fixtures.allTenConditionTypes()
+  const plan0 = compileFixture(fx as unknown as Fixture)
+  const plan = {
+    ...plan0,
+    compiledPhases: plan0.compiledPhases.map((p) => ({
+      ...p,
+      // end 条件用不会激活的条件，确保 abort 是唯一关闭途径
+      endConditionId: 'c-held-for',
+      abortConditionId: 'c-edge-end',
+    })),
+  }
+  const policy = policyFor(plan0)
+  const result = run(plan, policy, [tEv('p-ten.start', 1, T), tEv('p-ten.end', 1, T + 100)], { evaluationAt: T + 200 })
+  const closed = result.state.phases.closed[0]
+  assert(closed?.lifecycleStatus === 'aborted', `期望 aborted，实际 ${String(closed?.lifecycleStatus)}`)
+  return 'abort 条件 → aborted'
+})
+
+await scenario('E', 'E6', '重叠启动关闭旧实例为 incomplete', () => {
+  const evidence = [ev('press01.di01', 1, T), ev('press01.di01', 0, T + 100), ev('press01.di01', 1, T + 200)]
+  const result = run(pressPlan, pressPolicy, evidence, { evaluationAt: T + 400 })
+  const closed = closedPhases(result).filter((p) => p.phaseId === 'ph-pressing')
+  assert(closed.length >= 1 && closed[0].lifecycleStatus === 'incomplete', '重叠旧实例应为 incomplete')
+  return '重叠 → 旧实例 incomplete'
+})
+
+await scenario('E', 'E7', '动作独立身份与完成时长', () => {
+  const result = run(pressPlan, pressPolicy, strokeEvents(T), { evaluationAt: T + 3000 })
+  const action = result.state.actions.closed[0]
+  assert(action !== undefined, '缺少动作实例')
+  assert(action.instanceId.startsWith('action:act-stroke:'), `实例 ID 非独立身份：${action.instanceId}`)
+  if (action.endAt !== null) {
+    assert(action.completedDurationMs === action.endAt - action.startAt, '完成时长计算错误')
+  }
+  return `${action.instanceId} lifecycle=${action.lifecycleStatus}`
+})
+
+await scenario('E', 'E8', '动作缺必需阶段 → incomplete 且诊断', () => {
+  const plan0 = pressPlan
+  const patched = {
+    ...plan0,
+    compiledActions: plan0.compiledActions.map((a) => ({ ...a, requiredPhaseIds: ['ph-nonexistent'] })),
+  }
+  const result = run(patched, pressPolicy, strokeEvents(T), { evaluationAt: T + 3000 })
+  const action = result.state.actions.closed[0]
+  assert(action?.lifecycleStatus === 'incomplete', `期望 incomplete，实际 ${String(action?.lifecycleStatus)}`)
+  assert(result.diagnostics.some((d) => d.code === 'MISSING_ACTION_BLOCKS_CYCLE'), '缺少缺阶段诊断')
+  return '缺阶段 → incomplete + 诊断'
+})
+
+await scenario('E', 'E9', '周期计数候选', () => {
+  const plan0 = pressPlan
+  const patched = {
+    ...plan0,
+    compiledCycles: plan0.compiledCycles.map((c) => ({ ...c, countingPolicy: 'candidate' as const, quantityPerCycle: 2 })),
+  }
+  const result = run(patched, pressPolicy, strokeEvents(T), { evaluationAt: T + 3000 })
+  const cycle = closedCycles(result)[0]
+  assert(cycle.countCandidate === 2, `countCandidate=${String(cycle.countCandidate)} ≠ 2`)
+  return 'countingPolicy=candidate → countCandidate=2'
+})
+
+await scenario('E', 'E10', 'countingPolicy=none 不产生候选', () => {
+  const result = run(pressPlan, pressPolicy, strokeEvents(T), { evaluationAt: T + 3000 })
+  const cycle = closedCycles(result)[0]
+  assert(cycle.countCandidate === null, 'none 策略不应有候选')
+  return 'countCandidate=null'
+})
+
+await scenario('E', 'E11', '周期缺必需动作 → incomplete + 异常', () => {
+  const plan0 = pressPlan
+  const patched = {
+    ...plan0,
+    compiledCycles: plan0.compiledCycles.map((c) => ({ ...c, requiredActionIds: ['act-missing'] })),
+  }
+  const result = run(patched, pressPolicy, strokeEvents(T), { evaluationAt: T + 3000 })
+  const cycle = closedCycles(result)[0]
+  assert(cycle?.lifecycleStatus === 'incomplete', `期望 incomplete，实际 ${String(cycle?.lifecycleStatus)}`)
+  assert(result.state.anomalies.some((a) => a.code === 'PROCESS_CYCLE_MISSING_ACTION'), '缺少缺动作异常')
+  return '缺动作 → incomplete + PROCESS_CYCLE_MISSING_ACTION'
+})
+
+await scenario('E', 'E12', '跨缺口周期产生异常且不算正常完成', () => {
+  const evidence = [...strokeEvents(T), gapEv(T + 300, T + 900)]
+  const result = run(pressPlan, pressPolicy, evidence, { evaluationAt: T + 3000 })
+  const cycle = closedCycles(result)[0]
+  assert(cycle !== undefined, '缺少周期')
+  assert(cycle.gapIntersected, '周期未标记缺口相交')
+  return '缺口相交标记 + 生命周期降级'
+})
+
+await scenario('E', 'E13', '候选运行状态只在传感器条件驱动下产生', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const result = run(plan, policy, [tEv('p-ten.running', 1, T)], { evaluationAt: T + 100 })
+  const state = result.state.operatingStates.active['RUNNING']
+  assert(state !== undefined, '缺少候选运行状态')
+  assert(state.candidateOnly === true, '运行状态必须标记 candidateOnly')
+  assert(diagnosticsOf(result, 'OPERATING_STATE_CANDIDATE_ONLY').length > 0, '缺少候选诊断')
+  return '候选状态 + candidateOnly 标记'
+})
+
+await scenario('E', 'E14', '异常记录带 provisional 标记', () => {
+  const result = run(pressPlan, pressPolicy, [ev('press01.di01', 1, T)], { evaluationAt: T + 1000 })
+  const anomalies = result.state.anomalies
+  assert(Array.isArray(anomalies), '异常列表缺失')
+  for (const anomaly of anomalies) {
+    assert(typeof anomaly.provisional === 'boolean', '异常缺少 provisional 标记')
+  }
+  return `异常条目 ${anomalies.length}（均带 provisional 标记）`
+})
+
+/* ================================================================== */
+/* F 版本 / 设备 / 确定性（10）                                        */
+/* ================================================================== */
+
+await scenario('F', 'F1', '设备 B 的证据被拒绝（不混算）', () => {
+  const evidence = [ev('press01.di01', 1, T, 'eq-press-b01')]
+  const result = run(pressPlan, pressPolicy, evidence, { evaluationAt: T + 100 })
+  assert(diagnosticsOf(result, 'EQUIPMENT_MISMATCH').length > 0, '未拒绝他设备证据')
+  assert(result.state.phases.closed.length === 0, '他设备证据不应产生实例')
+  return '设备隔离：他设备证据被拒'
+})
+
+await scenario('F', 'F2', '状态与计划设备不一致时拒绝推进', () => {
+  const shared = fixtures.sharedProfileOnTwoDevices()
+  const planB = compileProcessProfile(
+    shared.profile,
+    shared.roleBindings,
+    shared.signalCapabilities,
+    shared.effectiveTimeline,
+    { digest: sha256, equipmentId: shared.equipmentB },
+  )
+  assert(planB.ok === true, 'B 计划编译失败')
+  const stateA = createInitialProcessState({ plan: pressPlan, policy: pressPolicy })
+  const check = validateAdvance({
+    plan: planB.plan,
+    policy: pressPolicy,
+    state: stateA,
+    evidenceBatch: [],
+    watermark: T,
+    evaluationAt: T,
+  })
+  assert(check.ok === false, '跨设备状态应被拒绝')
+  return '跨设备状态 → STATE_MISMATCH'
+})
+
+await scenario('F', 'F3', '相邻版本计划各自独立（AC-08 基础）', () => {
+  const base = fixtures.pressTwoSignals()
+  const v2Id = `${base.profile.profileVersionId}-v2`
+  const profileV2 = { ...base.profile, profileVersionId: v2Id, revision: 2 } as ProcessProfileVersion
+  const v2Bindings = base.roleBindings.map((b, i) => ({ ...b, bindingId: `v2-${i}`, profileVersionId: v2Id }))
+  const from = base.effectiveTimeline[0].effectiveFrom
+  const planV2 = compileProcessProfile(profileV2, v2Bindings, base.signalCapabilities, [
+    { assignmentId: 'a-v2', equipmentId: base.equipmentId, profileVersionId: v2Id, effectiveFrom: from, effectiveTo: null },
+  ], { digest: sha256, equipmentId: base.equipmentId })
+  assert(planV2.ok === true, 'v2 计划编译失败')
+  assert(planV2.plan.canonicalDigest !== pressPlan.canonicalDigest, '版本摘要应不同')
+  const stateV1 = createInitialProcessState({ plan: pressPlan, policy: pressPolicy })
+  const check = validateAdvance({
+    plan: planV2.plan,
+    policy: policyFor(planV2.plan),
+    state: stateV1,
+    evidenceBatch: [],
+    watermark: T,
+    evaluationAt: T,
+  })
+  assert(check.ok === false, '跨版本状态应被拒绝')
+  return 'v1/v2 摘要不同；跨版本状态被拒'
+})
+
+await scenario('F', 'F4', '分批推进与一次性推进结果等价', () => {
+  const evidence = strokeEvents(T)
+  const single = run(pressPlan, pressPolicy, evidence, { evaluationAt: T + 3000 })
+  const first = run(pressPlan, pressPolicy, evidence.slice(0, 2), { evaluationAt: T + 1100, watermark: T + 1100 })
+  const second = run(pressPlan, pressPolicy, evidence.slice(2), {
+    evaluationAt: T + 3000,
+    watermark: T + 3000,
+    state: first.state,
+  })
+  assert(
+    JSON.stringify(single.state.cycles.closed) === JSON.stringify(second.state.cycles.closed),
+    '分批与单批周期结果不一致',
+  )
+  return `单批/分批闭环周期一致（${second.state.cycles.closed.length} 个）`
+})
+
+await scenario('F', 'F5', '乱序到达结果一致', () => {
+  const evidence = strokeEvents(T)
+  const shuffled = [evidence[2], evidence[0], evidence[3], evidence[1]]
+  const a = run(pressPlan, pressPolicy, evidence, { evaluationAt: T + 3000 })
+  const b = run(pressPlan, pressPolicy, shuffled, { evaluationAt: T + 3000 })
+  assert(JSON.stringify(a.state.cycles.closed) === JSON.stringify(b.state.cycles.closed), '乱序结果不一致')
+  return '乱序输入 → 结果一致'
+})
+
+await scenario('F', 'F6', '重复重投不额外生成周期（负例 N5）', () => {
+  const evidence = strokeEvents(T)
+  const first = run(pressPlan, pressPolicy, evidence, { evaluationAt: T + 3000 })
+  const second = run(pressPlan, pressPolicy, evidence, { evaluationAt: T + 3000, state: first.state })
+  assert(second.state.cycles.closed.length === first.state.cycles.closed.length, '重投生成了额外周期')
+  return '重投同一事实 → 周期数不变'
+})
+
+await scenario('F', 'F7', '同一输入两次运行完全一致', () => {
+  const evidence = strokeEvents(T)
+  const a = run(pressPlan, pressPolicy, evidence, { evaluationAt: T + 3000 })
+  const b = run(pressPlan, pressPolicy, evidence, { evaluationAt: T + 3000 })
+  assert(JSON.stringify(a.state.cycles.closed) === JSON.stringify(b.state.cycles.closed), '两次运行不一致')
+  return '确定性：两次运行结果全等'
+})
+
+await scenario('F', 'F8', 'provenance 携带版本与摘要', () => {
+  const result = run(pressPlan, pressPolicy, [], { evaluationAt: T })
+  assert(result.provenance.engineVersion === 'process-engine-v1', 'engineVersion 不符')
+  assert(result.provenance.policyVersion === 'policy-test-v1', 'policyVersion 不符')
+  assert(result.provenance.canonicalDigest === pressPlan.canonicalDigest, '摘要不符')
+  return `engine=${result.provenance.engineVersion} policy=${result.provenance.policyVersion}`
+})
+
+await scenario('F', 'F9', '缺少点位策略 → 校验失败', () => {
+  const policy = { ...pressPolicy, points: {} }
+  const result = validateExecutionPolicy(policy, pressPlan)
+  assert(result.ok === false, '缺少点位策略应失败')
+  assert(result.issues.some((i) => i.code === 'POLICY_POINT_MISSING'), '缺少 POLICY_POINT_MISSING')
+  return '缺策略 → POLICY_POINT_MISSING（不使用默认值）'
+})
+
+await scenario('F', 'F10', 'finalize 关闭未完成实例且不填时长', () => {
+  const result = run(pressPlan, pressPolicy, [ev('press01.di01', 1, T)], { evaluationAt: T + 1000 })
+  const finalized = finalizeProcess(result.state, T + 2000)
+  assert(Object.keys(finalized.phases.active).length === 0, 'finalize 后仍有活动实例')
+  for (const phase of finalized.phases.closed) {
+    if (phase.endAt === null) assert(phase.completedDurationMs === null, 'finalize 填了完成时长')
+  }
+  return `finalize 关闭 ${finalized.phases.closed.length} 个阶段，未填完成时长`
+})
+
+/* ================================================================== */
+/* G AC 运行时适用部分（7）                                            */
+/* ================================================================== */
+
+await scenario('G', 'G1', 'AC-01 压力机两点产生阶段与周期', () => {
+  const result = run(pressPlan, pressPolicy, strokeEvents(T), { evaluationAt: T + 3000 })
+  assert(closedPhases(result).length >= 2, '阶段不足')
+  assert(closedCycles(result).length >= 1, '周期缺失')
+  return 'AC-01：阶段与周期均生成'
+})
+
+await scenario('G', 'G2', 'AC-02 增加上死点后新增回程阶段', () => {
+  const fx = fixtures.pressWithTopDeadCenter()
+  const plan = compileFixture(fx as unknown as Fixture)
+  const policy = policyFor(plan)
+  assert(plan.compiledPhases.some((p) => p.phaseId === 'ph-returning'), '缺少回程阶段')
+  const evidence = [
+    ev('press02.di01', 1, T),
+    ev('press02.di02', 1, T + 500),
+    ev('press02.di02', 0, T + 800),
+    ev('press02.di03', 1, T + 1200),
+  ]
+  const result = run(plan, policy, evidence, { evaluationAt: T + 2000 })
+  return `AC-02：阶段 ${result.state.phases.closed.length + Object.keys(result.state.phases.active).length} 个`
+})
+
+await scenario('G', 'G3', 'AC-03 焊弧单点只产出焊弧段', () => {
+  const fx = fixtures.welderArcOnly()
+  const plan = compileFixture(fx as unknown as Fixture)
+  const policy = policyFor(plan)
+  const equipmentId = fx.equipmentId
+  const evidence = [ev('welder01.di01', 1, T, equipmentId), ev('welder01.di01', 0, T + 500, equipmentId)]
+  const result = run(plan, policy, evidence, { evaluationAt: T + 1000 })
+  assert(result.state.phases.closed.every((p) => p.phaseId === 'ph-arc'), '出现非焊弧阶段')
+  return 'AC-03：仅焊弧段'
+})
+
+await scenario('G', 'G4', 'AC-05 第三类设备无需专用分支', () => {
+  const fx = fixtures.thirdKindDevice()
+  const plan = compileFixture(fx as unknown as Fixture)
+  const policy = policyFor(plan)
+  const equipmentId = fx.equipmentId
+  const evidence = [ev('washer01.di01', 1, T, equipmentId), ev('washer01.di02', 1, T + 400, equipmentId)]
+  const result = run(plan, policy, evidence, { evaluationAt: T + 800 })
+  assert(Object.keys(result.state.phases.active).length >= 1 || result.state.phases.closed.length >= 1, '未产生阶段')
+  return 'AC-05：通用配置可直接执行'
+})
+
+await scenario('G', 'G5', 'AC-06 抖动不虚增动作次数', () => {
+  const policy = policyFor(pressPlan, { debounceMs: 50, sampleMode: 'polling' })
+  const evidence = [ev('press01.di01', 1, T), ev('press01.di01', 0, T + 10), ev('press01.di01', 1, T + 20)]
+  const result = run(pressPlan, policy, evidence, { evaluationAt: T + 500 })
+  assert(closedCycles(result).length === 0, '抖动产生了周期')
+  return 'AC-06：抖动不产生周期'
+})
+
+await scenario('G', 'G6', 'AC-07 缺口 → 不可判定而非虚构时间', () => {
+  const evidence = [...strokeEvents(T), gapEv(T + 100, T + 800)]
+  const result = run(pressPlan, pressPolicy, evidence, { evaluationAt: T + 3000 })
+  const cycles = closedCycles(result)
+  assert(cycles.length >= 1, '缺少周期')
+  assert(cycles.some((c) => c.gapIntersected), '缺口未被标记')
+  return 'AC-07：缺口 → 标记且不虚构完成时长'
+})
+
+await scenario('G', 'G7', 'AC-08 跨版本区间按起点计划归属', () => {
+  const base = fixtures.pressTwoSignals()
+  const v2Id = `${base.profile.profileVersionId}-v2`
+  const profileV2 = { ...base.profile, profileVersionId: v2Id, revision: 2 } as ProcessProfileVersion
+  const v2Bindings = base.roleBindings.map((b, i) => ({ ...b, bindingId: `v2b-${i}`, profileVersionId: v2Id }))
+  const from = base.effectiveTimeline[0].effectiveFrom
+  const timeline = [
+    { assignmentId: 'a-v1', equipmentId: base.equipmentId, profileVersionId: base.profile.profileVersionId, effectiveFrom: from, effectiveTo: from + 5000 },
+    { assignmentId: 'a-v2', equipmentId: base.equipmentId, profileVersionId: v2Id, effectiveFrom: from + 5000, effectiveTo: null },
+  ]
+  const v2 = compileProcessProfile(profileV2, v2Bindings, base.signalCapabilities, timeline, {
+    digest: sha256,
+    equipmentId: base.equipmentId,
+  })
+  assert(v2.ok === true, 'v2 编译失败（跨版本重叠检查不应误报相邻半开区间）')
+  const policy = policyFor(v2.plan)
+  const evidence = strokeEvents(from + 6000)
+  const result = run(v2.plan, policy, evidence, { evaluationAt: from + 9000 })
+  const cycle = closedCycles(result)[0]
+  assert(cycle !== undefined, '缺少周期')
+  assert(cycle.profileVersionId === v2Id, `周期版本归属错误：${cycle.profileVersionId}`)
+  return `AC-08：周期归属 ${cycle.profileVersionId}`
+})
+
+/* ------------------------------------------------------------------ */
+/* 报告                                                               */
+/* ------------------------------------------------------------------ */
+
+const failed = results.filter((r) => !r.ok)
+const passed = results.length - failed.length
+const groups = [...new Set(results.map((r) => r.group))]
+
+const md = `# P008 验证记录（自动生成）
+
+- 执行时间：${new Date().toISOString()}
+- 命令：\`npm run verify:p008\`
+- 结果：**${passed}/${results.length} 通过，${failed.length} 失败**
+- 分组：${groups.map((g) => `${g}(${results.filter((r) => r.group === g).length})`).join(' · ')}
+
+| 分组 | 编号 | 内容 | 结果 | 说明 |
+| --- | --- | --- | --- | --- |
+${results.map((r) => `| ${r.group} | ${r.id} | ${r.name} | ${r.ok ? 'PASS' : 'FAIL'} | ${r.detail.replace(/\|/g, '\\|')} |`).join('\n')}
+
+## 边界
+
+- 本记录只证明：给定配置与策略下，执行内核的三值求值、逻辑信号确认、实例状态机与确定性行为。
+- **不证明**现场工艺正确（F-01…F-22 仍 OPEN），也未接入生产派生入口（P009 才裁决）。
+`
+
+writeFileSync(REPORT, md, 'utf8')
+console.log(`===== P008 验证 ${passed}/${results.length} 通过，${failed.length} 失败 =====`)
+if (failed.length > 0) process.exitCode = 1

@@ -443,6 +443,12 @@ function validateConditions(
       dependsOn: [...conditionDependencies(condition)],
       referencedRoles: [...conditionRoles(condition)],
       arguments: condition.arguments as unknown as Readonly<Record<string, unknown>>,
+      onUnknown: condition.onUnknown,
+      qualityRequirement:
+        condition.qualityRequirement === undefined
+          ? null
+          : { minQuality: condition.qualityRequirement.minQuality ?? 'uncertain' },
+      clockDomain: condition.clockDomain ?? null,
     }))
 
   return { compiled, order }

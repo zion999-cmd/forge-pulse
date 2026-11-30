@@ -25,6 +25,7 @@
 | P005.3.1 | Independent Business Validation & Evidence | **Gate 1 ✅ / Gate 2 ✅ / Gate 3 ✅ / Gate 4 已交付待审**：独立工艺定义 + 20 冻结案例 + 真实链路比对（PASS 5 / FAIL 14 / BLOCKED 1，114 条差异）+ 测试有效性审计 8 项发现 + 工作包 E/F/H（时间精度模型、OEE 可计算性矩阵 17 项、产品方向输入）+ 22 项现场待确认；OEE/Availability/Performance/Quality 当前**不可计算** |
 | P006 | Standard Business Capability & Configurable Process Architecture | **已完成（架构侧技术验收 PASS，批准技术结案）**：Gate 1 冻结（摘要未变）/ Gate 2 通过 / Gate 3 决策收口（ADAPT·REJECT·INTEGRATE）/ Gate 4 实施架构归档（`23299a90…`）；交付物为**架构设计与实施规划**，无生产功能实现；项目负责人批准仍待签署；**P007 尚未启动** | `docs/handoffs/P006.md`、`docs/P006-GATE1-FREEZE.md`、`docs/P006-GATE3-DECISION.md`、`docs/P006-GATE4-FREEZE.md` |
 | P007 | 通用工艺配置契约与编译器 | **已完成（架构侧审查 PASS，批准技术结案，审查基线 `cedd5a7`）**：`src/models/process/` + `verify:p007` **60/60**（H1 + V01–V26 + F01–F08 反例 + AC 七项）；F01–F08 全部整改并复审通过；未接入生产派生；旧回归全绿、Gate 1 基线 18/18、Gate 2 仍 5/14/0/1 与 114 条差异、证据哈希不变；**遗留**：配置正式发布需完整时间线 + 事务级冲突保护（后续任务）；**P008 未启动** | `docs/handoffs/P007.md`、`docs/p007-verification.md`、`src/models/process/` |
+| P008 | 通用工艺条件解释器与事件时间状态机 | **已实施，待独立审查**：`src/models/process/execution/`（policy/signals/conditions/runtime/advance/evidence）+ `verify:p008` **77/77**（A 8 / B 18 / C 10 / D 10 / E 14 / F 10 / G 7；含 5 个绝对禁止反例）；三值语义、逻辑信号确认（去抖/快照/质量/陈旧/缺口）、事件时间状态机、两维状态与时长分离、分批=单批确定性；**未接入生产派生**；旧回归全绿，114 条冻结差异与证据哈希不变；P009 未启动 |`docs/handoffs/P008.md`、`docs/p008-verification.md`、`src/models/process/execution/` |
 
 > P000 的「P001 待独立核验」已于 2026-11-28 在干净克隆完成，结论见 `docs/handoffs/P001.md` §2。
 
@@ -189,6 +190,7 @@
 | 2026-11-29 | P005.3 完成：pino 结构化日志（字段/错误分类/脱敏/AsyncLocalStorage 关联）、运行指标与分层健康检查、Replay Manifest/Engine（只读隔离、确定性摘要、verify/compare、有界）、投递与时间质量诊断、配置审计（与生效同事务）、SIGTERM 优雅停机、AGENTS.md 工程规范；14/14 |
 | 2026-11-29 | P005.3 复审修收 F01–F05：验证结果与执行状态分离、Manifest 输入漂移检测、Compare 限定单设备、健康未知语义、回滚独立审计；19/19 |
 | 2026-11-29 | P005.3 复审修收 R12–R14：Compare 参数持久化与不可复现错误、漂移校验与计算共用同一事件快照、Verify 严格限定请求设备；并修复 manifest 未回写 event_count/event_digest 导致重跑误判漂移；22/22 |
+| 2026-11-30 | P008 实施：新增候选通用工艺执行内核（`src/models/process/execution/`）——策略校验、逻辑信号确认（snapshot/去抖/质量/陈旧/缺口/去重）、M1 十算子三值解释器、激活驱动状态机（Phase/Action/Cycle/Anomaly/候选运行状态）、advance/finalize 组合入口；`verify:p008` **77/77**（含 5 个绝对禁止反例）；P007 增补 `onUnknown`/`qualityRequirement`/`clockDomain` 编译字段并保持 60/60；未接生产派生、未改 DB/Replay/Golden Case，114 条冻结差异与证据哈希不变；P009 未启动 |
 | 2026-11-30 | P007 结案：架构侧独立复审通过，最终裁决 **P007 PASS、批准技术结案**（审查基线 `cedd5a7`）；F01–F08 全部整改并复审通过，`verify:p007` 60/60，旧回归与冻结差异基线保持不变；登记遗留项（配置正式发布需完整时间线 + 事务级冲突保护，属后续任务，不阻塞结案）；P008 未启动 |
 | 2026-11-30 | P007.R01 三次补强（F08）：时间线区间合法性与冲突检测扩展到目标设备的**全部 ProfileVersion**（跨版本重叠 → `EFFECTIVE_INTERVAL_OVERLAP` + 两条 assignment ID，消息标注跨版本）；计划/摘要仍严格限定目标设备+目标版本，他设备时间线不参与；登记"仅验证入参时间线、正式发布需完整时间线+事务级冲突保护"的边界；`verify:p007` 57→**60** 全通过，旧回归与 114 条差异/证据哈希不变 |
 | 2026-11-30 | P007.R01 二次补强（F05–F07）：绑定与时间线按（设备+Profile 版本）双匹配（旧版本绑定不进入 resolvedRoles、不误判冲突、不回退补缺）；`canonicalDigest` 只纳入计划相关输入（设备 B 的增删改不影响 A，A 的绑定/已用能力/生效区间变化仍改变摘要）；`metricReferences` 缺省可用但错误类型必须 `PROFILE_FIELD_INVALID`；`verify:p007` 49→**57** 全通过，旧回归与 114 条差异/证据哈希不变 |
