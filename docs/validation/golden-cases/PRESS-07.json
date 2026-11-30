@@ -1,6 +1,6 @@
 {
   "caseId": "PRESS-07",
-  "caseVersion": 1,
+  "caseVersion": 2,
   "equipmentType": "press",
   "scenario": "信号抖动（10ms/20ms 回跳，短于 50ms 去抖窗口）",
   "expectationStatus": "defined",
@@ -112,7 +112,8 @@
   ],
   "assumptions": [
     "抖动对：10ms falling + 20ms rising，间隔 10ms < debounceMs 50",
-    "抖动不改变电平最终状态，因此不改周期边界"
+    "抖动不改变电平最终状态，因此不改周期边界",
+    "本案例假设抖动边沿已被采集端捕获（事件层）；100ms 轮询通常无法捕获 10–20ms 回跳，本案例不主张采集层可见性"
   ],
   "derivation": [
     "0ms    DI-01↑ 起点",
@@ -123,5 +124,13 @@
   ],
   "evidenceSource": "L3 手工推导：business-truth-baseline.md §2.5",
   "fieldVerified": false,
-  "baselineDigest": "9c3c6c86460f340adcb0e07dea597ca19488fcc5de4a5fa4cda374f61d9471bb"
+  "baselineDigest": "521864f768965d587eb2c1dd3d46165f49096d0f419699027acb9a913fe5a6e0",
+  "flickerLayer": {
+    "layer": "event-layer",
+    "capturedBy": "assumed-captured-edge",
+    "producedBy": "derive-signal-rule",
+    "timestampPolicy": "raw-edge-times",
+    "acquisitionVisibility": "not-asserted",
+    "note": "本案例只验证事件层语义（已捕获抖动下的去抖/异常判定）；100ms 轮询下 10–20ms 回跳通常不可见，案例不主张采集层可见性"
+  }
 }

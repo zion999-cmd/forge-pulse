@@ -1,6 +1,6 @@
 {
   "caseId": "PRESS-02",
-  "caseVersion": 1,
+  "caseVersion": 2,
   "equipmentType": "press",
   "scenario": "连续两个完整周期（含跨周期回位/待机混合区间）",
   "expectationStatus": "defined",
@@ -64,6 +64,15 @@
       "offsetMs": 8400,
       "pointId": "press.bottom",
       "channel": "DI-02",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 3200,
+      "pointId": "press.start",
+      "channel": "DI-01",
       "level": 0,
       "edge": "falling",
       "origin": "transition",
@@ -150,9 +159,10 @@
     "周期1：0 → 2400，下压段 1800ms ∈ [800,2400] → ok",
     "2400–6000 只有 DI-02↓ 与下一次 DI-01↑，无其他点位 → returning 推断 3600ms",
     "周期2：6000 → 8400，下压段 1800ms → ok",
-    "连续两个 ok 周期，计数 2"
+    "连续两个 ok 周期，计数 2",
+    "3200ms DI-01↓ 复位（下压起点开关释放）→ 保证电平变化流物理合法；不改变周期边界"
   ],
   "evidenceSource": "L3 手工推导：business-truth-baseline.md §2.3",
   "fieldVerified": false,
-  "baselineDigest": "5ae7574e9b953e2b1f140c5ae687a95ec53269317b9555efcb82531c6e166243"
+  "baselineDigest": "1c64ff114fd5120463ac0fa059d4388a9aa0b90a5bf24283adce29b74d7868bc"
 }

@@ -1,6 +1,6 @@
 {
   "caseId": "PRESS-10",
-  "caseVersion": 1,
+  "caseVersion": 2,
   "equipmentType": "press",
   "scenario": "规则版本切换（GP1 → GP2，同一 2600ms 下压段判定不同）",
   "expectationStatus": "defined",
@@ -76,6 +76,15 @@
       "offsetMs": 15200,
       "pointId": "press.bottom",
       "channel": "DI-02",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 3200,
+      "pointId": "press.start",
+      "channel": "DI-01",
       "level": 0,
       "edge": "falling",
       "origin": "transition",
@@ -165,9 +174,10 @@
     "10000ms 起切换为 GP2（上限 3000）",
     "周期2 起点 12000ms → 生效 GP2 → 下压段 14600-12000 = 2600ms ≤ 3000 → ok",
     "对照 PRESS-03：同一 2600ms 在 GP1 下为 anomaly",
-    "→ 证明判定依赖规则版本，而不是硬编码阈值"
+    "→ 证明判定依赖规则版本，而不是硬编码阈值",
+    "3200ms DI-01↓ 复位 → 保证 GP1 期间 DI-01 的电平变化合法；不改变周期边界"
   ],
   "evidenceSource": "L3 手工推导：business-truth-baseline.md §2.4 + §6",
   "fieldVerified": false,
-  "baselineDigest": "2964266339467e80f7b7337180a4137e0bd34cf996f6c69757fbf5081f90fe04"
+  "baselineDigest": "dbb1e80d0fa4963b2a486e72fdc397d3aa1fa616d2708cc428af33eb67c7fba0"
 }

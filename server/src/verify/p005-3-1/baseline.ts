@@ -19,6 +19,8 @@ const HERE = dirname(fileURLToPath(import.meta.url))
 const REPO = resolve(HERE, '../../../..')
 const CASE_DIR = join(REPO, 'docs/validation/golden-cases')
 const REPORT = join(REPO, 'docs/validation/gate1-baseline-check.md')
+const MATRIX = join(REPO, 'docs/validation/signal-observability-matrix.md')
+const FREEZE = join(REPO, 'docs/validation/baseline-freeze-record.md')
 
 /** 已发布领域契约中的异常码（词汇表，不是算法） */
 const KNOWN_ANOMALY_CODES = new Set([
@@ -241,6 +243,149 @@ check('B14', '每个案例声明不可判断项；不得出现无点位支撑的
     : phantomPhase.length
       ? `出现虚构阶段：${phantomPhase.map((c) => c.data.caseId).join(', ')}`
       : '全部案例声明了不可判断项，且无门板/取放料阶段')
+
+/* --- B15：可观测性矩阵统计由表格内容重算（G1-F01） --- */
+
+const matrixBad: string[] = []
+let matrixCounts = { total: 0, observed: 0, inferred: 0, unverifiable: 0 }
+{
+  const text = readFileSync(MATRIX, 'utf8')
+  const rows = text.split('\n').filter((l) => /^\|\s*(P|W)\d+\s*\|/.test(l))
+  for (const row of rows) {
+    const cols = row.split('|').map((c) => c.trim())
+    const verdict = cols[5] ?? ''
+    matrixCounts.total += 1
+    if (verdict.includes('直接观测')) matrixCounts.observed += 1
+    else if (verdict.includes('推断')) matrixCounts.inferred += 1
+    else if (verdict.includes('不可判断')) matrixCounts.unverifiable += 1
+    else matrixBad.push(`无法分类的行：${cols[1]} → ${verdict}`)
+  }
+
+  const declared = /total=(\d+)\s+observed=(\d+)\s+inferred=(\d+)\s+unverifiable=(\d+)/.exec(text)
+  if (!declared) matrixBad.push('缺少 <!-- matrix-summary ... --> 声明块')
+  else {
+    const want = { total: +declared[1], observed: +declared[2], inferred: +declared[3], unverifiable: +declared[4] }
+    for (const key of ['total', 'observed', 'inferred', 'unverifiable'] as const) {
+      if (want[key] !== matrixCounts[key]) {
+        matrixBad.push(`summary ${key}=${want[key]} 与表格实算 ${matrixCounts[key]} 不一致`)
+      }
+    }
+  }
+  // 正文汇总数字也必须与实算一致
+  const prose = /直接观测 (\d+) 项\**、\**推断 (\d+) 项\**、\**不可判断 (\d+) 项/.exec(text)
+  if (!prose) matrixBad.push('正文 §5 缺少分类汇总句')
+  else if (+prose[1] !== matrixCounts.observed || +prose[2] !== matrixCounts.inferred || +prose[3] !== matrixCounts.unverifiable) {
+    matrixBad.push(`正文汇总 ${prose[1]}/${prose[2]}/${prose[3]} 与实算 ${matrixCounts.observed}/${matrixCounts.inferred}/${matrixCounts.unverifiable} 不一致`)
+  }
+  const totalProse = /共列出 \*\*(\d+) 项\*\*/.exec(text)
+  if (!totalProse) matrixBad.push('正文 §5 缺少总项数')
+  else if (+totalProse[1] !== matrixCounts.total) matrixBad.push(`正文总项数 ${totalProse[1]} 与表格实算 ${matrixCounts.total} 不一致`)
+  // 分类必须覆盖全部行
+  if (matrixCounts.observed + matrixCounts.inferred + matrixCounts.unverifiable !== matrixCounts.total) {
+    matrixBad.push('分类合计 ≠ 总行数')
+  }
+}
+check('B15', '可观测性矩阵统计由真实表格内容重算并一致（G1-F01）',
+  matrixBad.length === 0,
+  matrixBad.length
+    ? matrixBad.join('；')
+    : `${matrixCounts.total} 行 = 直接观测 ${matrixCounts.observed} + 推断 ${matrixCounts.inferred} + 不可判断 ${matrixCounts.unverifiable}`)
+
+/* --- B16：输入事件必须是物理合法的电平变化流（G1-F02） --- */
+
+const levelErrors: string[] = []
+for (const { data } of cases) {
+  const id = String(data.caseId)
+  const events = (data.inputEvents as Json[]).filter(
+    (e) => String(e.origin ?? 'transition') !== 'snapshot',
+  )
+  // 去重（完全相同的事实只保留一次）
+  const seen = new Set<string>()
+  const unique = events.filter((e) => {
+    const k = `${e.pointId}|${e.offsetMs}|${e.level}|${e.edge}`
+    if (seen.has(k)) return false
+    seen.add(k)
+    return true
+  })
+  const level = new Map<string, 0 | 1>()
+  const sorted = [...unique].sort((a, b) => Number(a.offsetMs) - Number(b.offsetMs))
+  for (const e of sorted) {
+    const point = String(e.pointId)
+    const cur = level.get(point) ?? 0
+    const edge = String(e.edge)
+    const want = Number(e.level) as 0 | 1
+    if (edge === 'rising') {
+      if (cur !== 0) levelErrors.push(`${id}: ${point}@${e.offsetMs} rising 前电平为 1（缺少 falling 复位）`)
+      if (want !== 1) levelErrors.push(`${id}: ${point}@${e.offsetMs} rising 但 level=${want}`)
+      level.set(point, 1)
+    } else if (edge === 'falling') {
+      if (cur !== 1) levelErrors.push(`${id}: ${point}@${e.offsetMs} falling 前电平为 0（缺少 rising）`)
+      if (want !== 0) levelErrors.push(`${id}: ${point}@${e.offsetMs} falling 但 level=${want}`)
+      level.set(point, 0)
+    } else {
+      levelErrors.push(`${id}: ${point}@${e.offsetMs} 非法 edge=${edge}`)
+    }
+  }
+}
+check('B16', '输入事件为物理合法的电平变化流（无连续 rising、无边沿缺失，G1-F02）',
+  levelErrors.length === 0,
+  levelErrors.length ? levelErrors.join('；') : `${cases.length} 个案例逐点位电平连续（snapshot 行不计入）`)
+
+/* --- B17：抖动分层标注（G1-F03） --- */
+
+const flickerBad: string[] = []
+for (const { data } of cases) {
+  const id = String(data.caseId)
+  const hasFlicker = ((data.expectedAnomalies as Json[]) ?? []).some((a) => String(a.code) === 'SIGNAL_FLICKER')
+  const layer = data.flickerLayer as Json | undefined
+  if (hasFlicker) {
+    if (!layer) flickerBad.push(`${id}: 含 SIGNAL_FLICKER 但缺少 flickerLayer 分层标注`)
+    else {
+      if (String(layer.layer) !== 'event-layer') flickerBad.push(`${id}: layer 应为 event-layer`)
+      if (String(layer.producedBy) !== 'derive-signal-rule') flickerBad.push(`${id}: producedBy 应为派生层信号规则`)
+      if (String(layer.timestampPolicy) !== 'raw-edge-times') flickerBad.push(`${id}: timestampPolicy 应为原始边沿时刻`)
+      if (String(layer.acquisitionVisibility) !== 'not-asserted') flickerBad.push(`${id}: 不得主张采集层可见性`)
+    }
+    const assumptionText = ((data.assumptions as string[]) ?? []).join(' ')
+    if (!/采集端捕获|事件层/.test(assumptionText)) flickerBad.push(`${id}: 假设未声明事件层前提`)
+  } else if (layer) {
+    flickerBad.push(`${id}: 无 SIGNAL_FLICKER 却声明了 flickerLayer`)
+  }
+}
+check('B17', '抖动案例标明事件层/采集层边界（G1-F03）', flickerBad.length === 0,
+  flickerBad.length ? flickerBad.join('；') : '含 SIGNAL_FLICKER 的案例均标注 layer=event-layer、派生层产生、原始边沿时刻、不主张采集层可见性')
+
+/* --- B18：冻结记录覆盖全部案例（G1-F05） --- */
+
+const freezeBad: string[] = []
+{
+  let text = ''
+  try {
+    text = readFileSync(FREEZE, 'utf8')
+  } catch {
+    freezeBad.push('缺少 docs/validation/baseline-freeze-record.md')
+  }
+  if (text) {
+    if (!/不能\*\*单独证明未被人为修改|不能单独证明未被人为修改/.test(text)) {
+      freezeBad.push('冻结记录未声明"摘要不能单独证明未被人为修改"')
+    }
+    if (!/## 3\. 审查确认/.test(text)) freezeBad.push('冻结记录缺少审查确认章节')
+    for (const { data } of cases) {
+      const cid = String(data.caseId)
+      const line = text.split('\n').find((l) => l.startsWith(`| ${cid} |`))
+      if (!line) {
+        freezeBad.push(`${cid} 未登记在冻结记录`)
+        continue
+      }
+      if (!line.includes(`v${data.caseVersion}`)) freezeBad.push(`${cid} 版本与冻结记录不一致（${data.caseVersion}）`)
+      if (!line.includes(String(data.baselineDigest))) freezeBad.push(`${cid} 摘要与冻结记录不一致`)
+      if (!/(BASE-\d+|CHG-\d+)/.test(line)) freezeBad.push(`${cid} 缺少变更引用`)
+    }
+  }
+}
+check('B18', '冻结记录覆盖全部案例且与当前版本/摘要一致，并声明摘要局限（G1-F05）',
+  freezeBad.length === 0,
+  freezeBad.length ? freezeBad.slice(0, 6).join('；') : `20 个案例的版本/摘要/变更引用与 docs/validation/baseline-freeze-record.md 一致`)
 
 /* ------------------------------ 输出 ------------------------------- */
 

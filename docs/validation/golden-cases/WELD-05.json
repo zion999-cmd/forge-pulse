@@ -1,6 +1,6 @@
 {
   "caseId": "WELD-05",
-  "caseVersion": 1,
+  "caseVersion": 2,
   "equipmentType": "welder",
   "scenario": "焊弧信号抖动（20ms/40ms 回跳，短于 50ms 去抖窗口）",
   "expectationStatus": "defined",
@@ -88,7 +88,8 @@
   ],
   "assumptions": [
     "20ms falling + 40ms rising 间隔 20ms < debounceMs 50",
-    "抖动不改变最终电平，不切分焊弧区间"
+    "抖动不改变最终电平，不切分焊弧区间",
+    "本案例假设抖动边沿已被采集端捕获（事件层）；100ms 轮询通常无法捕获 10–20ms 回跳，本案例不主张采集层可见性"
   ],
   "derivation": [
     "0ms DI-01↑ 起弧",
@@ -98,5 +99,13 @@
   ],
   "evidenceSource": "L3 手工推导：business-truth-baseline.md §3.3 + §2.5",
   "fieldVerified": false,
-  "baselineDigest": "dad861477abf5e7703e48fee67310f8864081c0eb941a7091428f5e1022dc10c"
+  "baselineDigest": "68558a295fbae5675560e0a28433a94360df7cd1623d9a1996c5acea2b49e379",
+  "flickerLayer": {
+    "layer": "event-layer",
+    "capturedBy": "assumed-captured-edge",
+    "producedBy": "derive-signal-rule",
+    "timestampPolicy": "raw-edge-times",
+    "acquisitionVisibility": "not-asserted",
+    "note": "本案例只验证事件层语义（已捕获抖动下的去抖/异常判定）；100ms 轮询下 10–20ms 回跳通常不可见，案例不主张采集层可见性"
+  }
 }

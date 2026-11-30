@@ -1,6 +1,6 @@
 {
   "caseId": "PRESS-09",
-  "caseVersion": 1,
+  "caseVersion": 2,
   "equipmentType": "press",
   "scenario": "事件乱序（投递顺序打乱，事实集合不变）",
   "expectationStatus": "defined",
@@ -28,6 +28,15 @@
       "offsetMs": 8400,
       "pointId": "press.bottom",
       "channel": "DI-02",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 3200,
+      "pointId": "press.start",
+      "channel": "DI-01",
       "level": 0,
       "edge": "falling",
       "origin": "transition",
@@ -155,9 +164,10 @@
     "6 条事件按 observedAt 排序：0 / 1800 / 2400 / 6000 / 7800 / 8400",
     "排序后时间线与 PRESS-02 完全一致",
     "→ 预期与 PRESS-02 相同：两个 ok 周期",
-    "乱序本身不得产生异常码（顺序问题属于采集质量问题，另行记录）"
+    "乱序本身不得产生异常码（顺序问题属于采集质量问题，另行记录）",
+    "3200ms DI-01↓ 复位（与 PRESS-02 同一事实集，仅投递顺序不同）"
   ],
   "evidenceSource": "L3 手工推导：business-truth-baseline.md §2.3 + 事件契约排序语义",
   "fieldVerified": false,
-  "baselineDigest": "087043c574f97fb49dc67dd62ac0ca030fd00cc655b27a5a7f34ead59ee3bc1c"
+  "baselineDigest": "3f06c79bc05729576f9f0b15619d4e494f698cf1621aa0f7e6ab3d6361028463"
 }
