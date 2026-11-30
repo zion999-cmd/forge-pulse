@@ -168,10 +168,12 @@ function validateBindings(
     capabilityIndex.set(capability.pointId, capability)
   })
 
-  // F02：只使用目标设备的绑定；其它设备的绑定被忽略（同一 Profile 可被多设备复用）
+  // F02 + F05：只使用「目标设备 + 目标 Profile 版本」的绑定；
+  // 其它设备或其它版本的绑定被忽略（不得进入 resolvedRoles，也不得误判为冲突）
   const byRole = new Map<string, RoleBinding[]>()
   bindings.forEach((binding, index) => {
     if (binding.equipmentId !== targetEquipmentId) return
+    if (binding.profileVersionId !== profile.profileVersionId) return
     const path = `roleBindings[${index}]`
     if (!roleIndex.has(binding.roleKey)) {
       issues.push(ISSUE_CODES.ROLE_NOT_FOUND, `${path}.roleKey`, `绑定了 Profile 中不存在的角色 ${binding.roleKey}`, binding.roleKey)
@@ -660,17 +662,15 @@ function validateTimeline(
   targetEquipmentId: string,
   issues: Issues,
 ): EquipmentProcessAssignment[] {
-  const rows = [...timeline]
+  /**
+   * F05 + F06：只处理「目标设备 + 目标 Profile 版本」的时间线条目。
+   * 其它设备或其它版本的条目属于不同的编译上下文，既不是错误，也不进入本次计划与摘要。
+   */
+  const rows = timeline.filter(
+    (row) => row.equipmentId === targetEquipmentId && row.profileVersionId === profile.profileVersionId,
+  )
   rows.forEach((row, index) => {
     const path = `effectiveTimeline[${index}]`
-    if (row.profileVersionId !== profile.profileVersionId) {
-      issues.push(
-        ISSUE_CODES.PROCESS_REFERENCE_MISSING,
-        `${path}.profileVersionId`,
-        `时间线引用的 Profile ${row.profileVersionId} 与编译目标不一致`,
-        row.assignmentId,
-      )
-    }
     if (row.effectiveTo !== null && row.effectiveTo <= row.effectiveFrom) {
       issues.push(
         ISSUE_CODES.EFFECTIVE_INTERVAL_INVALID,
@@ -681,9 +681,8 @@ function validateTimeline(
     }
   })
 
-  // 只针对目标设备检查重叠（同一 Profile 可被其它设备按各自时间线使用）
-  const own = rows.filter((row) => row.equipmentId === targetEquipmentId)
-  const sortedOwn = [...own].sort((a, b) => a.effectiveFrom - b.effectiveFrom)
+  // 重叠检测只在同一（设备, 版本）上下文内进行
+  const sortedOwn = [...rows].sort((a, b) => a.effectiveFrom - b.effectiveFrom)
   for (let i = 1; i < sortedOwn.length; i += 1) {
     const prev = sortedOwn[i - 1]
     const current = sortedOwn[i]
@@ -801,13 +800,29 @@ function compileInternal(
 
   // 步骤 9–10：稳定排序的编译结果 + 规范化摘要（F04：摘要含目标设备身份）
   const resolvedRolesSorted = [...resolvedRoles.values()].sort(byKeyAsc((role) => role.roleKey))
+  /**
+   * F06：设备实例摘要隔离。
+   * 只纳入与本次编译计划相关的输入子集：
+   *  - 绑定：目标设备 + 目标 Profile 版本；
+   *  - 信号能力：目标设备且被本次解析使用的点位；
+   *  - 时间线：目标设备 + 目标 Profile 版本（即计划内的 effectiveTimeline）。
+   * 其它设备/版本的新增、删除或调整不会改变本设备的摘要。
+   */
+  const relevantBindings = bindingsValidation.items.filter(
+    (binding) => binding.equipmentId === targetEquipmentId && binding.profileVersionId === profile.profileVersionId,
+  )
+  const usedPointIds = new Set([...resolvedRoles.values()].map((role) => role.pointId))
+  const relevantCapabilities = capabilitiesValidation.items.filter(
+    (capability) => capability.equipmentId === targetEquipmentId && usedPointIds.has(capability.pointId),
+  )
+
   const canonicalDigest = options.digest.sha256Hex(
     new TextEncoder().encode(
       buildDigestInput({
         equipmentId: targetEquipmentId,
         profile,
-        roleBindings: bindingsValidation.items,
-        signalCapabilities: capabilitiesValidation.items,
+        roleBindings: relevantBindings,
+        signalCapabilities: relevantCapabilities,
         effectiveTimeline: sortedTimeline,
       }),
     ),

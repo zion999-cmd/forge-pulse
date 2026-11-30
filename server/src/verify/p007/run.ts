@@ -1048,6 +1048,248 @@ await scenario('F04-3', 'sequence 顺序改变与语义变化都必须改变摘�
 })
 
 /* ================================================================== */
+/* R01 · F05 Profile 版本隔离                                          */
+/* ================================================================== */
+
+function twoVersionInput() {
+  const base = fixtures.pressTwoSignals()
+  const equipmentId = base.equipmentId
+  const v1Id = base.profile.profileVersionId
+  const v2Id = `${v1Id}-v2`
+  const from = base.effectiveTimeline[0].effectiveFrom
+
+  const profileV2 = { ...base.profile, profileVersionId: v2Id, revision: 2 } as ProcessProfileVersion
+
+  // v1 绑定指向不存在的点位（若被误用会触发 SIGNAL_POINT_NOT_FOUND）
+  const staleV1Bindings: RoleBinding[] = base.roleBindings.map((binding, index) => ({
+    ...binding,
+    bindingId: `v1-stale-${index + 1}`,
+    pointId: `press01.di9${index + 1}`,
+  }))
+
+  const v2Bindings: RoleBinding[] = base.roleBindings.map((binding, index) => ({
+    ...binding,
+    bindingId: `v2-${index + 1}`,
+    profileVersionId: v2Id,
+    pointId: index === 0 ? 'press01.di21' : 'press01.di22',
+  }))
+
+  const signalCapabilities: SignalCapability[] = [
+    ...base.signalCapabilities,
+    { pointId: 'press01.di21', equipmentId, signalType: 'boolean', sampleMode: 'polling' },
+    { pointId: 'press01.di22', equipmentId, signalType: 'boolean', sampleMode: 'polling' },
+  ]
+
+  const effectiveTimeline: EquipmentProcessAssignment[] = [
+    { assignmentId: 'a-v1', equipmentId, profileVersionId: v1Id, effectiveFrom: from, effectiveTo: from + 1000 },
+    { assignmentId: 'a-v2', equipmentId, profileVersionId: v2Id, effectiveFrom: from + 1000, effectiveTo: null },
+  ]
+
+  return { base, equipmentId, v1Id, v2Id, profileV2, staleV1Bindings, v2Bindings, signalCapabilities, effectiveTimeline }
+}
+
+await scenario('F05-1', '同设备多版本：只解析目标版本的绑定与时间线', () => {
+  const t = twoVersionInput()
+  const result = expectOk(
+    compile(
+      {
+        profile: t.profileV2,
+        roleBindings: [...t.staleV1Bindings, ...t.v2Bindings],
+        signalCapabilities: t.signalCapabilities,
+        effectiveTimeline: t.effectiveTimeline,
+      },
+      t.equipmentId,
+    ),
+  )
+  const points = result.plan.resolvedRoles.map((role) => role.pointId).sort()
+  assert(points.join() === 'press01.di21,press01.di22', `解析到非目标版本点位：${points.join()}`)
+  assert(result.plan.effectiveTimeline.length === 1, `时间线条目 ${result.plan.effectiveTimeline.length} ≠ 1`)
+  assert(result.plan.effectiveTimeline[0].assignmentId === 'a-v2', '计划时间线未限定到目标版本')
+  return `v2 解析 ${points.join(',')}；时间线仅 a-v2（v1 旧绑定被忽略，未触发 SIGNAL_POINT_NOT_FOUND）`
+})
+
+await scenario('F05-2', '同设备同角色跨版本不误判绑定冲突', () => {
+  const t = twoVersionInput()
+  const v1Bindings: RoleBinding[] = t.base.roleBindings.map((binding, index) => ({
+    ...binding,
+    bindingId: `v1-ok-${index + 1}`,
+  }))
+  const result = expectOk(
+    compile(
+      {
+        profile: t.profileV2,
+        roleBindings: [...v1Bindings, ...t.v2Bindings],
+        signalCapabilities: t.signalCapabilities,
+        effectiveTimeline: t.effectiveTimeline,
+      },
+      t.equipmentId,
+    ),
+  )
+  assert(result.plan.resolvedRoles.length === 2, `角色数 ${result.plan.resolvedRoles.length} ≠ 2`)
+  return 'v1 + v2 同角色绑定共存 → 无 ROLE_BINDING_CONFLICT（各自版本独立）'
+})
+
+await scenario('F05-3', '旧版本绑定不得被借用来补新版本缺口', () => {
+  const t = twoVersionInput()
+  const result = compile(
+    {
+      profile: t.profileV2,
+      roleBindings: t.staleV1Bindings, // 只有 v1 绑定
+      signalCapabilities: t.signalCapabilities,
+      effectiveTimeline: t.effectiveTimeline,
+    },
+    t.equipmentId,
+  )
+  expectFail(result, 'ROLE_BINDING_MISSING', 'roles.press.start')
+  return '仅存在 v1 绑定时编译 v2 → ROLE_BINDING_MISSING（不回退旧版本）'
+})
+
+/* ================================================================== */
+/* R01 · F06 设备实例摘要隔离                                          */
+/* ================================================================== */
+
+await scenario('F06-1', '设备 B 的增删改不影响设备 A 的计划与摘要', () => {
+  const shared = fixtures.sharedProfileOnTwoDevices()
+  const onlyA = {
+    profile: clone(shared.profile),
+    roleBindings: shared.roleBindings.filter((b) => b.equipmentId === shared.equipmentA).map(clone),
+    signalCapabilities: shared.signalCapabilities.filter((c) => c.equipmentId === shared.equipmentA).map(clone),
+    effectiveTimeline: shared.effectiveTimeline.filter((a) => a.equipmentId === shared.equipmentA).map(clone),
+  }
+  const withB = {
+    profile: clone(shared.profile),
+    roleBindings: clone(shared.roleBindings),
+    signalCapabilities: clone(shared.signalCapabilities),
+    effectiveTimeline: clone(shared.effectiveTimeline),
+  }
+  const a1 = expectOk(compile(onlyA, shared.equipmentA))
+  const a2 = expectOk(compile(withB, shared.equipmentA))
+  assert(a1.plan.canonicalDigest === a2.plan.canonicalDigest, 'B 的存在改变了 A 的摘要')
+  assert(JSON.stringify(a1.plan) === JSON.stringify(a2.plan), 'B 的存在改变了 A 的计划')
+
+  // 设备 B 大幅变化（换点位 + 换能力 + 换时间线）后，A 的摘要仍不变
+  const bChanged = {
+    profile: clone(shared.profile),
+    roleBindings: clone(shared.roleBindings).map((b) =>
+      b.equipmentId === shared.equipmentB ? { ...b, pointId: `pressB01.di1${b.roleKey === 'press.start' ? 1 : 2}` } : b,
+    ),
+    signalCapabilities: clone(shared.signalCapabilities).map((c) =>
+      c.equipmentId === shared.equipmentB
+        ? { ...c, pointId: `pressB01.di1${c.pointId.endsWith('01') ? 1 : 2}`, sampleMode: 'edge-interrupt' as const }
+        : c,
+    ),
+    effectiveTimeline: clone(shared.effectiveTimeline).map((row) =>
+      row.equipmentId === shared.equipmentB ? { ...row, effectiveFrom: row.effectiveFrom + 5000 } : row,
+    ),
+  }
+  const a3 = expectOk(compile(bChanged, shared.equipmentA))
+  assert(a3.plan.canonicalDigest === a1.plan.canonicalDigest, 'B 的实质变化影响了 A 的摘要')
+  return 'B 缺席 / 存在 / 实质变更 → A 的计划与摘要完全一致'
+})
+
+await scenario('F06-2', '设备 A 的有效绑定/能力/时间线变化必须改变摘要', () => {
+  const shared = fixtures.sharedProfileOnTwoDevices()
+  const baseInput = {
+    profile: clone(shared.profile),
+    roleBindings: clone(shared.roleBindings),
+    signalCapabilities: clone(shared.signalCapabilities),
+    effectiveTimeline: clone(shared.effectiveTimeline),
+  }
+  const base = expectOk(compile(baseInput, shared.equipmentA)).plan.canonicalDigest
+
+  // (a) 绑定点位变化（同时提供对应能力，保证可编译）
+  const rebind = clone(baseInput)
+  rebind.roleBindings = rebind.roleBindings.map((b) =>
+    b.equipmentId === shared.equipmentA && b.roleKey === 'press.bottom' ? { ...b, pointId: 'pressA01.di12' } : b,
+  )
+  rebind.signalCapabilities = [
+    ...rebind.signalCapabilities,
+    { pointId: 'pressA01.di12', equipmentId: shared.equipmentA, signalType: 'boolean' },
+  ]
+  const rebound = expectOk(compile(rebind, shared.equipmentA)).plan.canonicalDigest
+  assert(rebound !== base, '绑定变化未改变摘要')
+
+  // (b) 已使用能力的属性变化
+  const capChanged = clone(baseInput)
+  capChanged.signalCapabilities = capChanged.signalCapabilities.map((c) =>
+    c.equipmentId === shared.equipmentA && c.pointId === 'pressA01.di01'
+      ? { ...c, sampleMode: 'edge-interrupt' as const }
+      : c,
+  )
+  const capDigest = expectOk(compile(capChanged, shared.equipmentA)).plan.canonicalDigest
+  assert(capDigest !== base, '能力属性变化未改变摘要')
+
+  // (c) 生效区间变化
+  const timelineChanged = clone(baseInput)
+  timelineChanged.effectiveTimeline = timelineChanged.effectiveTimeline.map((row) =>
+    row.equipmentId === shared.equipmentA ? { ...row, effectiveFrom: row.effectiveFrom + 1 } : row,
+  )
+  const timelineDigest = expectOk(compile(timelineChanged, shared.equipmentA)).plan.canonicalDigest
+  assert(timelineDigest !== base, '生效区间变化未改变摘要')
+
+  return 'A 的绑定 / 已用能力 / 生效区间变化 → 摘要分别改变'
+})
+
+await scenario('F06-3', '设备 A 未参与计划的点位噪声不进入摘要', () => {
+  const shared = fixtures.sharedProfileOnTwoDevices()
+  const baseInput = {
+    profile: clone(shared.profile),
+    roleBindings: clone(shared.roleBindings),
+    signalCapabilities: clone(shared.signalCapabilities),
+    effectiveTimeline: clone(shared.effectiveTimeline),
+  }
+  const base = expectOk(compile(baseInput, shared.equipmentA)).plan.canonicalDigest
+
+  const withNoise = clone(baseInput)
+  withNoise.signalCapabilities = [
+    ...withNoise.signalCapabilities,
+    { pointId: 'pressA01.ai99', equipmentId: shared.equipmentA, signalType: 'number', unit: 'N·m', calibrated: true },
+  ]
+  const noiseDigest = expectOk(compile(withNoise, shared.equipmentA)).plan.canonicalDigest
+  assert(noiseDigest === base, '未参与计划的点位噪声改变了摘要')
+  return '额外未绑定点位不影响摘要（摘要只含计划相关输入）'
+})
+
+/* ================================================================== */
+/* R01 · F07 可选字段结构校验                                          */
+/* ================================================================== */
+
+await scenario('F07-1', 'metricReferences 缺省时按可选字段处理', () => {
+  const input = pressInput()
+  // 阶段不再引用指标 → 指标定义整体成为可选字段
+  const phases = input.profile.phases.map((phase) => ({ ...phase, metricDefinitionIds: [] }))
+  const withoutMetrics = { ...input.profile, phases } as Record<string, unknown>
+  delete withoutMetrics.metricReferences
+  const result = expectOk(compile({ ...input, profile: withoutMetrics as unknown as ProcessProfileVersion }))
+  assert(result.plan.compiledPhases.length === 2, '缺省 metricReferences 时编译结果异常')
+  return 'metricReferences 缺省（阶段不引用指标）→ 编译通过（可选字段）'
+})
+
+await scenario('F07-2', 'metricReferences 显式错误类型必须结构化报错', () => {
+  const input = pressInput()
+  const badShapes: { label: string; value: unknown }[] = [
+    { label: '对象', value: { metricId: 'm-x' } },
+    { label: '字符串', value: 'm-x' },
+    { label: '数字', value: 42 },
+    { label: 'null', value: null },
+  ]
+  for (const shape of badShapes) {
+    const result = compile({
+      ...input,
+      profile: { ...input.profile, metricReferences: shape.value } as unknown as ProcessProfileVersion,
+    })
+    expectFail(result, 'PROFILE_FIELD_INVALID', 'metricReferences')
+  }
+  // 数组元素类型错误同样要报错，而不是静默丢弃
+  const badElement = compile({
+    ...input,
+    profile: { ...input.profile, metricReferences: [{ metricId: 'm-x' }] } as unknown as ProcessProfileVersion,
+  })
+  expectFail(badElement, 'PROFILE_FIELD_INVALID', 'metricReferences[0].name')
+  return `${badShapes.length} 类错误容器 + 1 类错误元素 → PROFILE_FIELD_INVALID（不静默转空数组）`
+})
+
+/* ================================================================== */
 /* AC 配置表达验收                                                     */
 /* ================================================================== */
 

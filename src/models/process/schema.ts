@@ -698,7 +698,24 @@ export function validateProcessProfile(raw: unknown): ProfileValidationResult {
   const actions = raw.actions as unknown[]
   const cycles = raw.cycles as unknown[]
   const states = raw.operatingStates as unknown[]
-  const metricRefs = Array.isArray(raw.metricReferences) ? (raw.metricReferences as unknown[]) : []
+  /**
+   * F07：`metricReferences` 是可选字段。
+   *  - 缺失（undefined）→ 允许，按空集合处理；
+   *  - 数组 → 逐项校验；
+   *  - 显式给出其它类型（对象/字符串/数字/null）→ `PROFILE_FIELD_INVALID`，不得静默转为空数组。
+   */
+  let metricRefs: unknown[] = []
+  if (raw.metricReferences !== undefined) {
+    if (!Array.isArray(raw.metricReferences)) {
+      out.error(
+        ISSUE_CODES.PROFILE_FIELD_INVALID,
+        'metricReferences',
+        `metricReferences 必须是数组（可选字段缺失可省略），收到 ${raw.metricReferences === null ? 'null' : typeof raw.metricReferences}`,
+      )
+    } else {
+      metricRefs = raw.metricReferences as unknown[]
+    }
+  }
 
   /* 角色 */
   const roleKeys = new Map<string, number>()

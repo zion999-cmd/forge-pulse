@@ -24,7 +24,7 @@
 | P005.3 | Observability / Replay & Recovery Engineering Foundation | **已完成（含 F01–F05、R12–R14、R15–R16、F01–F03 复审修正）**：26/26 验收；八套回归全绿 | `docs/handoffs/P005.3.md`、`docs/p005-3-verification.md`、`docs/architecture/observability.md` |
 | P005.3.1 | Independent Business Validation & Evidence | **Gate 1 ✅ / Gate 2 ✅ / Gate 3 ✅ / Gate 4 已交付待审**：独立工艺定义 + 20 冻结案例 + 真实链路比对（PASS 5 / FAIL 14 / BLOCKED 1，114 条差异）+ 测试有效性审计 8 项发现 + 工作包 E/F/H（时间精度模型、OEE 可计算性矩阵 17 项、产品方向输入）+ 22 项现场待确认；OEE/Availability/Performance/Quality 当前**不可计算** |
 | P006 | Standard Business Capability & Configurable Process Architecture | **已完成（架构侧技术验收 PASS，批准技术结案）**：Gate 1 冻结（摘要未变）/ Gate 2 通过 / Gate 3 决策收口（ADAPT·REJECT·INTEGRATE）/ Gate 4 实施架构归档（`23299a90…`）；交付物为**架构设计与实施规划**，无生产功能实现；项目负责人批准仍待签署；**P007 尚未启动** | `docs/handoffs/P006.md`、`docs/P006-GATE1-FREEZE.md`、`docs/P006-GATE3-DECISION.md`、`docs/P006-GATE4-FREEZE.md` |
-| P007 | 通用工艺配置契约与编译器 | **已实施 + R01 整改（F01–F04），待独立复审**：`src/models/process/` + `verify:p007` **49/49**（H1 + V01–V26 + F01-1…4 + F02-1…4 + F03-1…4 + F04-1…3 + AC 七项）；完整结构校验/设备实例隔离（`options.equipmentId`）/条件类型语义/定义数组规范化摘要；未接入生产派生，114 条冻结差异与证据哈希不变 | `docs/handoffs/P007.md`、`docs/p007-verification.md`、`src/models/process/` |
+| P007 | 通用工艺配置契约与编译器 | **已实施 + R01 整改（F01–F04）+ 二次补强（F05–F07），待独立复审**：`src/models/process/` + `verify:p007` **57/57**（H1 + V01–V26 + F01-1…4 + F02-1…4 + F03-1…4 + F04-1…3 + F05-1…3 + F06-1…3 + F07-1…2 + AC 七项）；完整结构校验、设备+版本绑定隔离、设备实例摘要隔离、条件类型语义、定义数组规范化摘要、可选字段严格校验；未接入生产派生，114 条冻结差异与证据哈希不变 | `docs/handoffs/P007.md`、`docs/p007-verification.md`、`src/models/process/` |
 
 > P000 的「P001 待独立核验」已于 2026-11-28 在干净克隆完成，结论见 `docs/handoffs/P001.md` §2。
 
@@ -189,6 +189,7 @@
 | 2026-11-29 | P005.3 完成：pino 结构化日志（字段/错误分类/脱敏/AsyncLocalStorage 关联）、运行指标与分层健康检查、Replay Manifest/Engine（只读隔离、确定性摘要、verify/compare、有界）、投递与时间质量诊断、配置审计（与生效同事务）、SIGTERM 优雅停机、AGENTS.md 工程规范；14/14 |
 | 2026-11-29 | P005.3 复审修收 F01–F05：验证结果与执行状态分离、Manifest 输入漂移检测、Compare 限定单设备、健康未知语义、回滚独立审计；19/19 |
 | 2026-11-29 | P005.3 复审修收 R12–R14：Compare 参数持久化与不可复现错误、漂移校验与计算共用同一事件快照、Verify 严格限定请求设备；并修复 manifest 未回写 event_count/event_digest 导致重跑误判漂移；22/22 |
+| 2026-11-30 | P007.R01 二次补强（F05–F07）：绑定与时间线按（设备+Profile 版本）双匹配（旧版本绑定不进入 resolvedRoles、不误判冲突、不回退补缺）；`canonicalDigest` 只纳入计划相关输入（设备 B 的增删改不影响 A，A 的绑定/已用能力/生效区间变化仍改变摘要）；`metricReferences` 缺省可用但错误类型必须 `PROFILE_FIELD_INVALID`；`verify:p007` 49→**57** 全通过，旧回归与 114 条差异/证据哈希不变 |
 | 2026-11-30 | P007.R01 定点整改（F01–F04）：①完整运行时结构校验（M2–M4 字段/元素类型 + 三类外部输入 + 异常转 issues）；②设备实例绑定隔离（`CompileOptions.equipmentId` 必填、跨设备错绑 `SIGNAL_POINT_NOT_OWNED`、同名角色不再误报冲突）；③严格类型与条件语义（edge→boolean、level.equals 同类型、threshold 需单位+标定、被引用 optional 角色必须绑定）；④定义数组按稳定 ID 规范化、嵌套集合排序、拓扑序稳定、摘要含设备身份；`verify:p007` 34→**49** 项全通过，旧回归与 114 条冻结差异不变 |
 | 2026-11-30 | P007 实施：新增设备无关工艺配置契约与编译器（`src/models/process/`），17 个结构/引用/DAG/时间线/策略类错误码、确定性 SHA-256 摘要（注入式）、10 类条件判别联合；`verify:p007` 34/34；AC-05 第三类设备零专用代码；未接入生产派生，旧回归与 P005.3.1 冻结证据无变化 |
 | 2026-11-30 | P006 最终状态收口：架构侧独立审查 **P006 PASS，批准技术结案**（审查基线 `4ffdd5b`）；Gate 4 冻结记录登记技术验收通过、项目负责人批准仍待签署；Handoff 统一 Gate 1–4 为完成并说明"架构设计与实施规划交付，非生产功能实现"；P007 尚未启动 |

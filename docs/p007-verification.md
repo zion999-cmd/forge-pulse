@@ -1,8 +1,8 @@
 # P007 验证记录（自动生成）
 
-- 执行时间：2026-11-30T12:15:13.194Z
+- 执行时间：2026-11-30T12:37:52.811Z
 - 命令：`npm run verify:p007`
-- 结果：**49/49 通过，0 失败**
+- 结果：**57/57 通过，0 失败**
 - 覆盖：H1 摘要适配器自检、V01–V26 断言矩阵、AC-01/02/03/04/05/11/12 配置表达验收
 
 | 检查 | 内容 | 结果 | 说明 |
@@ -49,6 +49,14 @@
 | F04-1 | 定义数组重排不改变计划与摘要 | PASS | roles/conditions/phases/actions/cycles 逆序 → 计划与摘要完全一致 |
 | F04-2 | 条件乱序不改变稳定拓扑序 | PASS | 拓扑序稳定：c-bottom-fall → c-bottom-rise → c-chain-1 …（含 7 个条件） |
 | F04-3 | sequence 顺序改变与语义变化都必须改变摘要 | PASS | sequence 改序与 maxDurationMs 变更均改变摘要（无摘要碰撞） |
+| F05-1 | 同设备多版本：只解析目标版本的绑定与时间线 | PASS | v2 解析 press01.di21,press01.di22；时间线仅 a-v2（v1 旧绑定被忽略，未触发 SIGNAL_POINT_NOT_FOUND） |
+| F05-2 | 同设备同角色跨版本不误判绑定冲突 | PASS | v1 + v2 同角色绑定共存 → 无 ROLE_BINDING_CONFLICT（各自版本独立） |
+| F05-3 | 旧版本绑定不得被借用来补新版本缺口 | PASS | 仅存在 v1 绑定时编译 v2 → ROLE_BINDING_MISSING（不回退旧版本） |
+| F06-1 | 设备 B 的增删改不影响设备 A 的计划与摘要 | PASS | B 缺席 / 存在 / 实质变更 → A 的计划与摘要完全一致 |
+| F06-2 | 设备 A 的有效绑定/能力/时间线变化必须改变摘要 | PASS | A 的绑定 / 已用能力 / 生效区间变化 → 摘要分别改变 |
+| F06-3 | 设备 A 未参与计划的点位噪声不进入摘要 | PASS | 额外未绑定点位不影响摘要（摘要只含计划相关输入） |
+| F07-1 | metricReferences 缺省时按可选字段处理 | PASS | metricReferences 缺省（阶段不引用指标）→ 编译通过（可选字段） |
+| F07-2 | metricReferences 显式错误类型必须结构化报错 | PASS | 4 类错误容器 + 1 类错误元素 → PROFILE_FIELD_INVALID（不静默转空数组） |
 | AC-01 | 配置表达验收 AC-01 | PASS | 压力机两个逻辑信号（下压/到底） → phases=2 actions=1 cycles=1 |
 | AC-02 | 配置表达验收 AC-02 | PASS | 压力机增加上死点信号（第三个角色） → phases=3 actions=1 cycles=1 |
 | AC-03 | 配置表达验收 AC-03 | PASS | 对焊机仅焊弧信号 → phases=1 actions=1 cycles=1 |
