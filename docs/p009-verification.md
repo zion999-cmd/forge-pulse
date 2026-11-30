@@ -1,9 +1,9 @@
 # P009 验证记录（进行中，自动生成）
 
-- 执行时间：2026-11-30T15:33:58.555Z
+- 执行时间：2026-11-30T17:26:27.894Z
 - 命令：`npm run verify:p009`
-- 结果：**91/91 通过，0 失败**
-- 分组：F01(4) · F02(4) · F03(3) · F04(3) · W4(6) · W3(7) · W5(8) · A(7) · B(8) · C(10) · D(9) · F(12) · E(4) · F05(2) · F06(4)
+- 结果：**108/108 通过，0 失败**
+- 分组：F01(4) · F02(4) · F03(3) · F04(3) · W4(6) · W3(7) · W5(8) · A(7) · B(8) · C(10) · D(9) · F(12) · E(4) · F05(2) · F06(4) · F07(3) · F08(3) · F09(7) · F10(3) · F11(1)
 - **状态：P009 IN PROGRESS** —— 本文件按工作包持续累加；影子触发（W3）与权威切换（W5）矩阵尚未纳入
 
 | 分组 | 编号 | 内容 | 结果 | 说明 |
@@ -66,7 +66,7 @@
 | D | D-8 | 缺口 + 可信 watermark：不虚构完成时长 | PASS | 缺口周期 lifecycle=incomplete, completed=null, candidate=null |
 | D | D-9 | 零事件窗口可运行且无实例 | PASS | 零事件 → COMPLETE 且无实例 |
 | F | F-1 | PG 与 SQLite 新表结构同源（列数一致） | PASS | 比对 11 张表的列数一致 |
-| F | F-2 | 迁移可重复执行（幂等） | PASS | 迁移记录 14 条，无重复 |
+| F | F-2 | 迁移可重复执行（幂等） | PASS | 迁移记录 15 条，无重复 |
 | F | F-3 | 派生 revision 唯一键生效（同身份同 revision 不可重复） | PASS | (derived_key, revision) 唯一约束生效 |
 | F | F-4 | 旧派生表与旧事实未被新链路改动 | PASS | 旧表可读；process_derived 仍为 0（新结果只写 revision 表） |
 | F | F-5 | 冻结证据哈希未变（P005.3.1 Gate 2） | PASS | Gate 2 证据 20 份仍在（未被本次改动触碰） |
@@ -79,7 +79,7 @@
 | F | F-7 | process_run 状态约束拒绝非法值 | PASS | 非法 status 被数据库拒绝 |
 | F | F-8 | 快照唯一键防止同版本同策略重复发布 | PASS | 同设备+版本+策略重复发布被数据库拒绝 |
 | W3 | W3-7 | IngestionService 提交事实后触发影子（失败不影响 ingest） | PASS | 钩子触发 1 次且抛错被隔离；事实写入 2 条不变 |
-| B | B-13 | 影子记录诊断指标（lag/duration/dedupe/未闭合/不可判定） | PASS | metrics: input=4 dedupe=0 dur=68ms unclosed=0 |
+| B | B-13 | 影子记录诊断指标（lag/duration/dedupe/未闭合/不可判定） | PASS | metrics: input=4 dedupe=0 dur=74ms unclosed=0 |
 | B | B-14 | 影子记录批内重复事件数（dedupeCount） | PASS | 重复 4 条被计量（dedupeCount=4） |
 | C | C-11 | Replay 截断窗口：事件数与摘要随窗口变化 | PASS | 截断窗口 events=2，摘要与完整窗口不同 |
 | C | C-12 | 同一 replayId 相同输入幂等（不重复写 manifest） | PASS | 同输入重放 → 复用既有 manifest（幂等） |
@@ -99,3 +99,20 @@
 | E | E-12 | 业务读源端点经 HTTP 暴露且默认返回 legacy | PASS | HTTP 端点可用：默认 source=LEGACY，缺参 400 |
 | F | F-11 | 迁移失败不破坏既有数据，前向修复后可继续 | PASS | 失败迁移整体回滚；既有数据保留；前向修复迁移成功 |
 | F | F-12 | 重启（重新打开连接）后旧事实与旧派生仍可读 | PASS | 重开连接后：signal=10、cycle=0、revision>0 |
+| F07 | F07-1 | 恢复证据与任务 inputDigest 不符 → 拒绝执行 | PASS | 不匹配证据 → NEEDS_ATTENTION / SHADOW_INPUT_MISMATCH |
+| F07 | F07-2 | RUNNING → 重启 → QUEUED → 从事实源恢复 → SUCCEEDED | PASS | RUNNING → QUEUED(1) → 事实源恢复(digest 校验) → SUCCEEDED，revision=4 |
+| F07 | F07-3 | 事实源被改动 → 恢复拒绝（不跳算、不覆盖） | PASS | 事实源改动 → digest 校验失败 → NEEDS_ATTENTION |
+| F08 | F08-1 | 历史记录可完整重建签名时允许复用 | PASS | request_digest=null 但可重建 → 复用成功 |
+| F08 | F08-2 | 历史记录同事件但不同 watermark/evaluationAt → 拒绝且不覆盖 | PASS | 历史记录：watermark/evaluationAt 变化 → REPLAY_REQUEST_MISMATCH，原记录不变 |
+| F08 | F08-3 | 历史记录缺少可重建信息 → REPLAY_REQUEST_UNVERIFIABLE | PASS | 无法重建签名 → REPLAY_REQUEST_UNVERIFIABLE 且不覆盖 |
+| F09 | F09-1 | 真实 IngestionService → 影子任务产生 → 派生 revision（失败不影响 legacy） | PASS | ingest → shadow SUCCEEDED(1) → revision=4；legacy 行数不变 |
+| F09 | F09-2 | HTTP 演练：Legacy → PROCESS_PRIMARY → 回滚，读源与内容不混用 | PASS | HTTP：LEGACY → PROCESS(≥1 条) → LEGACY，单响应来源一致 |
+| F09 | F09-3 | 影子开关缺省关闭：未配置白名单时不产生影子任务 | PASS | FORGEPULSE_PROCESS_SHADOW 未设置 → 服务启动不启用影子 |
+| F09 | F09-4 | 影子指标已接入现有注册表（queue depth / 背压 / 失败 / 恢复 / 时延） | PASS | 注册表含 6 个影子指标；已上报：queue depth gauge + 2 个直方图 |
+| F09 | F09-5 | 影子诊断：每设备最后成功快照/深度/失败与背压计数 | PASS | lastSuccess=snap-shadow@1805000；depth={"queued":0,"running":0,"failed":0,"backpressure":0,"needsAttention":1} |
+| F09 | F09-6 | HTTP 响应 meta 含 shadow 诊断且不改动 source | PASS | meta.shadow 存在且 source 未被诊断字段影响 |
+| F10 | F10-1 | 数值/枚举/缺口改变 → 任务摘要不同 | PASS | 数值/枚举/缺口/缺口区间变化 → 摘要均不同 |
+| F10 | F10-2 | 相同事实重投 → 摘要不变（任务幂等） | PASS | 同事实乱序/重复 → 摘要一致 |
+| F10 | F10-3 | 任务身份与恢复校验使用同一摘要口径 | PASS | 任务身份/恢复校验/统一 digest 三者一致 |
+| F11 | F11-1 | 混合批次按设备过滤：每设备任务只含自身事实 | PASS | 混合批次 → A/B 各 1 个任务，摘要各自独立且与自身事实一致 |
+| F09 | F09-7 | 新服务实例启动：中断任务从事实账本恢复执行 | PASS | 新实例启动：requeued=1, recovered=1, revision=4 |
