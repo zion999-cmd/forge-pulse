@@ -614,3 +614,121 @@ CREATE TABLE IF NOT EXISTS config_audit (
 
 CREATE INDEX IF NOT EXISTS idx_config_audit_target ON config_audit (target_kind, target_id, at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_config_audit_time ON config_audit (at_ms DESC);
+
+-- ==================================================================
+-- P009 · 版本化工艺内核持久化（影子 / Process Replay / 权威路由）
+-- ==================================================================
+
+CREATE TABLE IF NOT EXISTS process_snapshot (
+  snapshot_id        TEXT PRIMARY KEY,
+  equipment_id       TEXT NOT NULL,
+  profile_version_id TEXT NOT NULL,
+  profile_json       JSONB NOT NULL,
+  plan_json          JSONB NOT NULL,
+  bindings_json      JSONB NOT NULL,
+  capabilities_json  JSONB NOT NULL,
+  plan_digest        TEXT NOT NULL,
+  policy_json        JSONB NOT NULL,
+  policy_digest      TEXT NOT NULL,
+  policy_version     TEXT NOT NULL,
+  engine_version     TEXT NOT NULL,
+  ordering_version   TEXT NOT NULL,
+  effective_from_ms  BIGINT NOT NULL,
+  effective_to_ms    BIGINT,
+  approved_by        TEXT,
+  published_at_ms    BIGINT NOT NULL,
+  content_digest     TEXT NOT NULL,
+  UNIQUE (equipment_id, profile_version_id, policy_digest)
+);
+
+CREATE TABLE IF NOT EXISTS process_run (
+  run_id           TEXT PRIMARY KEY,
+  mode             TEXT NOT NULL CHECK (mode IN ('SHADOW', 'REPLAY', 'PRIMARY_VALIDATION')),
+  equipment_id     TEXT NOT NULL,
+  snapshot_id      TEXT NOT NULL,
+  from_ms          BIGINT NOT NULL,
+  to_ms            BIGINT NOT NULL,
+  evaluation_at_ms BIGINT NOT NULL,
+  watermark_ms     BIGINT,
+  input_digest     TEXT NOT NULL,
+  status           TEXT NOT NULL CHECK (status IN ('COMPLETE', 'PROVISIONAL', 'INDETERMINATE', 'FAILED')),
+  error_code       TEXT,
+  result_digest    TEXT,
+  evidence_digest  TEXT,
+  provenance_json  JSONB NOT NULL,
+  started_at_ms    BIGINT NOT NULL,
+  finished_at_ms   BIGINT,
+  retry_count      INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS process_checkpoint (
+  equipment_id        TEXT NOT NULL,
+  profile_version_id  TEXT NOT NULL,
+  policy_digest       TEXT NOT NULL,
+  state_json          JSONB NOT NULL,
+  state_digest        TEXT NOT NULL,
+  cursor_ms           BIGINT NOT NULL,
+  finalized_through_ms BIGINT,
+  updated_at_ms       BIGINT NOT NULL,
+  PRIMARY KEY (equipment_id, profile_version_id, policy_digest)
+);
+
+CREATE TABLE IF NOT EXISTS process_derived (
+  instance_id       TEXT PRIMARY KEY,
+  run_id            TEXT NOT NULL,
+  equipment_id      TEXT NOT NULL,
+  profile_version_id TEXT NOT NULL,
+  kind              TEXT NOT NULL CHECK (kind IN ('phase', 'action', 'cycle', 'anomaly')),
+  definition_id     TEXT NOT NULL,
+  start_at_ms       BIGINT NOT NULL,
+  end_at_ms         BIGINT,
+  lifecycle_status  TEXT NOT NULL,
+  evaluation_status TEXT NOT NULL,
+  count_candidate   INTEGER,
+  payload_json      JSONB NOT NULL,
+  result_digest     TEXT NOT NULL,
+  revision          INTEGER NOT NULL DEFAULT 1,
+  recorded_at_ms    BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_process_derived_window ON process_derived (equipment_id, start_at_ms);
+
+CREATE TABLE IF NOT EXISTS process_authority (
+  authority_id      TEXT PRIMARY KEY,
+  equipment_id      TEXT NOT NULL,
+  authority         TEXT NOT NULL CHECK (authority IN ('LEGACY_PRIMARY', 'PROCESS_PRIMARY')),
+  effective_from_ms BIGINT NOT NULL,
+  approved_by       TEXT,
+  reason            TEXT NOT NULL,
+  created_at_ms     BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_process_authority_equipment ON process_authority (equipment_id, effective_from_ms);
+
+CREATE TABLE IF NOT EXISTS process_replay_manifest_v2 (
+  replay_id       TEXT PRIMARY KEY,
+  engine_family   TEXT NOT NULL,
+  equipment_id    TEXT NOT NULL,
+  snapshot_id     TEXT NOT NULL,
+  from_ms         BIGINT NOT NULL,
+  to_ms           BIGINT NOT NULL,
+  event_count     INTEGER NOT NULL,
+  input_digest    TEXT NOT NULL,
+  watermark_ms    BIGINT,
+  evaluation_at_ms BIGINT NOT NULL,
+  status          TEXT NOT NULL,
+  error_code      TEXT,
+  result_digest   TEXT,
+  output_json     JSONB,
+  created_at_ms   BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS process_comparison (
+  comparison_id  TEXT PRIMARY KEY,
+  equipment_id   TEXT NOT NULL,
+  run_id         TEXT NOT NULL,
+  comparability  TEXT NOT NULL CHECK (comparability IN ('COMPARABLE', 'PARTIAL', 'NOT_COMPARABLE')),
+  matched        INTEGER NOT NULL,
+  mismatched     INTEGER NOT NULL,
+  not_comparable INTEGER NOT NULL,
+  payload_json   JSONB NOT NULL,
+  created_at_ms  BIGINT NOT NULL
+);

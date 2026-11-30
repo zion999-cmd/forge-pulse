@@ -19,6 +19,49 @@ import { inc, METRIC } from '../../observability/metrics'
  * 并标记为「既有库」，随后继续执行更高版本迁移，历史事实不受影响。
  */
 
+
+/**
+ * P009：从已发布 schema 文件里提取指定表的 DDL（保证 SQLite/PG 与 schema 文件同源，
+ * 避免迁移里再写一份易漂移的手写 SQL）。
+ */
+function schemaDdlFor(dialect: 'sqlite' | 'postgres', names: readonly string[]): string[] {
+  const file = resolve(import.meta.dirname, `../../../db/schema.${dialect}.sql`)
+  const sql = readFileSync(file, 'utf8')
+  const statements = sql
+    .split(/;\s*(?:\n|$)/)
+    .map((chunk) => chunk.trim())
+    .filter((chunk) => chunk.length > 0)
+  const wanted = new Set(names)
+  return statements.filter((statement) => {
+    const match = /CREATE (?:TABLE|INDEX) IF NOT EXISTS ([a-z_]+)/i.exec(statement)
+    if (!match) return false
+    const name = match[1]
+    if (/^idx_/i.test(name)) {
+      // 索引按其所属表名（idx_<table>_...）归属
+      const table = /^idx_([a-z_]+)_/.exec(name)?.[1] ?? ''
+      return [...wanted].some((w) => table === w || table.startsWith(`${w}_`))
+    }
+    return wanted.has(name)
+  })
+}
+
+const P009_TABLES = [
+  'process_snapshot',
+  'process_run',
+  'process_checkpoint',
+  'process_derived',
+  'process_authority',
+  'process_replay_manifest_v2',
+  'process_comparison',
+] as const
+
+async function createTableIfMissing(db: SqlDatabase, table: string): Promise<void> {
+  const statements = schemaDdlFor(db.dialect, [table])
+  for (const statement of statements) {
+    await db.exec(`${statement};`)
+  }
+}
+
 export interface MigrationRunner {
   version: string
   name: string
@@ -138,6 +181,15 @@ export async function runMigrations(
         up: async (d) => {
           const sql = options.schemaSql ?? schemaSqlFor(d.dialect)
           await d.exec(sql)
+        },
+      },
+      {
+        version: '007_process_kernel_persistence',
+        name: 'P009：版本化工艺快照/运行/检查点/派生/权威/Replay v2/对照（幂等建表）',
+        up: async (d) => {
+          for (const table of P009_TABLES) {
+            await createTableIfMissing(d, table)
+          }
         },
       },
       {

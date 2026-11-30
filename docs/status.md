@@ -26,6 +26,7 @@
 | P006 | Standard Business Capability & Configurable Process Architecture | **已完成（架构侧技术验收 PASS，批准技术结案）**：Gate 1 冻结（摘要未变）/ Gate 2 通过 / Gate 3 决策收口（ADAPT·REJECT·INTEGRATE）/ Gate 4 实施架构归档（`23299a90…`）；交付物为**架构设计与实施规划**，无生产功能实现；项目负责人批准仍待签署；**P007 尚未启动** | `docs/handoffs/P006.md`、`docs/P006-GATE1-FREEZE.md`、`docs/P006-GATE3-DECISION.md`、`docs/P006-GATE4-FREEZE.md` |
 | P007 | 通用工艺配置契约与编译器 | **已完成（架构侧审查 PASS，批准技术结案，审查基线 `cedd5a7`）**：`src/models/process/` + `verify:p007` **60/60**（H1 + V01–V26 + F01–F08 反例 + AC 七项）；F01–F08 全部整改并复审通过；未接入生产派生；旧回归全绿、Gate 1 基线 18/18、Gate 2 仍 5/14/0/1 与 114 条差异、证据哈希不变；**遗留**：配置正式发布需完整时间线 + 事务级冲突保护（后续任务）；**P008 未启动** | `docs/handoffs/P007.md`、`docs/p007-verification.md`、`src/models/process/` |
 | P008 | 通用工艺条件解释器与事件时间状态机 | **已完成（架构侧审查 PASS，批准技术结案，审查基线 `53024bd`）**：`src/models/process/execution/` + `verify:p008` **106/106**、`verify:p007` 60/60；F01–F08 全部整改并复审通过（含三时间字段与证据链闭合）；**未接入生产派生**；旧回归全绿、Gate 1 基线 18/18、Gate 2 仍 5/14/0/1 与 114 条差异、证据哈希不变；**遗留**：运行时跨版本调度与数值采集适配归 P009；**P009 未启动** | `docs/handoffs/P008.md`、`docs/p008-verification.md`、`src/models/process/execution/` |
+| P009 | 通用工艺内核生产接线、统一 Replay 与版本化持久化 | **⏳ 进行中（未完成，不可验收）**：已完成 W0 基线核对 + W1 快照仓储/迁移 007（7 张表，双方言）+ W2 单一 Runner（调用 P008 `advanceProcess`，端到端在真实 PG 验证：publish→integrity ok→run COMPLETE→run/derived/checkpoint 落库）；**未实现** W3 影子触发、W4 Replay v2、W5 权威切换/回滚、W6 66 项验证（`verify:p009` 尚不存在） | `docs/handoffs/P009.md`、`server/src/process/` |
 
 > P000 的「P001 待独立核验」已于 2026-11-28 在干净克隆完成，结论见 `docs/handoffs/P001.md` §2。
 
@@ -190,6 +191,7 @@
 | 2026-11-29 | P005.3 完成：pino 结构化日志（字段/错误分类/脱敏/AsyncLocalStorage 关联）、运行指标与分层健康检查、Replay Manifest/Engine（只读隔离、确定性摘要、verify/compare、有界）、投递与时间质量诊断、配置审计（与生效同事务）、SIGTERM 优雅停机、AGENTS.md 工程规范；14/14 |
 | 2026-11-29 | P005.3 复审修收 F01–F05：验证结果与执行状态分离、Manifest 输入漂移检测、Compare 限定单设备、健康未知语义、回滚独立审计；19/19 |
 | 2026-11-29 | P005.3 复审修收 R12–R14：Compare 参数持久化与不可复现错误、漂移校验与计算共用同一事件快照、Verify 严格限定请求设备；并修复 manifest 未回写 event_count/event_digest 导致重跑误判漂移；22/22 |
+| 2026-11-30 | P009 进行中（切片 1）：新增迁移 `007_process_kernel_persistence`（7 张 process_* 表，SQLite+PG 同源 DDL）与 `server/src/process/{types,store,runner}.ts`——不可变快照发布（事务内区间冲突 + 摘要校验）、`verifyIntegrity()` 重算校验、单一 Runner 调用 P008 `advanceProcess` 并落 run/derived/checkpoint（CAS）；真实 PG 端到端验证通过；W3–W6 未实现，P009 不可验收 |
 | 2026-11-30 | P008 结案：架构侧独立复审通过，裁决 **P008 PASS、批准技术结案**（审查基线 `53024bd`）；F01–F08 全部整改并复审通过，`verify:p008` 106/106、`verify:p007` 60/60，历史回归与冻结基线未变；登记遗留项（运行时跨版本调度、数值/枚举生产采集适配归 P009）；P009 未启动 |
 | 2026-11-30 | P008 F07 定点修正：删除 `confirmedAtOf()` 的错误改写（raw-observed 下曾把 confirmedAt 填成 rawObservedAt），改为 confirmedAt 始终取实际确认观测时刻、effectiveAt 由策略选择；新增 `state.lastLogicalEvents` 暴露三时间字段；F07-3 强化为三字段显式断言 + 分批一致；`verify:p008` 保持 **106/106**，P007 60/60，旧回归与 114 条差异/证据哈希不变 |
 | 2026-11-30 | P008.R01 第二轮（F06–F08）：条件求值改为「本批前状态初始化 + 事件按 effectiveAt 逐步生效」（禁止未来状态污染）、`timestampPolicy` 真正决定执行时间（raw-observed/confirmation-time）、可信电平保留原始 eventId 并删除合成证据字符串（level/threshold/组合可追溯、无证据不造 ID）；`verify:p008` 96→**106** 全通过；P007 60/60，旧回归与 114 条差异/证据哈希不变 |
