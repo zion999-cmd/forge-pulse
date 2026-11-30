@@ -13,11 +13,15 @@ import { join, resolve } from 'node:path'
 
 import { openDatabase, type SqlDatabase } from '../../db/database'
 import { Repository } from '../../db/repository'
-import { IngestionService } from '../../ingest/service'
 import { SnapshotStore, sha256Hex } from '../../process/store'
 import { runProcess, latestDerived, loadCheckpoint } from '../../process/runner'
 import { runProcessAcrossVersions, runProcessReplay, type VersionBucket } from '../../process/replay'
 import { ShadowCoordinator } from '../../process/shadow'
+import { ShadowQueue } from '../../process/shadowQueue'
+import { readBusinessCycles } from '../../process/business'
+import { createApiServer } from '../../api/server'
+import { IngestionService } from '../../ingest/service'
+import { EventHub } from '../../api/hub'
 import { AuthorityService, authorityView } from '../../process/authority'
 import { compareLegacyWithProcess, persistComparison } from '../../process/comparison'
 import { fixtures, type ProcessProfileVersion } from '../../../../src/models/process/index'
@@ -1942,6 +1946,246 @@ await scenario('F', 'F-10', '新旧派生表结构与职责分离（legacy 只�
   const revisions = await countRows('process_derived_revision')
   assert(revisions > 0, 'revision 表为空')
   return `legacy process_derived=${legacyCount}（只读保留），revision 追加 ${revisions} 行`
+})
+
+/* ================================================================== */
+/* F05 · Replay 幂等身份完整性（完整请求签名）                         */
+/* ================================================================== */
+
+await scenario('F05', 'F05-1', '同一 replayId 相同请求幂等；区间/水位变化被拒绝', async () => {
+  const snapshot = (await new SnapshotStore(db).get('snap-rp'))!
+  const base = { db, snapshot, equipmentId: 'eq-rp', from: T, to: T + 3000, evaluationAt: T + 3000 }
+  const first = await runProcessReplay({ ...base, replayId: 'replay-sig', watermark: T + 3000 })
+  assert(first.errorCode === null, `首次 Replay 失败 ${String(first.errorCode)}`)
+
+  const same = await runProcessReplay({ ...base, replayId: 'replay-sig', watermark: T + 3000 })
+  assert(same.errorCode === null && same.manifestWritten === false, '相同请求应幂等复用')
+
+  // 只改 watermark（其余不变）→ 请求签名变化，必须拒绝
+  const watermarkChanged = await runProcessReplay({ ...base, replayId: 'replay-sig', watermark: T + 5000 })
+  assert(
+    watermarkChanged.status === 'FAILED' && watermarkChanged.errorCode === 'REPLAY_REQUEST_MISMATCH',
+    `watermark 变化应拒绝，实际 ${watermarkChanged.status}/${String(watermarkChanged.errorCode)}`,
+  )
+
+  // 只改 evaluationAt → 也必须拒绝
+  const evaluationChanged = await runProcessReplay({ ...base, replayId: 'replay-sig', evaluationAt: T + 3500, watermark: T + 3000 })
+  assert(
+    evaluationChanged.errorCode === 'REPLAY_REQUEST_MISMATCH',
+    `evaluationAt 变化应拒绝，实际 ${String(evaluationChanged.errorCode)}`,
+  )
+
+  const manifest = await db.get<{ request_digest: string | null; to_ms: number }>(
+    "SELECT request_digest, to_ms FROM process_replay_manifest_v2 WHERE replay_id = 'replay-sig'",
+  )
+  assert(manifest?.request_digest !== null && manifest?.request_digest !== undefined, '缺少 request_digest')
+  assert(Number(manifest?.to_ms) === T + 3000, '历史 manifest 被覆盖')
+  return '相同请求幂等；watermark/evaluationAt 变化 → REPLAY_REQUEST_MISMATCH 且不覆盖'
+})
+
+await scenario('F05', 'F05-2', 'Plan/Policy/Engine 版本变化同样触发请求不匹配', async () => {
+  const snapshot = (await new SnapshotStore(db).get('snap-rp'))!
+  const params = { db, equipmentId: 'eq-rp', from: T, to: T + 3000, evaluationAt: T + 3000, replayId: 'replay-sig', watermark: T + 3000 }
+  const planChanged = await runProcessReplay({ ...params, snapshot: { ...snapshot, planDigest: 'x'.repeat(64) } as typeof snapshot })
+  assert(planChanged.errorCode === 'REPLAY_REQUEST_MISMATCH', `plan 变化应拒绝，实际 ${String(planChanged.errorCode)}`)
+  const engineChanged = await runProcessReplay({ ...params, snapshot: { ...snapshot, engineVersion: 'process-engine-v0' } as typeof snapshot })
+  assert(engineChanged.errorCode === 'UNSUPPORTED_VERSION' || engineChanged.errorCode === 'REPLAY_REQUEST_MISMATCH', `引擎变化应拒绝，实际 ${String(engineChanged.errorCode)}`)
+  const policyChanged = await runProcessReplay({ ...params, snapshot: { ...snapshot, policyDigest: 'y'.repeat(64) } as typeof snapshot })
+  assert(policyChanged.errorCode === 'REPLAY_REQUEST_MISMATCH', `policy 变化应拒绝，实际 ${String(policyChanged.errorCode)}`)
+  return 'plan/policy/engine 任一变化 → 拒绝复用（不返回旧结果）'
+})
+
+/* ================================================================== */
+/* F06 · 影子任务身份与迟到修订                                       */
+/* ================================================================== */
+
+const queueConfig = { enabledEquipmentIds: ['eq-shadow'], capacity: 2, maxAttempts: 2 }
+
+await scenario('F06', 'F06-1', '任务身份含输入摘要：迟到事实产生新任务而非被吞掉', async () => {
+  const queue = new ShadowQueue(db, queueConfig)
+  const base = { equipmentId: 'eq-shadow', from: T + 500_000, to: T + 503_000, evaluationAt: T + 503_000, watermark: T + 503_000, now: T + 503_100 }
+  const first = await queue.submit({ ...base, events: stroke(T + 500_000, 'eq-shadow') })
+  assert(first.status === 'SUCCEEDED', `首次任务应成功，实际 ${first.status}`)
+  // 同一窗口但补录一条迟到事实 → 输入摘要不同 → 新任务（修订）
+  const late = await queue.submit({ ...base, events: [...stroke(T + 500_000, 'eq-shadow'), ev('press01.di01', 1, T + 500_500, 'eq-shadow')] })
+  assert(late.status === 'SUCCEEDED', `迟到任务应执行，实际 ${late.status}/${String(late.errorCode)}`)
+  assert(late.job!.jobKey !== first.job!.jobKey, '迟到事实复用了同一 jobKey（被静默吞掉）')
+  const jobs = await queue.list()
+  const forWindow = jobs.filter((j) => j.from === base.from && j.to === base.to)
+  assert(forWindow.length === 2, `同窗口应有 2 个任务（原始 + 迟到修订），实际 ${forWindow.length}`)
+  return `迟到事实 → 新任务（jobKey 不同），同窗口 2 个任务`
+})
+
+await scenario('F06', 'F06-2', '相同输入重复提交复用任务；快照变化产生新任务', async () => {
+  const equipmentId = 'eq-queue'
+  await publishPress({ equipmentId, snapshotId: 'snap-queue-v1', profileVersionId: 'profile-queue-v1', effectiveFrom: 0, effectiveTo: T + 700_000 })
+  await publishPress({ equipmentId, snapshotId: 'snap-queue-v2', profileVersionId: 'profile-queue-v2', effectiveFrom: T + 700_000, effectiveTo: null })
+  const queue = new ShadowQueue(db, { enabledEquipmentIds: [equipmentId], capacity: 2, maxAttempts: 2 })
+  const events = stroke(T + 600_000, equipmentId)
+  const payload = { equipmentId, events, from: T + 600_000, to: T + 603_000, evaluationAt: T + 603_000, watermark: T + 603_000, now: T + 603_100 }
+  const first = await queue.submit(payload)
+  const second = await queue.submit({ ...payload, now: T + 603_200 })
+  assert(first.job!.jobKey === second.job!.jobKey, '相同输入应复用任务身份')
+  assert(second.status === 'SUCCEEDED', `幂等提交失败 ${second.status}`)
+  const before = (await queue.list()).length
+  // 更换快照（v2 生效后）→ 任务身份变化
+  const withNewSnapshot = await queue.submit({ ...payload, evaluationAt: T + 700_100, from: T + 700_000, to: T + 703_000, now: T + 703_100, events: stroke(T + 700_000, equipmentId) })
+  const after = (await queue.list()).length
+  assert(after === before + 1, `快照变化应产生新任务：${before} → ${after}`)
+  assert(withNewSnapshot.status === 'SUCCEEDED', `新快照任务失败 ${withNewSnapshot.status}`)
+  return '相同输入复用；快照变化 → 新任务'
+})
+
+await scenario('F06', 'F06-3', '有界队列：达到容量 → BACKPRESSURE 且可人工恢复', async () => {
+  const tiny = new ShadowQueue(db, { enabledEquipmentIds: ['eq-shadow'], capacity: 1, maxAttempts: 1 })
+  // 先塞满队列（直接写入 QUEUED 任务模拟未消费）
+  await db.run(
+    `INSERT INTO process_shadow_job (job_key, equipment_id, snapshot_id, input_digest, from_ms, to_ms, evaluation_at_ms,
+       watermark_ms, status, attempts, max_attempts, last_error, revision, run_id, created_at_ms, updated_at_ms)
+     VALUES ('jam-1','eq-shadow','snap-shadow','d',1,2,2,NULL,'QUEUED',0,1,NULL,1,NULL,1,1)`,
+  )
+  const blocked = await tiny.submit({
+    equipmentId: 'eq-shadow',
+    events: stroke(T + 800_000, 'eq-shadow'),
+    from: T + 800_000,
+    to: T + 803_000,
+    evaluationAt: T + 803_000,
+    watermark: T + 803_000,
+    now: T + 803_100,
+  })
+  assert(blocked.status === 'BACKPRESSURE', `应背压，实际 ${blocked.status}`)
+  const depth = await tiny.depth()
+  assert(depth.backpressure >= 1, '背压状态未持久化')
+  // 人工恢复：清空占位任务后 requeue + 重新执行
+  await db.run("DELETE FROM process_shadow_job WHERE job_key = 'jam-1'")
+  const requeued = await tiny.requeueInterrupted(T + 804_000)
+  assert(requeued >= 1, `requeueInterrupted 应处理背压任务，实际 ${requeued}`)
+  const recovered = await tiny.recover(blocked.job!.jobKey, stroke(T + 800_000, 'eq-shadow'), T + 805_000)
+  assert(recovered.status === 'SUCCEEDED', `人工恢复失败 ${recovered.status}`)
+  return `背压持久化 + requeue(${requeued}) + recover → SUCCEEDED`
+})
+
+await scenario('F06', 'F06-4', '重启后从数据库恢复任务（不依赖内存 Map）', async () => {
+  const queue = new ShadowQueue(db, queueConfig)
+  const before = await queue.list('SUCCEEDED')
+  const requeued = await queue.requeueInterrupted(T + 900_000)
+  assert(typeof requeued === 'number', 'requeueInterrupted 未返回数量')
+  // 新实例（模拟重启）可列出既有任务
+  const restarted = new ShadowQueue(db, queueConfig)
+  const after = await restarted.list('SUCCEEDED')
+  assert(after.length === before.length, `重启后任务数 ${after.length} ≠ ${before.length}`)
+  return `重启后仍可见 ${after.length} 个已完成任务（持久化队列）`
+})
+
+/* ================================================================== */
+/* 业务读源端点（单一权威，不混用）                                   */
+/* ================================================================== */
+
+await scenario('E', 'E-11', '业务读源默认 LEGACY；切换后仅该设备读 PROCESS', async () => {
+  const equipmentId = 'eq-auth-ok'
+  const legacyView = await readBusinessCycles(db, { equipmentId, at: T + 1500 - 1000, from: 0, to: T + 1_000_000 })
+  assert(legacyView.source === 'LEGACY', `生效前应为 LEGACY，实际 ${legacyView.source}`)
+  const processView = await readBusinessCycles(db, { equipmentId, at: T + 1500, from: 0, to: T + 1_000_000 })
+  assert(processView.source === 'PROCESS', `生效后应为 PROCESS，实际 ${processView.source}`)
+  assert(processView.cycles.every((c) => c.source === 'PROCESS'), 'PROCESS 响应混入 LEGACY 周期')
+  const otherDevice = await readBusinessCycles(db, { equipmentId: 'eq-shadow', at: T + 1500, from: 0, to: T + 1_000_000 })
+  assert(otherDevice.source === 'LEGACY', `其它设备应仍为 LEGACY，实际 ${otherDevice.source}`)
+  return `LEGACY→PROCESS 仅在已批准设备生效；单响应来源一致`
+})
+
+await scenario('E', 'E-12', '业务读源端点经 HTTP 暴露且默认返回 legacy', async () => {
+  const server = await createApiServer({
+    db,
+    repo: new Repository(db),
+    service: new IngestionService(new Repository(db), [], {}),
+    configs: [],
+    hub: new EventHub(),
+  })
+  try {
+    const port = await server.listen()
+    const base = `http://127.0.0.1:${port}`
+    const defaultRes = await fetch(`${base}/api/v1/process/business-cycles?equipmentId=eq-shadow&at=${T + 1500}`)
+    const defaultBody = (await defaultRes.json()) as { data: unknown[]; meta: { source: string } }
+    assert(defaultRes.status === 200, `HTTP 状态 ${defaultRes.status}`)
+    assert(defaultBody.meta.source === 'LEGACY', `默认来源应为 LEGACY，实际 ${defaultBody.meta.source}`)
+    const missing = await fetch(`${base}/api/v1/process/business-cycles`)
+    assert(missing.status === 400, `缺 equipmentId 应 400，实际 ${missing.status}`)
+    return `HTTP 端点可用：默认 source=LEGACY，缺参 400`
+  } finally {
+    await server.close()
+  }
+})
+
+/* ================================================================== */
+/* 迁移失败 / 重启恢复演练（前向修复，不执行 down）                   */
+/* ================================================================== */
+
+await scenario('F', 'F-11', '迁移失败不破坏既有数据，前向修复后可继续', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'p009-migfail-'))
+  const lite = await openDatabase(join(dir, 'migfail.db'))
+  try {
+    await lite.migrate()
+    const { runMigrations } = await import('../../db/migrations/index')
+    const snapshotBefore = await lite.get<{ c: number }>('SELECT COUNT(*) AS c FROM process_snapshot')
+    let failed = false
+    try {
+      await runMigrations(lite, {
+        migrations: [
+          {
+            version: '900_broken',
+            name: '故意失败的迁移',
+            up: async (exec) => {
+              await exec.exec('CREATE TABLE broken_probe (id TEXT PRIMARY KEY);')
+              await exec.exec('THIS IS NOT VALID SQL') // 触发失败
+            },
+          },
+        ],
+      })
+    } catch {
+      failed = true
+    }
+    assert(failed, '故意失败的迁移未抛错')
+    const brokenTable = await lite.all<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name='broken_probe'",
+    )
+    assert(brokenTable.length === 0, '失败迁移留下了半成品表（事务未回滚）')
+    const snapshotAfter = await lite.get<{ c: number }>('SELECT COUNT(*) AS c FROM process_snapshot')
+    assert(Number(snapshotBefore?.c ?? 0) === Number(snapshotAfter?.c ?? 0), '失败迁移破坏了既有数据')
+    // 前向修复：新迁移可正常应用
+    const repaired = await runMigrations(lite, {
+      migrations: [
+        {
+          version: '901_repaired',
+          name: '前向修复',
+          up: async (exec) => {
+            await exec.exec('CREATE TABLE IF NOT EXISTS repaired_probe (id TEXT PRIMARY KEY);')
+          },
+        },
+      ],
+    })
+    assert(repaired.applied.includes('901_repaired'), `前向修复未应用：${repaired.applied.join(',')}`)
+    return '失败迁移整体回滚；既有数据保留；前向修复迁移成功'
+  } finally {
+    await lite.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await scenario('F', 'F-12', '重启（重新打开连接）后旧事实与旧派生仍可读', async () => {
+  const beforeSignal = await countRows('signal_event')
+  const beforeCycle = await countRows('cycle_record')
+  const reopened = await openDatabase(PG_URL)
+  try {
+    const signal = await reopened.get<{ c: number }>('SELECT COUNT(*)::int AS c FROM signal_event')
+    const cycle = await reopened.get<{ c: number }>('SELECT COUNT(*)::int AS c FROM cycle_record')
+    assert(Number(signal?.c ?? -1) === beforeSignal, '重启后 signal_event 行数变化')
+    assert(Number(cycle?.c ?? -1) === beforeCycle, '重启后 cycle_record 行数变化')
+    const revisions = await reopened.get<{ c: number }>('SELECT COUNT(*)::int AS c FROM process_derived_revision')
+    assert(Number(revisions?.c ?? 0) > 0, '重启后派生 revision 丢失')
+    return `重开连接后：signal=${beforeSignal}、cycle=${beforeCycle}、revision>0`
+  } finally {
+    await reopened.close()
+  }
 })
 
 /* ------------------------------------------------------------------ */

@@ -33,12 +33,12 @@ function schemaDdlFor(dialect: 'sqlite' | 'postgres', names: readonly string[]):
     .filter((chunk) => chunk.length > 0)
   const wanted = new Set(names)
   return statements.filter((statement) => {
-    const match = /CREATE (?:TABLE|INDEX) IF NOT EXISTS ([a-z_]+)/i.exec(statement)
+    const match = /CREATE (?:TABLE|INDEX) IF NOT EXISTS ([a-z0-9_]+)/i.exec(statement)
     if (!match) return false
     const name = match[1]
     if (/^idx_/i.test(name)) {
       // 索引按其所属表名（idx_<table>_...）归属
-      const table = /^idx_([a-z_]+)_/.exec(name)?.[1] ?? ''
+      const table = /^idx_([a-z0-9_]+)_/.exec(name)?.[1] ?? ''
       return [...wanted].some((w) => table === w || table.startsWith(`${w}_`))
     }
     return wanted.has(name)
@@ -181,6 +181,21 @@ export async function runMigrations(
         up: async (d) => {
           const sql = options.schemaSql ?? schemaSqlFor(d.dialect)
           await d.exec(sql)
+        },
+      },
+      {
+        version: '009_process_replay_request_and_shadow_queue',
+        name: 'P009 F05/F06：Replay 请求签名列 + 影子任务持久化队列',
+        up: async (d) => {
+          // 前向修复：早期 007 因表名正则漏掉含数字的表（process_replay_manifest_v2），
+          // 这里补齐全部 P009 表（幂等），再补列与队列表；不删除/不改写任何历史数据。
+          for (const table of P009_TABLES) {
+            await createTableIfMissing(d, table)
+          }
+          await addColumnIfMissing(d, 'process_replay_manifest_v2', 'request_digest', 'TEXT')
+          for (const statement of schemaDdlFor(d.dialect, ['process_shadow_job'])) {
+            await d.exec(`${statement};`)
+          }
         },
       },
       {

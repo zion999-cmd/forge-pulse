@@ -1,9 +1,9 @@
 # P009 验证记录（进行中，自动生成）
 
-- 执行时间：2026-11-30T15:21:42.038Z
+- 执行时间：2026-11-30T15:33:58.555Z
 - 命令：`npm run verify:p009`
-- 结果：**81/81 通过，0 失败**
-- 分组：F01(4) · F02(4) · F03(3) · F04(3) · W4(6) · W3(7) · W5(8) · A(7) · B(8) · C(10) · D(9) · F(10) · E(2)
+- 结果：**91/91 通过，0 失败**
+- 分组：F01(4) · F02(4) · F03(3) · F04(3) · W4(6) · W3(7) · W5(8) · A(7) · B(8) · C(10) · D(9) · F(12) · E(4) · F05(2) · F06(4)
 - **状态：P009 IN PROGRESS** —— 本文件按工作包持续累加；影子触发（W3）与权威切换（W5）矩阵尚未纳入
 
 | 分组 | 编号 | 内容 | 结果 | 说明 |
@@ -65,8 +65,8 @@
 | D | D-7 | 检查点跨版本拒绝混用 | PASS | 跨版本检查点 → CHECKPOINT_STATE_MISMATCH |
 | D | D-8 | 缺口 + 可信 watermark：不虚构完成时长 | PASS | 缺口周期 lifecycle=incomplete, completed=null, candidate=null |
 | D | D-9 | 零事件窗口可运行且无实例 | PASS | 零事件 → COMPLETE 且无实例 |
-| F | F-1 | PG 与 SQLite 新表结构同源（列数一致） | PASS | 比对 10 张表的列数一致 |
-| F | F-2 | 迁移可重复执行（幂等） | PASS | 迁移记录 13 条，无重复 |
+| F | F-1 | PG 与 SQLite 新表结构同源（列数一致） | PASS | 比对 11 张表的列数一致 |
+| F | F-2 | 迁移可重复执行（幂等） | PASS | 迁移记录 14 条，无重复 |
 | F | F-3 | 派生 revision 唯一键生效（同身份同 revision 不可重复） | PASS | (derived_key, revision) 唯一约束生效 |
 | F | F-4 | 旧派生表与旧事实未被新链路改动 | PASS | 旧表可读；process_derived 仍为 0（新结果只写 revision 表） |
 | F | F-5 | 冻结证据哈希未变（P005.3.1 Gate 2） | PASS | Gate 2 证据 20 份仍在（未被本次改动触碰） |
@@ -79,7 +79,7 @@
 | F | F-7 | process_run 状态约束拒绝非法值 | PASS | 非法 status 被数据库拒绝 |
 | F | F-8 | 快照唯一键防止同版本同策略重复发布 | PASS | 同设备+版本+策略重复发布被数据库拒绝 |
 | W3 | W3-7 | IngestionService 提交事实后触发影子（失败不影响 ingest） | PASS | 钩子触发 1 次且抛错被隔离；事实写入 2 条不变 |
-| B | B-13 | 影子记录诊断指标（lag/duration/dedupe/未闭合/不可判定） | PASS | metrics: input=4 dedupe=0 dur=71ms unclosed=0 |
+| B | B-13 | 影子记录诊断指标（lag/duration/dedupe/未闭合/不可判定） | PASS | metrics: input=4 dedupe=0 dur=68ms unclosed=0 |
 | B | B-14 | 影子记录批内重复事件数（dedupeCount） | PASS | 重复 4 条被计量（dedupeCount=4） |
 | C | C-11 | Replay 截断窗口：事件数与摘要随窗口变化 | PASS | 截断窗口 events=2，摘要与完整窗口不同 |
 | C | C-12 | 同一 replayId 相同输入幂等（不重复写 manifest） | PASS | 同输入重放 → 复用既有 manifest（幂等） |
@@ -89,3 +89,13 @@
 | E | E-10 | 切换/回滚不影响旧派生数据（legacy 读路径不变） | PASS | 切换/回滚后旧派生表行数不变，读源回落 LEGACY |
 | F | F-9 | 迁移 008 回填幂等（重复执行不产生重复 revision） | PASS | 重复迁移幂等（revision 行数 84 不变） |
 | F | F-10 | 新旧派生表结构与职责分离（legacy 只读、revision 追加） | PASS | legacy process_derived=0（只读保留），revision 追加 84 行 |
+| F05 | F05-1 | 同一 replayId 相同请求幂等；区间/水位变化被拒绝 | PASS | 相同请求幂等；watermark/evaluationAt 变化 → REPLAY_REQUEST_MISMATCH 且不覆盖 |
+| F05 | F05-2 | Plan/Policy/Engine 版本变化同样触发请求不匹配 | PASS | plan/policy/engine 任一变化 → 拒绝复用（不返回旧结果） |
+| F06 | F06-1 | 任务身份含输入摘要：迟到事实产生新任务而非被吞掉 | PASS | 迟到事实 → 新任务（jobKey 不同），同窗口 2 个任务 |
+| F06 | F06-2 | 相同输入重复提交复用任务；快照变化产生新任务 | PASS | 相同输入复用；快照变化 → 新任务 |
+| F06 | F06-3 | 有界队列：达到容量 → BACKPRESSURE 且可人工恢复 | PASS | 背压持久化 + requeue(1) + recover → SUCCEEDED |
+| F06 | F06-4 | 重启后从数据库恢复任务（不依赖内存 Map） | PASS | 重启后仍可见 5 个已完成任务（持久化队列） |
+| E | E-11 | 业务读源默认 LEGACY；切换后仅该设备读 PROCESS | PASS | LEGACY→PROCESS 仅在已批准设备生效；单响应来源一致 |
+| E | E-12 | 业务读源端点经 HTTP 暴露且默认返回 legacy | PASS | HTTP 端点可用：默认 source=LEGACY，缺参 400 |
+| F | F-11 | 迁移失败不破坏既有数据，前向修复后可继续 | PASS | 失败迁移整体回滚；既有数据保留；前向修复迁移成功 |
+| F | F-12 | 重启（重新打开连接）后旧事实与旧派生仍可读 | PASS | 重开连接后：signal=10、cycle=0、revision>0 |

@@ -207,6 +207,35 @@ export async function runProcessAcrossVersions(input: MultiVersionRunInput): Pro
 /* Process Replay v2                                                  */
 /* ------------------------------------------------------------------ */
 
+/** F05：完整不可变计算请求签名（任一关键输入变化都必须拒绝） */
+export function replayRequestSignature(input: {
+  equipmentId: string
+  snapshot: ProcessExecutionSnapshot
+  from: number
+  to: number
+  evaluationAt: number
+  watermark: number | null
+  inputDigest: string
+}): string {
+  return sha256Hex(
+    canonicalStringify({
+      equipmentId: input.equipmentId,
+      snapshotId: input.snapshot.snapshotId,
+      profileVersionId: input.snapshot.profileVersionId,
+      planDigest: input.snapshot.planDigest,
+      policyDigest: input.snapshot.policyDigest,
+      policyVersion: input.snapshot.policyVersion,
+      engineVersion: input.snapshot.engineVersion,
+      orderingVersion: input.snapshot.orderingVersion,
+      from: input.from,
+      to: input.to,
+      evaluationAt: input.evaluationAt,
+      watermark: input.watermark,
+      inputDigest: input.inputDigest,
+    }),
+  )
+}
+
 export interface ProcessReplayInput {
   db: SqlDatabase
   replayId: string
@@ -257,16 +286,43 @@ export async function runProcessReplay(input: ProcessReplayInput): Promise<Proce
   const inputDigest = evidenceDigest(events)
 
   // 既有 manifest：同输入幂等重放；不同输入 → INPUT_DRIFT（不覆盖历史）
-  const existingManifest = await db.get<{ input_digest: string; status: string; result_digest: string | null }>(
-    'SELECT input_digest, status, result_digest FROM process_replay_manifest_v2 WHERE replay_id = ?',
-    [input.replayId],
-  )
+  const requestDigest = replayRequestSignature({
+    equipmentId: input.equipmentId,
+    snapshot,
+    from: input.from,
+    to: input.to,
+    evaluationAt: input.evaluationAt,
+    watermark: input.watermark,
+    inputDigest,
+  })
+
+  const existingManifest = await db.get<{
+    input_digest: string
+    status: string
+    result_digest: string | null
+    request_digest: string | null
+  }>('SELECT input_digest, status, result_digest, request_digest FROM process_replay_manifest_v2 WHERE replay_id = ?', [
+    input.replayId,
+  ])
   if (existingManifest) {
-    if (existingManifest.input_digest !== inputDigest) {
+    /**
+     * F05：复用必须校验**完整不可变请求**。
+     * 旧记录（request_digest 为空）以 input_digest 为最低可用判据，但仍要求区间/版本一致。
+     */
+    const storedSignature = existingManifest.request_digest
+    const compatible = storedSignature === null
+      ? existingManifest.input_digest === inputDigest
+      : storedSignature === requestDigest
+    if (!compatible) {
+      // 事实内容不同 → INPUT_DRIFT；同一事实但区间/版本/水位不同 → REPLAY_REQUEST_MISMATCH
+      const code =
+        existingManifest.input_digest !== inputDigest
+          ? PROCESS_ERRORS.INPUT_DRIFT
+          : PROCESS_ERRORS.REPLAY_REQUEST_MISMATCH
       return {
         replayId: input.replayId,
         status: 'FAILED',
-        errorCode: PROCESS_ERRORS.INPUT_DRIFT,
+        errorCode: code,
         eventCount: events.length,
         inputDigest,
         resultDigest: null,
@@ -287,6 +343,7 @@ export async function runProcessReplay(input: ProcessReplayInput): Promise<Proce
   if (input.previous && input.previous.inputDigest !== inputDigest) {
     await writeManifest(db, {
       replayId: input.replayId,
+      requestDigest,
       snapshot,
       equipmentId: input.equipmentId,
       from: input.from,
@@ -325,6 +382,7 @@ export async function runProcessReplay(input: ProcessReplayInput): Promise<Proce
 
   await writeManifest(db, {
     replayId: input.replayId,
+    requestDigest,
     snapshot,
     equipmentId: input.equipmentId,
     from: input.from,
@@ -351,6 +409,7 @@ export async function runProcessReplay(input: ProcessReplayInput): Promise<Proce
 
 interface ManifestInput {
   replayId: string
+  requestDigest?: string
   snapshot: ProcessExecutionSnapshot
   equipmentId: string
   from: number
@@ -368,8 +427,8 @@ async function writeManifest(db: SqlDatabase, input: ManifestInput): Promise<voi
   await db.transaction(async (tx) => {
     await tx.run(
       `INSERT INTO process_replay_manifest_v2 (replay_id, engine_family, equipment_id, snapshot_id, from_ms, to_ms,
-         event_count, input_digest, watermark_ms, evaluation_at_ms, status, error_code, result_digest, output_json, created_at_ms)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+         event_count, input_digest, watermark_ms, evaluation_at_ms, status, error_code, result_digest, output_json, created_at_ms, request_digest)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       [
         input.replayId,
         'process-engine-v1',
@@ -386,6 +445,7 @@ async function writeManifest(db: SqlDatabase, input: ManifestInput): Promise<voi
         input.resultDigest,
         JSON.stringify({ resultDigest: input.resultDigest, planDigest: input.snapshot.planDigest, policyDigest: input.snapshot.policyDigest }),
         input.evaluationAt,
+        input.requestDigest ?? null,
       ],
     )
   })

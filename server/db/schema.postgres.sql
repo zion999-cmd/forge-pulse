@@ -718,7 +718,8 @@ CREATE TABLE IF NOT EXISTS process_replay_manifest_v2 (
   error_code      TEXT,
   result_digest   TEXT,
   output_json     JSONB,
-  created_at_ms   BIGINT NOT NULL
+  created_at_ms   BIGINT NOT NULL,
+  request_digest  TEXT
 );
 
 CREATE TABLE IF NOT EXISTS process_comparison (
@@ -755,3 +756,25 @@ CREATE TABLE IF NOT EXISTS process_derived_revision (
   PRIMARY KEY (derived_key, revision)
 );
 CREATE INDEX IF NOT EXISTS idx_derived_revision_latest ON process_derived_revision (equipment_id, kind, start_at_ms);
+
+
+-- P009 F06：影子任务持久化队列（重启可恢复、背压、人工恢复）
+CREATE TABLE IF NOT EXISTS process_shadow_job (
+  job_key          TEXT PRIMARY KEY,
+  equipment_id     TEXT NOT NULL,
+  snapshot_id      TEXT NOT NULL,
+  input_digest     TEXT NOT NULL,
+  from_ms          INTEGER NOT NULL,
+  to_ms            INTEGER NOT NULL,
+  evaluation_at_ms BIGINT NOT NULL,
+  watermark_ms     BIGINT,
+  status           TEXT NOT NULL CHECK (status IN ('QUEUED','RUNNING','SUCCEEDED','FAILED','BACKPRESSURE','NEEDS_ATTENTION')),
+  attempts         INTEGER NOT NULL DEFAULT 0,
+  max_attempts     INTEGER NOT NULL DEFAULT 3,
+  last_error       TEXT,
+  revision         INTEGER NOT NULL DEFAULT 1,
+  run_id           TEXT,
+  created_at_ms    BIGINT NOT NULL,
+  updated_at_ms    BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_shadow_job_status ON process_shadow_job (status, updated_at_ms);

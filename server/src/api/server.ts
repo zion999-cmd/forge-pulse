@@ -3,6 +3,7 @@ import type { AddressInfo } from 'node:net'
 import type { EquipmentConfig, EquipmentEvent } from '../../../src/models/types'
 import { CONTRACT_VERSION, METRIC_DEFINITIONS, timePair } from '../../../src/models/contract'
 import type { ApiErrorCode } from '../../../src/models/contract'
+import { readBusinessCycles } from '../process/business'
 import { toCsv } from '../../../src/services/csv'
 import type { Repository } from '../db/repository'
 import type { IngestionService } from '../ingest/service'
@@ -344,6 +345,36 @@ export function createApiServer(opts: ApiServerOptions) {
       }
 
       // ---------------- cycles ----------------
+      /**
+       * P009：业务读源端点（只读）。
+       * 由 AuthorityService 解析唯一读源；响应含 source 字段，绝不混用新旧结果。
+       * 默认（未切换）仍返回 legacy 周期，行为与 /api/v1/cycles 一致。
+       */
+      if (path === '/api/v1/process/business-cycles' && req.method === 'GET') {
+        const equipmentId = url.searchParams.get('equipmentId')
+        if (!equipmentId) {
+          fail(res, 400, 'invalid_argument', 'equipmentId 必填')
+          return
+        }
+        const { from, to } = parseRange(url)
+        const at = num(url.searchParams.get('at')) ?? Date.now()
+        const windowFrom = from ?? 0
+        const windowTo = to ?? Date.now()
+        if (!opts.db) {
+          fail(res, 503, 'internal', '数据库不可用，无法解析业务读源')
+          return
+        }
+        const view = await readBusinessCycles(opts.db, {
+          equipmentId,
+          at,
+          from: windowFrom,
+          to: windowTo,
+          limit: Math.min(num(url.searchParams.get('limit')) ?? 100, MAX_LIMIT),
+        })
+        ok(res, view.cycles, { count: view.cycles.length, source: view.source, authority: view.authority })
+        return
+      }
+
       if (path === '/api/v1/cycles' && req.method === 'GET') {
         const { from, to } = parseRange(url)
         const limit = Math.min(num(url.searchParams.get('limit')) ?? DEFAULT_LIMIT, MAX_LIMIT)
