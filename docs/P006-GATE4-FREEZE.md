@@ -19,7 +19,7 @@
 | 归档路径 | `docs/architecture/P006_Gate4_Implementation_Architecture.md` |
 | 来源路径 | `docs/proposals/P006_Gate4_Implementation_Architecture.md`（架构侧交付原件，147 行） |
 | SHA-256 | `23299a90d6bf0a7e5b83d748eb4fb5d34b2dcdf55a041152c3c805187770141e` |
-| 来源与归档一致性 | 实测两份文件 SHA-256 相同（`shasum -a 256` 与 `diff -q` 均通过，逐字节一致） |
+| 来源与归档一致性 | 入库前实测两份文件 SHA-256 相同（`shasum -a 256` 与 `diff -q` 均通过，逐字节一致）。**来源原件由架构侧交付、未纳入 Git**，因此仓库内复核以归档文件自身的 SHA-256 为准 |
 | 来源版本标识（文档内自述） | 状态 `ARCHITECTURE DESIGN — 待项目负责人批准冻结`；审查基线 `9c9f0de4d1cd58ce28c1ee0e9fa45fedc79757d8`；上游冻结 `docs/P006-GATE1-FREEZE.md` v1；复用决策 `docs/P006-GATE3-DECISION.md` |
 
 复核命令：
