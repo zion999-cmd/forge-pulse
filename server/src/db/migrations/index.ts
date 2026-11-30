@@ -184,6 +184,28 @@ export async function runMigrations(
         },
       },
       {
+        version: '008_process_derived_revision',
+        name: 'P009 F03：派生结果追加式修订表（前向回填既有行，不改写历史）',
+        up: async (d) => {
+          for (const statement of schemaDdlFor(d.dialect, ['process_derived_revision'])) {
+            await d.exec(`${statement};`)
+          }
+          const existing = await d.get<{ c: number }>('SELECT COUNT(*) AS c FROM process_derived_revision')
+          if (Number(existing?.c ?? 0) === 0) {
+            // 前向回填：旧行以 revision=1 归档，保留原始 payload 与摘要
+            await d.run(
+              `INSERT INTO process_derived_revision (derived_key, revision, run_id, equipment_id, profile_version_id, policy_digest,
+                 engine_version, kind, definition_id, start_at_ms, end_at_ms, lifecycle_status, evaluation_status, count_candidate,
+                 payload_json, content_digest, recorded_at_ms)
+               SELECT 'legacy|' || instance_id, 1, run_id, equipment_id, profile_version_id, 'legacy',
+                      'legacy', kind, definition_id, start_at_ms, end_at_ms, lifecycle_status, evaluation_status, count_candidate,
+                      payload_json, result_digest, recorded_at_ms
+                 FROM process_derived`,
+            )
+          }
+        },
+      },
+      {
         version: '007_process_kernel_persistence',
         name: 'P009：版本化工艺快照/运行/检查点/派生/权威/Replay v2/对照（幂等建表）',
         up: async (d) => {

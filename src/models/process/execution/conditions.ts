@@ -85,8 +85,11 @@ export interface EvaluateConditionsInput {
   signals?: import('./types').SignalConfirmationState
   priorState?: ConditionEvaluationState
   evaluationAt: number
-  /** F03：watermark 是事件时间完备边界；只有 watermark 严格超过窗口截止才能终结窗口 */
-  watermark: number
+  /**
+   * F03：watermark 是事件时间完备边界；只有 watermark 严格超过窗口截止才能终结窗口。
+   * `null` = 无可信边界（P009 F02）：**不得**用 evaluationAt 冒充，窗口保持 UNKNOWN。
+   */
+  watermark: number | null
 }
 
 export interface EvaluateConditionsOutput {
@@ -414,7 +417,7 @@ export function evaluateConditions(input: EvaluateConditionsInput): EvaluateCond
               })
               continue
             }
-            if (watermark > record.deadlineAt) {
+            if (watermark !== null && watermark > record.deadlineAt) {
               const windowHasGap = gaps.length > 0 && gapIntersects(gaps, record.triggerAt, record.deadlineAt)
               record.consumed = true
               if (windowHasGap) {
@@ -494,7 +497,7 @@ export function evaluateConditions(input: EvaluateConditionsInput): EvaluateCond
           }
           if (ctx.sequence.matched >= list.length && list.length > 0) {
             truth = 'TRUE'
-          } else if (ctx.sequence.firstAt !== null && watermark > ctx.sequence.firstAt + windowMs) {
+          } else if (ctx.sequence.firstAt !== null && watermark !== null && watermark > ctx.sequence.firstAt + windowMs) {
             const windowHasGap = gaps.length > 0 && gapIntersects(gaps, ctx.sequence.firstAt, ctx.sequence.firstAt + windowMs)
             truth = windowHasGap ? 'UNKNOWN' : 'FALSE'
             if (windowHasGap) reasonCodes = [...reasonCodes, 'GAP_IN_WINDOW']

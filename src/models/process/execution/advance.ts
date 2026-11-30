@@ -181,7 +181,11 @@ export function advanceProcess(input: AdvanceInput): AdvanceResult {
     ...derived.nextState,
     lastEvaluations: conditionResult.evaluations,
     lastLogicalEvents: confirmation.logicalEvents,
-    finalizedThrough: Math.max(derived.nextState.finalizedThrough ?? input.watermark, input.watermark),
+    // F02：只有可信水位才能推进 finalizedThrough；null 表示"尚未有可信完备边界"
+    finalizedThrough:
+      input.watermark === null
+        ? derived.nextState.finalizedThrough
+        : Math.max(derived.nextState.finalizedThrough ?? input.watermark, input.watermark),
     diagnostics: [
       ...derived.nextState.diagnostics,
       ...lateDiagnostics,

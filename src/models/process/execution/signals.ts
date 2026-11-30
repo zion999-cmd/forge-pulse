@@ -47,8 +47,8 @@ function pushDiagnostic(list: Diagnostic[], diagnostic: Diagnostic): void {
 }
 
 export interface ConfirmOptions {
-  /** 事件时间完备边界；仅用于标记 provisional 与迟到，不伪造事实 */
-  watermark: number
+  /** 事件时间完备边界；`null` = 无可信边界（只影响 provisional/迟到标记，不伪造事实） */
+  watermark: number | null
   evaluationAt: number
 }
 

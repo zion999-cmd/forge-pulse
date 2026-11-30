@@ -732,3 +732,26 @@ CREATE TABLE IF NOT EXISTS process_comparison (
   payload_json   JSONB NOT NULL,
   created_at_ms  BIGINT NOT NULL
 );
+
+-- P009 F03：派生结果追加式修订（历史 revision 保留；latest 可确定性取得）
+CREATE TABLE IF NOT EXISTS process_derived_revision (
+  derived_key        TEXT NOT NULL,
+  revision           INTEGER NOT NULL,
+  run_id             TEXT NOT NULL,
+  equipment_id       TEXT NOT NULL,
+  profile_version_id TEXT NOT NULL,
+  policy_digest      TEXT NOT NULL,
+  engine_version     TEXT NOT NULL,
+  kind               TEXT NOT NULL CHECK (kind IN ('phase', 'action', 'cycle', 'anomaly')),
+  definition_id      TEXT NOT NULL,
+  start_at_ms        BIGINT NOT NULL,
+  end_at_ms          BIGINT,
+  lifecycle_status   TEXT NOT NULL,
+  evaluation_status  TEXT NOT NULL,
+  count_candidate    INTEGER,
+  payload_json       JSONB NOT NULL,
+  content_digest     TEXT NOT NULL,
+  recorded_at_ms     BIGINT NOT NULL,
+  PRIMARY KEY (derived_key, revision)
+);
+CREATE INDEX IF NOT EXISTS idx_derived_revision_latest ON process_derived_revision (equipment_id, kind, start_at_ms);

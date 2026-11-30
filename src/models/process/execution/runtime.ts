@@ -34,7 +34,7 @@ export interface DeriveProcessInput {
   activationTimeline: readonly ConditionActivation[]
   evaluations: readonly ConditionEvaluation[]
   evaluationAt: number
-  watermark: number
+  watermark: number | null
   gaps: readonly EvidenceGap[]
 }
 

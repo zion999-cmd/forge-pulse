@@ -29,7 +29,8 @@
     "verify:p005.3.1:baseline": "tsx server/src/verify/p005-3-1/baseline.ts",
     "verify:p005.3.1": "tsx server/src/verify/p005-3-1/run.ts",
     "verify:p007": "tsx server/src/verify/p007/run.ts",
-    "verify:p008": "tsx server/src/verify/p008/run.ts"
+    "verify:p008": "tsx server/src/verify/p008/run.ts",
+    "verify:p009": "tsx server/src/verify/p009/run.ts"
   },
   "dependencies": {
     "echarts": "^6.1.0",

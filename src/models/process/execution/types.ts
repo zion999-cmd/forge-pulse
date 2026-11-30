@@ -410,8 +410,11 @@ export interface AdvanceInput {
   policy: ExecutionPolicy
   state: ProcessRuntimeState
   evidenceBatch: readonly ProcessEvidence[]
-  /** 事件时间完备边界（执行方显式声明，不由墙上时钟推断） */
-  watermark: number
+  /**
+   * 事件时间完备边界（执行方显式声明，不由墙上时钟推断）。
+   * `null` = 没有可信完备边界：时间窗口一律不得终结，结果只能是 PROVISIONAL。
+   */
+  watermark: number | null
   evaluationAt: number
   /** 该设备的历史时间线（用于版本归属；仅入参提供，不读库） */
   effectiveTimeline?: readonly EquipmentProcessAssignment[]
@@ -434,7 +437,7 @@ export interface AdvanceResult {
     equipmentId: string
     profileVersionId: string
     canonicalDigest: string
-    watermark: number
+    watermark: number | null
     evaluationAt: number
     evidenceCount: number
   }

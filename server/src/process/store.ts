@@ -95,6 +95,25 @@ function toSnapshot(row: SnapshotRow): ProcessExecutionSnapshot {
 export const SNAPSHOT_COLUMNS =
   'snapshot_id, equipment_id, profile_version_id, profile_json, plan_json, bindings_json, capabilities_json, plan_digest, policy_json, policy_digest, policy_version, engine_version, ordering_version, effective_from_ms, effective_to_ms, approved_by, published_at_ms, content_digest'
 
+/**
+ * F01：SQLite 为单写库，进程内按设备串行化发布事务（PG 使用事务级 advisory lock）。
+ * 目的：让"检查区间 → 插入"在**数据库层面**串行，而不是仅依赖 SELECT 后 INSERT。
+ */
+const sqlitePublishChains = new Map<string, Promise<unknown>>()
+async function withSqliteDeviceLock<T>(equipmentId: string, fn: () => Promise<T>): Promise<T> {
+  const previous = sqlitePublishChains.get(equipmentId) ?? Promise.resolve()
+  const run = previous.then(fn, fn)
+  sqlitePublishChains.set(
+    equipmentId,
+    run.catch(() => undefined),
+  )
+  try {
+    return await run
+  } finally {
+    if (sqlitePublishChains.get(equipmentId) === run) sqlitePublishChains.delete(equipmentId)
+  }
+}
+
 export class SnapshotStore {
   constructor(private readonly db: SqlDatabase) {}
 
@@ -155,8 +174,14 @@ export class SnapshotStore {
       return { ok: false, errorCode: PROCESS_ERRORS.SNAPSHOT_IMMUTABLE, message: `快照 ${snapshotId} 已存在且内容不同，禁止覆盖` }
     }
 
-    try {
+    const publishTx = async (): Promise<void> => {
       await this.db.transaction(async (tx) => {
+        if (tx.dialect === 'postgres') {
+          // 事务级 advisory lock：同设备的发布在同一事务锁上串行（提交自动释放）
+          await tx.get<{ locked: boolean }>('SELECT pg_advisory_xact_lock(hashtext(?))::text AS locked', [
+            `process_snapshot:${input.equipmentId}`,
+          ])
+        }
         // 事务内重新检查同设备区间冲突（相邻半开区间合法）
         const rows = await tx.all<{ snapshot_id: string; effective_from_ms: number; effective_to_ms: number | null }>(
           `SELECT snapshot_id, effective_from_ms, effective_to_ms FROM process_snapshot
@@ -190,6 +215,11 @@ export class SnapshotStore {
           ],
         )
       })
+    }
+
+    try {
+      if (this.db.dialect === 'postgres') await publishTx()
+      else await withSqliteDeviceLock(input.equipmentId, publishTx)
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       const code = message.includes(PROCESS_ERRORS.SNAPSHOT_OVERLAP)

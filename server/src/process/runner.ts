@@ -48,7 +48,10 @@ export interface RunProcessOutput {
   }
   state: ProcessRuntimeState | null
   inputDigest: string
+  /** F04：工艺结果内容摘要（跨 mode 可比） */
   resultDigest: string | null
+  /** F04：运行审计摘要（含 mode/runId/状态，不与结果摘要混用） */
+  auditDigest: string | null
   provenance: Record<string, unknown>
   persisted: boolean
 }
@@ -73,18 +76,43 @@ export function evidenceDigest(events: readonly ProcessEvidence[]): string {
   )
 }
 
-function derivedDigest(derived: RunProcessOutput['derived'], provenance: Record<string, unknown>): string {
+/**
+ * F04：**工艺结果内容摘要**——只包含会改变工艺语义的内容：
+ * 设备/版本/计划摘要/策略摘要/引擎与排序版本/输入摘要/时间边界 + 派生实例（稳定排序）。
+ * 不含 mode、runId、审计时间等运行期元数据，保证 Shadow 与 Replay 同输入同版本时摘要一致。
+ */
+function processResultDigest(
+  derived: RunProcessOutput['derived'],
+  semantics: Record<string, unknown>,
+): string {
   const key = (item: unknown) => {
     const record = item as Record<string, unknown>
     return String(record.instanceId ?? record.anomalyId ?? '')
   }
+  const sorted = (list: readonly unknown[]) =>
+    [...list].map((p) => p as Record<string, unknown>).sort((a, b) => (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0))
+  return sha256Hex(
+    canonicalStringify({
+      semantics,
+      phases: sorted(derived.phases),
+      actions: sorted(derived.actions),
+      cycles: sorted(derived.cycles),
+      anomalies: sorted(derived.anomalies),
+    }),
+  )
+}
+
+/** F04：**运行审计摘要**——包含 mode/runId/状态/诊断等运行期信息，不与结果摘要混用 */
+function runAuditDigest(provenance: Record<string, unknown>, derived: RunProcessOutput['derived']): string {
   return sha256Hex(
     canonicalStringify({
       provenance,
-      phases: [...derived.phases].map((p) => p as Record<string, unknown>).sort((a, b) => (key(a) < key(b) ? -1 : 1)),
-      actions: [...derived.actions].map((p) => p as Record<string, unknown>).sort((a, b) => (key(a) < key(b) ? -1 : 1)),
-      cycles: [...derived.cycles].map((p) => p as Record<string, unknown>).sort((a, b) => (key(a) < key(b) ? -1 : 1)),
-      anomalies: [...derived.anomalies].map((p) => p as Record<string, unknown>).sort((a, b) => (key(a) < key(b) ? -1 : 1)),
+      counts: {
+        phases: derived.phases.length,
+        actions: derived.actions.length,
+        cycles: derived.cycles.length,
+        anomalies: derived.anomalies.length,
+      },
     }),
   )
 }
@@ -126,6 +154,21 @@ export async function runProcess(input: RunProcessInput): Promise<RunProcessOutp
   const { db, snapshot, mode, from, to, evaluationAt, events } = input
   const runId = input.runId ?? `run-${mode.toLowerCase()}-${snapshot.snapshotId}-${evaluationAt}`
   const inputDigest = evidenceDigest(events)
+  const semanticBase: Record<string, unknown> = {
+    equipmentId: snapshot.equipmentId,
+    profileVersionId: snapshot.profileVersionId,
+    planDigest: snapshot.planDigest,
+    policyDigest: snapshot.policyDigest,
+    policyVersion: snapshot.policyVersion,
+    engineVersion: snapshot.engineVersion,
+    orderingVersion: snapshot.orderingVersion,
+    inputDigest,
+    from,
+    to,
+    evaluationAt,
+    watermark: input.watermark,
+  }
+
   const provenanceBase: Record<string, unknown> = {
     engineVersion: snapshot.engineVersion,
     policyVersion: snapshot.policyVersion,
@@ -152,6 +195,7 @@ export async function runProcess(input: RunProcessInput): Promise<RunProcessOutp
     state: null,
     inputDigest,
     resultDigest: null,
+    auditDigest: null,
     provenance: provenanceBase,
     persisted: false,
   })
@@ -180,7 +224,7 @@ export async function runProcess(input: RunProcessInput): Promise<RunProcessOutp
     policy,
     state,
     evidenceBatch: events,
-    watermark: input.watermark ?? evaluationAt,
+    watermark: input.watermark,
     evaluationAt,
   })
   if (!precheck.ok) {
@@ -192,7 +236,7 @@ export async function runProcess(input: RunProcessInput): Promise<RunProcessOutp
     policy,
     state,
     evidenceBatch: events,
-    watermark: input.watermark ?? evaluationAt,
+    watermark: input.watermark,
     evaluationAt,
   })
 
@@ -202,16 +246,24 @@ export async function runProcess(input: RunProcessInput): Promise<RunProcessOutp
     cycles: result.state.cycles.closed,
     anomalies: result.state.anomalies,
   }
+  /**
+   * F02：没有可信 watermark 时永远不能标记 COMPLETE（时间窗口未终结）。
+   * F04：结果摘要只依赖工艺语义；审计摘要才包含 mode/runId/状态。
+   */
+  const hasTrustedWatermark = input.watermark !== null
   const status: ProcessRunStatus =
-    result.diagnostics.some((d) => d.code === 'LATE_BEYOND_FINALIZATION')
+    !hasTrustedWatermark
       ? 'PROVISIONAL'
-      : input.watermark === null
+      : result.diagnostics.some((d) => d.code === 'LATE_BEYOND_FINALIZATION')
         ? 'PROVISIONAL'
-        : result.state.phases.active && Object.keys(result.state.phases.active).length > 0
+        : Object.keys(result.state.phases.active).length > 0 ||
+            Object.keys(result.state.actions.active).length > 0 ||
+            Object.keys(result.state.cycles.active).length > 0
           ? 'PROVISIONAL'
           : 'COMPLETE'
   const provenance = { ...provenanceBase, status, diagnostics: result.diagnostics.map((d) => d.code).slice(0, 20) }
-  const resultDigest = derivedDigest(derived, provenance)
+  const resultDigest = processResultDigest(derived, semanticBase)
+  const auditDigest = runAuditDigest(provenance, derived)
 
   if (input.persist === false) {
     return {
@@ -222,6 +274,7 @@ export async function runProcess(input: RunProcessInput): Promise<RunProcessOutp
       state: result.state,
       inputDigest,
       resultDigest,
+      auditDigest,
       provenance,
       persisted: false,
     }
@@ -255,16 +308,16 @@ export async function runProcess(input: RunProcessInput): Promise<RunProcessOutp
         ],
       )
       for (const phase of derived.phases) {
-        await upsertDerived(tx, runId, snapshot, 'phase', phase as unknown as Record<string, unknown>)
+        await appendDerivedRevision(tx, runId, snapshot, 'phase', phase as unknown as Record<string, unknown>)
       }
       for (const action of derived.actions) {
-        await upsertDerived(tx, runId, snapshot, 'action', action as unknown as Record<string, unknown>)
+        await appendDerivedRevision(tx, runId, snapshot, 'action', action as unknown as Record<string, unknown>)
       }
       for (const cycle of derived.cycles) {
-        await upsertDerived(tx, runId, snapshot, 'cycle', cycle as unknown as Record<string, unknown>)
+        await appendDerivedRevision(tx, runId, snapshot, 'cycle', cycle as unknown as Record<string, unknown>)
       }
       for (const anomaly of derived.anomalies) {
-        await upsertDerived(tx, runId, snapshot, 'anomaly', anomaly as unknown as Record<string, unknown>)
+        await appendDerivedRevision(tx, runId, snapshot, 'anomaly', anomaly as unknown as Record<string, unknown>)
       }
 
       const stateDigest = sha256Hex(canonicalStringify(result.state))
@@ -321,12 +374,28 @@ export async function runProcess(input: RunProcessInput): Promise<RunProcessOutp
     state: result.state,
     inputDigest,
     resultDigest,
+    auditDigest,
     provenance,
     persisted: true,
   }
 }
 
-async function upsertDerived(
+/** F03：稳定派生身份 = 设备 + Profile + Policy + Engine + 定义 + 起点 */
+function derivedKeyOf(snapshot: ProcessExecutionSnapshot, kind: string, definitionId: string, startAt: number): string {
+  return sha256Hex(
+    [
+      snapshot.equipmentId,
+      snapshot.profileVersionId,
+      snapshot.policyDigest,
+      snapshot.engineVersion,
+      kind,
+      definitionId,
+      String(startAt),
+    ].join('|'),
+  )
+}
+
+async function appendDerivedRevision(
   tx: SqlDatabase,
   runId: string,
   snapshot: ProcessExecutionSnapshot,
@@ -340,30 +409,29 @@ async function upsertDerived(
   )
   const startAt = Number(isAnomaly ? instance.occurredAt : instance.startAt)
   const endAt = isAnomaly ? null : (instance.endAt as number | null)
-  const payloadDigest = sha256Hex(canonicalStringify(instance))
-  const existing = await tx.get<{ payload_json: string; revision: number }>(
-    'SELECT payload_json, revision FROM process_derived WHERE instance_id = ?',
-    [instanceId],
+  const contentDigest = sha256Hex(canonicalStringify(instance))
+  const derivedKey = derivedKeyOf(snapshot, kind, definitionId, startAt)
+
+  const latest = await tx.get<{ revision: number; content_digest: string }>(
+    'SELECT revision, content_digest FROM process_derived_revision WHERE derived_key = ? ORDER BY revision DESC LIMIT 1',
+    [derivedKey],
   )
-  if (existing) {
-    const previous = typeof existing.payload_json === 'string' ? JSON.parse(existing.payload_json) : existing.payload_json
-    if (sha256Hex(canonicalStringify(previous)) === payloadDigest) return // 幂等：同一结果不追加
-    await tx.run(
-      `UPDATE process_derived SET run_id = ?, payload_json = ?, result_digest = ?, revision = revision + 1, recorded_at_ms = ?
-         WHERE instance_id = ?`,
-      [runId, JSON.stringify(instance), payloadDigest, Date.now(), instanceId],
-    )
-    return
-  }
+  if (latest && latest.content_digest === contentDigest) return // 幂等：同一内容不追加新 revision
+  const nextRevision = Number(latest?.revision ?? 0) + 1
+
   await tx.run(
-    `INSERT INTO process_derived (instance_id, run_id, equipment_id, profile_version_id, kind, definition_id,
-       start_at_ms, end_at_ms, lifecycle_status, evaluation_status, count_candidate, payload_json, result_digest, revision, recorded_at_ms)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    `INSERT INTO process_derived_revision (derived_key, revision, run_id, equipment_id, profile_version_id, policy_digest,
+       engine_version, kind, definition_id, start_at_ms, end_at_ms, lifecycle_status, evaluation_status, count_candidate,
+       payload_json, content_digest, recorded_at_ms)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     [
-      instanceId,
+      derivedKey,
+      nextRevision,
       runId,
       snapshot.equipmentId,
       snapshot.profileVersionId,
+      snapshot.policyDigest,
+      snapshot.engineVersion,
       kind,
       definitionId,
       startAt,
@@ -372,9 +440,25 @@ async function upsertDerived(
       String(instance.evaluationStatus ?? 'undetermined'),
       instance.countCandidate === undefined || instance.countCandidate === null ? null : Number(instance.countCandidate),
       JSON.stringify(instance),
-      payloadDigest,
-      1,
+      contentDigest,
       Date.now(),
     ],
   )
+  void instanceId
+}
+
+/** 读取某设备某类实例的最新 revision（确定性） */
+export async function latestDerived(
+  db: SqlDatabase,
+  equipmentId: string,
+  kind: 'phase' | 'action' | 'cycle' | 'anomaly',
+): Promise<Record<string, unknown>[]> {
+  const rows = await db.all<{ payload_json: unknown }>(
+    `SELECT r.payload_json FROM process_derived_revision r
+      WHERE r.equipment_id = ? AND r.kind = ?
+        AND r.revision = (SELECT MAX(x.revision) FROM process_derived_revision x WHERE x.derived_key = r.derived_key)
+      ORDER BY r.start_at_ms, r.derived_key`,
+    [equipmentId, kind],
+  )
+  return rows.map((row) => (typeof row.payload_json === 'string' ? JSON.parse(row.payload_json) : row.payload_json))
 }
