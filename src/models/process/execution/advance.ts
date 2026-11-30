@@ -44,6 +44,7 @@ export function createInitialProcessState(options: InitialStateOptions): Process
     anomalies: [],
     finalizedThrough: null,
     lastEvaluatedAt: null,
+    lastEvaluations: [],
     diagnostics: [],
   }
 }
@@ -151,7 +152,8 @@ export function advanceProcess(input: AdvanceInput): AdvanceResult {
     events: confirmation.logicalEvents,
     policy: input.policy,
     gaps: confirmation.nextState.gaps,
-    signals: confirmation.nextState,
+    // F06：只用**本批之前**已确立的可信状态初始化；本批事件按 effectiveAt 顺序逐步生效
+    signals: input.state.signals,
     priorState: input.state.conditions,
     evaluationAt: input.evaluationAt,
     watermark: input.watermark,
@@ -176,6 +178,7 @@ export function advanceProcess(input: AdvanceInput): AdvanceResult {
 
   const nextState: ProcessRuntimeState = {
     ...derived.nextState,
+    lastEvaluations: conditionResult.evaluations,
     finalizedThrough: Math.max(derived.nextState.finalizedThrough ?? input.watermark, input.watermark),
     diagnostics: [
       ...derived.nextState.diagnostics,

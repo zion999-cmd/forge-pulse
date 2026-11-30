@@ -1,9 +1,9 @@
 # P008 验证记录（自动生成）
 
-- 执行时间：2026-11-30T14:04:47.695Z
+- 执行时间：2026-11-30T14:19:33.262Z
 - 命令：`npm run verify:p008`
-- 结果：**96/96 通过，0 失败**
-- 分组：A(8) · B(18) · C(10) · D(10) · E(14) · F(10) · G(7) · F01(5) · F02(5) · F03(5) · F04(4)
+- 结果：**106/106 通过，0 失败**
+- 分组：A(8) · B(18) · C(10) · D(10) · E(14) · F(10) · G(7) · F01(5) · F02(5) · F03(5) · F04(4) · F06(3) · F07(3) · F08(4)
 
 | 分组 | 编号 | 内容 | 结果 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -103,6 +103,16 @@
 | F04 | F04-2 | 动作落在周期窗口之外不可借用 | PASS | 动作实例存在但不在周期窗口内 → 周期 incomplete |
 | F04 | F04-3 | 阶段不完整（缺口）阻断动作 | PASS | phase=incomplete gap=true completed=null |
 | F04 | F04-4 | 缺口相交周期：无完成时长、无计数候选 | PASS | 缺口周期：completedDurationMs=null, countCandidate=null |
+| F06 | F06-1 | AND(edge(A)@T, level(B)@T+500) 不得在 T 激活 | PASS | c-gate-and 最终 truth=FALSE，T 处无实例（未使用 T+500 的未来状态） |
+| F06 | F06-2 | B 在 T 之前已为 TRUE 时 AND 可在 T 激活（对照） | PASS | B 早于 T 为 TRUE → ph-gate 在 T 启动 |
+| F06 | F06-3 | 单批与分批在 F06 场景下结果一致 | PASS | 单批/分批：阶段集合与活动实例一致（均无 T 处激活） |
+| F07 | F07-1 | raw-observed：执行时间取原始观测时刻 T | PASS | raw-observed：阶段起点=1000000，证据=2 条 |
+| F07 | F07-2 | confirmation-time：执行时间取确认时刻 T+200 | PASS | confirmation-time：阶段起点=1000200（确认时刻） |
+| F07 | F07-3 | 两种策略下 raw/confirmed 时刻与证据均保留，且分批一致 | PASS | 两种策略：raw/confirmed 均保留、证据为原始 eventId、分批一致 |
+| F08 | F08-1 | snapshot → level 的证据可追溯到原始事件 | PASS | level 证据 = sig-p-signal.start-1000000-1（含 snapshot 原始 eventId） |
+| F08 | F08-2 | 跨批 level 证据保持原始事件 ID | PASS | 跨批证据 = sig-p-signal.start-1000000-1 |
+| F08 | F08-3 | 数值 threshold 证据可追溯到原始观测 | PASS | threshold 证据 = sig-p-signal.torque-1000000-15 |
+| F08 | F08-4 | 无有效证据时保持 UNKNOWN 且不制造证据 ID | PASS | 无证据：level/threshold/enum 均为 UNKNOWN 且证据为空 |
 
 ## 边界
 

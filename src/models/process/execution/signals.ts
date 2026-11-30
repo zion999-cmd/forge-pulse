@@ -81,19 +81,22 @@ export function confirmLogicalSignals(
     quality: 'good' | 'uncertain' | 'bad',
     evidenceIds: string[],
     sampleMode: 'polling' | 'edge-interrupt' | 'manual',
+    origin: 'transition' | 'snapshot' = 'transition',
   ): void => {
     logicalSeq += 1
     const direction = level === 1 ? 'rising' : 'falling'
     void sampleMode
     logicalEvents.push({
-      logicalEventId: `${plan.equipmentId}|${pointId}|${rawObservedAt}|${direction}|${logicalSeq}`,
+      logicalEventId: `${plan.equipmentId}|${pointId}|${rawObservedAt}|${origin}|${direction}|${logicalSeq}`,
       pointId,
       equipmentId: plan.equipmentId,
       observationKind: 'boolean',
+      origin,
+      effectiveAt: policy.timestampPolicy === 'raw-observed' ? rawObservedAt : confirmedAt,
       rawObservedAt,
       confirmedAt,
       level,
-      direction,
+      direction: origin === 'snapshot' ? null : direction,
       numberValue: null,
       enumValue: null,
       confirmed,
@@ -119,8 +122,10 @@ export function confirmLogicalSignals(
       pointId,
       equipmentId: plan.equipmentId,
       observationKind: kind,
+      origin: 'transition',
+      effectiveAt: at,
       rawObservedAt: at,
-      confirmedAt: policy.timestampPolicy === 'raw-observed' ? at : at,
+      confirmedAt: at,
       level: null,
       direction: null,
       numberValue: value.numberValue ?? null,
@@ -215,7 +220,8 @@ export function confirmLogicalSignals(
           kind: isNumber ? 'number' : 'enum',
           at: item.observedAt,
           quality: 'bad',
-        }
+          evidenceEventIds: [item.eventId],
+          }
         pushDiagnostic(diagnostics, {
           code: 'SIGNAL_QUALITY_BAD',
           at: item.observedAt,
@@ -236,6 +242,7 @@ export function confirmLogicalSignals(
         kind,
         at: item.observedAt,
         quality: item.quality,
+        evidenceEventIds: [item.eventId],
       }
       continue
     }
@@ -262,7 +269,8 @@ export function confirmLogicalSignals(
         kind: item.numberValue != null ? 'number' : item.enumValue != null ? 'enum' : 'boolean',
         at: item.observedAt,
         quality: 'bad',
-      }
+        evidenceEventIds: [item.eventId],
+        }
       delete state.pending[pointId]
       pushDiagnostic(diagnostics, {
         code: 'SIGNAL_QUALITY_BAD',
@@ -275,8 +283,18 @@ export function confirmLogicalSignals(
 
     // snapshot：只建立/恢复基线
     if (item.origin === 'snapshot') {
-      state.levels[pointId] = { value: item.level, numberValue: null, enumValue: null, kind: 'boolean', at: item.observedAt, quality: item.quality }
+      state.levels[pointId] = {
+        value: item.level,
+        numberValue: null,
+        enumValue: null,
+        kind: 'boolean',
+        at: item.observedAt,
+        quality: item.quality,
+        evidenceEventIds: [item.eventId],
+      }
       delete state.pending[pointId]
+      // F02/F08：快照作为"基线事实"进入条件层时序（不产生方向、不激活）
+      emit(pointId, item.level, item.observedAt, item.observedAt, true, item.quality, [item.eventId], pointPolicy.sampleMode, 'snapshot')
       pushDiagnostic(diagnostics, {
         code: 'SNAPSHOT_BASELINE_ESTABLISHED',
         at: item.observedAt,
@@ -304,14 +322,14 @@ export function confirmLogicalSignals(
         message: `点位 ${pointId} 在电平 ${item.level} 上重复出现边沿，已抑制（不制造第二段动作）`,
         evidenceEventIds: [item.eventId],
       })
-      state.levels[pointId] = { value: item.level, numberValue: null, enumValue: null, kind: 'boolean', at: item.observedAt, quality: item.quality }
+      state.levels[pointId] = { value: item.level, numberValue: null, enumValue: null, kind: 'boolean', at: item.observedAt, quality: item.quality, evidenceEventIds: [item.eventId] }
       continue
     }
 
     // 人工采样永远无法证明边沿稳定：先于 confirmNow 判定
     if (pointPolicy.sampleMode === 'manual') {
       emit(pointId, item.level, item.observedAt, item.observedAt, false, item.quality, [item.eventId], 'manual')
-      state.levels[pointId] = { value: item.level, numberValue: null, enumValue: null, kind: 'boolean', at: item.observedAt, quality: item.quality }
+      state.levels[pointId] = { value: item.level, numberValue: null, enumValue: null, kind: 'boolean', at: item.observedAt, quality: item.quality, evidenceEventIds: [item.eventId] }
       pushDiagnostic(diagnostics, {
         code: 'MANUAL_SAMPLING_NO_TRANSITION_PROOF',
         at: item.observedAt,
@@ -352,7 +370,7 @@ export function confirmLogicalSignals(
           })
         } else {
           emit(pointId, item.level, item.observedAt, item.observedAt, true, item.quality, [item.eventId], pointPolicy.sampleMode)
-          state.levels[pointId] = { value: item.level, numberValue: null, enumValue: null, kind: 'boolean', at: item.observedAt, quality: item.quality }
+          state.levels[pointId] = { value: item.level, numberValue: null, enumValue: null, kind: 'boolean', at: item.observedAt, quality: item.quality, evidenceEventIds: [item.eventId] }
         }
         continue
       }
@@ -369,7 +387,15 @@ export function confirmLogicalSignals(
           [pending.evidenceEventId, item.eventId],
           pointPolicy.sampleMode,
         )
-        state.levels[pointId] = { value: pending.level, numberValue: null, enumValue: null, kind: 'boolean', at: pending.rawObservedAt, quality: item.quality }
+        state.levels[pointId] = {
+          value: pending.level,
+          numberValue: null,
+          enumValue: null,
+          kind: 'boolean',
+          at: pending.rawObservedAt,
+          quality: item.quality,
+          evidenceEventIds: [pending.evidenceEventId, item.eventId],
+        }
         pushDiagnostic(diagnostics, {
           code: 'DEBOUNCE_CONFIRMED',
           at: item.observedAt,
@@ -389,7 +415,7 @@ export function confirmLogicalSignals(
 
     if (confirmNow) {
       emit(pointId, item.level, item.observedAt, confirmedAtOf(item.observedAt), true, item.quality, [item.eventId], pointPolicy.sampleMode)
-      state.levels[pointId] = { value: item.level, numberValue: null, enumValue: null, kind: 'boolean', at: item.observedAt, quality: item.quality }
+      state.levels[pointId] = { value: item.level, numberValue: null, enumValue: null, kind: 'boolean', at: item.observedAt, quality: item.quality, evidenceEventIds: [item.eventId] }
       continue
     }
 

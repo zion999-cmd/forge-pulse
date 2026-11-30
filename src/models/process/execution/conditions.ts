@@ -105,6 +105,8 @@ interface RoleLevel {
   enumValue: string | null
   at: number | null
   quality: 'good' | 'uncertain' | 'bad'
+  /** F08：该可信值对应的原始事实 ID（可追溯） */
+  evidenceEventIds: readonly string[]
 }
 
 export function evaluateConditions(input: EvaluateConditionsInput): EvaluateConditionsOutput {
@@ -139,8 +141,12 @@ export function evaluateConditions(input: EvaluateConditionsInput): EvaluateCond
   const unitOfRole = new Map<string, string | null>()
   for (const role of plan.resolvedRoles) unitOfRole.set(role.roleKey, role.unit ?? null)
 
-  // 事件按时间稳定排序（逻辑事件由确认阶段产生，已带稳定 ID）
+  /**
+   * F07：事件按**策略执行时间 (effectiveAt)** 稳定排序；
+   * F06：任意时刻 t 只能看到 effectiveAt ≤ t 的事实（事件在循环中按序生效）。
+   */
   const ordered = [...events].sort((a, b) => {
+    if (a.effectiveAt !== b.effectiveAt) return a.effectiveAt - b.effectiveAt
     if (a.rawObservedAt !== b.rawObservedAt) return a.rawObservedAt - b.rawObservedAt
     return a.logicalEventId < b.logicalEventId ? -1 : a.logicalEventId > b.logicalEventId ? 1 : 0
   })
@@ -159,13 +165,14 @@ export function evaluateConditions(input: EvaluateConditionsInput): EvaluateCond
         enumValue: observed.enumValue,
         at: observed.at,
         quality: observed.quality,
+        evidenceEventIds: observed.evidenceEventIds,
       })
     }
   }
 
   const evaluateStep = (step: number): void => {
     // 1) 消费截至 step 的逻辑事件，更新角色电平
-    while (eventCursor < ordered.length && ordered[eventCursor].rawObservedAt <= step) {
+    while (eventCursor < ordered.length && ordered[eventCursor].effectiveAt <= step) {
       const event = ordered[eventCursor]
       eventCursor += 1
       if (!event.confirmed) continue // 未确认的逻辑事件不改变可信电平，也不激活
@@ -176,8 +183,9 @@ export function evaluateConditions(input: EvaluateConditionsInput): EvaluateCond
             value: event.level,
             numberValue: null,
             enumValue: null,
-            at: event.rawObservedAt,
+            at: event.effectiveAt,
             quality: event.quality,
+            evidenceEventIds: event.evidenceEventIds,
           })
         } else {
           const previous = roleLevel.get(roleKey)
@@ -185,8 +193,9 @@ export function evaluateConditions(input: EvaluateConditionsInput): EvaluateCond
             value: null,
             numberValue: event.numberValue ?? previous?.numberValue ?? null,
             enumValue: event.enumValue ?? previous?.enumValue ?? null,
-            at: event.rawObservedAt,
+            at: event.effectiveAt,
             quality: event.quality,
+            evidenceEventIds: event.evidenceEventIds,
           })
         }
       }
@@ -231,7 +240,10 @@ export function evaluateConditions(input: EvaluateConditionsInput): EvaluateCond
         const level = roleLevel.get(roleKey)
         if (!level || level.at === null) {
           reasonCodes = [...reasonCodes, 'SIGNAL_NO_VALUE']
-          return { level: { value: null, numberValue: null, enumValue: null, at: null, quality: 'bad' }, usable: false }
+          return {
+            level: { value: null, numberValue: null, enumValue: null, at: null, quality: 'bad', evidenceEventIds: [] },
+            usable: false,
+          }
         }
         if (step - level.at > policy.staleAfterMs) {
           reasonCodes = [...reasonCodes, 'SIGNAL_STALE']
@@ -258,9 +270,10 @@ export function evaluateConditions(input: EvaluateConditionsInput): EvaluateCond
           const hits = ordered.filter(
             (event) =>
               event.confirmed &&
+              event.origin === 'transition' &&
               event.pointId === pointId &&
               event.direction === direction &&
-              event.rawObservedAt === step &&
+              event.effectiveAt === step &&
               applyQualityRequirement(event.quality),
           )
           truth = hits.length > 0 ? 'TRUE' : 'FALSE'
@@ -289,7 +302,7 @@ export function evaluateConditions(input: EvaluateConditionsInput): EvaluateCond
               reasonCodes = [...reasonCodes, 'TYPE_MISMATCH']
               truth = 'UNKNOWN'
             }
-            if (level.at !== null) evidence = [`logical@${roleKey}@${level.at}`]
+            evidence = [...level.evidenceEventIds]
           }
           break
         }
@@ -324,7 +337,7 @@ export function evaluateConditions(input: EvaluateConditionsInput): EvaluateCond
               truth = 'UNKNOWN'
               reasonCodes = [...reasonCodes, 'INVALID_OPERATOR']
             }
-            if (level.at !== null) evidence = [`logical@${roleKey}@${level.at}`]
+            evidence = [...level.evidenceEventIds]
           }
           break
         }
@@ -565,7 +578,7 @@ export function evaluateConditions(input: EvaluateConditionsInput): EvaluateCond
   }
 
   // 逐事件推进（同一时刻的多条事件合并为一步，避免数组顺序制造物理先后）
-  const stepTimes = [...new Set(ordered.filter((e) => e.confirmed).map((e) => e.rawObservedAt))].sort((a, b) => a - b)
+  const stepTimes = [...new Set(ordered.filter((e) => e.confirmed).map((e) => e.effectiveAt))].sort((a, b) => a - b)
   for (const step of stepTimes) {
     if (step > evaluationAt) break
     evaluateStep(step)

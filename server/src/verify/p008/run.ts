@@ -1355,6 +1355,234 @@ await scenario('F04', 'F04-4', '缺口相交周期：无完成时长、无计数
   return '缺口周期：completedDurationMs=null, countCandidate=null'
 })
 
+/* ================================================================== */
+/* R01 · F06 禁止未来状态污染历史判定                                  */
+/* ================================================================== */
+
+/** AND(edge(A), level(B)) 计划（通过正式编译入口构造） */
+function andFixture() {
+  const profileId = 'profile-and-v1'
+  const equipmentId = 'eq-and'
+  const profile = {
+    profileVersionId: profileId,
+    templateId: 'tpl-and',
+    revision: 1,
+    schemaVersion: 1,
+    roles: [
+      { roleKey: 'gate.a', name: 'A 边沿', signalType: 'boolean' as const, required: true },
+      { roleKey: 'gate.b', name: 'B 电平', signalType: 'boolean' as const, required: true },
+    ],
+    conditions: [
+      { conditionId: 'c-gate-edge', type: 'edge' as const, arguments: { role: 'gate.a', direction: 'rising' as const }, onUnknown: 'propagate' as const, schemaVersion: 1 },
+      { conditionId: 'c-gate-level', type: 'level' as const, arguments: { role: 'gate.b', equals: true }, onUnknown: 'propagate' as const, schemaVersion: 1 },
+      { conditionId: 'c-gate-and', type: 'and' as const, arguments: { conditions: ['c-gate-edge', 'c-gate-level'] }, onUnknown: 'propagate' as const, schemaVersion: 1 },
+      { conditionId: 'c-gate-never', type: 'level' as const, arguments: { role: 'gate.a', equals: false }, onUnknown: 'propagate' as const, schemaVersion: 1 },
+    ],
+    phases: [
+      {
+        phaseId: 'ph-gate',
+        name: '门控段',
+        startConditionId: 'c-gate-and',
+        endConditionId: 'c-gate-never',
+        completionPolicy: 'strict' as const,
+        timeoutPolicy: 'mark-incomplete' as const,
+        observability: 'direct' as const,
+        metricDefinitionIds: [],
+      },
+    ],
+    actions: [],
+    cycles: [],
+    operatingStates: [],
+    metricReferences: [],
+    contentDigest: '',
+    createdAt: 1_767_225_600_000,
+    createdBy: 'p008-verify',
+  }
+  const roleBindings = [
+    { bindingId: 'ab1', equipmentId, profileVersionId: profileId, roleKey: 'gate.a', pointId: 'p-and.a' },
+    { bindingId: 'ab2', equipmentId, profileVersionId: profileId, roleKey: 'gate.b', pointId: 'p-and.b' },
+  ]
+  const signalCapabilities = [
+    { pointId: 'p-and.a', equipmentId, signalType: 'boolean' as const },
+    { pointId: 'p-and.b', equipmentId, signalType: 'boolean' as const },
+  ]
+  const effectiveTimeline = [
+    { assignmentId: 'a-and', equipmentId, profileVersionId: profileId, effectiveFrom: 0, effectiveTo: null },
+  ]
+  const compiled = compileProcessProfile(profile, roleBindings, signalCapabilities, effectiveTimeline, {
+    digest: sha256,
+    equipmentId,
+  })
+  if (compiled.ok === false) throw new Error(`and fixture 编译失败：${compiled.issues.map((i) => i.code).join(',')}`)
+  return { plan: compiled.plan, equipmentId, policy: policyFor(compiled.plan) }
+}
+
+const andPlan = andFixture()
+const andEv = (pointId: string, level: 0 | 1, at: number, origin: 'transition' | 'snapshot' = 'transition') => ({
+  eventId: `and-${pointId}-${at}-${level}`,
+  equipmentId: andPlan.equipmentId,
+  pointId,
+  observedAt: at,
+  receivedAt: at + 1,
+  level,
+  origin,
+  quality: 'good' as const,
+  sequence: null,
+  dedupeKey: `and|${pointId}|${at}|${level}`,
+  gap: null,
+})
+
+function evaluationOf(result: ReturnType<typeof run>, conditionId: string) {
+  return result.state.lastEvaluations.find((e) => e.conditionId === conditionId)
+}
+
+await scenario('F06', 'F06-1', 'AND(edge(A)@T, level(B)@T+500) 不得在 T 激活', () => {
+  const evidence = [andEv('p-and.a', 1, T), andEv('p-and.b', 1, T + 500)]
+  const single = run(andPlan.plan, andPlan.policy, evidence, { evaluationAt: T + 1000 })
+  const andEval = evaluationOf(single, 'c-gate-and')
+  assert(andEval !== undefined, '缺少 c-gate-and 求值结果')
+  // 关键：T 时刻 B 尚未为 TRUE → AND 只能是 UNKNOWN/FALSE；任一阶段实例都不得在 T 启动
+  const gatePhases = single.state.phases.closed.filter((p) => p.phaseId === 'ph-gate')
+  for (const phase of gatePhases) {
+    assert(phase.startAt !== T, 'AND 不得在 T 激活（未来状态泄漏）')
+  }
+  assert(andEval.activated || andEval.truth !== 'TRUE' || gatePhases.length === 0, 'AND 激活与阶段创建不一致')
+  assert(single.state.phases.active['ph-gate']?.startAt !== T, '活动实例也不得在 T 启动')
+  return `c-gate-and 最终 truth=${andEval.truth}，T 处无实例（未使用 T+500 的未来状态）`
+})
+
+await scenario('F06', 'F06-2', 'B 在 T 之前已为 TRUE 时 AND 可在 T 激活（对照）', () => {
+  const evidence = [andEv('p-and.b', 1, T - 100, 'snapshot'), andEv('p-and.a', 1, T)]
+  const result = run(andPlan.plan, andPlan.policy, evidence, { evaluationAt: T + 100 })
+  const started = result.state.phases.active['ph-gate'] ?? result.state.phases.closed.find((p) => p.phaseId === 'ph-gate')
+  assert(started !== undefined, 'B 已为 TRUE 时 AND 应在 T 激活并创建实例')
+  assert(started.startAt === T, `阶段起点 ${started.startAt} ≠ T`)
+  return `B 早于 T 为 TRUE → ph-gate 在 T 启动`
+})
+
+await scenario('F06', 'F06-3', '单批与分批在 F06 场景下结果一致', () => {
+  const evidence = [andEv('p-and.a', 1, T), andEv('p-and.b', 1, T + 500)]
+  const single = run(andPlan.plan, andPlan.policy, evidence, { evaluationAt: T + 1000, watermark: T + 1000 })
+  const batch1 = run(andPlan.plan, andPlan.policy, [evidence[0]], { evaluationAt: T, watermark: T })
+  const batch2 = run(andPlan.plan, andPlan.policy, [evidence[1]], {
+    evaluationAt: T + 1000,
+    watermark: T + 1000,
+    state: batch1.state,
+  })
+  assert(
+    JSON.stringify(single.state.phases.closed) === JSON.stringify(batch2.state.phases.closed),
+    '单批与分批的阶段结果不一致',
+  )
+  assert(
+    JSON.stringify(single.state.phases.active) === JSON.stringify(batch2.state.phases.active),
+    '单批与分批的活动实例不一致',
+  )
+  return '单批/分批：阶段集合与活动实例一致（均无 T 处激活）'
+})
+
+/* ================================================================== */
+/* R01 · F07 timestampPolicy 执行时间                                  */
+/* ================================================================== */
+
+function deferredPolicy(timestampPolicy: 'raw-observed' | 'confirmation-time') {
+  return policyFor(pressPlan, { debounceMs: 200, sampleMode: 'polling', timestampPolicy })
+}
+
+const deferredEvidence = () => [
+  ev('press01.di01', 1, T), // 观测于 T
+  ev('press01.di01', 1, T + 200), // 同一电平在 T+200 再次观测 → 去抖确认
+]
+
+await scenario('F07', 'F07-1', 'raw-observed：执行时间取原始观测时刻 T', () => {
+  const result = run(pressPlan, deferredPolicy('raw-observed'), deferredEvidence(), { evaluationAt: T + 400 })
+  const phase = result.state.phases.active['ph-pressing'] ?? result.state.phases.closed.find((p) => p.phaseId === 'ph-pressing')
+  assert(phase !== undefined, '未创建阶段实例')
+  assert(phase.startAt === T, `raw-observed 起点 ${phase.startAt} ≠ ${T}`)
+  // 激活证据保存在实例上（终评时 edge 已回落到 FALSE，不能拿终评证据断言）
+  assert(phase.evidenceEventIds.length > 0, '阶段缺少激活证据 ID')
+  assert(!phase.evidenceEventIds.some((id) => id.startsWith('logical@')), '出现了合成证据 ID')
+  const logical = result.state.signals.levels['press01.di01']
+  assert((logical?.evidenceEventIds.length ?? 0) === 2, '去抖确认的证据链应为两条原始事件')
+  return `raw-observed：阶段起点=${phase.startAt}，证据=${phase.evidenceEventIds.length} 条`
+})
+
+await scenario('F07', 'F07-2', 'confirmation-time：执行时间取确认时刻 T+200', () => {
+  const result = run(pressPlan, deferredPolicy('confirmation-time'), deferredEvidence(), { evaluationAt: T + 400 })
+  const phase = result.state.phases.active['ph-pressing'] ?? result.state.phases.closed.find((p) => p.phaseId === 'ph-pressing')
+  assert(phase !== undefined, '未创建阶段实例')
+  assert(phase.startAt === T + 200, `confirmation-time 起点 ${phase.startAt} ≠ ${T + 200}`)
+  return `confirmation-time：阶段起点=${phase.startAt}（确认时刻）`
+})
+
+await scenario('F07', 'F07-3', '两种策略下 raw/confirmed 时刻与证据均保留，且分批一致', () => {
+  for (const policyKind of ['raw-observed', 'confirmation-time'] as const) {
+    const policy = deferredPolicy(policyKind)
+    const evidence = deferredEvidence()
+    const single = run(pressPlan, policy, evidence, { evaluationAt: T + 400, watermark: T + 400 })
+    const b1 = run(pressPlan, policy, [evidence[0]], { evaluationAt: T + 100, watermark: T + 100 })
+    const b2 = run(pressPlan, policy, [evidence[1]], { evaluationAt: T + 400, watermark: T + 400, state: b1.state })
+    const sPhase = single.state.phases.active['ph-pressing']
+    const bPhase = b2.state.phases.active['ph-pressing']
+    assert(sPhase !== undefined && bPhase !== undefined, `${policyKind}: 缺少阶段实例`)
+    assert(sPhase.startAt === bPhase.startAt, `${policyKind}: 分批起点 ${bPhase.startAt} ≠ 单批 ${sPhase.startAt}`)
+    const logical = b2.state.signals.levels['press01.di01']
+    assert(logical?.evidenceEventIds.length === 2, `${policyKind}: 证据链应为两条原始事件，实际 ${logical?.evidenceEventIds.length}`)
+    assert(!logical.evidenceEventIds.some((id) => id.startsWith('logical@')), `${policyKind}: 出现合成证据 ID`)
+  }
+  return '两种策略：raw/confirmed 均保留、证据为原始 eventId、分批一致'
+})
+
+/* ================================================================== */
+/* R01 · F08 原始证据链闭合                                            */
+/* ================================================================== */
+
+await scenario('F08', 'F08-1', 'snapshot → level 的证据可追溯到原始事件', () => {
+  const snap = { ...sigEv('p-signal.start', T, { level: 1 }), origin: 'snapshot' as const }
+  const result = run(sig.plan, sig.policy, [snap], { evaluationAt: T + 10 })
+  const evaluation = evaluationOf(result, 'c-sig-level-start')
+  assert(evaluation !== undefined, '缺少 level 求值')
+  assert(evaluation.truth === 'TRUE', `snapshot 基线应为 TRUE，实际 ${evaluation.truth}`)
+  assert(
+    evaluation.evidenceEventIds.includes(snap.eventId),
+    `证据链未包含 snapshot 原始事件：${evaluation.evidenceEventIds.join(',')}`,
+  )
+  return `level 证据 = ${evaluation.evidenceEventIds.join(',')}（含 snapshot 原始 eventId）`
+})
+
+await scenario('F08', 'F08-2', '跨批 level 证据保持原始事件 ID', () => {
+  const first = sigEv('p-signal.start', T, { level: 1 })
+  const batch1 = run(sig.plan, sig.policy, [first], { evaluationAt: T + 10, watermark: T + 10 })
+  const batch2 = run(sig.plan, sig.policy, [], { evaluationAt: T + 20, watermark: T + 20, state: batch1.state })
+  const evaluation = evaluationOf(batch2, 'c-sig-level-start')
+  assert(evaluation !== undefined, '缺少跨批 level 求值')
+  assert(evaluation.truth === 'TRUE', '跨批后 level 应保持 TRUE')
+  assert(evaluation.evidenceEventIds.includes(first.eventId), `跨批证据丢失：${evaluation.evidenceEventIds.join(',')}`)
+  return `跨批证据 = ${evaluation.evidenceEventIds.join(',')}`
+})
+
+await scenario('F08', 'F08-3', '数值 threshold 证据可追溯到原始观测', () => {
+  const torque = sigEv('p-signal.torque', T, { numberValue: 15 })
+  const result = run(sig.plan, sig.policy, [torque], { evaluationAt: T + 10 })
+  const evaluation = evaluationOf(result, 'c-sig-thr')
+  assert(evaluation !== undefined, '缺少 threshold 求值')
+  assert(evaluation.truth === 'TRUE', `15 应命中 [10,20]，实际 ${evaluation.truth}`)
+  assert(evaluation.evidenceEventIds.includes(torque.eventId), `阈值证据链缺失：${evaluation.evidenceEventIds.join(',')}`)
+  return `threshold 证据 = ${evaluation.evidenceEventIds.join(',')}`
+})
+
+await scenario('F08', 'F08-4', '无有效证据时保持 UNKNOWN 且不制造证据 ID', () => {
+  const result = run(sig.plan, sig.policy, [], { evaluationAt: T })
+  const level = evaluationOf(result, 'c-sig-level-start')
+  const threshold = evaluationOf(result, 'c-sig-thr')
+  const enumLevel = evaluationOf(result, 'c-sig-enum')
+  for (const [name, evaluation] of [['level', level], ['threshold', threshold], ['enum', enumLevel]] as const) {
+    assert(evaluation !== undefined, `缺少 ${name} 求值`)
+    assert(evaluation.truth === 'UNKNOWN', `${name} 无证据时应 UNKNOWN，实际 ${evaluation.truth}`)
+    assert(evaluation.evidenceEventIds.length === 0, `${name} 无证据却产生证据 ID：${evaluation.evidenceEventIds.join(',')}`)
+  }
+  return '无证据：level/threshold/enum 均为 UNKNOWN 且证据为空'
+})
+
 /* ------------------------------------------------------------------ */
 /* 报告                                                               */
 /* ------------------------------------------------------------------ */

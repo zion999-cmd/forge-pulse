@@ -160,6 +160,14 @@ export interface LogicalEvent {
   equipmentId: string
   /** 观测类型：布尔（DI）为 transition；数值/枚举为 measurement（不产生方向语义） */
   observationKind: ObservationKind
+  /** F08：事实来源（snapshot 只建立基线，绝不产生边沿激活） */
+  origin: 'transition' | 'snapshot'
+  /**
+   * F07：由 `timestampPolicy` 决定的**执行时间**。
+   * raw-observed → rawObservedAt；confirmation-time → confirmedAt。
+   * 条件解释器与状态机必须使用该时间，不得无条件使用 rawObservedAt。
+   */
+  effectiveAt: number
   /** 原始观测时刻（原样保留，不回写） */
   rawObservedAt: number
   /** 确认时刻（timestampPolicy=raw-observed 时等于 rawObservedAt） */
@@ -188,6 +196,8 @@ export interface PendingTransition {
 }
 
 export interface ObservedValue {
+  /** F08：该可信值对应的原始事实 ID（可追溯；不得用合成字符串代替） */
+  evidenceEventIds: readonly string[]
   /** 布尔电平（DI）；数值/枚举观测为 null */
   value: 0 | 1 | null
   /** 数值观测值（非数值点位为 null） */
@@ -376,6 +386,8 @@ export interface ProcessRuntimeState {
   /** 已终结窗口的时间水位（窗口终结不可回退） */
   finalizedThrough: number | null
   lastEvaluatedAt: number | null
+  /** 最近一次条件求值结果（含证据 ID，供可追溯性与测试使用） */
+  lastEvaluations: readonly ConditionEvaluation[]
   diagnostics: readonly Diagnostic[]
 }
 
