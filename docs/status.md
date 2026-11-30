@@ -23,7 +23,7 @@
 | P005.2 | 正式入口 / ACK 幂等键 / 迁移并发修复（F01–F03） | **已完成（含复审收口）**：9/9；八套回归全绿 | `docs/handoffs/P005.2.md`、`docs/p005-2-verification.md` |
 | P005.3 | Observability / Replay & Recovery Engineering Foundation | **已完成（含 F01–F05、R12–R14、R15–R16、F01–F03 复审修正）**：26/26 验收；八套回归全绿 | `docs/handoffs/P005.3.md`、`docs/p005-3-verification.md`、`docs/architecture/observability.md` |
 | P005.3.1 | Independent Business Validation & Evidence | **Gate 1 ✅ / Gate 2 ✅ / Gate 3 ✅ / Gate 4 已交付待审**：独立工艺定义 + 20 冻结案例 + 真实链路比对（PASS 5 / FAIL 14 / BLOCKED 1，114 条差异）+ 测试有效性审计 8 项发现 + 工作包 E/F/H（时间精度模型、OEE 可计算性矩阵 17 项、产品方向输入）+ 22 项现场待确认；OEE/Availability/Performance/Quality 当前**不可计算** |
-| P006 | Standard Business Capability & Configurable Process Architecture | **Gate 1 冻结 / Gate 2 通过 / Gate 3 决策收口**：`docs/P006-GATE3-DECISION.md` → Point85 **ADAPT**（仅参考 OEE/时间损失/停机原因/班次模型）、json-logic-js **REJECT**（条件解释器自研）、ERPNext **INTEGRATE**（仅 API 适配）；CORR-01 更正 `TimeCategory` 档位数 11→**10**（固定 SHA 复核，不影响决策）；Gate 4 由架构侧设计，Pi 待任务书 | `docs/P006-GATE3-DECISION.md`、`docs/architecture/p006-gate3-reuse-evidence.md`、`docs/handoffs/P006.md` |
+| P006 | Standard Business Capability & Configurable Process Architecture | **Gate 1 冻结 / Gate 2 通过 / Gate 3 决策收口 / Gate 4 实施架构已归档待验收**：`docs/P006-GATE4-FREEZE.md`（内容提交 `0c75fa2`，摘要 `23299a90…`，模块 A–I、四函数契约、七条强制语义、先契约后数据库、P007–P011 顺序）；Gate 1 四份摘要与 Gate 3 决策均未变；P007 未启动 | `docs/P006-GATE4-FREEZE.md`、`docs/architecture/P006_Gate4_Implementation_Architecture.md`、`docs/handoffs/P006.md` |
 
 > P000 的「P001 待独立核验」已于 2026-11-28 在干净克隆完成，结论见 `docs/handoffs/P001.md` §2。
 
@@ -188,8 +188,9 @@
 | 2026-11-29 | P005.3 完成：pino 结构化日志（字段/错误分类/脱敏/AsyncLocalStorage 关联）、运行指标与分层健康检查、Replay Manifest/Engine（只读隔离、确定性摘要、verify/compare、有界）、投递与时间质量诊断、配置审计（与生效同事务）、SIGTERM 优雅停机、AGENTS.md 工程规范；14/14 |
 | 2026-11-29 | P005.3 复审修收 F01–F05：验证结果与执行状态分离、Manifest 输入漂移检测、Compare 限定单设备、健康未知语义、回滚独立审计；19/19 |
 | 2026-11-29 | P005.3 复审修收 R12–R14：Compare 参数持久化与不可复现错误、漂移校验与计算共用同一事件快照、Verify 严格限定请求设备；并修复 manifest 未回写 event_count/event_digest 导致重跑误判漂移；22/22 |
+| 2026-11-30 | P006 Gate 4 归档：实施架构原样入库（`0c75fa2`，逐字节一致）并出冻结记录（摘要 `23299a90…`、待架构侧最终验收）；Handoff 状态整理、残留 `TimeCategory`「11 档」更正为 10 档（保留 CORR-01）、阶段交付清单更新；Gate 1 四份摘要不变；未改代码/DB/Replay/Golden Case/依赖；P007 未启动 |
 | 2026-11-30 | P006 Gate 3 决策收口：架构侧裁决 Point85=ADAPT / json-logic-js=REJECT / ERPNext=INTEGRATE，形成独立决策台账（含实现约束与许可边界）；CORR-01 经固定 SHA 复核把 `TimeCategory` 11→**10**（`TimeLoss`10/`OeeComponent`5/`OeeEventType`7 复核一致），仅更正事实、不改决策；未触碰 Gate 1 冻结文件、实验记录、代码与依赖 |
-| 2026-11-30 | P006 Gate 3 受控验证：Point85 OEE-Domain v3.12.10（MIT，TimeCategory 11 档/TimeLoss 10 类/Reason 层级/Nashorn 解析）、json-logic-js 2.0.5（MIT，隔离实验 E1–E8：确定性成立，UNKNOWN→falsy、无 held-for/within/sequence、弱类型）、ERPNext v16.61.0（GPL-3.0，Work Order/Job Card/Time Log/Downtime Entry/Quality Inspection 字段与 whitelist 接口）；未引入生产依赖、未作复用结论 |
+| 2026-11-30 | P006 Gate 3 受控验证：Point85 OEE-Domain v3.12.10（MIT，TimeCategory 10 档〔CORR-01：初记 11 档，固定 SHA 复核为 10〕/TimeLoss 10 类/Reason 层级/Nashorn 解析）、json-logic-js 2.0.5（MIT，隔离实验 E1–E8：确定性成立，UNKNOWN→falsy、无 held-for/within/sequence、弱类型）、ERPNext v16.61.0（GPL-3.0，Work Order/Job Card/Time Log/Downtime Entry/Quality Inspection 字段与 whitelist 接口）；未引入生产依赖、未作复用结论 |
 | 2026-11-30 | P006 Gate 1 冻结 + Gate 2 差距核查：修订版四份契约入库（`cf8eb5c`，摘要校验一致）并出冻结记录（`4011b3c`）；Gate 2 逐项核查 17 行映射（11 一致 / 6 修正）与八域 51 对象（MISSING 15），登记 19 项缺失能力与迁移风险；未修改 derive.ts / 数据库 / Golden Case / 业务代码 |
 | 2026-11-30 | P005.3.1 Gate 4（工作包 E/F/H + 收口）：时间精度与数据可信度模型（5 处误差源、T1/T2/T3 分级）、OEE 可计算性矩阵（17 项 A–F 级，OEE 三要素均不可计算）、产品方向输入（能力/不足/候选复用/候选只读 AI 能力）、工程债 DEBT-01（测试库锁原子性与覆盖范围）、阶段级验证记录；保留 Gate 2/3 的 14 FAIL / 1 BLOCKED / 114 条差异；未改 derive.ts / expected / 领域模型 / Proposal |
 | 2026-11-30 | P005.3.1 Gate 3（工作包 C）：测试有效性审计 7 项发现；比对器定点补强 5 类（metricKey / 逐周期质量+分布 / 异常次数·时刻·严重度 / 阶段数量·起点·时长 / ruleVersion 缺失即差异）+ 测试库串行闸门（并发假失败已实测并负向验证）；补强后 Gate 2 重报 82→114 条差异，裁决分布不变 |
