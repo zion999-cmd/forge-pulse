@@ -25,12 +25,21 @@
 | 规模 | OEE-Domain `src/main/java` 共 **256** 个 Java 文件（仓库 18MB）；OEE-Designer 64MB |
 | 技术栈 | Java **25**、JavaFX 25、Maven；依赖含 Jetty 12.1.14、Eclipse Milo 0.6.16（OPC UA）、BouncyCastle 1.87、Jackson 2.23.0、ActiveMQ 5.19.12、Log4j2 2.26.1；JPA 持久化；**Nashorn (`nashorn-core`)** 作为事件解析脚本引擎 |
 
+> **更正记录 CORR-01（2026-11-30，固定 SHA 复核）**
+> 本文件初版把 `TimeCategory` 记为「11 档」，经固定 SHA 复核实为 **10 档**。
+> 复核方式：`raw.githubusercontent.com/Point85/OEE-Domain/a289935631ff4c073ce39847f9addd96e15f9ef7/.../oee/TimeCategory.java`
+> （文件 sha256 `af206f17db9a1260ccbc3ca2bf070ce2d346a08087b8f7db8eb5cffdc79041f8`，49 行），
+> 枚举成员实测 **10 个**：`TOTAL, REQUIRED_OPERATIONS, AVAILABLE, SCHEDULED_PRODUCTION, PRODUCTION,
+> REPORTED_PRODUCTION, NET_PRODUCTION, EFFICIENT_NET_PRODUCTION, EFFECTIVE_NET_PRODUCTION, VALUE_ADDING`。
+> 同步复核：`TimeLoss` **10**、`OeeComponent` **5**、`OeeEventType` **7**（均与初版一致）。
+> **本更正不改变任何复用决策**；仅修正事实计数。
+
 ### 1.2 关键源码位置（能力 → 类型/文件）
 
 | 能力 | 位置（OEE-Domain，`src/main/java/org/point85/domain/`） |
 | --- | --- |
 | OEE 组件（三要素枚举） | `oee/OeeComponent.java:5` → `PERFORMANCE, AVAILABILITY, QUALITY, NON_WORKING, NORMAL` |
-| **时间档阶梯（11 档）** | `oee/TimeCategory.java:5` → `TOTAL, REQUIRED_OPERATIONS, AVAILABLE, SCHEDULED_PRODUCTION, PRODUCTION, REPORTED_PRODUCTION, NET_PRODUCTION, EFFICIENT_NET_PRODUCTION, EFFECTIVE_NET_PRODUCTION, VALUE_ADDING` |
+| **时间档阶梯（10 档，CORR-01）** | `oee/TimeCategory.java:5` → `TOTAL, REQUIRED_OPERATIONS, AVAILABLE, SCHEDULED_PRODUCTION, PRODUCTION, REPORTED_PRODUCTION, NET_PRODUCTION, EFFICIENT_NET_PRODUCTION, EFFECTIVE_NET_PRODUCTION, VALUE_ADDING` |
 | **损失分类（10 类）** | `oee/TimeLoss.java:8` → `NOT_SCHEDULED, UNSCHEDULED, REJECT_REWORK, STARTUP_YIELD, PLANNED_DOWNTIME, UNPLANNED_DOWNTIME, MINOR_STOPPAGES, REDUCED_SPEED, SETUP, NO_LOSS` |
 | 设备损失累计与帕累托 | `oee/EquipmentLoss.java:24`；方法 `getLoss(TimeLoss)` `:225`、`incrementReasonLoss(Reason,Duration)` `:233`、`getLossReasonsByCategory(TimeLoss)` `:266`、`getLossItems(Unit)` `:128`（Pareto） |
 | 损失管理 | `oee/EquipmentLossManager.java`；`oee/ParetoItem.java` |
@@ -56,7 +65,7 @@
 | `ProductionContext`（productRef / workOrderRef / idealCycleMs） | `plant/Material.java` + `OeeEventType.MATL_CHANGE / JOB_CHANGE`；理想节拍需由 `Quantity` + 损失推算，无独立"理想周期"对象 | **适配可用**（物料/工单切换有事件；理想节拍需外部输入） |
 | `ProductionCount` | `OeeEventType.PROD_GOOD` / `PROD_REJECT` / `PROD_STARTUP` 计数 + `uom/Quantity` | **原生支持**（事件驱动的良品/不良/试产分类） |
 | `QualityCount` | `PROD_REJECT` 计数（无独立"质检检验"对象，无 sample/readings） | **适配可用**（仅数量级，不含检验明细） |
-| `BusinessMetricDefinition` / `MetricRuleVersion` | `oee/TimeCategory.java` 时间档 + `OeeComponent` | **适配可用**（提供口径阶梯，无版本化指标定义与 readiness） |
+| `BusinessMetricDefinition` / `MetricRuleVersion` | `oee/TimeCategory.java`（10 档，CORR-01） + `OeeComponent`（5） | **适配可用**（提供口径阶梯，无版本化指标定义与 readiness） |
 | `MetricEvaluation`（READY/ESTIMATED/INSUFFICIENT_DATA/INVALID） | 无 | **缺失** |
 | `ConditionDefinition`（三值、held-for、sequence…） | 无（事件解析依赖 **Nashorn JS 脚本**，`EquipmentEventResolver:110`） | **缺失**，且实现方式与 P006 §2.4「禁止客户配置执行 JS」**方向相反** |
 | 事件账本 / 去重 / 缺口 | 无（无事件 ledger、无 dedupeKey、无 data gap 模型） | **缺失** |
@@ -193,7 +202,7 @@
 
 | 能力（Gate 1 冻结） | A. Point85 v3.12.10 | B. json-logic-js 2.0.5 | C. ERPNext v16.61.0 |
 | --- | --- | --- | --- |
-| 时间档阶梯 / 损失分类（B06） | **原生**（`TimeCategory` 11 档、`TimeLoss` 10 类、Pareto） | 缺失 | 部分（无 OEE 损失模型） |
+| 时间档阶梯 / 损失分类（B06） | **原生**（`TimeCategory` **10** 档、`TimeLoss` 10 类、Pareto） | 缺失 | 部分（无 OEE 损失模型） |
 | 停机原因模型（B04） | **原生**（`Reason` 层级 + 损失归类） | 缺失 | **原生**（Downtime Entry `stop_reason`） |
 | 班次/排班（B05） | **原生**（Shift/Rotation/Team/Exception） | 缺失 | 部分（制造模块外，未验证） |
 | 产量与质量数量（B05） | 适配（事件计数，无检验明细） | 缺失 | **原生**（produced_qty / Quality Inspection） |
@@ -236,3 +245,13 @@ curl -s https://raw.githubusercontent.com/frappe/erpnext/<SHA>/erpnext/manufactu
 ```
 
 **隔离性声明**：以上命令均在 `/tmp/p006-gate3` 执行；仓库 `package.json` 未新增任何依赖（`git diff` 无 `package.json` 变更），生产代码零改动。
+
+---
+
+## 7. 更正记录（Corrections）
+
+| 编号 | 日期 | 位置 | 原文 | 更正为 | 依据 | 是否影响决策 |
+| --- | --- | --- | --- | --- | --- | --- |
+| CORR-01 | 2026-11-30 | §1.2 / §1.3 / §4 汇总 | `TimeCategory` **11 档** | **10 档** | 固定 SHA `a289935…` 的 `oee/TimeCategory.java`（sha256 `af206f17…`）逐成员计数 | **否**（复用决策与档位数无关） |
+
+同步复核（同一固定 SHA）：`TimeLoss` = 10、`OeeComponent` = 5、`OeeEventType` = 7，均与初版一致。
