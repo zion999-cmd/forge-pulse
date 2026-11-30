@@ -4,6 +4,7 @@ import type { EquipmentConfig, EquipmentEvent } from '../../../src/models/types'
 import { CONTRACT_VERSION, METRIC_DEFINITIONS, timePair } from '../../../src/models/contract'
 import type { ApiErrorCode } from '../../../src/models/contract'
 import { readBusinessCycles } from '../process/business'
+import { ShadowQueue } from '../process/shadowQueue'
 import { toCsv } from '../../../src/services/csv'
 import type { Repository } from '../db/repository'
 import type { IngestionService } from '../ingest/service'
@@ -371,7 +372,18 @@ export function createApiServer(opts: ApiServerOptions) {
           to: windowTo,
           limit: Math.min(num(url.searchParams.get('limit')) ?? 100, MAX_LIMIT),
         })
-        ok(res, view.cycles, { count: view.cycles.length, source: view.source, authority: view.authority })
+        // P009 §5.8：影子诊断随业务响应返回 meta（只读诊断，不影响 source/内容）
+        const shadowDiagnostics = await new ShadowQueue(opts.db, {
+          enabledEquipmentIds: [equipmentId],
+          capacity: 1,
+          maxAttempts: 1,
+        }).diagnostics(equipmentId)
+        ok(res, view.cycles, {
+          count: view.cycles.length,
+          source: view.source,
+          authority: view.authority,
+          shadow: shadowDiagnostics,
+        })
         return
       }
 

@@ -2601,6 +2601,40 @@ await scenario('F09', 'F09-4', '影子指标已接入现有注册表（queue dep
   return `注册表含 6 个影子指标；已上报：queue depth gauge + ${values.histograms.length} 个直方图`
 })
 
+await scenario('F09', 'F09-5', '影子诊断：每设备最后成功快照/深度/失败与背压计数', async () => {
+  const queue = new ShadowQueue(db, { enabledEquipmentIds: ['eq-shadow'], capacity: 8, maxAttempts: 2 })
+  const diagnostics = await queue.diagnostics('eq-shadow')
+  assert(diagnostics.lastSuccess !== null, '缺少最后成功任务')
+  assert(diagnostics.lastSuccess!.snapshotId.length > 0, '缺少快照身份')
+  assert(diagnostics.lastSuccess!.finishedAt > 0, '缺少完成时间')
+  assert(typeof diagnostics.depth.queued === 'number' && typeof diagnostics.depth.backpressure === 'number', '深度统计缺失')
+  const empty = await queue.diagnostics('eq-never-shadowed')
+  assert(empty.lastSuccess === null, '未运行设备不应有最后成功任务')
+  return `lastSuccess=${diagnostics.lastSuccess!.snapshotId}@${diagnostics.lastSuccess!.finishedAt}；depth=${JSON.stringify(diagnostics.depth)}`
+})
+
+await scenario('F09', 'F09-6', 'HTTP 响应 meta 含 shadow 诊断且不改动 source', async () => {
+  const equipmentId = 'eq-shadow'
+  const server = await createApiServer({
+    db,
+    repo: new Repository(db),
+    service: new IngestionService(new Repository(db), [], {}),
+    configs: [],
+    hub: new EventHub(),
+  })
+  try {
+    const port = await server.listen()
+    const res = await fetch(`http://127.0.0.1:${port}/api/v1/process/business-cycles?equipmentId=${equipmentId}&at=${T + 1500}`)
+    const body = (await res.json()) as { meta: { source: string; shadow?: { equipmentId: string; lastSuccess: unknown } } }
+    assert(res.status === 200, `HTTP ${res.status}`)
+    assert(body.meta.source === 'LEGACY', `source 应仍为 LEGACY，实际 ${body.meta.source}`)
+    assert(body.meta.shadow?.equipmentId === equipmentId, 'meta.shadow 缺失或设备不符')
+    return 'meta.shadow 存在且 source 未被诊断字段影响'
+  } finally {
+    await server.close()
+  }
+})
+
 /* ------------------------------------------------------------------ */
 /* 汇总                                                               */
 /* ------------------------------------------------------------------ */

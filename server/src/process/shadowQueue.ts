@@ -399,6 +399,64 @@ export class ShadowQueue {
     }
   }
 
+  /**
+   * 设备级影子诊断（Proposal §5.8）：最后成功任务/快照、队列深度、失败与背压计数。
+   * 仅用于诊断，**不**参与任何业务判定或读数。
+   */
+  async diagnostics(equipmentId: string): Promise<{
+    equipmentId: string
+    lastSuccess: { jobKey: string; snapshotId: string; runId: string | null; finishedAt: number; revision: number } | null
+    depth: { queued: number; running: number; failed: number; backpressure: number; needsAttention: number }
+    failedJobs: number
+    needsAttentionJobs: number
+    lastError: string | null
+  }> {
+    const row = await this.db.get<{
+      job_key: string
+      snapshot_id: string
+      run_id: string | null
+      updated_at_ms: number
+      revision: number
+    }>(
+      `SELECT job_key, snapshot_id, run_id, updated_at_ms, revision FROM process_shadow_job
+        WHERE equipment_id = ? AND status = 'SUCCEEDED'
+        ORDER BY updated_at_ms DESC LIMIT 1`,
+      [equipmentId],
+    )
+    const rows = await this.db.all<{ status: string; c: number }>(
+      'SELECT status, COUNT(*) AS c FROM process_shadow_job WHERE equipment_id = ? GROUP BY status',
+      [equipmentId],
+    )
+    const byStatus = new Map(rows.map((r) => [r.status, Number(r.c)]))
+    const lastErrorRow = await this.db.get<{ last_error: string | null }>(
+      `SELECT last_error FROM process_shadow_job WHERE equipment_id = ? AND last_error IS NOT NULL
+        ORDER BY updated_at_ms DESC LIMIT 1`,
+      [equipmentId],
+    )
+    return {
+      equipmentId,
+      lastSuccess: row
+        ? {
+            jobKey: row.job_key,
+            snapshotId: row.snapshot_id,
+            runId: row.run_id,
+            finishedAt: Number(row.updated_at_ms),
+            revision: Number(row.revision),
+          }
+        : null,
+      depth: {
+        queued: byStatus.get('QUEUED') ?? 0,
+        running: byStatus.get('RUNNING') ?? 0,
+        failed: byStatus.get('FAILED') ?? 0,
+        backpressure: byStatus.get('BACKPRESSURE') ?? 0,
+        needsAttention: byStatus.get('NEEDS_ATTENTION') ?? 0,
+      },
+      failedJobs: byStatus.get('FAILED') ?? 0,
+      needsAttentionJobs: byStatus.get('NEEDS_ATTENTION') ?? 0,
+      lastError: lastErrorRow?.last_error ?? null,
+    }
+  }
+
   async list(status?: ShadowJobStatus): Promise<ShadowJob[]> {
     const rows = await this.db.all<{ job_key: string }>(
       status ? 'SELECT job_key FROM process_shadow_job WHERE status = ? ORDER BY created_at_ms' : 'SELECT job_key FROM process_shadow_job ORDER BY created_at_ms',
