@@ -1,0 +1,66 @@
+{
+  "caseId": "WELD-04",
+  "caseVersion": 1,
+  "equipmentType": "welder",
+  "scenario": "焊弧开始后未收到结束（窗口内无灭弧）",
+  "expectationStatus": "defined",
+  "ruleVersion": "GOLDEN-WELD-GW1",
+  "rule": {
+    "arcPointId": "welder.arc",
+    "activeLevel": 1,
+    "minArcMs": 300,
+    "maxArcMs": 2000,
+    "debounceMs": 50
+  },
+  "windowEndOffsetMs": 5000,
+  "inputEvents": [
+    {
+      "offsetMs": 0,
+      "pointId": "welder.arc",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    }
+  ],
+  "gaps": [],
+  "expectedCycles": [
+    {
+      "seq": 1,
+      "startOffsetMs": 0,
+      "endOffsetMs": null,
+      "totalMs": null,
+      "metricKey": "welder-arc",
+      "metricValueMs": null,
+      "status": "incomplete",
+      "anomalyCodes": []
+    }
+  ],
+  "expectedPhases": [
+    {
+      "phase": "arc-active",
+      "enterOffsetMs": 0,
+      "exitOffsetMs": null,
+      "inferred": false,
+      "basis": "observed"
+    }
+  ],
+  "expectedAnomalies": [],
+  "expectedQuality": "good",
+  "expectedUnknowns": [
+    "是否仍在焊接、已灭弧但信号丢失、或采集中断，均不可判断"
+  ],
+  "assumptions": [
+    "窗口 5000ms 内没有 falling",
+    "未闭合区间不得虚构时长，也不得据以判定超长"
+  ],
+  "derivation": [
+    "0ms DI-01↑ 起弧 → 周期起点 0",
+    "5000ms 窗口结束仍无 DI-01↓",
+    "→ status = incomplete，且不产生 WELD_ARC_OUT_OF_RANGE（无终点不判时长）"
+  ],
+  "evidenceSource": "L3 手工推导：business-truth-baseline.md §3.3",
+  "fieldVerified": false,
+  "baselineDigest": "291b7b81c0b02c03c5687f53cc6d09c6148045d3a723d77cb9c7bae92f8414de"
+}

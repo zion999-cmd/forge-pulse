@@ -1,0 +1,111 @@
+{
+  "caseId": "PRESS-04",
+  "caseVersion": 1,
+  "equipmentType": "press",
+  "scenario": "下压时长低于下限（600ms < 800ms）",
+  "expectationStatus": "defined",
+  "ruleVersion": "GOLDEN-PRESS-GP1",
+  "rule": {
+    "startPointId": "press.start",
+    "bottomPointId": "press.bottom",
+    "activeLevel": 1,
+    "minStrokeMs": 800,
+    "maxStrokeMs": 2400,
+    "debounceMs": 50
+  },
+  "windowEndOffsetMs": 3000,
+  "inputEvents": [
+    {
+      "offsetMs": 0,
+      "pointId": "press.start",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 600,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 900,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    }
+  ],
+  "gaps": [],
+  "expectedCycles": [
+    {
+      "seq": 1,
+      "startOffsetMs": 0,
+      "endOffsetMs": 900,
+      "totalMs": 900,
+      "metricKey": "press-stroke",
+      "metricValueMs": 600,
+      "status": "anomaly",
+      "anomalyCodes": [
+        "PRESS_STROKE_OUT_OF_RANGE"
+      ]
+    }
+  ],
+  "expectedPhases": [
+    {
+      "phase": "pressing",
+      "enterOffsetMs": 0,
+      "exitOffsetMs": 600,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "bottom",
+      "enterOffsetMs": 600,
+      "exitOffsetMs": 900,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "returning",
+      "enterOffsetMs": 900,
+      "exitOffsetMs": null,
+      "inferred": true,
+      "basis": "inferred"
+    }
+  ],
+  "expectedAnomalies": [
+    {
+      "code": "PRESS_STROKE_OUT_OF_RANGE",
+      "severity": "warning",
+      "source": "cycle-rule",
+      "atOffsetMs": 600,
+      "message": "下压段 600ms 低于测试下限 800ms"
+    }
+  ],
+  "expectedQuality": "good",
+  "expectedUnknowns": [
+    "600ms 短行程的成因（空压/调试/未接触工件/传感器提前触发）不可判断",
+    "下限 800ms 未经现场确认"
+  ],
+  "assumptions": [
+    "短行程可能是空压/调试/模具未接触，工艺含义需现场确认",
+    "下限 800ms 仅为测试阈值"
+  ],
+  "derivation": [
+    "0ms   DI-01↑ 开始下压",
+    "600ms DI-02↑ 到底 → 下压段 = 600ms",
+    "900ms DI-02↓ → 总时长 900ms",
+    "600 < 800 → status = anomaly，异常码 PRESS_STROKE_OUT_OF_RANGE"
+  ],
+  "evidenceSource": "L3 手工推导：business-truth-baseline.md §2.4",
+  "fieldVerified": false,
+  "baselineDigest": "b848e32bfe0b38cf1f8d8182282e8ebe3d94a2afacdacb13505a8f98e939bd99"
+}

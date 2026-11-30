@@ -1,0 +1,93 @@
+{
+  "caseId": "WELD-06",
+  "caseVersion": 1,
+  "equipmentType": "welder",
+  "scenario": "通信中断跨焊弧（缺口 300–1500ms）",
+  "expectationStatus": "defined",
+  "ruleVersion": "GOLDEN-WELD-GW1",
+  "rule": {
+    "arcPointId": "welder.arc",
+    "activeLevel": 1,
+    "minArcMs": 300,
+    "maxArcMs": 2000,
+    "debounceMs": 50
+  },
+  "windowEndOffsetMs": 3000,
+  "inputEvents": [
+    {
+      "offsetMs": 0,
+      "pointId": "welder.arc",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 1600,
+      "pointId": "welder.arc",
+      "channel": "DI-01",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    }
+  ],
+  "gaps": [
+    {
+      "fromOffsetMs": 300,
+      "toOffsetMs": 1500,
+      "reason": "comm-loss"
+    }
+  ],
+  "expectedCycles": [
+    {
+      "seq": 1,
+      "startOffsetMs": 0,
+      "endOffsetMs": 1600,
+      "totalMs": 1600,
+      "metricKey": "welder-arc",
+      "metricValueMs": 1600,
+      "status": "incomplete",
+      "anomalyCodes": [
+        "CYCLE_SPANS_GAP"
+      ]
+    }
+  ],
+  "expectedPhases": [
+    {
+      "phase": "arc-active",
+      "enterOffsetMs": 0,
+      "exitOffsetMs": 1600,
+      "inferred": false,
+      "basis": "observed"
+    }
+  ],
+  "expectedAnomalies": [
+    {
+      "code": "CYCLE_SPANS_GAP",
+      "severity": "error",
+      "source": "cycle-rule",
+      "atOffsetMs": 300,
+      "message": "焊弧区间 0–1600ms 跨通信缺口 300–1500ms"
+    }
+  ],
+  "expectedQuality": "uncertain",
+  "expectedUnknowns": [
+    "缺口期间是否灭弧后又起弧不可知",
+    "真实焊弧时长不可知"
+  ],
+  "assumptions": [
+    "缺口期间事件全部缺失",
+    "跨缺口区间不判定 WELD_ARC_OUT_OF_RANGE"
+  ],
+  "derivation": [
+    "0ms 起弧 → 300–1500ms 缺口 → 1600ms 灭弧",
+    "观测区间 1600ms，含 1200ms 缺口",
+    "→ status = incomplete + CYCLE_SPANS_GAP",
+    "1600 ∈ [300,2000] 但不得据此宣称“焊接时长正常”"
+  ],
+  "evidenceSource": "L3 手工推导：business-truth-baseline.md §3.3（缺口优先原则）",
+  "fieldVerified": false,
+  "baselineDigest": "5a0bc6aa0fc87ee1c427c74e61734cbedc777ee1a8cc199be4e7e8fba15328d7"
+}

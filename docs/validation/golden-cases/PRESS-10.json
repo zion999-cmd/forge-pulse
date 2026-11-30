@@ -1,0 +1,173 @@
+{
+  "caseId": "PRESS-10",
+  "caseVersion": 1,
+  "equipmentType": "press",
+  "scenario": "规则版本切换（GP1 → GP2，同一 2600ms 下压段判定不同）",
+  "expectationStatus": "defined",
+  "ruleVersion": "GOLDEN-PRESS-GP1",
+  "rule": {
+    "startPointId": "press.start",
+    "bottomPointId": "press.bottom",
+    "activeLevel": 1,
+    "minStrokeMs": 800,
+    "maxStrokeMs": 2400,
+    "debounceMs": 50
+  },
+  "windowEndOffsetMs": 20000,
+  "ruleVersionAt": [
+    {
+      "fromOffsetMs": 0,
+      "ruleVersion": "GOLDEN-PRESS-GP1",
+      "maxStrokeMs": 2400
+    },
+    {
+      "fromOffsetMs": 10000,
+      "ruleVersion": "GOLDEN-PRESS-GP2",
+      "maxStrokeMs": 3000
+    }
+  ],
+  "inputEvents": [
+    {
+      "offsetMs": 0,
+      "pointId": "press.start",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 1800,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 2400,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 12000,
+      "pointId": "press.start",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 14600,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 15200,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    }
+  ],
+  "gaps": [],
+  "expectedCycles": [
+    {
+      "seq": 1,
+      "startOffsetMs": 0,
+      "endOffsetMs": 2400,
+      "totalMs": 2400,
+      "metricKey": "press-stroke",
+      "metricValueMs": 1800,
+      "status": "ok",
+      "anomalyCodes": [],
+      "ruleVersion": "GOLDEN-PRESS-GP1"
+    },
+    {
+      "seq": 2,
+      "startOffsetMs": 12000,
+      "endOffsetMs": 15200,
+      "totalMs": 3200,
+      "metricKey": "press-stroke",
+      "metricValueMs": 2600,
+      "status": "ok",
+      "anomalyCodes": [],
+      "ruleVersion": "GOLDEN-PRESS-GP2"
+    }
+  ],
+  "expectedPhases": [
+    {
+      "phase": "pressing",
+      "enterOffsetMs": 0,
+      "exitOffsetMs": 1800,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "bottom",
+      "enterOffsetMs": 1800,
+      "exitOffsetMs": 2400,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "returning",
+      "enterOffsetMs": 2400,
+      "exitOffsetMs": 12000,
+      "inferred": true,
+      "basis": "inferred"
+    },
+    {
+      "phase": "pressing",
+      "enterOffsetMs": 12000,
+      "exitOffsetMs": 14600,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "bottom",
+      "enterOffsetMs": 14600,
+      "exitOffsetMs": 15200,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "returning",
+      "enterOffsetMs": 15200,
+      "exitOffsetMs": null,
+      "inferred": true,
+      "basis": "inferred"
+    }
+  ],
+  "expectedAnomalies": [],
+  "expectedQuality": "good",
+  "expectedUnknowns": [
+    "GP2 的 3000ms 上限仅为测试放宽值，不代表工厂认可 2600ms 为正常"
+  ],
+  "assumptions": [
+    "周期按其起点时刻生效的规则版本判定",
+    "同一 2600ms 下压段在 GP1 下必须为 anomaly（见 PRESS-03），在 GP2 下为 ok"
+  ],
+  "derivation": [
+    "周期1 起点 0ms → 生效 GP1（上限 2400）→ 1800ms ok",
+    "10000ms 起切换为 GP2（上限 3000）",
+    "周期2 起点 12000ms → 生效 GP2 → 下压段 14600-12000 = 2600ms ≤ 3000 → ok",
+    "对照 PRESS-03：同一 2600ms 在 GP1 下为 anomaly",
+    "→ 证明判定依赖规则版本，而不是硬编码阈值"
+  ],
+  "evidenceSource": "L3 手工推导：business-truth-baseline.md §2.4 + §6",
+  "fieldVerified": false,
+  "baselineDigest": "2964266339467e80f7b7337180a4137e0bd34cf996f6c69757fbf5081f90fe04"
+}

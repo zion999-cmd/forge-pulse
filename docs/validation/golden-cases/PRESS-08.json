@@ -1,0 +1,119 @@
+{
+  "caseId": "PRESS-08",
+  "caseVersion": 1,
+  "equipmentType": "press",
+  "scenario": "通信缺口跨越周期（缺口 500–3000ms）",
+  "expectationStatus": "defined",
+  "ruleVersion": "GOLDEN-PRESS-GP1",
+  "rule": {
+    "startPointId": "press.start",
+    "bottomPointId": "press.bottom",
+    "activeLevel": 1,
+    "minStrokeMs": 800,
+    "maxStrokeMs": 2400,
+    "debounceMs": 50
+  },
+  "windowEndOffsetMs": 6000,
+  "inputEvents": [
+    {
+      "offsetMs": 0,
+      "pointId": "press.start",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 3100,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 3700,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    }
+  ],
+  "gaps": [
+    {
+      "fromOffsetMs": 500,
+      "toOffsetMs": 3000,
+      "reason": "comm-loss"
+    }
+  ],
+  "expectedCycles": [
+    {
+      "seq": 1,
+      "startOffsetMs": 0,
+      "endOffsetMs": 3700,
+      "totalMs": 3700,
+      "metricKey": "press-stroke",
+      "metricValueMs": 3100,
+      "status": "incomplete",
+      "anomalyCodes": [
+        "CYCLE_SPANS_GAP"
+      ]
+    }
+  ],
+  "expectedPhases": [
+    {
+      "phase": "pressing",
+      "enterOffsetMs": 0,
+      "exitOffsetMs": 3100,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "bottom",
+      "enterOffsetMs": 3100,
+      "exitOffsetMs": 3700,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "returning",
+      "enterOffsetMs": 3700,
+      "exitOffsetMs": null,
+      "inferred": true,
+      "basis": "inferred"
+    }
+  ],
+  "expectedAnomalies": [
+    {
+      "code": "CYCLE_SPANS_GAP",
+      "severity": "error",
+      "source": "cycle-rule",
+      "atOffsetMs": 500,
+      "message": "周期 0–3700ms 跨通信缺口 500–3000ms"
+    }
+  ],
+  "expectedQuality": "uncertain",
+  "expectedUnknowns": [
+    "缺口期间是否发生过二次下压或到位动作不可知",
+    "真实下压段时长不可知（观测到的 3100ms 含缺口）"
+  ],
+  "assumptions": [
+    "缺口期间事件全部缺失（不是被丢弃后补录）",
+    "缺口优先：跨缺口周期不判定时长超限"
+  ],
+  "derivation": [
+    "0ms    DI-01↑ 起点",
+    "500–3000ms 通信缺口（采集不可用）",
+    "3100ms DI-02↑ → 观测下压段 = 3100ms，但含 2500ms 缺口",
+    "3700ms DI-02↓ → 周期终点",
+    "周期与缺口相交 → status = incomplete，异常码 CYCLE_SPANS_GAP",
+    "3100 > 2400 但不得判 PRESS_STROKE_OUT_OF_RANGE（时长不可信）"
+  ],
+  "evidenceSource": "L3 手工推导：business-truth-baseline.md §2.4（缺口优先原则）",
+  "fieldVerified": false,
+  "baselineDigest": "45af9177f9b62cff5ce599b737357c8aedff934249f7ac5eb24fc6b73a5ff995"
+}

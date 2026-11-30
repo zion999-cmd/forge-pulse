@@ -1,0 +1,84 @@
+{
+  "caseId": "WELD-03",
+  "caseVersion": 1,
+  "equipmentType": "welder",
+  "scenario": "焊弧过长（2600ms > 2000ms）",
+  "expectationStatus": "defined",
+  "ruleVersion": "GOLDEN-WELD-GW1",
+  "rule": {
+    "arcPointId": "welder.arc",
+    "activeLevel": 1,
+    "minArcMs": 300,
+    "maxArcMs": 2000,
+    "debounceMs": 50
+  },
+  "windowEndOffsetMs": 4000,
+  "inputEvents": [
+    {
+      "offsetMs": 0,
+      "pointId": "welder.arc",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 2600,
+      "pointId": "welder.arc",
+      "channel": "DI-01",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    }
+  ],
+  "gaps": [],
+  "expectedCycles": [
+    {
+      "seq": 1,
+      "startOffsetMs": 0,
+      "endOffsetMs": 2600,
+      "totalMs": 2600,
+      "metricKey": "welder-arc",
+      "metricValueMs": 2600,
+      "status": "anomaly",
+      "anomalyCodes": [
+        "WELD_ARC_OUT_OF_RANGE"
+      ]
+    }
+  ],
+  "expectedPhases": [
+    {
+      "phase": "arc-active",
+      "enterOffsetMs": 0,
+      "exitOffsetMs": 2600,
+      "inferred": false,
+      "basis": "observed"
+    }
+  ],
+  "expectedAnomalies": [
+    {
+      "code": "WELD_ARC_OUT_OF_RANGE",
+      "severity": "warning",
+      "source": "cycle-rule",
+      "atOffsetMs": 2600,
+      "message": "焊弧 2600ms 超出测试上限 2000ms"
+    }
+  ],
+  "expectedQuality": "good",
+  "expectedUnknowns": [
+    "长弧可能包含二次起弧未被观测，需现场确认"
+  ],
+  "assumptions": [
+    "区间内无 fall→rise 的二次起弧",
+    "上限 2000ms 为测试阈值"
+  ],
+  "derivation": [
+    "0ms DI-01↑ 起弧",
+    "2600ms DI-01↓ 灭弧 → 2600 > 2000 → anomaly + WELD_ARC_OUT_OF_RANGE"
+  ],
+  "evidenceSource": "L3 手工推导：business-truth-baseline.md §3.3",
+  "fieldVerified": false,
+  "baselineDigest": "60cde0dfc5ba9aa387fde915a00396069e2cd679cafc6a916230fb38ddc9d8aa"
+}

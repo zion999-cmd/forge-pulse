@@ -1,0 +1,110 @@
+{
+  "caseId": "PRESS-11",
+  "caseVersion": 1,
+  "equipmentType": "press",
+  "scenario": "存疑及无效信号（存疑事件 + snapshot 电平）",
+  "expectationStatus": "defined",
+  "ruleVersion": "GOLDEN-PRESS-GP1",
+  "rule": {
+    "startPointId": "press.start",
+    "bottomPointId": "press.bottom",
+    "activeLevel": 1,
+    "minStrokeMs": 800,
+    "maxStrokeMs": 2400,
+    "debounceMs": 50
+  },
+  "windowEndOffsetMs": 8000,
+  "inputEvents": [
+    {
+      "offsetMs": 0,
+      "pointId": "press.start",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 1800,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "uncertain"
+    },
+    {
+      "offsetMs": 2400,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 5000,
+      "pointId": "press.start",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "snapshot",
+      "quality": "good"
+    }
+  ],
+  "gaps": [],
+  "expectedCycles": [
+    {
+      "seq": 1,
+      "startOffsetMs": 0,
+      "endOffsetMs": 2400,
+      "totalMs": 2400,
+      "metricKey": "press-stroke",
+      "metricValueMs": 1800,
+      "status": "ok",
+      "anomalyCodes": []
+    }
+  ],
+  "expectedPhases": [
+    {
+      "phase": "pressing",
+      "enterOffsetMs": 0,
+      "exitOffsetMs": 1800,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "bottom",
+      "enterOffsetMs": 1800,
+      "exitOffsetMs": 2400,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "returning",
+      "enterOffsetMs": 2400,
+      "exitOffsetMs": null,
+      "inferred": true,
+      "basis": "inferred"
+    }
+  ],
+  "expectedAnomalies": [],
+  "expectedQuality": "uncertain",
+  "expectedUnknowns": [
+    "DI-02 rising 被标记存疑：到底时刻是否真实需现场确认",
+    "5000ms snapshot 电平是否代表期间发生过动作不可知"
+  ],
+  "assumptions": [
+    "周期质量取参与事件最差质量：uncertain 参与 → 周期 quality=uncertain",
+    "origin=snapshot 的电平只建立基线，不得开启新周期"
+  ],
+  "derivation": [
+    "0ms DI-01↑ 起点；1800ms DI-02↑（quality=uncertain）→ 下压段 1800ms",
+    "2400ms DI-02↓ → 周期 0–2400ms，status=ok（时长在范围内）",
+    "质量取最差：uncertain → 周期 quality=uncertain，但状态不因此改判",
+    "5000ms DI-01↑ origin=snapshot → 不开启第 2 个周期（预期仅 1 个周期）"
+  ],
+  "evidenceSource": "L3 手工推导：business-truth-baseline.md §2.5–§2.6",
+  "fieldVerified": false,
+  "baselineDigest": "e2b0dba29fd51ae0b3d59cbb4256cd6a4bf1a801016dce4c6698673f7927c590"
+}

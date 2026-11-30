@@ -1,0 +1,78 @@
+{
+  "caseId": "PRESS-05",
+  "caseVersion": 1,
+  "equipmentType": "press",
+  "scenario": "缺少终止信号（到底信号始终未到达）",
+  "expectationStatus": "defined",
+  "ruleVersion": "GOLDEN-PRESS-GP1",
+  "rule": {
+    "startPointId": "press.start",
+    "bottomPointId": "press.bottom",
+    "activeLevel": 1,
+    "minStrokeMs": 800,
+    "maxStrokeMs": 2400,
+    "debounceMs": 50
+  },
+  "windowEndOffsetMs": 9000,
+  "inputEvents": [
+    {
+      "offsetMs": 0,
+      "pointId": "press.start",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    }
+  ],
+  "gaps": [],
+  "expectedCycles": [
+    {
+      "seq": 1,
+      "startOffsetMs": 0,
+      "endOffsetMs": null,
+      "totalMs": null,
+      "metricKey": "press-stroke",
+      "metricValueMs": null,
+      "status": "incomplete",
+      "anomalyCodes": [
+        "PRESS_NO_BOTTOM"
+      ]
+    }
+  ],
+  "expectedPhases": [
+    {
+      "phase": "pressing",
+      "enterOffsetMs": 0,
+      "exitOffsetMs": null,
+      "inferred": false,
+      "basis": "observed"
+    }
+  ],
+  "expectedAnomalies": [
+    {
+      "code": "PRESS_NO_BOTTOM",
+      "severity": "error",
+      "source": "cycle-rule",
+      "atOffsetMs": 9000,
+      "message": "窗口内未收到 DI-02 到底信号，周期无法闭合"
+    }
+  ],
+  "expectedQuality": "good",
+  "expectedUnknowns": [
+    "到底信号缺失原因不可判断：传感器故障 / 接线 / 行程未到位 / 采集中断"
+  ],
+  "assumptions": [
+    "窗口 9000ms 内没有 DI-02 rising",
+    "不得据缺失推断“未到底”或“已到底”"
+  ],
+  "derivation": [
+    "0ms   DI-01↑ 开始下压 → 周期起点 0",
+    "9000ms 窗口结束，仍无 DI-02↑",
+    "→ 周期 incomplete，异常码 PRESS_NO_BOTTOM",
+    "→ 不产生时长结论（无终点，不得虚构 totalMs）"
+  ],
+  "evidenceSource": "L3 手工推导：business-truth-baseline.md §2.4",
+  "fieldVerified": false,
+  "baselineDigest": "e00d73825fcb3115a7360c63e92c0fd9cdb7c9a2f9fce5f32073011de661627e"
+}

@@ -1,0 +1,75 @@
+{
+  "caseId": "WELD-01",
+  "caseVersion": 1,
+  "equipmentType": "welder",
+  "scenario": "正常焊弧区间（1200ms ∈ [300, 2000]）",
+  "expectationStatus": "defined",
+  "ruleVersion": "GOLDEN-WELD-GW1",
+  "rule": {
+    "arcPointId": "welder.arc",
+    "activeLevel": 1,
+    "minArcMs": 300,
+    "maxArcMs": 2000,
+    "debounceMs": 50
+  },
+  "windowEndOffsetMs": 3000,
+  "inputEvents": [
+    {
+      "offsetMs": 0,
+      "pointId": "welder.arc",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 1200,
+      "pointId": "welder.arc",
+      "channel": "DI-01",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    }
+  ],
+  "gaps": [],
+  "expectedCycles": [
+    {
+      "seq": 1,
+      "startOffsetMs": 0,
+      "endOffsetMs": 1200,
+      "totalMs": 1200,
+      "metricKey": "welder-arc",
+      "metricValueMs": 1200,
+      "status": "ok",
+      "anomalyCodes": []
+    }
+  ],
+  "expectedPhases": [
+    {
+      "phase": "arc-active",
+      "enterOffsetMs": 0,
+      "exitOffsetMs": 1200,
+      "inferred": false,
+      "basis": "observed"
+    }
+  ],
+  "expectedAnomalies": [],
+  "expectedQuality": "good",
+  "expectedUnknowns": [
+    "本区间只是焊弧段，不代表完整焊接工序（缺门板/装料/卸料证据）"
+  ],
+  "assumptions": [
+    "DI-01 rising=起弧，falling=灭弧",
+    "焊弧时长上下限为测试阈值"
+  ],
+  "derivation": [
+    "0ms    DI-01↑ 起弧",
+    "1200ms DI-01↓ 灭弧 → 焊弧时长 1200ms",
+    "1200 ∈ [300,2000] → status = ok"
+  ],
+  "evidenceSource": "L3 手工推导：business-truth-baseline.md §3.2–§3.3",
+  "fieldVerified": false,
+  "baselineDigest": "bf7615ff2a312f5ecb7e73b003479d3c582637f4c18c996f23e2c1b7784bc850"
+}

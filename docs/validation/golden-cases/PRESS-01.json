@@ -1,0 +1,102 @@
+{
+  "caseId": "PRESS-01",
+  "caseVersion": 1,
+  "equipmentType": "press",
+  "scenario": "正常完整动作（单次下压 + 到底保持）",
+  "expectationStatus": "defined",
+  "ruleVersion": "GOLDEN-PRESS-GP1",
+  "rule": {
+    "startPointId": "press.start",
+    "bottomPointId": "press.bottom",
+    "activeLevel": 1,
+    "minStrokeMs": 800,
+    "maxStrokeMs": 2400,
+    "debounceMs": 50
+  },
+  "windowEndOffsetMs": 4000,
+  "inputEvents": [
+    {
+      "offsetMs": 0,
+      "pointId": "press.start",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 1800,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 2400,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    }
+  ],
+  "gaps": [],
+  "expectedCycles": [
+    {
+      "seq": 1,
+      "startOffsetMs": 0,
+      "endOffsetMs": 2400,
+      "totalMs": 2400,
+      "metricKey": "press-stroke",
+      "metricValueMs": 1800,
+      "status": "ok",
+      "anomalyCodes": []
+    }
+  ],
+  "expectedPhases": [
+    {
+      "phase": "pressing",
+      "enterOffsetMs": 0,
+      "exitOffsetMs": 1800,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "bottom",
+      "enterOffsetMs": 1800,
+      "exitOffsetMs": 2400,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "returning",
+      "enterOffsetMs": 2400,
+      "exitOffsetMs": null,
+      "inferred": true,
+      "basis": "inferred"
+    }
+  ],
+  "expectedAnomalies": [],
+  "expectedQuality": "good",
+  "expectedUnknowns": [
+    "回位终点（上死点）不可观测：仅 2 个信号，无回程到位点位"
+  ],
+  "assumptions": [
+    "DI-02 falling 视为离开到底位置/回程开始",
+    "轮询观测时刻当作事件时刻（存在≤轮询周期误差）",
+    "minStrokeMs/maxStrokeMs 为测试阈值，非工厂工艺事实"
+  ],
+  "derivation": [
+    "0ms    DI-01↑  下压开始 → 周期起点",
+    "1800ms DI-02↑  到达到底位置 → 下压段 = 1800-0 = 1800ms",
+    "2400ms DI-02↓  离开到底位置 → 周期终点 2400ms，总时长 = 2400ms",
+    "1800 ∈ [800, 2400] → status = ok",
+    "2400ms 之后无下一 DI-01↑ → returning 起点已知、终点未闭合（窗口 4000ms 结束）"
+  ],
+  "evidenceSource": "L3 手工推导：business-truth-baseline.md §2.3–§2.4",
+  "fieldVerified": false,
+  "baselineDigest": "13b8e0b1b6b9ee0b2e3dd4b230534f5c7bd3478a40ce8e41d31328507b0f548c"
+}

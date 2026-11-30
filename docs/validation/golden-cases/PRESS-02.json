@@ -1,0 +1,158 @@
+{
+  "caseId": "PRESS-02",
+  "caseVersion": 1,
+  "equipmentType": "press",
+  "scenario": "连续两个完整周期（含跨周期回位/待机混合区间）",
+  "expectationStatus": "defined",
+  "ruleVersion": "GOLDEN-PRESS-GP1",
+  "rule": {
+    "startPointId": "press.start",
+    "bottomPointId": "press.bottom",
+    "activeLevel": 1,
+    "minStrokeMs": 800,
+    "maxStrokeMs": 2400,
+    "debounceMs": 50
+  },
+  "windowEndOffsetMs": 10000,
+  "inputEvents": [
+    {
+      "offsetMs": 0,
+      "pointId": "press.start",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 1800,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 2400,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 6000,
+      "pointId": "press.start",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 7800,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 8400,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    }
+  ],
+  "gaps": [],
+  "expectedCycles": [
+    {
+      "seq": 1,
+      "startOffsetMs": 0,
+      "endOffsetMs": 2400,
+      "totalMs": 2400,
+      "metricKey": "press-stroke",
+      "metricValueMs": 1800,
+      "status": "ok",
+      "anomalyCodes": []
+    },
+    {
+      "seq": 2,
+      "startOffsetMs": 6000,
+      "endOffsetMs": 8400,
+      "totalMs": 2400,
+      "metricKey": "press-stroke",
+      "metricValueMs": 1800,
+      "status": "ok",
+      "anomalyCodes": []
+    }
+  ],
+  "expectedPhases": [
+    {
+      "phase": "pressing",
+      "enterOffsetMs": 0,
+      "exitOffsetMs": 1800,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "bottom",
+      "enterOffsetMs": 1800,
+      "exitOffsetMs": 2400,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "returning",
+      "enterOffsetMs": 2400,
+      "exitOffsetMs": 6000,
+      "inferred": true,
+      "basis": "inferred"
+    },
+    {
+      "phase": "pressing",
+      "enterOffsetMs": 6000,
+      "exitOffsetMs": 7800,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "bottom",
+      "enterOffsetMs": 7800,
+      "exitOffsetMs": 8400,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "returning",
+      "enterOffsetMs": 8400,
+      "exitOffsetMs": null,
+      "inferred": true,
+      "basis": "inferred"
+    }
+  ],
+  "expectedAnomalies": [],
+  "expectedQuality": "good",
+  "expectedUnknowns": [
+    "2400–6000ms 区间混合了回位、取放料与待机，无法拆分"
+  ],
+  "assumptions": [
+    "同一设备连续周期以 DI-01↑ 为唯一起点",
+    "周期之间不存在未观测到的第三个动作"
+  ],
+  "derivation": [
+    "周期1：0 → 2400，下压段 1800ms ∈ [800,2400] → ok",
+    "2400–6000 只有 DI-02↓ 与下一次 DI-01↑，无其他点位 → returning 推断 3600ms",
+    "周期2：6000 → 8400，下压段 1800ms → ok",
+    "连续两个 ok 周期，计数 2"
+  ],
+  "evidenceSource": "L3 手工推导：business-truth-baseline.md §2.3",
+  "fieldVerified": false,
+  "baselineDigest": "5ae7574e9b953e2b1f140c5ae687a95ec53269317b9555efcb82531c6e166243"
+}

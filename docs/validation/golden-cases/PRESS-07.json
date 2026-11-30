@@ -1,0 +1,127 @@
+{
+  "caseId": "PRESS-07",
+  "caseVersion": 1,
+  "equipmentType": "press",
+  "scenario": "信号抖动（10ms/20ms 回跳，短于 50ms 去抖窗口）",
+  "expectationStatus": "defined",
+  "ruleVersion": "GOLDEN-PRESS-GP1",
+  "rule": {
+    "startPointId": "press.start",
+    "bottomPointId": "press.bottom",
+    "activeLevel": 1,
+    "minStrokeMs": 800,
+    "maxStrokeMs": 2400,
+    "debounceMs": 50
+  },
+  "windowEndOffsetMs": 4000,
+  "inputEvents": [
+    {
+      "offsetMs": 0,
+      "pointId": "press.start",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 10,
+      "pointId": "press.start",
+      "channel": "DI-01",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 20,
+      "pointId": "press.start",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 1820,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 2420,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    }
+  ],
+  "gaps": [],
+  "expectedCycles": [
+    {
+      "seq": 1,
+      "startOffsetMs": 0,
+      "endOffsetMs": 2420,
+      "totalMs": 2420,
+      "metricKey": "press-stroke",
+      "metricValueMs": 1820,
+      "status": "ok",
+      "anomalyCodes": []
+    }
+  ],
+  "expectedPhases": [
+    {
+      "phase": "pressing",
+      "enterOffsetMs": 0,
+      "exitOffsetMs": 1820,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "bottom",
+      "enterOffsetMs": 1820,
+      "exitOffsetMs": 2420,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "returning",
+      "enterOffsetMs": 2420,
+      "exitOffsetMs": null,
+      "inferred": true,
+      "basis": "inferred"
+    }
+  ],
+  "expectedAnomalies": [
+    {
+      "code": "SIGNAL_FLICKER",
+      "severity": "warning",
+      "source": "signal-rule",
+      "atOffsetMs": 10,
+      "message": "DI-01 在 50ms 内发生 1→0→1 回跳"
+    }
+  ],
+  "expectedQuality": "good",
+  "expectedUnknowns": [
+    "抖动是否压缩了真实下压段起点（精度影响见工作包 E）"
+  ],
+  "assumptions": [
+    "抖动对：10ms falling + 20ms rising，间隔 10ms < debounceMs 50",
+    "抖动不改变电平最终状态，因此不改周期边界"
+  ],
+  "derivation": [
+    "0ms    DI-01↑ 起点",
+    "10ms   DI-01↓ → 20ms DI-01↑：间隔 10ms < 50ms → SIGNAL_FLICKER",
+    "电平回到 1，下压仍在进行 → 有效起点仍为 0ms（边界不变）",
+    "1820ms DI-02↑ → 下压段 1820ms ∈ [800,2400] → ok",
+    "2420ms DI-02↓ → 周期终点 2420ms"
+  ],
+  "evidenceSource": "L3 手工推导：business-truth-baseline.md §2.5",
+  "fieldVerified": false,
+  "baselineDigest": "9c3c6c86460f340adcb0e07dea597ca19488fcc5de4a5fa4cda374f61d9471bb"
+}

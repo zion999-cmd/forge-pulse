@@ -1,0 +1,102 @@
+{
+  "caseId": "WELD-05",
+  "caseVersion": 1,
+  "equipmentType": "welder",
+  "scenario": "焊弧信号抖动（20ms/40ms 回跳，短于 50ms 去抖窗口）",
+  "expectationStatus": "defined",
+  "ruleVersion": "GOLDEN-WELD-GW1",
+  "rule": {
+    "arcPointId": "welder.arc",
+    "activeLevel": 1,
+    "minArcMs": 300,
+    "maxArcMs": 2000,
+    "debounceMs": 50
+  },
+  "windowEndOffsetMs": 3000,
+  "inputEvents": [
+    {
+      "offsetMs": 0,
+      "pointId": "welder.arc",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 20,
+      "pointId": "welder.arc",
+      "channel": "DI-01",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 40,
+      "pointId": "welder.arc",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 1240,
+      "pointId": "welder.arc",
+      "channel": "DI-01",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    }
+  ],
+  "gaps": [],
+  "expectedCycles": [
+    {
+      "seq": 1,
+      "startOffsetMs": 0,
+      "endOffsetMs": 1240,
+      "totalMs": 1240,
+      "metricKey": "welder-arc",
+      "metricValueMs": 1240,
+      "status": "ok",
+      "anomalyCodes": []
+    }
+  ],
+  "expectedPhases": [
+    {
+      "phase": "arc-active",
+      "enterOffsetMs": 0,
+      "exitOffsetMs": 1240,
+      "inferred": false,
+      "basis": "observed"
+    }
+  ],
+  "expectedAnomalies": [
+    {
+      "code": "SIGNAL_FLICKER",
+      "severity": "warning",
+      "source": "signal-rule",
+      "atOffsetMs": 20,
+      "message": "DI-01 在 50ms 内发生 1→0→1 回跳"
+    }
+  ],
+  "expectedQuality": "good",
+  "expectedUnknowns": [
+    "抖动期间的焊弧是否真实熄灭（工艺影响需现场判断）"
+  ],
+  "assumptions": [
+    "20ms falling + 40ms rising 间隔 20ms < debounceMs 50",
+    "抖动不改变最终电平，不切分焊弧区间"
+  ],
+  "derivation": [
+    "0ms DI-01↑ 起弧",
+    "20ms↓ / 40ms↑ 间隔 20ms < 50ms → SIGNAL_FLICKER",
+    "电平回到 1，焊弧仍在进行 → 区间不被切分",
+    "1240ms DI-01↓ → 焊弧 1240ms ∈ [300,2000] → ok（仅 1 个周期）"
+  ],
+  "evidenceSource": "L3 手工推导：business-truth-baseline.md §3.3 + §2.5",
+  "fieldVerified": false,
+  "baselineDigest": "dad861477abf5e7703e48fee67310f8864081c0eb941a7091428f5e1022dc10c"
+}

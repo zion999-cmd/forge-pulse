@@ -1,0 +1,111 @@
+{
+  "caseId": "PRESS-03",
+  "caseVersion": 1,
+  "equipmentType": "press",
+  "scenario": "下压时长超过上限（2600ms > 2400ms）",
+  "expectationStatus": "defined",
+  "ruleVersion": "GOLDEN-PRESS-GP1",
+  "rule": {
+    "startPointId": "press.start",
+    "bottomPointId": "press.bottom",
+    "activeLevel": 1,
+    "minStrokeMs": 800,
+    "maxStrokeMs": 2400,
+    "debounceMs": 50
+  },
+  "windowEndOffsetMs": 5000,
+  "inputEvents": [
+    {
+      "offsetMs": 0,
+      "pointId": "press.start",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 2600,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 3200,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    }
+  ],
+  "gaps": [],
+  "expectedCycles": [
+    {
+      "seq": 1,
+      "startOffsetMs": 0,
+      "endOffsetMs": 3200,
+      "totalMs": 3200,
+      "metricKey": "press-stroke",
+      "metricValueMs": 2600,
+      "status": "anomaly",
+      "anomalyCodes": [
+        "PRESS_STROKE_OUT_OF_RANGE"
+      ]
+    }
+  ],
+  "expectedPhases": [
+    {
+      "phase": "pressing",
+      "enterOffsetMs": 0,
+      "exitOffsetMs": 2600,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "bottom",
+      "enterOffsetMs": 2600,
+      "exitOffsetMs": 3200,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "returning",
+      "enterOffsetMs": 3200,
+      "exitOffsetMs": null,
+      "inferred": true,
+      "basis": "inferred"
+    }
+  ],
+  "expectedAnomalies": [
+    {
+      "code": "PRESS_STROKE_OUT_OF_RANGE",
+      "severity": "warning",
+      "source": "cycle-rule",
+      "atOffsetMs": 2600,
+      "message": "下压段 2600ms 超出测试上限 2400ms"
+    }
+  ],
+  "expectedQuality": "good",
+  "expectedUnknowns": [
+    "下压 2600ms 是否含中途停顿或二次下压，仅两点位不可判断",
+    "上限 2400ms 未经现场确认，不能据此判定真实工艺异常"
+  ],
+  "assumptions": [
+    "2600ms 为真实历时记录，非补偿/插值结果",
+    "上限 2400ms 仅为测试阈值（field-unverified）"
+  ],
+  "derivation": [
+    "0ms    DI-01↑ 开始下压",
+    "2600ms DI-02↑ 到底 → 下压段 = 2600ms",
+    "3200ms DI-02↓ → 周期总时长 3200ms",
+    "2600 > 2400 → status = anomaly，异常码 PRESS_STROKE_OUT_OF_RANGE"
+  ],
+  "evidenceSource": "L3 手工推导：business-truth-baseline.md §2.4",
+  "fieldVerified": false,
+  "baselineDigest": "1ef340ab86103302a613ed0982f67fcba21c9bfc82171e5cbe1ad1faf7a7d223"
+}

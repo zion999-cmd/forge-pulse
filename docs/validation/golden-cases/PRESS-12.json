@@ -1,0 +1,103 @@
+{
+  "caseId": "PRESS-12",
+  "caseVersion": 1,
+  "equipmentType": "press",
+  "scenario": "无法观测取放料阶段（长待机窗口内无任何点位证据）",
+  "expectationStatus": "defined",
+  "ruleVersion": "GOLDEN-PRESS-GP1",
+  "rule": {
+    "startPointId": "press.start",
+    "bottomPointId": "press.bottom",
+    "activeLevel": 1,
+    "minStrokeMs": 800,
+    "maxStrokeMs": 2400,
+    "debounceMs": 50
+  },
+  "windowEndOffsetMs": 9000,
+  "inputEvents": [
+    {
+      "offsetMs": 0,
+      "pointId": "press.start",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 1800,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 2400,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    }
+  ],
+  "gaps": [],
+  "expectedCycles": [
+    {
+      "seq": 1,
+      "startOffsetMs": 0,
+      "endOffsetMs": 2400,
+      "totalMs": 2400,
+      "metricKey": "press-stroke",
+      "metricValueMs": 1800,
+      "status": "ok",
+      "anomalyCodes": []
+    }
+  ],
+  "expectedPhases": [
+    {
+      "phase": "pressing",
+      "enterOffsetMs": 0,
+      "exitOffsetMs": 1800,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "bottom",
+      "enterOffsetMs": 1800,
+      "exitOffsetMs": 2400,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "returning",
+      "enterOffsetMs": 2400,
+      "exitOffsetMs": null,
+      "inferred": true,
+      "basis": "inferred"
+    }
+  ],
+  "expectedAnomalies": [],
+  "expectedQuality": "good",
+  "expectedUnknowns": [
+    "2400–9000ms 内的取件/放件/上料动作完全不可观测",
+    "该区间不能判定为待机、停机或人工操作",
+    "回位与取放料无法分离（仅 2 个信号）"
+  ],
+  "assumptions": [
+    "本案例的 6600ms 静止区间不产生任何阶段记录",
+    "软件不得凭空生成取放料阶段"
+  ],
+  "derivation": [
+    "周期 0–2400ms，下压段 1800ms → ok",
+    "2400ms 之后至窗口结束 9000ms，无任何事件",
+    "→ 仅 returning 推断区间（起点已知，终点未闭合）",
+    "→ 取放料阶段：无点位证据 ⇒ 预期不得出现该阶段",
+    "Gate 2 若报告出现“取放料/装料/卸料”阶段，即为虚构业务事实的缺陷"
+  ],
+  "evidenceSource": "L3 手工推导：business-truth-baseline.md §2.2 + signal-observability-matrix.md §1.2",
+  "fieldVerified": false,
+  "baselineDigest": "40c452a0cac6ccf80fb11e6ae4cf75f0a913aeae08eedc67bdf790687f44336b"
+}

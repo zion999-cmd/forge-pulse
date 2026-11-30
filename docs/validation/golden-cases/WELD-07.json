@@ -1,0 +1,110 @@
+{
+  "caseId": "WELD-07",
+  "caseVersion": 1,
+  "equipmentType": "welder",
+  "scenario": "连续两个焊弧区间",
+  "expectationStatus": "defined",
+  "ruleVersion": "GOLDEN-WELD-GW1",
+  "rule": {
+    "arcPointId": "welder.arc",
+    "activeLevel": 1,
+    "minArcMs": 300,
+    "maxArcMs": 2000,
+    "debounceMs": 50
+  },
+  "windowEndOffsetMs": 6000,
+  "inputEvents": [
+    {
+      "offsetMs": 0,
+      "pointId": "welder.arc",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 1200,
+      "pointId": "welder.arc",
+      "channel": "DI-01",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 3000,
+      "pointId": "welder.arc",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 4400,
+      "pointId": "welder.arc",
+      "channel": "DI-01",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    }
+  ],
+  "gaps": [],
+  "expectedCycles": [
+    {
+      "seq": 1,
+      "startOffsetMs": 0,
+      "endOffsetMs": 1200,
+      "totalMs": 1200,
+      "metricKey": "welder-arc",
+      "metricValueMs": 1200,
+      "status": "ok",
+      "anomalyCodes": []
+    },
+    {
+      "seq": 2,
+      "startOffsetMs": 3000,
+      "endOffsetMs": 4400,
+      "totalMs": 1400,
+      "metricKey": "welder-arc",
+      "metricValueMs": 1400,
+      "status": "ok",
+      "anomalyCodes": []
+    }
+  ],
+  "expectedPhases": [
+    {
+      "phase": "arc-active",
+      "enterOffsetMs": 0,
+      "exitOffsetMs": 1200,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "arc-active",
+      "enterOffsetMs": 3000,
+      "exitOffsetMs": 4400,
+      "inferred": false,
+      "basis": "observed"
+    }
+  ],
+  "expectedAnomalies": [],
+  "expectedQuality": "good",
+  "expectedUnknowns": [
+    "两个焊弧区间是否属于同一工件的两个焊点，需 MES/人工数据"
+  ],
+  "assumptions": [
+    "每次 rising 开启新区间",
+    "区间之间 1800ms 无点位证据"
+  ],
+  "derivation": [
+    "区间1：0–1200ms → 1200 ∈ [300,2000] → ok",
+    "区间2：3000–4400ms → 1400 ∈ [300,2000] → ok",
+    "→ 2 个 ok 周期；焊弧区间数 ≠ 焊点数 ≠ 合格件数"
+  ],
+  "evidenceSource": "L3 手工推导：business-truth-baseline.md §3.2",
+  "fieldVerified": false,
+  "baselineDigest": "47552714700dd83fb5c7b9e773d4734e426c872d914d51053016a381beece296"
+}

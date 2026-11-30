@@ -1,0 +1,163 @@
+{
+  "caseId": "PRESS-09",
+  "caseVersion": 1,
+  "equipmentType": "press",
+  "scenario": "事件乱序（投递顺序打乱，事实集合不变）",
+  "expectationStatus": "defined",
+  "ruleVersion": "GOLDEN-PRESS-GP1",
+  "rule": {
+    "startPointId": "press.start",
+    "bottomPointId": "press.bottom",
+    "activeLevel": 1,
+    "minStrokeMs": 800,
+    "maxStrokeMs": 2400,
+    "debounceMs": 50
+  },
+  "windowEndOffsetMs": 10000,
+  "inputEvents": [
+    {
+      "offsetMs": 6000,
+      "pointId": "press.start",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 8400,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 1800,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 0,
+      "pointId": "press.start",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 2400,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 7800,
+      "pointId": "press.bottom",
+      "channel": "DI-02",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    }
+  ],
+  "gaps": [],
+  "expectedOrdering": {
+    "outOfOrderInput": true,
+    "resultUnchanged": true,
+    "orderBy": "observedAt（及设备内序号）"
+  },
+  "expectedCycles": [
+    {
+      "seq": 1,
+      "startOffsetMs": 0,
+      "endOffsetMs": 2400,
+      "totalMs": 2400,
+      "metricKey": "press-stroke",
+      "metricValueMs": 1800,
+      "status": "ok",
+      "anomalyCodes": []
+    },
+    {
+      "seq": 2,
+      "startOffsetMs": 6000,
+      "endOffsetMs": 8400,
+      "totalMs": 2400,
+      "metricKey": "press-stroke",
+      "metricValueMs": 1800,
+      "status": "ok",
+      "anomalyCodes": []
+    }
+  ],
+  "expectedPhases": [
+    {
+      "phase": "pressing",
+      "enterOffsetMs": 0,
+      "exitOffsetMs": 1800,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "bottom",
+      "enterOffsetMs": 1800,
+      "exitOffsetMs": 2400,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "returning",
+      "enterOffsetMs": 2400,
+      "exitOffsetMs": 6000,
+      "inferred": true,
+      "basis": "inferred"
+    },
+    {
+      "phase": "pressing",
+      "enterOffsetMs": 6000,
+      "exitOffsetMs": 7800,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "bottom",
+      "enterOffsetMs": 7800,
+      "exitOffsetMs": 8400,
+      "inferred": false,
+      "basis": "observed"
+    },
+    {
+      "phase": "returning",
+      "enterOffsetMs": 8400,
+      "exitOffsetMs": null,
+      "inferred": true,
+      "basis": "inferred"
+    }
+  ],
+  "expectedAnomalies": [],
+  "expectedQuality": "good",
+  "expectedUnknowns": [
+    "乱序是否由采集端时钟或队列重试导致，需工作包 E 判定"
+  ],
+  "assumptions": [
+    "投递顺序不是事实顺序",
+    "按 observedAt 稳定排序后与 PRESS-02 事实集合相同"
+  ],
+  "derivation": [
+    "6 条事件按 observedAt 排序：0 / 1800 / 2400 / 6000 / 7800 / 8400",
+    "排序后时间线与 PRESS-02 完全一致",
+    "→ 预期与 PRESS-02 相同：两个 ok 周期",
+    "乱序本身不得产生异常码（顺序问题属于采集质量问题，另行记录）"
+  ],
+  "evidenceSource": "L3 手工推导：business-truth-baseline.md §2.3 + 事件契约排序语义",
+  "fieldVerified": false,
+  "baselineDigest": "087043c574f97fb49dc67dd62ac0ca030fd00cc655b27a5a7f34ead59ee3bc1c"
+}

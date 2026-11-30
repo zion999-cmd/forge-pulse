@@ -1,0 +1,79 @@
+{
+  "caseId": "WELD-08",
+  "caseVersion": 1,
+  "equipmentType": "welder",
+  "scenario": "缺少门位及人工动作证据（仅焊弧信号）",
+  "expectationStatus": "defined",
+  "ruleVersion": "GOLDEN-WELD-GW1",
+  "rule": {
+    "arcPointId": "welder.arc",
+    "activeLevel": 1,
+    "minArcMs": 300,
+    "maxArcMs": 2000,
+    "debounceMs": 50
+  },
+  "windowEndOffsetMs": 9000,
+  "inputEvents": [
+    {
+      "offsetMs": 0,
+      "pointId": "welder.arc",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 1200,
+      "pointId": "welder.arc",
+      "channel": "DI-01",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    }
+  ],
+  "gaps": [],
+  "expectedCycles": [
+    {
+      "seq": 1,
+      "startOffsetMs": 0,
+      "endOffsetMs": 1200,
+      "totalMs": 1200,
+      "metricKey": "welder-arc",
+      "metricValueMs": 1200,
+      "status": "ok",
+      "anomalyCodes": []
+    }
+  ],
+  "expectedPhases": [
+    {
+      "phase": "arc-active",
+      "enterOffsetMs": 0,
+      "exitOffsetMs": 1200,
+      "inferred": false,
+      "basis": "observed"
+    }
+  ],
+  "expectedAnomalies": [],
+  "expectedQuality": "good",
+  "expectedUnknowns": [
+    "门板开闭不可观测（无门位开关点位）",
+    "盖板动作不可观测",
+    "装料/卸料/人工取放不可观测",
+    "不得宣称已识别完整焊接工序"
+  ],
+  "assumptions": [
+    "只有 1 个焊弧点位可用",
+    "软件不得生成门板/装料/卸料阶段"
+  ],
+  "derivation": [
+    "焊弧区间 0–1200ms → 1 个 ok 周期",
+    "0–1200ms 之外无任何点位",
+    "→ 门板/盖板/装料/卸料：无证据 ⇒ 预期阶段列表不得含这些阶段",
+    "Gate 2 若出现门板或取放料阶段，即为虚构业务事实"
+  ],
+  "evidenceSource": "L3 手工推导：business-truth-baseline.md §3.1–§3.2 + signal-observability-matrix.md §2.2",
+  "fieldVerified": false,
+  "baselineDigest": "f5188febf3314c9e19c274713407f95822ae34a425b1e128457b2affea3b3dd4"
+}

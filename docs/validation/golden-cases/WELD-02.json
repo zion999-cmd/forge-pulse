@@ -1,0 +1,84 @@
+{
+  "caseId": "WELD-02",
+  "caseVersion": 1,
+  "equipmentType": "welder",
+  "scenario": "焊弧过短（150ms < 300ms）",
+  "expectationStatus": "defined",
+  "ruleVersion": "GOLDEN-WELD-GW1",
+  "rule": {
+    "arcPointId": "welder.arc",
+    "activeLevel": 1,
+    "minArcMs": 300,
+    "maxArcMs": 2000,
+    "debounceMs": 50
+  },
+  "windowEndOffsetMs": 2000,
+  "inputEvents": [
+    {
+      "offsetMs": 0,
+      "pointId": "welder.arc",
+      "channel": "DI-01",
+      "level": 1,
+      "edge": "rising",
+      "origin": "transition",
+      "quality": "good"
+    },
+    {
+      "offsetMs": 150,
+      "pointId": "welder.arc",
+      "channel": "DI-01",
+      "level": 0,
+      "edge": "falling",
+      "origin": "transition",
+      "quality": "good"
+    }
+  ],
+  "gaps": [],
+  "expectedCycles": [
+    {
+      "seq": 1,
+      "startOffsetMs": 0,
+      "endOffsetMs": 150,
+      "totalMs": 150,
+      "metricKey": "welder-arc",
+      "metricValueMs": 150,
+      "status": "anomaly",
+      "anomalyCodes": [
+        "WELD_ARC_OUT_OF_RANGE"
+      ]
+    }
+  ],
+  "expectedPhases": [
+    {
+      "phase": "arc-active",
+      "enterOffsetMs": 0,
+      "exitOffsetMs": 150,
+      "inferred": false,
+      "basis": "observed"
+    }
+  ],
+  "expectedAnomalies": [
+    {
+      "code": "WELD_ARC_OUT_OF_RANGE",
+      "severity": "warning",
+      "source": "cycle-rule",
+      "atOffsetMs": 150,
+      "message": "焊弧 150ms 低于测试下限 300ms"
+    }
+  ],
+  "expectedQuality": "good",
+  "expectedUnknowns": [
+    "短弧是虚焊、点焊还是传感器抖动，需工艺与传感器共同确认"
+  ],
+  "assumptions": [
+    "150ms 为真实观测时长",
+    "下限 300ms 为测试阈值"
+  ],
+  "derivation": [
+    "0ms DI-01↑ 起弧",
+    "150ms DI-01↓ 灭弧 → 150ms < 300 → anomaly + WELD_ARC_OUT_OF_RANGE"
+  ],
+  "evidenceSource": "L3 手工推导：business-truth-baseline.md §3.3",
+  "fieldVerified": false,
+  "baselineDigest": "c36a63da46bcc950390c889b65e2693c234fdc2a7d16913e6c46a52faeef36a5"
+}
