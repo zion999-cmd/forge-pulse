@@ -10,7 +10,7 @@
 
 import type { SqlDatabase } from '../db/database'
 import { PROCESS_ERRORS, type ProcessExecutionSnapshot } from './types'
-import { loadCheckpoint, runProcess } from './runner'
+import { evidenceDigest, loadCheckpoint, runProcess } from './runner'
 import { SnapshotStore, sha256Hex } from './store'
 import { gauge, inc, observe, METRIC } from '../observability/metrics'
 import { log } from '../observability/logger'
@@ -68,15 +68,13 @@ export function shadowJobKey(input: {
   ).slice(0, 32)}`
 }
 
-export function evidenceInputDigest(events: readonly ProcessEvidence[]): string {
-  return sha256Hex(
-    canonicalStringify(
-      [...events]
-        .map((e) => ({ id: e.eventId, at: e.observedAt, point: e.pointId, level: e.level, origin: e.origin, quality: e.quality }))
-        .sort((a, b) => (a.at !== b.at ? a.at - b.at : a.id < b.id ? -1 : 1)),
-    ),
-  )
-}
+/**
+ * F10：任务身份/恢复校验必须与**实际计算**使用同一事实规范化口径。
+ * 因此直接复用 Runner 的 `evidenceDigest()`（含数值、枚举、缺口、质量、origin 等字段），
+ * 不再维护一份字段不全的本地实现。
+ */
+export { evidenceDigest as evidenceInputDigest } from './runner'
+
 
 export class ShadowQueue {
   constructor(
@@ -173,7 +171,7 @@ export class ShadowQueue {
       return { status: 'FAILED', job: null, errorCode: PROCESS_ERRORS.MISSING_SNAPSHOT, message: '没有生效快照' }
     }
 
-    const inputDigest = evidenceInputDigest(input.events)
+    const inputDigest = evidenceDigest(input.events)
     const jobKey = shadowJobKey({
       equipmentId: input.equipmentId,
       snapshotId: snapshot.snapshotId,
@@ -309,7 +307,7 @@ export class ShadowQueue {
   async recover(jobKey: string, events: readonly ProcessEvidence[], now: number): Promise<{ status: ShadowJobStatus; job: ShadowJob | null; message?: string }> {
     const job = await this.loadJob(jobKey)
     if (!job) return { status: 'FAILED', job: null, message: '任务不存在' }
-    const suppliedDigest = evidenceInputDigest(events)
+    const suppliedDigest = evidenceDigest(events)
     if (suppliedDigest !== job.inputDigest) {
       job.status = 'NEEDS_ATTENTION'
       job.lastError = PROCESS_ERRORS.SHADOW_INPUT_MISMATCH
@@ -340,7 +338,7 @@ export class ShadowQueue {
     const job = await this.loadJob(jobKey)
     if (!job) return { status: 'FAILED', job: null, message: '任务不存在', digestVerified: false }
     const events = await loadFacts({ equipmentId: job.equipmentId, from: job.from, to: job.to })
-    const digest = evidenceInputDigest(events)
+    const digest = evidenceDigest(events)
     if (digest !== job.inputDigest) {
       job.status = 'NEEDS_ATTENTION'
       job.lastError = PROCESS_ERRORS.SHADOW_INPUT_MISMATCH
@@ -455,6 +453,57 @@ export class ShadowQueue {
       needsAttentionJobs: byStatus.get('NEEDS_ATTENTION') ?? 0,
       lastError: lastErrorRow?.last_error ?? null,
     }
+  }
+
+  /**
+   * 服务启动恢复流程（受控）：
+   *  1) `requeueInterrupted()` 把 RUNNING/BACKPRESSURE 置回 QUEUED（持久化，不依赖内存）；
+   *  2) 对每个 QUEUED 任务**从原始事实账本重建输入**并校验 digest/版本/检查点，
+   *     通过 `resumeFromFacts()` 执行（内部再做 digest 校验与 CAS 检查点提交）；
+   *  3) 失败只标记 `NEEDS_ATTENTION` 并写日志，不抛异常、不影响 Legacy 与启动。
+   */
+  async recoverOnStartup(
+    loadFacts: (job: { equipmentId: string; from: number; to: number }) => Promise<readonly ProcessEvidence[]>,
+    now: number,
+  ): Promise<{ requeued: number; recovered: number; needsAttention: number; details: readonly string[] }> {
+    const requeued = await this.requeueInterrupted(now)
+    const details: string[] = []
+    let recovered = 0
+    let needsAttention = 0
+    const pending = await this.list('QUEUED')
+    for (const job of pending) {
+      try {
+        const result = await this.resumeFromFacts(job.jobKey, loadFacts, now)
+        if (result.status === 'SUCCEEDED') {
+          recovered += 1
+          details.push(`${job.jobKey}: recovered`)
+        } else {
+          needsAttention += 1
+          details.push(`${job.jobKey}: ${result.status}${result.message ? ` (${result.message})` : ''}`)
+        }
+      } catch (err) {
+        needsAttention += 1
+        details.push(`${job.jobKey}: throw ${err instanceof Error ? err.message : String(err)}`)
+        try {
+          await this.db.run(
+            "UPDATE process_shadow_job SET status = 'NEEDS_ATTENTION', last_error = ?, updated_at_ms = ? WHERE job_key = ?",
+            [PROCESS_ERRORS.SHADOW_NEEDS_ATTENTION, now, job.jobKey],
+          )
+        } catch {
+          // 标记失败也不阻塞启动
+        }
+      }
+    }
+    if (requeued > 0 || pending.length > 0) {
+      log().info('process.shadow.startup_recovery', '启动时影子任务恢复完成', {
+        component: 'process',
+        requeued,
+        pending: pending.length,
+        recovered,
+        needsAttention,
+      })
+    }
+    return { requeued, recovered, needsAttention, details }
   }
 
   async list(status?: ShadowJobStatus): Promise<ShadowJob[]> {

@@ -2635,6 +2635,285 @@ await scenario('F09', 'F09-6', 'HTTP 响应 meta 含 shadow 诊断且不改动 s
   }
 })
 
+/* ================================================================== */
+/* F10 · 统一影子输入摘要（与 Runner 同一口径）                        */
+/* ================================================================== */
+
+await scenario('F10', 'F10-1', '数值/枚举/缺口改变 → 任务摘要不同', async () => {
+  const { evidenceDigest: evidenceInputDigest } = await import('../../process/runner')
+  const base: ProcessEvidence[] = stroke(T + 1_600_000, 'eq-f10')
+  const numeric: ProcessEvidence = {
+    eventId: 'f10-num',
+    equipmentId: 'eq-f10',
+    pointId: 'press01.ai01',
+    observedAt: T + 1_600_500,
+    receivedAt: T + 1_600_501,
+    level: null,
+    numberValue: 15,
+    enumValue: null,
+    origin: 'transition',
+    quality: 'good',
+    sequence: 50,
+    dedupeKey: 'f10-num',
+    gap: null,
+  }
+  const enumEvent: ProcessEvidence = { ...numeric, eventId: 'f10-enum', numberValue: null, enumValue: 'AUTO', dedupeKey: 'f10-enum' }
+  const gapEvent: ProcessEvidence = {
+    ...numeric,
+    eventId: 'f10-gap',
+    numberValue: null,
+    enumValue: null,
+    quality: 'bad',
+    dedupeKey: 'f10-gap',
+    gap: { fromAt: T + 1_600_500, toAt: T + 1_601_500, reason: 'comm-loss' },
+  }
+  const a = evidenceInputDigest(base)
+  const b = evidenceInputDigest([...base, numeric])
+  const c = evidenceInputDigest([...base, enumEvent])
+  const d = evidenceInputDigest([...base, gapEvent])
+  assert(new Set([a, b, c, d]).size === 4, `数值/枚举/缺口应产生不同摘要：${[a, b, c, d].map((x) => x.slice(0, 8)).join(',')}`)
+  // 缺口的下界/上界变化也必须改变摘要
+  const gapMoved = evidenceInputDigest([...base, { ...gapEvent, gap: { fromAt: T + 1_600_600, toAt: T + 1_601_500, reason: 'comm-loss' } }])
+  assert(gapMoved !== d, '缺口区间变化未改变摘要')
+  return '数值/枚举/缺口/缺口区间变化 → 摘要均不同'
+})
+
+await scenario('F10', 'F10-2', '相同事实重投 → 摘要不变（任务幂等）', async () => {
+  const { evidenceDigest: evidenceInputDigest } = await import('../../process/runner')
+  const events = stroke(T + 1_700_000, 'eq-f10')
+  const first = evidenceInputDigest(events)
+  const reordered = [events[2], events[0], events[3], events[1]]
+  const second = evidenceInputDigest(reordered)
+  assert(first === second, '同一事实集合乱序后摘要变化')
+  const duplicated = evidenceInputDigest([...events, ...events])
+  assert(first === duplicated, '重复投递改变了摘要（应去重后再计算）')
+  return '同事实乱序/重复 → 摘要一致'
+})
+
+await scenario('F10', 'F10-3', '任务身份与恢复校验使用同一摘要口径', async () => {
+  const { ShadowQueue } = await import('../../process/shadowQueue')
+  const { evidenceDigest: evidenceInputDigest } = await import('../../process/runner')
+  const equipmentId = 'eq-shadow'
+  const events = stroke(T + 1_800_000, equipmentId)
+  const queue = new ShadowQueue(db, { enabledEquipmentIds: [equipmentId], capacity: 8, maxAttempts: 2 })
+  const outcome = await queue.submit({ equipmentId, events, from: T + 1_800_000, to: T + 1_803_000, evaluationAt: T + 1_803_000, watermark: T + 1_803_000, now: T + 1_803_100 })
+  assert(outcome.status === 'SUCCEEDED', `任务失败 ${outcome.status}`)
+  assert(outcome.job!.inputDigest === evidenceInputDigest(events), '任务 inputDigest 与统一口径不一致')
+  // 恢复校验用同一摘要：传入同一事实 → 通过
+  const recovered = await queue.resumeFromFacts(outcome.job!.jobKey, async () => events, T + 1_804_000)
+  assert(recovered.digestVerified === true && recovered.status === 'SUCCEEDED', `同事实恢复失败 ${recovered.status}`)
+  return '任务身份/恢复校验/统一 digest 三者一致'
+})
+
+/* ================================================================== */
+/* F11 · 正式服务多设备隔离                                          */
+/* ================================================================== */
+
+await scenario('F11', 'F11-1', '混合批次按设备过滤：每设备任务只含自身事实', async () => {
+  const mkConfig = (equipmentId: string) => {
+    const fx = fixtures.pressTwoSignals()
+    return {
+      id: equipmentId,
+      kind: 'press',
+      name: equipmentId,
+      shortName: equipmentId,
+      code: equipmentId,
+      line: 'L',
+      description: 'p009',
+      points: fx.signalCapabilities.map((c) => ({
+        id: c.pointId,
+        equipmentId,
+        channel: c.pointId,
+        name: c.pointId,
+        sensorName: 'p009',
+        registerType: 'discrete-input' as const,
+        address: 0,
+        activeLevel: 1 as const,
+        triggerEdge: 'both' as const,
+        role: 'aux' as const,
+        simulated: true,
+        verified: false,
+      })),
+      rule: { type: 'unconfigured', version: 'none', reason: 'p009', verified: false, staleSignalMs: 600000, debounceMs: 0, activeLevels: {}, labels: {} },
+      modbus: { host: '127.0.0.1', port: 1502, unitId: 1, pollIntervalMs: 100, timeoutMs: 800 },
+      demo: { timing: { pressMs: [800, 2400], holdMs: [300, 1200], returnMs: [500, 1500], idleMs: [2000, 6000], arcMs: [300, 2000], arcIdleMs: [1000, 4000], anomalyRate: 0 }, uptime: 1 },
+    } as unknown as EquipmentConfig
+  }
+  const a = 'eq-f11-a'
+  const b = 'eq-f11-b'
+  await publishPress({ equipmentId: a, snapshotId: 'snap-f11-a', profileVersionId: 'profile-f11-a' })
+  await publishPress({ equipmentId: b, snapshotId: 'snap-f11-b', profileVersionId: 'profile-f11-b' })
+  const repo = new Repository(db)
+  const configA = mkConfig(a)
+  const configB = mkConfig(b)
+  await repo.upsertEquipment([configA, configB], T - 60_000)
+  const queue = new ShadowQueue(db, { enabledEquipmentIds: [a, b], capacity: 8, maxAttempts: 2 })
+
+  const service = new IngestionService(repo, [configA, configB], {
+    onFactsCommitted: async (info: { equipmentIds: readonly string[]; events: readonly EquipmentEvent[]; receivedAt: number }) => {
+      for (const equipmentId of info.equipmentIds) {
+        const own = info.events.filter((event) => event.equipmentId === equipmentId)
+        if (own.length === 0) continue
+        await queue.submit({
+          equipmentId,
+          events: adaptEvents(own),
+          from: info.receivedAt - 60_000,
+          to: info.receivedAt,
+          evaluationAt: info.receivedAt,
+          watermark: info.receivedAt,
+          now: info.receivedAt,
+        })
+      }
+    },
+  })
+
+  const base = T + 1_900_000
+  const mkEvents = (equipmentId: string, tag: string): EquipmentEvent[] =>
+    stroke(base, equipmentId).map((e, index) => ({
+      id: `f11-${tag}-${index}`,
+      kind: 'signal' as const,
+      equipmentId,
+      pointId: e.pointId!,
+      channel: e.pointId!,
+      level: e.level as 0 | 1,
+      edge: e.level === 1 ? ('rising' as const) : ('falling' as const),
+      ts: e.observedAt,
+      observedAt: e.observedAt,
+      receivedAt: e.receivedAt,
+      source: 'live' as const,
+      quality: 'good' as const,
+      sequence: index,
+      dedupeKey: `${tag}-${index}`,
+    }))
+  // 混合批次：A/B 两设备事件交错提交
+  const mixed = [...mkEvents(a, 'a'), ...mkEvents(b, 'b')].sort((x, y) => (x.observedAt ?? 0) - (y.observedAt ?? 0))
+  await service.ingest(mixed, { now: base + 3000, recompute: false })
+
+  let jobs: { job_key: string; equipment_id: string; input_digest: string }[] = []
+  for (let i = 0; i < 80; i += 1) {
+    jobs = await db.all<{ job_key: string; equipment_id: string; input_digest: string }>(
+      "SELECT job_key, equipment_id, input_digest FROM process_shadow_job WHERE equipment_id IN (?,?) AND status = 'SUCCEEDED'",
+      [a, b],
+    )
+    if (jobs.length >= 2) break
+    await new Promise((r) => setTimeout(r, 25))
+  }
+  assert(jobs.length === 2, `两设备应各 1 个成功任务，实际 ${jobs.length}`)
+  const digests = new Map(jobs.map((j) => [j.equipment_id, j.input_digest]))
+  const expectedA = (await import('../../process/runner')).evidenceDigest(adaptEvents(mkEvents(a, 'a') as never))
+  const expectedB = (await import('../../process/runner')).evidenceDigest(adaptEvents(mkEvents(b, 'b') as never))
+  assert(digests.get(a) === expectedA, 'A 的任务摘要混入了 B 的事实')
+  assert(digests.get(b) === expectedB, 'B 的任务摘要混入了 A 的事实')
+  assert(digests.get(a) !== digests.get(b), 'A/B 任务摘要不应相同')
+
+  // 派生结果只包含自身事实
+  const derivedA = await db.all<{ payload_json: unknown }>(
+    "SELECT payload_json FROM process_derived_revision WHERE equipment_id = ? LIMIT 1",
+    [a],
+  )
+  const derivedB = await db.all<{ payload_json: unknown }>(
+    "SELECT payload_json FROM process_derived_revision WHERE equipment_id = ? LIMIT 1",
+    [b],
+  )
+  assert(derivedA.length > 0 && derivedB.length > 0, '两设备应各自产生派生结果')
+  const payloadA = typeof derivedA[0].payload_json === 'string' ? JSON.parse(derivedA[0].payload_json) : derivedA[0].payload_json
+  assert((payloadA as { equipmentId: string }).equipmentId === a, 'A 的派生结果混入他设备')
+  return `混合批次 → A/B 各 1 个任务，摘要各自独立且与自身事实一致`
+})
+
+/* ================================================================== */
+/* 启动恢复调度（新服务实例启动）                                     */
+/* ================================================================== */
+
+await scenario('F09', 'F09-7', '新服务实例启动：中断任务从事实账本恢复执行', async () => {
+  const equipmentId = 'eq-startup'
+  const fx = fixtures.pressTwoSignals()
+  await publishPress({ equipmentId, snapshotId: 'snap-startup', profileVersionId: 'profile-startup' })
+  const config = {
+    id: equipmentId,
+    kind: 'press',
+    name: 'startup',
+    shortName: 'st',
+    code: equipmentId,
+    line: 'L',
+    description: 'p009',
+    points: fx.signalCapabilities.map((c) => ({
+      id: c.pointId,
+      equipmentId,
+      channel: c.pointId,
+      name: c.pointId,
+      sensorName: 'p009',
+      registerType: 'discrete-input' as const,
+      address: 0,
+      activeLevel: 1 as const,
+      triggerEdge: 'both' as const,
+      role: 'aux' as const,
+      simulated: true,
+      verified: false,
+    })),
+    rule: { type: 'unconfigured', version: 'none', reason: 'p009', verified: false, staleSignalMs: 600000, debounceMs: 0, activeLevels: {}, labels: {} },
+    modbus: { host: '127.0.0.1', port: 1502, unitId: 1, pollIntervalMs: 100, timeoutMs: 800 },
+    demo: { timing: { pressMs: [800, 2400], holdMs: [300, 1200], returnMs: [500, 1500], idleMs: [2000, 6000], arcMs: [300, 2000], arcIdleMs: [1000, 4000], anomalyRate: 0 }, uptime: 1 },
+  } as unknown as EquipmentConfig
+  const repo = new Repository(db)
+  await repo.upsertEquipment([config], T - 60_000)
+  const base = T + 2_000_000
+  await new IngestionService(repo, [config], {}).ingest(
+    stroke(base, equipmentId).map((e, index) => ({
+      id: `startup-${index}`,
+      kind: 'signal' as const,
+      equipmentId,
+      pointId: e.pointId!,
+      channel: e.pointId!,
+      level: e.level as 0 | 1,
+      edge: e.level === 1 ? ('rising' as const) : ('falling' as const),
+      ts: e.observedAt,
+      observedAt: e.observedAt,
+      receivedAt: e.receivedAt,
+      source: 'live' as const,
+      quality: 'good' as const,
+      sequence: index,
+      dedupeKey: `startup-${index}`,
+    })) as EquipmentEvent[],
+    { now: base + 3000, recompute: false },
+  )
+
+  const facts = await db.readOnly(async (ro) => adaptEvents(await new Repository(ro).loadEvents({ equipmentId, from: base, to: base + 3000 })))
+  const { shadowJobKey } = await import('../../process/shadowQueue')
+  const { evidenceDigest } = await import('../../process/runner')
+  const digest = evidenceDigest(facts)
+  const jobKey = shadowJobKey({
+    equipmentId,
+    snapshotId: 'snap-startup',
+    inputDigest: digest,
+    from: base,
+    to: base + 3000,
+    evaluationAt: base + 3000,
+    watermark: base + 3000,
+  })
+  // 模拟上次进程在 RUNNING 状态崩溃
+  await db.run(
+    `INSERT INTO process_shadow_job (job_key, equipment_id, snapshot_id, input_digest, from_ms, to_ms, evaluation_at_ms,
+       watermark_ms, status, attempts, max_attempts, last_error, revision, run_id, created_at_ms, updated_at_ms)
+     VALUES (?,?,?,?,?,?,?,?,'RUNNING',1,3,NULL,1,NULL,?,?)`,
+    [jobKey, equipmentId, 'snap-startup', digest, base, base + 3000, base + 3000, base + 3000, base, base],
+  )
+
+  // 新服务实例启动：新建队列 + 启动恢复流程（不是手动调 resumeFromFacts）
+  const bootQueue = new ShadowQueue(db, { enabledEquipmentIds: [equipmentId], capacity: 8, maxAttempts: 3 })
+  const recovery = await bootQueue.recoverOnStartup(async (job) => {
+    const rows = await db.readOnly(async (ro) => new Repository(ro).loadEvents({ equipmentId: job.equipmentId, from: job.from, to: job.to }))
+    return adaptEvents(rows)
+  }, base + 5000)
+  assert(recovery.requeued >= 1, `启动应发现中断任务，实际 requeued=${recovery.requeued}`)
+  assert(recovery.recovered >= 1, `启动恢复应执行成功，实际 ${JSON.stringify(recovery.details)}`)
+  const row = await db.get<{ status: string; run_id: string | null }>('SELECT status, run_id FROM process_shadow_job WHERE job_key = ?', [jobKey])
+  assert(row?.status === 'SUCCEEDED' && row?.run_id !== null, `启动后任务未完成：${String(row?.status)}`)
+  const revisions = await db.all<{ c: number }>("SELECT COUNT(*)::int AS c FROM process_derived_revision WHERE equipment_id = ?", [equipmentId])
+  assert(Number(revisions[0]?.c ?? 0) > 0, '启动恢复未产生派生结果')
+  return `新实例启动：requeued=${recovery.requeued}, recovered=${recovery.recovered}, revision=${revisions[0]?.c}`
+})
+
 /* ------------------------------------------------------------------ */
 /* 汇总                                                               */
 /* ------------------------------------------------------------------ */

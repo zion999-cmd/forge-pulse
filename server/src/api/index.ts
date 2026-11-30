@@ -116,6 +116,28 @@ const shadowQueue = shadowEnabled
     })
   : null
 
+if (shadowQueue) {
+  /**
+   * P009 启动恢复：从原始事实账本重建中断任务的输入并校验 digest/版本/检查点。
+   * 异步执行、失败仅标记 NEEDS_ATTENTION 并写日志，不阻塞启动、不影响 Legacy。
+   */
+  void (async () => {
+    try {
+      await shadowQueue.recoverOnStartup(async (job) => {
+        const rows = await db.readOnly(async (ro) =>
+          new Repository(ro).loadEvents({ equipmentId: job.equipmentId, from: job.from, to: job.to }),
+        )
+        return adaptEvents(rows)
+      }, Date.now())
+    } catch (err) {
+      log().error('process.shadow.startup_recovery_failed', '启动恢复流程异常（已隔离）', {
+        component: 'process',
+        err,
+      })
+    }
+  })()
+}
+
 const service = new IngestionService(repo, configs, {
   defaultCollectorId: 'collector-01',
   timelines,
@@ -128,10 +150,13 @@ const service = new IngestionService(repo, configs, {
         onFactsCommitted: async (info: { equipmentIds: readonly string[]; events: readonly EquipmentEvent[]; receivedAt: number }) => {
           for (const equipmentId of info.equipmentIds) {
             if (!shadowWhitelist.includes(equipmentId)) continue
+            // F11：必须按设备过滤证据，避免把一批混合事实交给每台设备（跨设备混算）
+            const ownEvents = info.events.filter((event) => event.equipmentId === equipmentId)
+            if (ownEvents.length === 0) continue
             try {
               await shadowQueue.submit({
                 equipmentId,
-                events: adaptEvents(info.events),
+                events: adaptEvents(ownEvents),
                 from: info.receivedAt - 60 * 60_000,
                 to: info.receivedAt,
                 evaluationAt: info.receivedAt,

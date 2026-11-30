@@ -56,10 +56,16 @@ export interface RunProcessOutput {
   persisted: boolean
 }
 
+/**
+ * 统一事实摘要：**按 eventId 去重**后再规范化（重复投递不改变摘要），
+ * 覆盖数值、枚举、缺口、质量与 origin 等所有影响 P008 计算的字段。
+ */
 export function evidenceDigest(events: readonly ProcessEvidence[]): string {
+  const unique = new Map<string, ProcessEvidence>()
+  for (const event of events) unique.set(event.eventId, event)
   return sha256Hex(
     canonicalStringify(
-      [...events]
+      [...unique.values()]
         .map((e) => ({
           id: e.eventId,
           at: e.observedAt,
