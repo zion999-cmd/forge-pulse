@@ -1,0 +1,69 @@
+{
+  "caseId": "WELD-06",
+  "caseVersion": 1,
+  "scenario": "通信中断跨焊弧（缺口 300–1500ms）",
+  "verdict": "FAIL",
+  "diffs": [
+    {
+      "caseId": "WELD-06",
+      "field": "quality",
+      "expected": "uncertain",
+      "actual": "bad",
+      "note": "首个周期质量"
+    }
+  ],
+  "actual": {
+    "cycles": [
+      {
+        "startOffsetMs": 0,
+        "endOffsetMs": 1600,
+        "totalMs": 1600,
+        "metricKey": "arc-duration",
+        "metricValueMs": 1600,
+        "status": "incomplete",
+        "anomalyCodes": [
+          "CYCLE_SPANS_GAP"
+        ],
+        "quality": "bad",
+        "ruleVersion": "GOLDEN-WELD-GW1"
+      }
+    ],
+    "phases": [
+      {
+        "phase": "arc-active",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 1600,
+        "inferred": false
+      }
+    ],
+    "phasesAll": [
+      {
+        "phase": "arc-active",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 1600,
+        "inferred": false
+      }
+    ],
+    "anomalies": [
+      {
+        "code": "CYCLE_SPANS_GAP",
+        "atOffsetMs": 1600,
+        "source": "cycle-rule"
+      }
+    ],
+    "quality": "bad",
+    "eventCountInDb": 4
+  },
+  "replay": {
+    "status": "completed",
+    "verificationStatus": "consistent",
+    "cycleFingerprint": "f00db1809e76f75a17a9ea8a3ee810610af14fa1850f91ad5f3024e909da01cd",
+    "liveCompared": true,
+    "liveCycles": 1,
+    "replayCycles": 1,
+    "mismatchCount": 0,
+    "note": "Replay 与线上一致（线上 1 / Replay 1 周期）"
+  },
+  "blockers": [],
+  "notes": []
+}

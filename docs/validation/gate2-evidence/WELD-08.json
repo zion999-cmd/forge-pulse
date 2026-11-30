@@ -1,0 +1,53 @@
+{
+  "caseId": "WELD-08",
+  "caseVersion": 1,
+  "scenario": "缺少门位及人工动作证据（仅焊弧信号）",
+  "verdict": "PASS",
+  "diffs": [],
+  "actual": {
+    "cycles": [
+      {
+        "startOffsetMs": 0,
+        "endOffsetMs": 1200,
+        "totalMs": 1200,
+        "metricKey": "arc-duration",
+        "metricValueMs": 1200,
+        "status": "ok",
+        "anomalyCodes": [],
+        "quality": "good",
+        "ruleVersion": "GOLDEN-WELD-GW1"
+      }
+    ],
+    "phases": [
+      {
+        "phase": "arc-active",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 1200,
+        "inferred": false
+      }
+    ],
+    "phasesAll": [
+      {
+        "phase": "arc-active",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 1200,
+        "inferred": false
+      }
+    ],
+    "anomalies": [],
+    "quality": "good",
+    "eventCountInDb": 2
+  },
+  "replay": {
+    "status": "completed",
+    "verificationStatus": "consistent",
+    "cycleFingerprint": "85f0a8264ee379ed6910b3615c7a5d1cb00a58fd3fede0744db3870108c0af26",
+    "liveCompared": true,
+    "liveCycles": 1,
+    "replayCycles": 1,
+    "mismatchCount": 0,
+    "note": "Replay 与线上一致（线上 1 / Replay 1 周期）"
+  },
+  "blockers": [],
+  "notes": []
+}

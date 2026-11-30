@@ -161,7 +161,7 @@
     "按 observedAt 稳定排序后与 PRESS-02 事实集合相同"
   ],
   "derivation": [
-    "6 条事件按 observedAt 排序：0 / 1800 / 2400 / 6000 / 7800 / 8400",
+    "7 条事件按 observedAt 排序：0 / 1800 / 2400 / 3200 / 6000 / 7800 / 8400",
     "排序后时间线与 PRESS-02 完全一致",
     "→ 预期与 PRESS-02 相同：两个 ok 周期",
     "乱序本身不得产生异常码（顺序问题属于采集质量问题，另行记录）",
@@ -169,5 +169,5 @@
   ],
   "evidenceSource": "L3 手工推导：business-truth-baseline.md §2.3 + 事件契约排序语义",
   "fieldVerified": false,
-  "baselineDigest": "3f06c79bc05729576f9f0b15619d4e494f698cf1621aa0f7e6ab3d6361028463"
+  "baselineDigest": "1c7e4f57e5620e502e8b790ba01177897669e9ecbfd7150dd62ef8746b824105"
 }

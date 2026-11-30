@@ -2,7 +2,7 @@
 
 **状态：** Gate 1 修订版（`GP-OBS-2`）
 **基线版本：** `GP-OBS-2`（修订：统计口径与真实矩阵一致；新增采集层/事件层分层）
-**配套真值定义：** `docs/validation/business-truth-baseline.md`（`GP-BASE-1`）
+**配套真值定义：** `docs/validation/business-truth-baseline.md`（`GP-BASE-2`）
 
 ---
 

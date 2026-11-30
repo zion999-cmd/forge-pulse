@@ -1,0 +1,173 @@
+{
+  "caseId": "PRESS-09",
+  "caseVersion": 2,
+  "scenario": "事件乱序（投递顺序打乱，事实集合不变）",
+  "verdict": "FAIL",
+  "diffs": [
+    {
+      "caseId": "PRESS-09",
+      "field": "cycles[0].endOffsetMs",
+      "expected": 2400,
+      "actual": 3200,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-09",
+      "field": "cycles[0].totalMs",
+      "expected": 2400,
+      "actual": 3200,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-09",
+      "field": "cycles[1].endOffsetMs",
+      "expected": 8400,
+      "actual": null,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-09",
+      "field": "cycles[1].totalMs",
+      "expected": 2400,
+      "actual": null,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-09",
+      "field": "cycles[1].status",
+      "expected": "ok",
+      "actual": "incomplete",
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-09",
+      "field": "phases[2].exitOffsetMs",
+      "expected": 6000,
+      "actual": 3200,
+      "note": ""
+    }
+  ],
+  "actual": {
+    "cycles": [
+      {
+        "startOffsetMs": 0,
+        "endOffsetMs": 3200,
+        "totalMs": 3200,
+        "metricKey": "press-action",
+        "metricValueMs": 1800,
+        "status": "ok",
+        "anomalyCodes": [],
+        "quality": "good",
+        "ruleVersion": "GOLDEN-PRESS-GP1"
+      },
+      {
+        "startOffsetMs": 6000,
+        "endOffsetMs": null,
+        "totalMs": null,
+        "metricKey": "press-action",
+        "metricValueMs": 1800,
+        "status": "incomplete",
+        "anomalyCodes": [],
+        "quality": "good",
+        "ruleVersion": null
+      }
+    ],
+    "phases": [
+      {
+        "phase": "pressing",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 1800,
+        "inferred": false
+      },
+      {
+        "phase": "bottom",
+        "enterOffsetMs": 1800,
+        "exitOffsetMs": 2400,
+        "inferred": false
+      },
+      {
+        "phase": "returning",
+        "enterOffsetMs": 2400,
+        "exitOffsetMs": 3200,
+        "inferred": true
+      },
+      {
+        "phase": "pressing",
+        "enterOffsetMs": 6000,
+        "exitOffsetMs": 7800,
+        "inferred": false
+      },
+      {
+        "phase": "bottom",
+        "enterOffsetMs": 7800,
+        "exitOffsetMs": 8400,
+        "inferred": false
+      },
+      {
+        "phase": "returning",
+        "enterOffsetMs": 8400,
+        "exitOffsetMs": null,
+        "inferred": true
+      }
+    ],
+    "phasesAll": [
+      {
+        "phase": "pressing",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 1800,
+        "inferred": false
+      },
+      {
+        "phase": "bottom",
+        "enterOffsetMs": 1800,
+        "exitOffsetMs": 2400,
+        "inferred": false
+      },
+      {
+        "phase": "returning",
+        "enterOffsetMs": 2400,
+        "exitOffsetMs": 3200,
+        "inferred": true
+      },
+      {
+        "phase": "idle",
+        "enterOffsetMs": 3200,
+        "exitOffsetMs": 6000,
+        "inferred": false
+      },
+      {
+        "phase": "pressing",
+        "enterOffsetMs": 6000,
+        "exitOffsetMs": 7800,
+        "inferred": false
+      },
+      {
+        "phase": "bottom",
+        "enterOffsetMs": 7800,
+        "exitOffsetMs": 8400,
+        "inferred": false
+      },
+      {
+        "phase": "returning",
+        "enterOffsetMs": 8400,
+        "exitOffsetMs": null,
+        "inferred": true
+      }
+    ],
+    "anomalies": [],
+    "quality": "good",
+    "eventCountInDb": 7
+  },
+  "replay": {
+    "status": "completed",
+    "verificationStatus": "consistent",
+    "cycleFingerprint": "a7a5ab1f7bd0c88b7bc0d29ec5f92987d2d0a8e2e538e1b21464f86124abf25f",
+    "liveCompared": true,
+    "liveCycles": 1,
+    "replayCycles": 1,
+    "mismatchCount": 0,
+    "note": "Replay 与线上一致（线上 1 / Replay 1 周期）"
+  },
+  "blockers": [],
+  "notes": []
+}

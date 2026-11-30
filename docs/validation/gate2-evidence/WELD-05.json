@@ -1,0 +1,186 @@
+{
+  "caseId": "WELD-05",
+  "caseVersion": 2,
+  "scenario": "焊弧信号抖动（20ms/40ms 回跳，短于 50ms 去抖窗口）",
+  "verdict": "FAIL",
+  "diffs": [
+    {
+      "caseId": "WELD-05",
+      "field": "cycles.count",
+      "expected": 1,
+      "actual": 2,
+      "note": "周期数量不一致"
+    },
+    {
+      "caseId": "WELD-05",
+      "field": "cycles[0].endOffsetMs",
+      "expected": 1240,
+      "actual": 20,
+      "note": ""
+    },
+    {
+      "caseId": "WELD-05",
+      "field": "cycles[0].totalMs",
+      "expected": 1240,
+      "actual": 20,
+      "note": ""
+    },
+    {
+      "caseId": "WELD-05",
+      "field": "cycles[0].metricValueMs",
+      "expected": 1240,
+      "actual": 20,
+      "note": "golden metricKey=welder-arc"
+    },
+    {
+      "caseId": "WELD-05",
+      "field": "cycles[0].status",
+      "expected": "ok",
+      "actual": "anomaly",
+      "note": ""
+    },
+    {
+      "caseId": "WELD-05",
+      "field": "cycles[0].anomalyCodes",
+      "expected": "",
+      "actual": "SIGNAL_FLICKER,WELD_ARC_OUT_OF_RANGE",
+      "note": ""
+    },
+    {
+      "caseId": "WELD-05",
+      "field": "cycles[1]",
+      "expected": null,
+      "actual": {
+        "startOffsetMs": 40,
+        "endOffsetMs": 1240,
+        "totalMs": 1200,
+        "metricKey": "arc-duration",
+        "metricValueMs": 1200,
+        "status": "ok",
+        "anomalyCodes": [
+          "SIGNAL_FLICKER"
+        ],
+        "quality": "good",
+        "ruleVersion": "GOLDEN-WELD-GW1"
+      },
+      "note": "实际多出周期"
+    },
+    {
+      "caseId": "WELD-05",
+      "field": "phases.sequence",
+      "expected": "arc-active@0",
+      "actual": "arc-active@0 → arc-active@40",
+      "note": "阶段序列不一致"
+    },
+    {
+      "caseId": "WELD-05",
+      "field": "phases[0].exitOffsetMs",
+      "expected": 1240,
+      "actual": 20,
+      "note": ""
+    },
+    {
+      "caseId": "WELD-05",
+      "field": "anomalies.codes",
+      "expected": "SIGNAL_FLICKER",
+      "actual": "SIGNAL_FLICKER,WELD_ARC_OUT_OF_RANGE",
+      "note": ""
+    }
+  ],
+  "actual": {
+    "cycles": [
+      {
+        "startOffsetMs": 0,
+        "endOffsetMs": 20,
+        "totalMs": 20,
+        "metricKey": "arc-duration",
+        "metricValueMs": 20,
+        "status": "anomaly",
+        "anomalyCodes": [
+          "SIGNAL_FLICKER",
+          "WELD_ARC_OUT_OF_RANGE"
+        ],
+        "quality": "good",
+        "ruleVersion": "GOLDEN-WELD-GW1"
+      },
+      {
+        "startOffsetMs": 40,
+        "endOffsetMs": 1240,
+        "totalMs": 1200,
+        "metricKey": "arc-duration",
+        "metricValueMs": 1200,
+        "status": "ok",
+        "anomalyCodes": [
+          "SIGNAL_FLICKER"
+        ],
+        "quality": "good",
+        "ruleVersion": "GOLDEN-WELD-GW1"
+      }
+    ],
+    "phases": [
+      {
+        "phase": "arc-active",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 20,
+        "inferred": false
+      },
+      {
+        "phase": "arc-active",
+        "enterOffsetMs": 40,
+        "exitOffsetMs": 1240,
+        "inferred": false
+      }
+    ],
+    "phasesAll": [
+      {
+        "phase": "arc-active",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 20,
+        "inferred": false
+      },
+      {
+        "phase": "idle",
+        "enterOffsetMs": 20,
+        "exitOffsetMs": 40,
+        "inferred": false
+      },
+      {
+        "phase": "arc-active",
+        "enterOffsetMs": 40,
+        "exitOffsetMs": 1240,
+        "inferred": false
+      }
+    ],
+    "anomalies": [
+      {
+        "code": "SIGNAL_FLICKER",
+        "atOffsetMs": 40,
+        "source": "signal-rule"
+      },
+      {
+        "code": "SIGNAL_FLICKER",
+        "atOffsetMs": 20,
+        "source": "signal-rule"
+      },
+      {
+        "code": "WELD_ARC_OUT_OF_RANGE",
+        "atOffsetMs": 20,
+        "source": "cycle-rule"
+      }
+    ],
+    "quality": "good",
+    "eventCountInDb": 4
+  },
+  "replay": {
+    "status": "completed",
+    "verificationStatus": "consistent",
+    "cycleFingerprint": "e2fcbb4b6d85798c52d52f47d43d3179eb5753792356ac1f9da1741093ade5e7",
+    "liveCompared": true,
+    "liveCycles": 2,
+    "replayCycles": 2,
+    "mismatchCount": 0,
+    "note": "Replay 与线上一致（线上 2 / Replay 2 周期）"
+  },
+  "blockers": [],
+  "notes": []
+}

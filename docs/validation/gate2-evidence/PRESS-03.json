@@ -1,0 +1,113 @@
+{
+  "caseId": "PRESS-03",
+  "caseVersion": 1,
+  "scenario": "下压时长超过上限（2600ms > 2400ms）",
+  "verdict": "FAIL",
+  "diffs": [
+    {
+      "caseId": "PRESS-03",
+      "field": "cycles[0].endOffsetMs",
+      "expected": 3200,
+      "actual": null,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-03",
+      "field": "cycles[0].totalMs",
+      "expected": 3200,
+      "actual": null,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-03",
+      "field": "cycles[0].status",
+      "expected": "anomaly",
+      "actual": "incomplete",
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-03",
+      "field": "cycles[0].anomalyCodes",
+      "expected": "PRESS_STROKE_OUT_OF_RANGE",
+      "actual": "",
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-03",
+      "field": "anomalies.codes",
+      "expected": "PRESS_STROKE_OUT_OF_RANGE",
+      "actual": "",
+      "note": ""
+    }
+  ],
+  "actual": {
+    "cycles": [
+      {
+        "startOffsetMs": 0,
+        "endOffsetMs": null,
+        "totalMs": null,
+        "metricKey": "press-action",
+        "metricValueMs": 2600,
+        "status": "incomplete",
+        "anomalyCodes": [],
+        "quality": "good",
+        "ruleVersion": null
+      }
+    ],
+    "phases": [
+      {
+        "phase": "pressing",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 2600,
+        "inferred": false
+      },
+      {
+        "phase": "bottom",
+        "enterOffsetMs": 2600,
+        "exitOffsetMs": 3200,
+        "inferred": false
+      },
+      {
+        "phase": "returning",
+        "enterOffsetMs": 3200,
+        "exitOffsetMs": null,
+        "inferred": true
+      }
+    ],
+    "phasesAll": [
+      {
+        "phase": "pressing",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 2600,
+        "inferred": false
+      },
+      {
+        "phase": "bottom",
+        "enterOffsetMs": 2600,
+        "exitOffsetMs": 3200,
+        "inferred": false
+      },
+      {
+        "phase": "returning",
+        "enterOffsetMs": 3200,
+        "exitOffsetMs": null,
+        "inferred": true
+      }
+    ],
+    "anomalies": [],
+    "quality": "good",
+    "eventCountInDb": 3
+  },
+  "replay": {
+    "status": "completed",
+    "verificationStatus": "unknown",
+    "cycleFingerprint": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "liveCompared": true,
+    "liveCycles": 0,
+    "replayCycles": 0,
+    "mismatchCount": 0,
+    "note": "无法判定可复现性：线上已闭合周期 0 个、Replay 0 个；未闭合周期不落库 → 不可比较（不是通过）"
+  },
+  "blockers": [],
+  "notes": []
+}

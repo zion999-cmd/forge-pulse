@@ -1,0 +1,61 @@
+{
+  "caseId": "WELD-02",
+  "caseVersion": 1,
+  "scenario": "焊弧过短（150ms < 300ms）",
+  "verdict": "PASS",
+  "diffs": [],
+  "actual": {
+    "cycles": [
+      {
+        "startOffsetMs": 0,
+        "endOffsetMs": 150,
+        "totalMs": 150,
+        "metricKey": "arc-duration",
+        "metricValueMs": 150,
+        "status": "anomaly",
+        "anomalyCodes": [
+          "WELD_ARC_OUT_OF_RANGE"
+        ],
+        "quality": "good",
+        "ruleVersion": "GOLDEN-WELD-GW1"
+      }
+    ],
+    "phases": [
+      {
+        "phase": "arc-active",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 150,
+        "inferred": false
+      }
+    ],
+    "phasesAll": [
+      {
+        "phase": "arc-active",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 150,
+        "inferred": false
+      }
+    ],
+    "anomalies": [
+      {
+        "code": "WELD_ARC_OUT_OF_RANGE",
+        "atOffsetMs": 150,
+        "source": "cycle-rule"
+      }
+    ],
+    "quality": "good",
+    "eventCountInDb": 2
+  },
+  "replay": {
+    "status": "completed",
+    "verificationStatus": "consistent",
+    "cycleFingerprint": "b66928d15203034f02338b0be367fce98fa57d1c86400bb4b3d7d5c6e9bb9a8c",
+    "liveCompared": true,
+    "liveCycles": 1,
+    "replayCycles": 1,
+    "mismatchCount": 0,
+    "note": "Replay 与线上一致（线上 1 / Replay 1 周期）"
+  },
+  "blockers": [],
+  "notes": []
+}

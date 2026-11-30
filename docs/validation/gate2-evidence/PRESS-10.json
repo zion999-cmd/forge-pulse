@@ -1,0 +1,175 @@
+{
+  "caseId": "PRESS-10",
+  "caseVersion": 2,
+  "scenario": "规则版本切换（GP1 → GP2，同一 2600ms 下压段判定不同）",
+  "verdict": "BLOCKED",
+  "diffs": [
+    {
+      "caseId": "PRESS-10",
+      "field": "cycles[0].endOffsetMs",
+      "expected": 2400,
+      "actual": 3200,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-10",
+      "field": "cycles[0].totalMs",
+      "expected": 2400,
+      "actual": 3200,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-10",
+      "field": "cycles[1].endOffsetMs",
+      "expected": 15200,
+      "actual": null,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-10",
+      "field": "cycles[1].totalMs",
+      "expected": 3200,
+      "actual": null,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-10",
+      "field": "cycles[1].status",
+      "expected": "ok",
+      "actual": "incomplete",
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-10",
+      "field": "phases[2].exitOffsetMs",
+      "expected": 12000,
+      "actual": 3200,
+      "note": ""
+    }
+  ],
+  "actual": {
+    "cycles": [
+      {
+        "startOffsetMs": 0,
+        "endOffsetMs": 3200,
+        "totalMs": 3200,
+        "metricKey": "press-action",
+        "metricValueMs": 1800,
+        "status": "ok",
+        "anomalyCodes": [],
+        "quality": "good",
+        "ruleVersion": "GOLDEN-PRESS-GP1"
+      },
+      {
+        "startOffsetMs": 12000,
+        "endOffsetMs": null,
+        "totalMs": null,
+        "metricKey": "press-action",
+        "metricValueMs": 2600,
+        "status": "incomplete",
+        "anomalyCodes": [],
+        "quality": "good",
+        "ruleVersion": null
+      }
+    ],
+    "phases": [
+      {
+        "phase": "pressing",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 1800,
+        "inferred": false
+      },
+      {
+        "phase": "bottom",
+        "enterOffsetMs": 1800,
+        "exitOffsetMs": 2400,
+        "inferred": false
+      },
+      {
+        "phase": "returning",
+        "enterOffsetMs": 2400,
+        "exitOffsetMs": 3200,
+        "inferred": true
+      },
+      {
+        "phase": "pressing",
+        "enterOffsetMs": 12000,
+        "exitOffsetMs": 14600,
+        "inferred": false
+      },
+      {
+        "phase": "bottom",
+        "enterOffsetMs": 14600,
+        "exitOffsetMs": 15200,
+        "inferred": false
+      },
+      {
+        "phase": "returning",
+        "enterOffsetMs": 15200,
+        "exitOffsetMs": null,
+        "inferred": true
+      }
+    ],
+    "phasesAll": [
+      {
+        "phase": "pressing",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 1800,
+        "inferred": false
+      },
+      {
+        "phase": "bottom",
+        "enterOffsetMs": 1800,
+        "exitOffsetMs": 2400,
+        "inferred": false
+      },
+      {
+        "phase": "returning",
+        "enterOffsetMs": 2400,
+        "exitOffsetMs": 3200,
+        "inferred": true
+      },
+      {
+        "phase": "idle",
+        "enterOffsetMs": 3200,
+        "exitOffsetMs": 12000,
+        "inferred": false
+      },
+      {
+        "phase": "pressing",
+        "enterOffsetMs": 12000,
+        "exitOffsetMs": 14600,
+        "inferred": false
+      },
+      {
+        "phase": "bottom",
+        "enterOffsetMs": 14600,
+        "exitOffsetMs": 15200,
+        "inferred": false
+      },
+      {
+        "phase": "returning",
+        "enterOffsetMs": 15200,
+        "exitOffsetMs": null,
+        "inferred": true
+      }
+    ],
+    "anomalies": [],
+    "quality": "good",
+    "eventCountInDb": 7
+  },
+  "replay": {
+    "status": "completed",
+    "verificationStatus": "consistent",
+    "cycleFingerprint": "74693e3281e51eb426da1b2f4bd51b1112b8087f7dbe952e936b0a5f14154d22",
+    "liveCompared": true,
+    "liveCycles": 1,
+    "replayCycles": 1,
+    "mismatchCount": 0,
+    "note": "Replay 与线上一致（线上 1 / Replay 1 周期）"
+  },
+  "blockers": [
+    "正式实时派生路径（deriveEquipment）按设备当前单一规则判定，不支持区间内规则版本切换；Replay 可按 ruleTimeline 分段。该案例的业务预期无法在单一实时规则下验证 → BLOCKED。"
+  ],
+  "notes": []
+}

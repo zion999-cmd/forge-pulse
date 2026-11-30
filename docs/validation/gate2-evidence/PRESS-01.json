@@ -1,0 +1,99 @@
+{
+  "caseId": "PRESS-01",
+  "caseVersion": 1,
+  "scenario": "正常完整动作（单次下压 + 到底保持）",
+  "verdict": "FAIL",
+  "diffs": [
+    {
+      "caseId": "PRESS-01",
+      "field": "cycles[0].endOffsetMs",
+      "expected": 2400,
+      "actual": null,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-01",
+      "field": "cycles[0].totalMs",
+      "expected": 2400,
+      "actual": null,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-01",
+      "field": "cycles[0].status",
+      "expected": "ok",
+      "actual": "incomplete",
+      "note": ""
+    }
+  ],
+  "actual": {
+    "cycles": [
+      {
+        "startOffsetMs": 0,
+        "endOffsetMs": null,
+        "totalMs": null,
+        "metricKey": "press-action",
+        "metricValueMs": 1800,
+        "status": "incomplete",
+        "anomalyCodes": [],
+        "quality": "good",
+        "ruleVersion": null
+      }
+    ],
+    "phases": [
+      {
+        "phase": "pressing",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 1800,
+        "inferred": false
+      },
+      {
+        "phase": "bottom",
+        "enterOffsetMs": 1800,
+        "exitOffsetMs": 2400,
+        "inferred": false
+      },
+      {
+        "phase": "returning",
+        "enterOffsetMs": 2400,
+        "exitOffsetMs": null,
+        "inferred": true
+      }
+    ],
+    "phasesAll": [
+      {
+        "phase": "pressing",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 1800,
+        "inferred": false
+      },
+      {
+        "phase": "bottom",
+        "enterOffsetMs": 1800,
+        "exitOffsetMs": 2400,
+        "inferred": false
+      },
+      {
+        "phase": "returning",
+        "enterOffsetMs": 2400,
+        "exitOffsetMs": null,
+        "inferred": true
+      }
+    ],
+    "anomalies": [],
+    "quality": "good",
+    "eventCountInDb": 3
+  },
+  "replay": {
+    "status": "completed",
+    "verificationStatus": "unknown",
+    "cycleFingerprint": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "liveCompared": true,
+    "liveCycles": 0,
+    "replayCycles": 0,
+    "mismatchCount": 0,
+    "note": "无法判定可复现性：线上已闭合周期 0 个、Replay 0 个；未闭合周期不落库 → 不可比较（不是通过）"
+  },
+  "blockers": [],
+  "notes": []
+}

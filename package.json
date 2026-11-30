@@ -26,7 +26,8 @@
     "verify:p005.2": "tsx server/src/verify/p005-2/run.ts",
     "replay": "tsx server/src/replay/cli.ts",
     "verify:p005.3": "tsx server/src/verify/p005-3/run.ts",
-    "verify:p005.3.1:baseline": "tsx server/src/verify/p005-3-1/baseline.ts"
+    "verify:p005.3.1:baseline": "tsx server/src/verify/p005-3-1/baseline.ts",
+    "verify:p005.3.1": "tsx server/src/verify/p005-3-1/run.ts"
   },
   "dependencies": {
     "echarts": "^6.1.0",

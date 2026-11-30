@@ -1,0 +1,53 @@
+{
+  "caseId": "WELD-01",
+  "caseVersion": 1,
+  "scenario": "正常焊弧区间（1200ms ∈ [300, 2000]）",
+  "verdict": "PASS",
+  "diffs": [],
+  "actual": {
+    "cycles": [
+      {
+        "startOffsetMs": 0,
+        "endOffsetMs": 1200,
+        "totalMs": 1200,
+        "metricKey": "arc-duration",
+        "metricValueMs": 1200,
+        "status": "ok",
+        "anomalyCodes": [],
+        "quality": "good",
+        "ruleVersion": "GOLDEN-WELD-GW1"
+      }
+    ],
+    "phases": [
+      {
+        "phase": "arc-active",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 1200,
+        "inferred": false
+      }
+    ],
+    "phasesAll": [
+      {
+        "phase": "arc-active",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 1200,
+        "inferred": false
+      }
+    ],
+    "anomalies": [],
+    "quality": "good",
+    "eventCountInDb": 2
+  },
+  "replay": {
+    "status": "completed",
+    "verificationStatus": "consistent",
+    "cycleFingerprint": "5543eb078db6ba8ee9153d797ffa1b29c0de7747fd1eb41f6d9e8db0e291e4c7",
+    "liveCompared": true,
+    "liveCycles": 1,
+    "replayCycles": 1,
+    "mismatchCount": 0,
+    "note": "Replay 与线上一致（线上 1 / Replay 1 周期）"
+  },
+  "blockers": [],
+  "notes": []
+}

@@ -1,0 +1,82 @@
+{
+  "caseId": "WELD-07",
+  "caseVersion": 1,
+  "scenario": "连续两个焊弧区间",
+  "verdict": "PASS",
+  "diffs": [],
+  "actual": {
+    "cycles": [
+      {
+        "startOffsetMs": 0,
+        "endOffsetMs": 1200,
+        "totalMs": 1200,
+        "metricKey": "arc-duration",
+        "metricValueMs": 1200,
+        "status": "ok",
+        "anomalyCodes": [],
+        "quality": "good",
+        "ruleVersion": "GOLDEN-WELD-GW1"
+      },
+      {
+        "startOffsetMs": 3000,
+        "endOffsetMs": 4400,
+        "totalMs": 1400,
+        "metricKey": "arc-duration",
+        "metricValueMs": 1400,
+        "status": "ok",
+        "anomalyCodes": [],
+        "quality": "good",
+        "ruleVersion": "GOLDEN-WELD-GW1"
+      }
+    ],
+    "phases": [
+      {
+        "phase": "arc-active",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 1200,
+        "inferred": false
+      },
+      {
+        "phase": "arc-active",
+        "enterOffsetMs": 3000,
+        "exitOffsetMs": 4400,
+        "inferred": false
+      }
+    ],
+    "phasesAll": [
+      {
+        "phase": "arc-active",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 1200,
+        "inferred": false
+      },
+      {
+        "phase": "idle",
+        "enterOffsetMs": 1200,
+        "exitOffsetMs": 3000,
+        "inferred": false
+      },
+      {
+        "phase": "arc-active",
+        "enterOffsetMs": 3000,
+        "exitOffsetMs": 4400,
+        "inferred": false
+      }
+    ],
+    "anomalies": [],
+    "quality": "good",
+    "eventCountInDb": 4
+  },
+  "replay": {
+    "status": "completed",
+    "verificationStatus": "consistent",
+    "cycleFingerprint": "1ac7a32e9316e5a1d2505f02c132e3b62f13830228cdcdd8560c407f655099f1",
+    "liveCompared": true,
+    "liveCycles": 2,
+    "replayCycles": 2,
+    "mismatchCount": 0,
+    "note": "Replay 与线上一致（线上 2 / Replay 2 周期）"
+  },
+  "blockers": [],
+  "notes": []
+}

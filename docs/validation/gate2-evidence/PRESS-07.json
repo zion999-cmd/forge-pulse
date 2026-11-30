@@ -1,0 +1,245 @@
+{
+  "caseId": "PRESS-07",
+  "caseVersion": 2,
+  "scenario": "信号抖动（10ms/20ms 回跳，短于 50ms 去抖窗口）",
+  "verdict": "FAIL",
+  "diffs": [
+    {
+      "caseId": "PRESS-07",
+      "field": "cycles.count",
+      "expected": 1,
+      "actual": 2,
+      "note": "周期数量不一致"
+    },
+    {
+      "caseId": "PRESS-07",
+      "field": "cycles[0].endOffsetMs",
+      "expected": 2420,
+      "actual": 10,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-07",
+      "field": "cycles[0].totalMs",
+      "expected": 2420,
+      "actual": 10,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-07",
+      "field": "cycles[0].metricValueMs",
+      "expected": 1820,
+      "actual": 10,
+      "note": "golden metricKey=press-stroke"
+    },
+    {
+      "caseId": "PRESS-07",
+      "field": "cycles[0].status",
+      "expected": "ok",
+      "actual": "incomplete",
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-07",
+      "field": "cycles[0].anomalyCodes",
+      "expected": "",
+      "actual": "PRESS_NO_BOTTOM,SIGNAL_FLICKER",
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-07",
+      "field": "cycles[1]",
+      "expected": null,
+      "actual": {
+        "startOffsetMs": 20,
+        "endOffsetMs": null,
+        "totalMs": null,
+        "metricKey": "press-action",
+        "metricValueMs": 1800,
+        "status": "incomplete",
+        "anomalyCodes": [
+          "SIGNAL_FLICKER"
+        ],
+        "quality": "good",
+        "ruleVersion": null
+      },
+      "note": "实际多出周期"
+    },
+    {
+      "caseId": "PRESS-07",
+      "field": "phases.sequence",
+      "expected": "pressing@0 → bottom@1820 → returning@2420",
+      "actual": "pressing@0 → pressing@20 → bottom@1820 → returning@2420",
+      "note": "阶段序列不一致"
+    },
+    {
+      "caseId": "PRESS-07",
+      "field": "phases[0].exitOffsetMs",
+      "expected": 1820,
+      "actual": 10,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-07",
+      "field": "phases[1].phase",
+      "expected": "bottom",
+      "actual": "pressing",
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-07",
+      "field": "phases[1].exitOffsetMs",
+      "expected": 2420,
+      "actual": 1820,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-07",
+      "field": "phases[2].phase",
+      "expected": "returning",
+      "actual": "bottom",
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-07",
+      "field": "phases[2].exitOffsetMs",
+      "expected": null,
+      "actual": 2420,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-07",
+      "field": "phases[2].inferred",
+      "expected": true,
+      "actual": false,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-07",
+      "field": "anomalies.codes",
+      "expected": "SIGNAL_FLICKER",
+      "actual": "PRESS_NO_BOTTOM,SIGNAL_FLICKER",
+      "note": ""
+    }
+  ],
+  "actual": {
+    "cycles": [
+      {
+        "startOffsetMs": 0,
+        "endOffsetMs": 10,
+        "totalMs": 10,
+        "metricKey": "press-action",
+        "metricValueMs": 10,
+        "status": "incomplete",
+        "anomalyCodes": [
+          "PRESS_NO_BOTTOM",
+          "SIGNAL_FLICKER"
+        ],
+        "quality": "good",
+        "ruleVersion": "GOLDEN-PRESS-GP1"
+      },
+      {
+        "startOffsetMs": 20,
+        "endOffsetMs": null,
+        "totalMs": null,
+        "metricKey": "press-action",
+        "metricValueMs": 1800,
+        "status": "incomplete",
+        "anomalyCodes": [
+          "SIGNAL_FLICKER"
+        ],
+        "quality": "good",
+        "ruleVersion": null
+      }
+    ],
+    "phases": [
+      {
+        "phase": "pressing",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 10,
+        "inferred": false
+      },
+      {
+        "phase": "pressing",
+        "enterOffsetMs": 20,
+        "exitOffsetMs": 1820,
+        "inferred": false
+      },
+      {
+        "phase": "bottom",
+        "enterOffsetMs": 1820,
+        "exitOffsetMs": 2420,
+        "inferred": false
+      },
+      {
+        "phase": "returning",
+        "enterOffsetMs": 2420,
+        "exitOffsetMs": null,
+        "inferred": true
+      }
+    ],
+    "phasesAll": [
+      {
+        "phase": "pressing",
+        "enterOffsetMs": 0,
+        "exitOffsetMs": 10,
+        "inferred": false
+      },
+      {
+        "phase": "idle",
+        "enterOffsetMs": 10,
+        "exitOffsetMs": 20,
+        "inferred": false
+      },
+      {
+        "phase": "pressing",
+        "enterOffsetMs": 20,
+        "exitOffsetMs": 1820,
+        "inferred": false
+      },
+      {
+        "phase": "bottom",
+        "enterOffsetMs": 1820,
+        "exitOffsetMs": 2420,
+        "inferred": false
+      },
+      {
+        "phase": "returning",
+        "enterOffsetMs": 2420,
+        "exitOffsetMs": null,
+        "inferred": true
+      }
+    ],
+    "anomalies": [
+      {
+        "code": "SIGNAL_FLICKER",
+        "atOffsetMs": 20,
+        "source": "signal-rule"
+      },
+      {
+        "code": "SIGNAL_FLICKER",
+        "atOffsetMs": 10,
+        "source": "signal-rule"
+      },
+      {
+        "code": "PRESS_NO_BOTTOM",
+        "atOffsetMs": 10,
+        "source": "cycle-rule"
+      }
+    ],
+    "quality": "good",
+    "eventCountInDb": 5
+  },
+  "replay": {
+    "status": "completed",
+    "verificationStatus": "consistent",
+    "cycleFingerprint": "853dc00d3eef823f7b13a08d3dc179ceca0a4560eb15048b06b113f19b0c9783",
+    "liveCompared": true,
+    "liveCycles": 1,
+    "replayCycles": 1,
+    "mismatchCount": 0,
+    "note": "Replay 与线上一致（线上 1 / Replay 1 周期）"
+  },
+  "blockers": [],
+  "notes": []
+}
