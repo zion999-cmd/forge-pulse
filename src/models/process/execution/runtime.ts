@@ -101,6 +101,18 @@ export function deriveProcess(input: DeriveProcessInput): DeriveResult {
   const gapTouches = (fromAt: number, toAt: number): boolean =>
     gaps.length > 0 && gaps.some((g) => g.fromAt <= toAt && (g.toAt ?? Number.POSITIVE_INFINITY) >= fromAt)
 
+  /**
+   * F04：只有「归属正确 + 生命周期 complete + 评价 ok + 未被缺口相交」的实例
+   * 才能作为下游完成证据；incomplete/unknown/undetermined 一律不得充当可信依据。
+   */
+  const isTrustedEvidence = (
+    instance: { equipmentId: string; lifecycleStatus: string; evaluationStatus: string; gapIntersected: boolean },
+  ): boolean =>
+    instance.equipmentId === plan.equipmentId &&
+    instance.lifecycleStatus === 'complete' &&
+    instance.evaluationStatus === 'ok' &&
+    !instance.gapIntersected
+
   const openPhase = (phase: (typeof plan.compiledPhases)[number], at: number, evidence: readonly string[]): PhaseInterval => ({
     instanceId: instanceId('phase', phase.phaseId, at),
     equipmentId: plan.equipmentId,
@@ -151,6 +163,7 @@ export function deriveProcess(input: DeriveProcessInput): DeriveResult {
         phases.push({
           ...current,
           endAt: lifecycle === 'complete' ? transition.at : null,
+          // F04：只有完整证据下的 complete 才提供可靠完成时长
           completedDurationMs: lifecycle === 'complete' ? Math.max(0, transition.at - current.startAt) : null,
           elapsedAtEvaluationMs: Math.max(0, transition.at - current.startAt),
           lifecycleStatus: lifecycle,
@@ -231,16 +244,19 @@ export function deriveProcess(input: DeriveProcessInput): DeriveResult {
             (candidate) =>
               candidate.phaseId === phaseId &&
               candidate.startAt >= current!.startAt &&
-              candidate.startAt <= transition.at,
+              candidate.startAt <= transition.at &&
+              isTrustedEvidence(candidate),
           ),
       )
+      const actionComplete = missingPhase.length === 0 && !gapIntersected
       actions.push({
         ...current,
-        endAt: transition.at,
-        completedDurationMs: Math.max(0, transition.at - current.startAt),
+        endAt: actionComplete ? transition.at : null,
+        // 缺口相交 → 不提供"可靠完成时长"
+        completedDurationMs: actionComplete ? Math.max(0, transition.at - current.startAt) : null,
         elapsedAtEvaluationMs: Math.max(0, transition.at - current.startAt),
-        lifecycleStatus: missingPhase.length > 0 || gapIntersected ? 'incomplete' : 'complete',
-        evaluationStatus: missingPhase.length > 0 || gapIntersected ? 'undetermined' : 'ok',
+        lifecycleStatus: actionComplete ? 'complete' : 'incomplete',
+        evaluationStatus: actionComplete ? 'ok' : 'undetermined',
         gapIntersected,
         evidenceEventIds: [...new Set([...current.evidenceEventIds, ...transition.evidenceEventIds])],
       })
@@ -293,15 +309,18 @@ export function deriveProcess(input: DeriveProcessInput): DeriveResult {
             (candidate) =>
               candidate.actionId === actionId &&
               candidate.startAt >= current!.startAt &&
-              candidate.startAt <= transition.at,
+              candidate.startAt <= transition.at &&
+              (candidate.endAt === null || candidate.endAt <= transition.at) &&
+              isTrustedEvidence(candidate),
           ),
       )
       const complete = missingActions.length === 0 && !gapIntersected
       const countCandidate = complete && cycle.countingPolicy !== 'none' ? (cycle.quantityPerCycle ?? 1) : null
       const closed: CycleInstance = {
         ...current,
-        endAt: transition.at,
-        completedDurationMs: Math.max(0, transition.at - current.startAt),
+        endAt: complete ? transition.at : null,
+        // F04：缺口相交或未完成时，不提供"可靠完成时长"
+        completedDurationMs: complete ? Math.max(0, transition.at - current.startAt) : null,
         elapsedAtEvaluationMs: Math.max(0, transition.at - current.startAt),
         lifecycleStatus: complete ? 'complete' : 'incomplete',
         evaluationStatus: complete ? 'ok' : 'undetermined',

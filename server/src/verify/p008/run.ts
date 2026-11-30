@@ -779,14 +779,19 @@ await scenario('E', 'E13', '候选运行状态只在传感器条件驱动下产�
   return '候选状态 + candidateOnly 标记'
 })
 
-await scenario('E', 'E14', '异常记录带 provisional 标记', () => {
-  const result = run(pressPlan, pressPolicy, [ev('press01.di01', 1, T)], { evaluationAt: T + 1000 })
-  const anomalies = result.state.anomalies
-  assert(Array.isArray(anomalies), '异常列表缺失')
-  for (const anomaly of anomalies) {
-    assert(typeof anomaly.provisional === 'boolean', '异常缺少 provisional 标记')
+await scenario('E', 'E14', '异常记录带 provisional 标记（真实超时异常）', () => {
+  // 构造：阶段超时 → 必须产生 provisional 异常（不是只检查空数组）
+  const patched = {
+    ...pressPlan,
+    compiledPhases: pressPlan.compiledPhases.map((p) => (p.phaseId === 'ph-pressing' ? { ...p, maxDurationMs: 100 } : p)),
   }
-  return `异常条目 ${anomalies.length}（均带 provisional 标记）`
+  const result = run(patched, pressPolicy, [ev('press01.di01', 1, T)], { evaluationAt: T + 1000 })
+  const timeout = result.state.anomalies.find((a) => a.code === 'PROCESS_PHASE_TIMEOUT')
+  assert(timeout !== undefined, '未产生超时异常')
+  assert(timeout.provisional === true, '超时异常必须 provisional=true')
+  assert(timeout.severity === 'warning', `超时异常严重级别 ${timeout.severity} ≠ warning`)
+  assert(timeout.evidenceEventIds.length >= 0, '异常缺少证据字段')
+  return `PROCESS_PHASE_TIMEOUT provisional=${timeout.provisional} severity=${timeout.severity}`
 })
 
 /* ================================================================== */
@@ -931,14 +936,20 @@ await scenario('G', 'G2', 'AC-02 增加上死点后新增回程阶段', () => {
   const plan = compileFixture(fx as unknown as Fixture)
   const policy = policyFor(plan)
   assert(plan.compiledPhases.some((p) => p.phaseId === 'ph-returning'), '缺少回程阶段')
+  const equipmentId = fx.equipmentId
   const evidence = [
-    ev('press02.di01', 1, T),
-    ev('press02.di02', 1, T + 500),
-    ev('press02.di02', 0, T + 800),
-    ev('press02.di03', 1, T + 1200),
+    ev('press02.di01', 1, T, equipmentId),
+    ev('press02.di02', 1, T + 500, equipmentId),
+    ev('press02.di02', 0, T + 800, equipmentId),
+    ev('press02.di03', 1, T + 1200, equipmentId),
   ]
   const result = run(plan, policy, evidence, { evaluationAt: T + 2000 })
-  return `AC-02：阶段 ${result.state.phases.closed.length + Object.keys(result.state.phases.active).length} 个`
+  const returning = result.state.phases.closed.find((p) => p.phaseId === 'ph-returning')
+  assert(returning !== undefined, '缺少回程阶段实例（不能只检查配置定义）')
+  assert(returning.lifecycleStatus === 'complete', `回程阶段未完成：${returning.lifecycleStatus}`)
+  assert(returning.endAt === T + 1200, `回程终点 ${String(returning.endAt)} ≠ ${T + 1200}（上死点到位）`)
+  assert(returning.completedDurationMs === 400, `回程时长 ${String(returning.completedDurationMs)} ≠ 400`)
+  return `AC-02：ph-returning complete end=${returning.endAt} duration=${returning.completedDurationMs}`
 })
 
 await scenario('G', 'G3', 'AC-03 焊弧单点只产出焊弧段', () => {
@@ -995,13 +1006,353 @@ await scenario('G', 'G7', 'AC-08 跨版本区间按起点计划归属', () => {
     equipmentId: base.equipmentId,
   })
   assert(v2.ok === true, 'v2 编译失败（跨版本重叠检查不应误报相邻半开区间）')
-  const policy = policyFor(v2.plan)
-  const evidence = strokeEvents(from + 6000)
-  const result = run(v2.plan, policy, evidence, { evaluationAt: from + 9000 })
+  // 注意：v2 的有效起点是 from+5000；本用例的周期在 v1 区间内启动、并在 v2 生效点之后才结束。
+  assert(timeline[1].effectiveFrom === from + 5000, '时间线不符合跨版本起点场景')
+
+  // 1) 按 AD-08「起点版本完成」：v1 启动的周期在 v2 生效后仍由 v1 计划评估
+  const v1Policy = policyFor(pressPlan)
+  const started = run(pressPlan, v1Policy, [ev('press01.di01', 1, from + 3000)], {
+    evaluationAt: from + 4000,
+    watermark: from + 4000,
+  })
+  const continued = run(
+    pressPlan,
+    v1Policy,
+    [ev('press01.di02', 1, from + 5200), ev('press01.di02', 0, from + 6200), ev('press01.di01', 0, from + 6500)],
+    { evaluationAt: from + 7000, watermark: from + 7000, state: started.state },
+  )
+  const cycle = closedCycles(continued)[0]
+  assert(cycle !== undefined, '跨版本起点周期未闭合')
+  assert(cycle.profileVersionId === base.profile.profileVersionId, `周期应归属起点版本 v1，实际 ${cycle.profileVersionId}`)
+  assert(cycle.startAt === from + 3000 && cycle.endAt === from + 6200, '跨版本周期起止错误')
+  assert(cycle.lifecycleStatus === 'complete', `周期未完成：${cycle.lifecycleStatus}`)
+
+  // 2) 契约缺口：当前接口不允许把 v1 状态交给 v2 计划继续推进
+  const switchAttempt = validateAdvance({
+    plan: v2.plan,
+    policy: policyFor(v2.plan),
+    state: started.state,
+    evidenceBatch: [],
+    watermark: from + 7000,
+    evaluationAt: from + 7000,
+  })
+  assert(switchAttempt.ok === false, '跨版本状态切换应被拒绝（契约缺口需架构侧裁决）')
+  return `AC-08：周期归属 ${cycle.profileVersionId}（起点版本完成）；切换到 v2 计划被拒绝（契约缺口已登记）`
+})
+
+/* ================================================================== */
+/* R01 · F01 数值/枚举观测执行链                                       */
+/* ================================================================== */
+
+/** 通过正式编译入口构造数值 + 枚举观测的计划 */
+function signalFixture() {
+  const profileId = 'profile-signal-v1'
+  const equipmentId = 'eq-signal'
+  const profile = {
+    profileVersionId: profileId,
+    templateId: 'tpl-signal',
+    revision: 1,
+    schemaVersion: 1,
+    roles: [
+      { roleKey: 'unit.start', name: '启动', signalType: 'boolean' as const, required: true },
+      { roleKey: 'unit.end', name: '结束', signalType: 'boolean' as const, required: true },
+      { roleKey: 'unit.torque', name: '扭矩', signalType: 'number' as const, required: true, unit: 'N·m' },
+      { roleKey: 'unit.mode', name: '运行模式', signalType: 'enum' as const, required: true },
+    ],
+    conditions: [
+      { conditionId: 'c-sig-start', type: 'edge' as const, arguments: { role: 'unit.start', direction: 'rising' as const }, onUnknown: 'propagate' as const, schemaVersion: 1 },
+      { conditionId: 'c-sig-end', type: 'edge' as const, arguments: { role: 'unit.end', direction: 'rising' as const }, onUnknown: 'propagate' as const, schemaVersion: 1 },
+      { conditionId: 'c-sig-thr', type: 'threshold' as const, arguments: { role: 'unit.torque', operator: 'between' as const, value: 10, upper: 20 }, onUnknown: 'propagate' as const, schemaVersion: 1 },
+      { conditionId: 'c-sig-enum', type: 'level' as const, arguments: { role: 'unit.mode', equals: 'AUTO' }, onUnknown: 'propagate' as const, schemaVersion: 1 },
+      { conditionId: 'c-sig-level-start', type: 'level' as const, arguments: { role: 'unit.start', equals: true }, onUnknown: 'propagate' as const, schemaVersion: 1 },
+    ],
+    phases: [
+      {
+        phaseId: 'ph-sig',
+        name: '信号验证段',
+        startConditionId: 'c-sig-start',
+        endConditionId: 'c-sig-end',
+        completionPolicy: 'strict' as const,
+        timeoutPolicy: 'mark-incomplete' as const,
+        observability: 'direct' as const,
+        metricDefinitionIds: ['m-sig'],
+      },
+    ],
+    actions: [
+      {
+        actionId: 'act-sig',
+        name: '信号动作',
+        startConditionId: 'c-sig-start',
+        endConditionId: 'c-sig-end',
+        requiredPhaseIds: ['ph-sig'],
+        countable: true,
+        evidencePolicy: 'required' as const,
+        overlapPolicy: 'reject' as const,
+      },
+    ],
+    cycles: [
+      {
+        cycleId: 'cyc-sig',
+        name: '信号周期',
+        startConditionId: 'c-sig-start',
+        completionConditionId: 'c-sig-end',
+        requiredActionIds: ['act-sig'],
+        incompletePolicy: 'mark-incomplete' as const,
+        countingPolicy: 'none' as const,
+        overlapPolicy: 'reject' as const,
+        evidencePolicy: 'required' as const,
+      },
+    ],
+    operatingStates: [],
+    metricReferences: [{ metricId: 'm-sig', name: '信号段时长', unit: 'ms' as const, formulaKey: 'phase-duration' }],
+    contentDigest: '',
+    createdAt: 1_767_225_600_000,
+    createdBy: 'p008-verify',
+  }
+  const roleBindings = [
+    { bindingId: 'b1', equipmentId, profileVersionId: profileId, roleKey: 'unit.start', pointId: 'p-signal.start' },
+    { bindingId: 'b2', equipmentId, profileVersionId: profileId, roleKey: 'unit.end', pointId: 'p-signal.end' },
+    { bindingId: 'b3', equipmentId, profileVersionId: profileId, roleKey: 'unit.torque', pointId: 'p-signal.torque' },
+    { bindingId: 'b4', equipmentId, profileVersionId: profileId, roleKey: 'unit.mode', pointId: 'p-signal.mode' },
+  ]
+  const signalCapabilities = [
+    { pointId: 'p-signal.start', equipmentId, signalType: 'boolean' as const },
+    { pointId: 'p-signal.end', equipmentId, signalType: 'boolean' as const },
+    { pointId: 'p-signal.torque', equipmentId, signalType: 'number' as const, unit: 'N·m', calibrated: true },
+    { pointId: 'p-signal.mode', equipmentId, signalType: 'enum' as const },
+  ]
+  const effectiveTimeline = [
+    { assignmentId: 'a-sig', equipmentId, profileVersionId: profileId, effectiveFrom: 0, effectiveTo: null },
+  ]
+  const compiled = compileProcessProfile(profile, roleBindings, signalCapabilities, effectiveTimeline, {
+    digest: sha256,
+    equipmentId,
+  })
+  if (compiled.ok === false) throw new Error(`signal fixture 编译失败：${compiled.issues.map((i) => i.code).join(',')}`)
+  return { plan: compiled.plan, equipmentId, policy: policyFor(compiled.plan) }
+}
+
+const sig = signalFixture()
+const sigEv = (pointId: string, at: number, value: { numberValue?: number; enumValue?: string; level?: 0 | 1 }) =>
+  ({
+    eventId: `sig-${pointId}-${at}-${String(value.numberValue ?? value.enumValue ?? value.level)}`,
+    equipmentId: sig.equipmentId,
+    pointId,
+    observedAt: at,
+    receivedAt: at + 1,
+    level: value.level ?? null,
+    numberValue: value.numberValue ?? null,
+    enumValue: value.enumValue ?? null,
+    origin: 'transition' as const,
+    quality: 'good' as const,
+    sequence: null,
+    dedupeKey: `sig|${pointId}|${at}|${String(value.numberValue ?? value.enumValue ?? value.level)}`,
+    gap: null,
+  })
+
+await scenario('F01', 'F01-1', 'threshold 上界：20 命中、20.01 未命中', () => {
+  const inside = run(sig.plan, sig.policy, [sigEv('p-signal.torque', T, { numberValue: 20 })], { evaluationAt: T + 10 })
+  const truthIn = truth(inside, 'c-sig-thr')
+  const outside = run(sig.plan, sig.policy, [sigEv('p-signal.torque', T, { numberValue: 20.01 })], { evaluationAt: T + 10 })
+  const truthOut = truth(outside, 'c-sig-thr')
+  assert(truthIn === 'TRUE', `20 应命中 between[10,20]，实际 ${truthIn}`)
+  assert(truthOut === 'FALSE', `20.01 应越界，实际 ${truthOut}`)
+  return `between[10,20]: 20→${truthIn} / 20.01→${truthOut}`
+})
+
+await scenario('F01', 'F01-2', 'threshold 下界与越界（10 命中、9.99 未命中）', () => {
+  const atLower = truth(run(sig.plan, sig.policy, [sigEv('p-signal.torque', T, { numberValue: 10 })], { evaluationAt: T + 10 }), 'c-sig-thr')
+  const below = truth(run(sig.plan, sig.policy, [sigEv('p-signal.torque', T, { numberValue: 9.99 })], { evaluationAt: T + 10 }), 'c-sig-thr')
+  assert(atLower === 'TRUE', `10 应命中下界，实际 ${atLower}`)
+  assert(below === 'FALSE', `9.99 应越界，实际 ${below}`)
+  return `10→${atLower} / 9.99→${below}`
+})
+
+await scenario('F01', 'F01-3', '未标定与 NaN 的数值阈值 → UNKNOWN', () => {
+  const uncalibrated = policyFor(sig.plan, { calibrated: false })
+  const a = truth(run(sig.plan, uncalibrated, [sigEv('p-signal.torque', T, { numberValue: 15 })], { evaluationAt: T + 10 }), 'c-sig-thr')
+  const b = truth(run(sig.plan, sig.policy, [sigEv('p-signal.torque', T, { numberValue: Number.NaN })], { evaluationAt: T + 10 }), 'c-sig-thr')
+  assert(a === 'UNKNOWN', `未标定应为 UNKNOWN，实际 ${a}`)
+  assert(b === 'UNKNOWN', `NaN 应为 UNKNOWN，实际 ${b}`)
+  return `未标定→${a} / NaN→${b}`
+})
+
+await scenario('F01', 'F01-4', '枚举 level 匹配：AUTO→TRUE、MANUAL→FALSE', () => {
+  const auto = truth(run(sig.plan, sig.policy, [sigEv('p-signal.mode', T, { enumValue: 'AUTO' })], { evaluationAt: T + 10 }), 'c-sig-enum')
+  const manual = truth(run(sig.plan, sig.policy, [sigEv('p-signal.mode', T, { enumValue: 'MANUAL' })], { evaluationAt: T + 10 }), 'c-sig-enum')
+  assert(auto === 'TRUE', `AUTO 应为 TRUE，实际 ${auto}`)
+  assert(manual === 'FALSE', `MANUAL 应为 FALSE，实际 ${manual}`)
+  return `AUTO→${auto} / MANUAL→${manual}`
+})
+
+await scenario('F01', 'F01-5', '数值观测不产生布尔边沿（不激活 edge/阶段）', () => {
+  const result = run(sig.plan, sig.policy, [sigEv('p-signal.torque', T, { numberValue: 15 })], { evaluationAt: T + 10 })
+  assert(result.state.phases.active['ph-sig'] === undefined, '数值观测不应启动阶段')
+  assert(closedPhases(result).length === 0, '数值观测不应当产生阶段实例')
+  assert(truth(result, 'c-sig-thr') === 'TRUE', '数值条件本身应为 TRUE（只影响真值，不产生边沿）')
+  return '数值观测更新真值但不产生边沿'
+})
+
+/* ================================================================== */
+/* R01 · F02 可信状态恢复（snapshot 基线与跨批）                        */
+/* ================================================================== */
+
+await scenario('F02', 'F02-1', 'snapshot 建立的基线可参与 level 判断', () => {
+  const snap = {
+    ...sigEv('p-signal.start', T, { level: 1 }),
+    origin: 'snapshot' as const,
+  }
+  const r = run(sig.plan, sig.policy, [snap], { evaluationAt: T + 10 })
+  assert(truth(r, 'c-sig-level-start') === 'TRUE', `snapshot 基线未参与 level 判断：${truth(r, 'c-sig-level-start')}`)
+  return 'snapshot 电平=1 → level(equals true)=TRUE'
+})
+
+await scenario('F02', 'F02-2', 'snapshot 不激活 edge（负例 N2 复验）', () => {
+  const snap = { ...sigEv('p-signal.start', T, { level: 1 }), origin: 'snapshot' as const }
+  const r = run(sig.plan, sig.policy, [snap], { evaluationAt: T + 10 })
+  assert(r.state.phases.active['ph-sig'] === undefined, 'snapshot 不得启动阶段')
+  assert(diagnosticsOf(r, 'SNAPSHOT_DOES_NOT_ACTIVATE').length > 0, '缺少 snapshot 不激活诊断')
+  return 'snapshot → 基线有效但不激活'
+})
+
+await scenario('F02', 'F02-3', '跨批持久：第二批次无事件仍可判定 level', () => {
+  const batch1 = run(sig.plan, sig.policy, [sigEv('p-signal.start', T, { level: 1 })], { evaluationAt: T + 10, watermark: T + 10 })
+  const batch2 = run(sig.plan, sig.policy, [], { evaluationAt: T + 20, watermark: T + 20, state: batch1.state })
+  assert(truth(batch2, 'c-sig-level-start') === 'TRUE', `跨批后 level 丢失：${truth(batch2, 'c-sig-level-start')}`)
+  assert(batch2.state.signals.levels['p-signal.start']?.value === 1, '跨批后可信电平丢失')
+  return '跨批：level 状态与真值均保持'
+})
+
+await scenario('F02', 'F02-4', 'held-for 跨批持续判真', () => {
+  const plan = ten.plan
+  const policy = ten.policy
+  const batch1 = run(plan, policy, [tEv('p-ten.running', 1, T)], { evaluationAt: T + 100, watermark: T + 100 })
+  const batch2 = run(plan, policy, [], { evaluationAt: T + 700, watermark: T + 700, state: batch1.state })
+  const held = truth(batch2, 'c-held-for')
+  assert(held === 'TRUE', `跨批 held-for 应为 TRUE，实际 ${held}`)
+  return 'held-for 跨批 700ms ≥ 500ms → TRUE'
+})
+
+await scenario('F02', 'F02-5', '陈旧 snapshot 基线 → UNKNOWN', () => {
+  const policy = policyFor(sig.plan, { staleAfterMs: 100 })
+  const snap = { ...sigEv('p-signal.start', T, { level: 1 }), origin: 'snapshot' as const }
+  const r = run(sig.plan, policy, [snap], { evaluationAt: T + 1000 })
+  const level = truth(r, 'c-sig-level-start')
+  assert(level === 'UNKNOWN', `陈旧基线应为 UNKNOWN，实际 ${level}`)
+  return '陈旧基线不参与判定（UNKNOWN）'
+})
+
+/* ================================================================== */
+/* R01 · F03 watermark 窗口完备性                                     */
+/* ================================================================== */
+
+await scenario('F03', 'F03-1', 'evaluationAt 过截止但 watermark 未过 → UNKNOWN', () => {
+  const evidence = [tEv('p-ten.start', 1, T)]
+  // within 窗口 5000ms：截至 T+5000；evaluationAt 已过，但 watermark 只到 T+1000
+  const r = run(ten.plan, ten.policy, evidence, { evaluationAt: T + 6000, watermark: T + 1000 })
+  const within = truth(r, 'c-within')
+  assert(within === 'UNKNOWN', `watermark 未过截止应为 UNKNOWN，实际 ${within}`)
+  return 'evaluationAt > deadline 但 watermark ≤ deadline → UNKNOWN'
+})
+
+await scenario('F03', 'F03-2', 'watermark 严格超过截止且证据完整 → 最终判定', () => {
+  const r = run(ten.plan, ten.policy, [tEv('p-ten.start', 1, T)], { evaluationAt: T + 6000, watermark: T + 6000 })
+  const within = truth(r, 'c-within')
+  assert(within === 'FALSE', `watermark 超过截止应为 FALSE，实际 ${within}`)
+  return 'watermark 严格超过截止 → FALSE（证据完整）'
+})
+
+await scenario('F03', 'F03-3', '迟到 target 在 watermark 前到达 → 窗口命中', () => {
+  const evidence = [tEv('p-ten.start', 1, T), tEv('p-ten.end', 1, T + 3000)]
+  const r = run(ten.plan, ten.policy, evidence, { evaluationAt: T + 4000, watermark: T + 4000 })
+  const within = truth(r, 'c-within')
+  assert(within === 'TRUE', `迟到但仍在窗口内应命中，实际 ${within}`)
+  return 'target 在窗口内到达 → TRUE'
+})
+
+await scenario('F03', 'F03-4', 'missing-after：watermark 未过 deadline 不宣称缺失', () => {
+  const evidence = [tEv('p-ten.start', 1, T)]
+  const r = run(ten.plan, ten.policy, evidence, { evaluationAt: T + 9000, watermark: T + 1000 })
+  const missing = truth(r, 'c-missing-after')
+  assert(missing === 'UNKNOWN', `watermark 未过 deadline 应为 UNKNOWN，实际 ${missing}`)
+  return 'watermark ≤ deadline → UNKNOWN'
+})
+
+await scenario('F03', 'F03-5', '单次等待超时不推断事件时间完整', () => {
+  const evidence = [tEv('p-ten.start', 1, T)]
+  const early = run(ten.plan, ten.policy, evidence, { evaluationAt: T + 6000, watermark: T + 2000 })
+  const later = run(ten.plan, ten.policy, evidence, { evaluationAt: T + 6000, watermark: T + 6000 })
+  assert(truth(early, 'c-within') === 'UNKNOWN', '早期 watermark 不应终结窗口')
+  assert(truth(later, 'c-within') === 'FALSE', 'watermark 到位后应终结')
+  return '同一 evaluationAt 下，watermark 决定窗口是否终结'
+})
+
+/* ================================================================== */
+/* R01 · F04 完成证据（阶段/动作/周期）                                 */
+/* ================================================================== */
+
+await scenario('F04', 'F04-1', 'incomplete Action 阻断 Cycle（不产生计数候选）', () => {
+  const patched = {
+    ...pressPlan,
+    compiledActions: pressPlan.compiledActions.map((a) => ({ ...a, requiredPhaseIds: ['ph-nonexistent'] })),
+    compiledCycles: pressPlan.compiledCycles.map((c) => ({ ...c, countingPolicy: 'candidate' as const, quantityPerCycle: 1 })),
+  }
+  const result = run(patched, pressPolicy, strokeEvents(T), { evaluationAt: T + 3000 })
+  const action = result.state.actions.closed[0]
+  const cycle = closedCycles(result)[0]
+  assert(action?.lifecycleStatus === 'incomplete', `动作应为 incomplete，实际 ${String(action?.lifecycleStatus)}`)
+  assert(cycle?.lifecycleStatus === 'incomplete', `周期应被 incomplete 动作阻断，实际 ${String(cycle?.lifecycleStatus)}`)
+  assert(cycle?.countCandidate === null, 'incomplete 动作不得生成计数候选')
+  assert(cycle !== undefined && cycle.completedDurationMs === null, 'incomplete 周期不得有可靠完成时长')
+  return `action=${action?.lifecycleStatus} → cycle=${cycle?.lifecycleStatus}, countCandidate=null`
+})
+
+await scenario('F04', 'F04-2', '动作落在周期窗口之外不可借用', () => {
+  // 动作在 c-start-fall（周期闭合之后）启动 → 不属于该周期窗口
+  const patched = {
+    ...pressPlan,
+    compiledActions: pressPlan.compiledActions.map((a) => ({
+      ...a,
+      startConditionId: 'c-start-fall',
+      endConditionId: 'c-start-fall',
+      requiredPhaseIds: [],
+    })),
+  }
+  const result = run(patched, pressPolicy, strokeEvents(T), { evaluationAt: T + 3000 })
+  const cycle = closedCycles(result)[0]
+  assert(cycle !== undefined, '缺少周期实例')
+  assert(cycle.lifecycleStatus === 'incomplete', `窗口外动作不应计入周期，实际 ${cycle.lifecycleStatus}`)
+  return '动作实例存在但不在周期窗口内 → 周期 incomplete'
+})
+
+await scenario('F04', 'F04-3', '阶段不完整（缺口）阻断动作', () => {
+  const evidence = [...strokeEvents(T), gapEv(T + 200, T + 400)]
+  const result = run(pressPlan, pressPolicy, evidence, { evaluationAt: T + 3000 })
+  const phase = closedPhases(result).find((p) => p.phaseId === 'ph-pressing')
+  const action = result.state.actions.closed[0]
+  assert(phase !== undefined, '缺少阶段实例')
+  assert(phase.gapIntersected, '阶段应标记缺口相交')
+  assert(phase.lifecycleStatus !== 'complete', `缺口阶段不应 complete，实际 ${phase.lifecycleStatus}`)
+  assert(phase.completedDurationMs === null, '缺口阶段不得有可靠完成时长')
+  if (action) {
+    assert(action.lifecycleStatus !== 'complete', `动作不应在阶段不完整时完成，实际 ${action.lifecycleStatus}`)
+  }
+  return `phase=${phase.lifecycleStatus} gap=true completed=null`
+})
+
+await scenario('F04', 'F04-4', '缺口相交周期：无完成时长、无计数候选', () => {
+  const patched = {
+    ...pressPlan,
+    compiledCycles: pressPlan.compiledCycles.map((c) => ({ ...c, countingPolicy: 'candidate' as const, quantityPerCycle: 2 })),
+  }
+  const evidence = [...strokeEvents(T), gapEv(T + 300, T + 900)]
+  const result = run(patched, pressPolicy, evidence, { evaluationAt: T + 3000 })
   const cycle = closedCycles(result)[0]
   assert(cycle !== undefined, '缺少周期')
-  assert(cycle.profileVersionId === v2Id, `周期版本归属错误：${cycle.profileVersionId}`)
-  return `AC-08：周期归属 ${cycle.profileVersionId}`
+  assert(cycle.gapIntersected, '周期应标记缺口相交')
+  assert(cycle.completedDurationMs === null, '缺口周期不得有可靠完成时长')
+  assert(cycle.countCandidate === null, '缺口周期不得产生计数候选')
+  return '缺口周期：completedDurationMs=null, countCandidate=null'
 })
 
 /* ------------------------------------------------------------------ */

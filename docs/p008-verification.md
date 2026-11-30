@@ -1,9 +1,9 @@
 # P008 验证记录（自动生成）
 
-- 执行时间：2026-11-30T13:47:55.625Z
+- 执行时间：2026-11-30T14:04:47.695Z
 - 命令：`npm run verify:p008`
-- 结果：**77/77 通过，0 失败**
-- 分组：A(8) · B(18) · C(10) · D(10) · E(14) · F(10) · G(7)
+- 结果：**96/96 通过，0 失败**
+- 分组：A(8) · B(18) · C(10) · D(10) · E(14) · F(10) · G(7) · F01(5) · F02(5) · F03(5) · F04(4)
 
 | 分组 | 编号 | 内容 | 结果 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -51,7 +51,7 @@
 | D | D6 | 迟到超预算 → 标记需重算 | PASS | 越界迟到 → LATE_BEYOND_FINALIZATION |
 | D | D7 | 迟到在预算内可重算 | PASS | 预算内迟到参与重算，无越界标记 |
 | D | D8 | 未到 deadline 不宣称缺失 | PASS | deadline 前保持 UNKNOWN |
-| D | D9 | 缺口区间不补造完成时长 | PASS | 周期 endAt=1001600 completed=1600 |
+| D | D9 | 缺口区间不补造完成时长 | PASS | 周期 endAt=null completed=null |
 | D | D10 | 缺口事实不产生电平变化 | PASS | 缺口只影响可判定性 |
 | E | E1 | 完整动作生成阶段与周期 | PASS | phases=2 cycles=1 |
 | E | E2 | 阶段生命周期与评价分离 | PASS | ph-pressing: lifecycle=complete evaluation=ok |
@@ -66,7 +66,7 @@
 | E | E11 | 周期缺必需动作 → incomplete + 异常 | PASS | 缺动作 → incomplete + PROCESS_CYCLE_MISSING_ACTION |
 | E | E12 | 跨缺口周期产生异常且不算正常完成 | PASS | 缺口相交标记 + 生命周期降级 |
 | E | E13 | 候选运行状态只在传感器条件驱动下产生 | PASS | 候选状态 + candidateOnly 标记 |
-| E | E14 | 异常记录带 provisional 标记 | PASS | 异常条目 0（均带 provisional 标记） |
+| E | E14 | 异常记录带 provisional 标记（真实超时异常） | PASS | PROCESS_PHASE_TIMEOUT provisional=true severity=warning |
 | F | F1 | 设备 B 的证据被拒绝（不混算） | PASS | 设备隔离：他设备证据被拒 |
 | F | F2 | 状态与计划设备不一致时拒绝推进 | PASS | 跨设备状态 → STATE_MISMATCH |
 | F | F3 | 相邻版本计划各自独立（AC-08 基础） | PASS | v1/v2 摘要不同；跨版本状态被拒 |
@@ -78,12 +78,31 @@
 | F | F9 | 缺少点位策略 → 校验失败 | PASS | 缺策略 → POLICY_POINT_MISSING（不使用默认值） |
 | F | F10 | finalize 关闭未完成实例且不填时长 | PASS | finalize 关闭 1 个阶段，未填完成时长 |
 | G | G1 | AC-01 压力机两点产生阶段与周期 | PASS | AC-01：阶段与周期均生成 |
-| G | G2 | AC-02 增加上死点后新增回程阶段 | PASS | AC-02：阶段 0 个 |
+| G | G2 | AC-02 增加上死点后新增回程阶段 | PASS | AC-02：ph-returning complete end=1001200 duration=400 |
 | G | G3 | AC-03 焊弧单点只产出焊弧段 | PASS | AC-03：仅焊弧段 |
 | G | G4 | AC-05 第三类设备无需专用分支 | PASS | AC-05：通用配置可直接执行 |
 | G | G5 | AC-06 抖动不虚增动作次数 | PASS | AC-06：抖动不产生周期 |
 | G | G6 | AC-07 缺口 → 不可判定而非虚构时间 | PASS | AC-07：缺口 → 标记且不虚构完成时长 |
-| G | G7 | AC-08 跨版本区间按起点计划归属 | PASS | AC-08：周期归属 profile-press-2pt-v1-v2 |
+| G | G7 | AC-08 跨版本区间按起点计划归属 | PASS | AC-08：周期归属 profile-press-2pt-v1（起点版本完成）；切换到 v2 计划被拒绝（契约缺口已登记） |
+| F01 | F01-1 | threshold 上界：20 命中、20.01 未命中 | PASS | between[10,20]: 20→TRUE / 20.01→FALSE |
+| F01 | F01-2 | threshold 下界与越界（10 命中、9.99 未命中） | PASS | 10→TRUE / 9.99→FALSE |
+| F01 | F01-3 | 未标定与 NaN 的数值阈值 → UNKNOWN | PASS | 未标定→UNKNOWN / NaN→UNKNOWN |
+| F01 | F01-4 | 枚举 level 匹配：AUTO→TRUE、MANUAL→FALSE | PASS | AUTO→TRUE / MANUAL→FALSE |
+| F01 | F01-5 | 数值观测不产生布尔边沿（不激活 edge/阶段） | PASS | 数值观测更新真值但不产生边沿 |
+| F02 | F02-1 | snapshot 建立的基线可参与 level 判断 | PASS | snapshot 电平=1 → level(equals true)=TRUE |
+| F02 | F02-2 | snapshot 不激活 edge（负例 N2 复验） | PASS | snapshot → 基线有效但不激活 |
+| F02 | F02-3 | 跨批持久：第二批次无事件仍可判定 level | PASS | 跨批：level 状态与真值均保持 |
+| F02 | F02-4 | held-for 跨批持续判真 | PASS | held-for 跨批 700ms ≥ 500ms → TRUE |
+| F02 | F02-5 | 陈旧 snapshot 基线 → UNKNOWN | PASS | 陈旧基线不参与判定（UNKNOWN） |
+| F03 | F03-1 | evaluationAt 过截止但 watermark 未过 → UNKNOWN | PASS | evaluationAt > deadline 但 watermark ≤ deadline → UNKNOWN |
+| F03 | F03-2 | watermark 严格超过截止且证据完整 → 最终判定 | PASS | watermark 严格超过截止 → FALSE（证据完整） |
+| F03 | F03-3 | 迟到 target 在 watermark 前到达 → 窗口命中 | PASS | target 在窗口内到达 → TRUE |
+| F03 | F03-4 | missing-after：watermark 未过 deadline 不宣称缺失 | PASS | watermark ≤ deadline → UNKNOWN |
+| F03 | F03-5 | 单次等待超时不推断事件时间完整 | PASS | 同一 evaluationAt 下，watermark 决定窗口是否终结 |
+| F04 | F04-1 | incomplete Action 阻断 Cycle（不产生计数候选） | PASS | action=incomplete → cycle=incomplete, countCandidate=null |
+| F04 | F04-2 | 动作落在周期窗口之外不可借用 | PASS | 动作实例存在但不在周期窗口内 → 周期 incomplete |
+| F04 | F04-3 | 阶段不完整（缺口）阻断动作 | PASS | phase=incomplete gap=true completed=null |
+| F04 | F04-4 | 缺口相交周期：无完成时长、无计数候选 | PASS | 缺口周期：completedDurationMs=null, countCandidate=null |
 
 ## 边界
 

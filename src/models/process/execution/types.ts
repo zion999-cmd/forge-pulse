@@ -151,17 +151,26 @@ export interface PolicyIssue {
 /* 逻辑信号确认                                                        */
 /* ------------------------------------------------------------------ */
 
+export type ObservationKind = 'boolean' | 'number' | 'enum'
+
 export interface LogicalEvent {
-  /** 逻辑事件 ID（稳定：设备|点位|时刻|方向|序号） */
+  /** 逻辑事件 ID（稳定：设备|点位|时刻|方向/值|序号） */
   logicalEventId: string
   pointId: string
   equipmentId: string
+  /** 观测类型：布尔（DI）为 transition；数值/枚举为 measurement（不产生方向语义） */
+  observationKind: ObservationKind
   /** 原始观测时刻（原样保留，不回写） */
   rawObservedAt: number
   /** 确认时刻（timestampPolicy=raw-observed 时等于 rawObservedAt） */
   confirmedAt: number
-  level: 0 | 1
-  direction: 'rising' | 'falling'
+  /** 布尔电平；数值/枚举测量为 null（不改 DI 语义） */
+  level: 0 | 1 | null
+  direction: 'rising' | 'falling' | null
+  /** 数值观测（类型化 fixture / 适配层），布尔与枚举为 null */
+  numberValue: number | null
+  /** 枚举观测，布尔与数值为 null */
+  enumValue: string | null
   /** 是否已通过去抖确认（未确认只能作为 provisional 证据） */
   confirmed: boolean
   timestampPolicy: 'raw-observed' | 'confirmation-time'
@@ -178,9 +187,21 @@ export interface PendingTransition {
   requiredStableMs: number
 }
 
+export interface ObservedValue {
+  /** 布尔电平（DI）；数值/枚举观测为 null */
+  value: 0 | 1 | null
+  /** 数值观测值（非数值点位为 null） */
+  numberValue: number | null
+  /** 枚举观测值（非枚举点位为 null） */
+  enumValue: string | null
+  kind: ObservationKind
+  at: number | null
+  quality: 'good' | 'uncertain' | 'bad'
+}
+
 export interface SignalConfirmationState {
-  /** 每个点位的最后可靠逻辑电平；quality 为 bad/未知时 value=null 且 unknownReason 有说明 */
-  levels: Record<string, { value: 0 | 1 | null; at: number | null; quality: 'good' | 'uncertain' | 'bad' }>
+  /** 每个点位的最后可靠观测：布尔电平 / 数值 / 枚举，跨批次持久 */
+  levels: Record<string, ObservedValue>
   pending: Record<string, PendingTransition>
   /** 已处理的 dedupeKey（去重，不产生第二次事实） */
   seenDedupeKeys: readonly string[]
@@ -242,6 +263,11 @@ export interface ConditionWindowState {
   windows: readonly ConditionWindowRecord[]
   /** sequence：已匹配的位置与时间 */
   sequenceProgress: { matched: number; firstAt: number | null; lastAt: number | null }
+}
+
+export interface ConditionEvaluationInputsState {
+  /** 逻辑信号确认后的可信基线（snapshot 建立、跨批持久） */
+  signals: SignalConfirmationState
 }
 
 export interface ConditionEvaluationState {

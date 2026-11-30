@@ -81,9 +81,11 @@ export interface EvaluateConditionsInput {
   events: readonly LogicalEvent[]
   policy: ExecutionPolicy
   gaps: readonly EvidenceGap[]
+  /** F02：逻辑信号确认后的可信基线（snapshot 建立、跨批持久），level/threshold 可消费 */
+  signals?: import('./types').SignalConfirmationState
   priorState?: ConditionEvaluationState
   evaluationAt: number
-  /** watermark：仅用于窗口终结判定，不由墙上时钟推断 */
+  /** F03：watermark 是事件时间完备边界；只有 watermark 严格超过窗口截止才能终结窗口 */
   watermark: number
 }
 
@@ -146,7 +148,22 @@ export function evaluateConditions(input: EvaluateConditionsInput): EvaluateCond
   const roleLevel = new Map<string, RoleLevel>()
   let eventCursor = 0
 
-  const evaluateStep = (step: number, isFinal: boolean): void => {
+  // F02：用可信基线（snapshot/上一批）初始化角色值；陈旧判定在求值时按 staleAfterMs 执行
+  if (input.signals) {
+    for (const [roleKey, pointId] of pointOfRole) {
+      const observed = input.signals.levels[pointId]
+      if (!observed || observed.at === null) continue
+      roleLevel.set(roleKey, {
+        value: observed.value,
+        numberValue: observed.numberValue,
+        enumValue: observed.enumValue,
+        at: observed.at,
+        quality: observed.quality,
+      })
+    }
+  }
+
+  const evaluateStep = (step: number): void => {
     // 1) 消费截至 step 的逻辑事件，更新角色电平
     while (eventCursor < ordered.length && ordered[eventCursor].rawObservedAt <= step) {
       const event = ordered[eventCursor]
@@ -154,13 +171,24 @@ export function evaluateConditions(input: EvaluateConditionsInput): EvaluateCond
       if (!event.confirmed) continue // 未确认的逻辑事件不改变可信电平，也不激活
       for (const [roleKey, pointId] of pointOfRole) {
         if (pointId !== event.pointId) continue
-        roleLevel.set(roleKey, {
-          value: event.level,
-          numberValue: null,
-          enumValue: null,
-          at: event.rawObservedAt,
-          quality: event.quality,
-        })
+        if (event.observationKind === 'boolean') {
+          roleLevel.set(roleKey, {
+            value: event.level,
+            numberValue: null,
+            enumValue: null,
+            at: event.rawObservedAt,
+            quality: event.quality,
+          })
+        } else {
+          const previous = roleLevel.get(roleKey)
+          roleLevel.set(roleKey, {
+            value: null,
+            numberValue: event.numberValue ?? previous?.numberValue ?? null,
+            enumValue: event.enumValue ?? previous?.enumValue ?? null,
+            at: event.rawObservedAt,
+            quality: event.quality,
+          })
+        }
       }
     }
 
@@ -247,9 +275,16 @@ export function evaluateConditions(input: EvaluateConditionsInput): EvaluateCond
             truth = 'UNKNOWN'
           } else {
             const expected = raw.equals
-            const actual = level.value
             if (typeof expected === 'boolean') {
+              const actual = level.value
               truth = actual === null ? 'UNKNOWN' : truthOf((actual === 1) === expected)
+            } else if (typeof expected === 'number') {
+              truth =
+                level.numberValue === null || !Number.isFinite(level.numberValue)
+                  ? 'UNKNOWN'
+                  : truthOf(level.numberValue === expected)
+            } else if (typeof expected === 'string') {
+              truth = level.enumValue === null ? 'UNKNOWN' : truthOf(level.enumValue === expected)
             } else {
               reasonCodes = [...reasonCodes, 'TYPE_MISMATCH']
               truth = 'UNKNOWN'
@@ -366,7 +401,7 @@ export function evaluateConditions(input: EvaluateConditionsInput): EvaluateCond
               })
               continue
             }
-            if (isFinal && step > record.deadlineAt) {
+            if (watermark > record.deadlineAt) {
               const windowHasGap = gaps.length > 0 && gapIntersects(gaps, record.triggerAt, record.deadlineAt)
               record.consumed = true
               if (windowHasGap) {
@@ -446,7 +481,7 @@ export function evaluateConditions(input: EvaluateConditionsInput): EvaluateCond
           }
           if (ctx.sequence.matched >= list.length && list.length > 0) {
             truth = 'TRUE'
-          } else if (ctx.sequence.firstAt !== null && isFinal && step > ctx.sequence.firstAt + windowMs) {
+          } else if (ctx.sequence.firstAt !== null && watermark > ctx.sequence.firstAt + windowMs) {
             const windowHasGap = gaps.length > 0 && gapIntersects(gaps, ctx.sequence.firstAt, ctx.sequence.firstAt + windowMs)
             truth = windowHasGap ? 'UNKNOWN' : 'FALSE'
             if (windowHasGap) reasonCodes = [...reasonCodes, 'GAP_IN_WINDOW']
@@ -533,11 +568,13 @@ export function evaluateConditions(input: EvaluateConditionsInput): EvaluateCond
   const stepTimes = [...new Set(ordered.filter((e) => e.confirmed).map((e) => e.rawObservedAt))].sort((a, b) => a - b)
   for (const step of stepTimes) {
     if (step > evaluationAt) break
-    evaluateStep(step, false)
+    evaluateStep(step)
   }
-  // 终点求值：使用 watermark 判断窗口终结（不由墙上时钟推断）
-  evaluateStep(Math.max(watermark, evaluationAt), true)
-  void evaluationAt
+  /**
+   * F03：终评在 `evaluationAt` 进行；窗口是否终结只由 **watermark 严格超过截止时刻** 决定。
+   * `evaluationAt` 超过 deadline 而 watermark 未超过时，只能给 UNKNOWN/PROVISIONAL。
+   */
+  evaluateStep(evaluationAt)
 
   const nextState: ConditionEvaluationState = {
     conditions: Object.fromEntries(
@@ -553,7 +590,7 @@ export function evaluateConditions(input: EvaluateConditionsInput): EvaluateCond
         },
       ]),
     ),
-    lastEvaluatedAt: Math.max(watermark, evaluationAt),
+    lastEvaluatedAt: evaluationAt,
     diagnostics: [...(input.priorState?.diagnostics ?? []), ...diagnostics].slice(-500),
   }
 

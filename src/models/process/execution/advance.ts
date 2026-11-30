@@ -151,6 +151,7 @@ export function advanceProcess(input: AdvanceInput): AdvanceResult {
     events: confirmation.logicalEvents,
     policy: input.policy,
     gaps: confirmation.nextState.gaps,
+    signals: confirmation.nextState,
     priorState: input.state.conditions,
     evaluationAt: input.evaluationAt,
     watermark: input.watermark,
