@@ -23,6 +23,7 @@
 | P005.2 | 正式入口 / ACK 幂等键 / 迁移并发修复（F01–F03） | **已完成（含复审收口）**：9/9；八套回归全绿 | `docs/handoffs/P005.2.md`、`docs/p005-2-verification.md` |
 | P005.3 | Observability / Replay & Recovery Engineering Foundation | **已完成（含 F01–F05、R12–R14、R15–R16、F01–F03 复审修正）**：26/26 验收；八套回归全绿 | `docs/handoffs/P005.3.md`、`docs/p005-3-verification.md`、`docs/architecture/observability.md` |
 | P005.3.1 | Independent Business Validation & Evidence | **Gate 1 ✅ / Gate 2 ✅ / Gate 3 ✅ / Gate 4 已交付待审**：独立工艺定义 + 20 冻结案例 + 真实链路比对（PASS 5 / FAIL 14 / BLOCKED 1，114 条差异）+ 测试有效性审计 8 项发现 + 工作包 E/F/H（时间精度模型、OEE 可计算性矩阵 17 项、产品方向输入）+ 22 项现场待确认；OEE/Availability/Performance/Quality 当前**不可计算** |
+| P006 | Standard Business Capability & Configurable Process Architecture | **Gate 1 由架构侧进行中；Pi 停在 Gate 2 入口**：已交付中立准备材料（27 个领域对象事实清单、H1–H8 硬编码点、配置链路现状、Gate 1 待裁决 Q1–Q14、Gate 2 输入清单）；未做任何设计与生产代码改动 | `docs/handoffs/P006.md`、`docs/architecture/p006-gate2-readiness.md` |
 
 > P000 的「P001 待独立核验」已于 2026-11-28 在干净克隆完成，结论见 `docs/handoffs/P001.md` §2。
 
