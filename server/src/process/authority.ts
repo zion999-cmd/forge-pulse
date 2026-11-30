@@ -149,3 +149,24 @@ export class AuthorityService {
     return authority === 'PROCESS_PRIMARY' ? 'PROCESS' : 'LEGACY'
   }
 }
+
+/** 只读权威视图（供 API 暴露"当前读源"，不参与旧派生计算） */
+export interface AuthorityView {
+  equipmentId: string
+  at: number
+  authority: CalculationAuthority
+  source: 'LEGACY' | 'PROCESS'
+  approvedBy: string | null
+}
+
+export async function authorityView(db: SqlDatabase, equipmentId: string, at: number): Promise<AuthorityView> {
+  const service = new AuthorityService(db)
+  const { authority, assignment } = await service.resolve(equipmentId, at)
+  return {
+    equipmentId,
+    at,
+    authority,
+    source: authority === 'PROCESS_PRIMARY' ? 'PROCESS' : 'LEGACY',
+    approvedBy: assignment?.approvedBy ?? null,
+  }
+}

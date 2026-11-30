@@ -18,7 +18,7 @@ import { SnapshotStore, sha256Hex } from '../../process/store'
 import { runProcess, latestDerived, loadCheckpoint } from '../../process/runner'
 import { runProcessAcrossVersions, runProcessReplay, type VersionBucket } from '../../process/replay'
 import { ShadowCoordinator } from '../../process/shadow'
-import { AuthorityService } from '../../process/authority'
+import { AuthorityService, authorityView } from '../../process/authority'
 import { compareLegacyWithProcess, persistComparison } from '../../process/comparison'
 import { fixtures, type ProcessProfileVersion } from '../../../../src/models/process/index'
 import type { ProcessExecutionSnapshot } from '../../process/types'
@@ -1761,6 +1761,187 @@ await scenario('W3', 'W3-7', 'IngestionService 提交事实后触发影子（失
   const rows = await db.all<{ c: number }>("SELECT COUNT(*)::int AS c FROM signal_event WHERE equipment_id = ?", [equipmentId])
   assert(Number(rows[0]?.c ?? 0) === 2, '影子失败不应回滚事实')
   return '钩子触发 1 次且抛错被隔离；事实写入 2 条不变'
+})
+
+/* ================================================================== */
+/* 收尾补充断言（分组下限对齐 Proposal §10）                          */
+/* ================================================================== */
+
+await scenario('B', 'B-13', '影子记录诊断指标（lag/duration/dedupe/未闭合/不可判定）', async () => {
+  const shadow = new ShadowCoordinator(db, { enabledEquipmentIds: ['eq-shadow'], maxAttempts: 2 })
+  const batch = stroke(T + 400_000, 'eq-shadow')
+  const outcome = await shadow.onFactsCommitted({
+    equipmentId: 'eq-shadow',
+    events: batch,
+    from: T + 400_000,
+    to: T + 403_000,
+    evaluationAt: T + 403_000,
+    watermark: T + 403_000,
+  })
+  assert(outcome.metrics !== null, '缺少影子指标')
+  const metrics = outcome.metrics!
+  assert(metrics.inputCount === batch.length, `inputCount ${metrics.inputCount} ≠ ${batch.length}`)
+  assert(metrics.durationMs >= 0 && metrics.lagMs >= 0, '耗时/延迟非法')
+  assert(metrics.dedupeCount === 0, `无重复时 dedupeCount 应为 0，实际 ${metrics.dedupeCount}`)
+  const row = await db.get<{ provenance_json: unknown }>('SELECT provenance_json FROM process_run WHERE run_id = ?', [outcome.runId ?? ''])
+  const provenance = typeof row?.provenance_json === 'string' ? JSON.parse(row.provenance_json) : (row?.provenance_json as Record<string, unknown>)
+  assert(provenance?.shadowMetrics !== undefined, '指标未写入 process_run.provenance')
+  return `metrics: input=${metrics.inputCount} dedupe=${metrics.dedupeCount} dur=${metrics.durationMs}ms unclosed=${metrics.unclosedInstances}`
+})
+
+await scenario('B', 'B-14', '影子记录批内重复事件数（dedupeCount）', async () => {
+  const shadow = new ShadowCoordinator(db, { enabledEquipmentIds: ['eq-shadow'], maxAttempts: 2 })
+  const batch = stroke(T + 410_000, 'eq-shadow')
+  const withDuplicates = [...batch, ...batch] // 同 dedupeKey 重复
+  const outcome = await shadow.onFactsCommitted({
+    equipmentId: 'eq-shadow',
+    events: withDuplicates,
+    from: T + 410_000,
+    to: T + 413_000,
+    evaluationAt: T + 413_000,
+    watermark: T + 413_000,
+  })
+  assert(outcome.metrics !== null, '缺少影子指标')
+  assert(outcome.metrics!.dedupeCount === batch.length, `dedupeCount ${outcome.metrics!.dedupeCount} ≠ ${batch.length}`)
+  return `重复 ${batch.length} 条被计量（dedupeCount=${outcome.metrics!.dedupeCount}）`
+})
+
+await scenario('C', 'C-11', 'Replay 截断窗口：事件数与摘要随窗口变化', async () => {
+  const snapshot = (await new SnapshotStore(db).get('snap-rp'))!
+  const truncated = await runProcessReplay({
+    db,
+    replayId: 'replay-rp-trunc',
+    snapshot,
+    equipmentId: 'eq-rp',
+    from: T,
+    to: T + 1200,
+    evaluationAt: T + 1200,
+    watermark: T + 1200,
+  })
+  assert(truncated.eventCount < 4, `截断窗口事件数应 < 4，实际 ${truncated.eventCount}`)
+  const full = await db.get<{ result_digest: string }>("SELECT result_digest FROM process_replay_manifest_v2 WHERE replay_id = 'replay-rp-1'")
+  assert(truncated.resultDigest !== full?.result_digest, '截断与完整窗口摘要相同（可疑）')
+  return `截断窗口 events=${truncated.eventCount}，摘要与完整窗口不同`
+})
+
+await scenario('C', 'C-12', '同一 replayId 相同输入幂等（不重复写 manifest）', async () => {
+  const snapshot = (await new SnapshotStore(db).get('snap-rp'))!
+  const again = await runProcessReplay({
+    db,
+    replayId: 'replay-rp-1',
+    snapshot,
+    equipmentId: 'eq-rp',
+    from: T,
+    to: T + 3000,
+    evaluationAt: T + 3000,
+    watermark: T + 3000,
+  })
+  assert(again.errorCode === null, `幂等重放不应失败：${String(again.errorCode)}`)
+  assert(again.manifestWritten === false, '幂等重放不应重复写 manifest')
+  const rows = await db.all<{ c: number }>("SELECT COUNT(*)::int AS c FROM process_replay_manifest_v2 WHERE replay_id = 'replay-rp-1'")
+  assert(Number(rows[0]?.c ?? 0) === 1, 'manifest 行数不应增加')
+  return '同输入重放 → 复用既有 manifest（幂等）'
+})
+
+await scenario('C', 'C-13', '同一 replayId 不同输入 → INPUT_DRIFT 且不覆盖 manifest', async () => {
+  const snapshot = (await new SnapshotStore(db).get('snap-rp'))!
+  const drift = await runProcessReplay({
+    db,
+    replayId: 'replay-rp-1',
+    snapshot,
+    equipmentId: 'eq-rp',
+    from: T,
+    to: T + 1200,
+    evaluationAt: T + 1200,
+    watermark: T + 1200,
+  })
+  assert(drift.status === 'FAILED' && drift.errorCode === 'INPUT_DRIFT', `期望 INPUT_DRIFT，实际 ${drift.status}/${String(drift.errorCode)}`)
+  assert(drift.manifestWritten === false, '漂移时不得覆盖既有 manifest')
+  const row = await db.get<{ to_ms: number }>("SELECT to_ms FROM process_replay_manifest_v2 WHERE replay_id = 'replay-rp-1'")
+  assert(Number(row?.to_ms ?? 0) === T + 3000, '既有 manifest 被改写')
+  return '输入变化 → INPUT_DRIFT，原 manifest 保持'
+})
+
+await scenario('D', 'D-12', '陈旧检查点 → CHECKPOINT_CAS_CONFLICT', async () => {
+  const snapshot = await publishPress({ equipmentId: 'eq-d12', snapshotId: 'snap-d12', profileVersionId: 'profile-d12' })
+  const first = await runProcess({ db, snapshot, mode: 'SHADOW', from: T, to: T + 3000, evaluationAt: T + 3000, watermark: T + 3000, events: stroke(T, 'eq-d12'), runId: 'd12-a' })
+  assert(first.persisted, '首次运行未落库')
+  // 捕获当前检查点（稍后会被一次成功推进变为陈旧）
+  const captured = await loadCheckpoint(db, 'eq-d12', snapshot.profileVersionId, snapshot.policyDigest)
+  assert(captured !== null, '缺少检查点')
+
+  // 用最新检查点成功推进一次 → state_digest 改变，captured 变为陈旧
+  const current = await loadCheckpoint(db, 'eq-d12', snapshot.profileVersionId, snapshot.policyDigest)
+  const advanced = await runProcess({
+    db,
+    snapshot,
+    mode: 'SHADOW',
+    from: T + 4000,
+    to: T + 5000,
+    evaluationAt: T + 5000,
+    watermark: T + 5000,
+    events: [],
+    checkpoint: current,
+    runId: 'd12-advance',
+  })
+  assert(advanced.status !== 'FAILED', `中间推进失败：${advanced.status}/${String(advanced.errorCode)}`)
+
+  // 再用陈旧检查点推进 → 乐观并发冲突
+  const conflict = await runProcess({
+    db,
+    snapshot,
+    mode: 'SHADOW',
+    from: T + 6000,
+    to: T + 7000,
+    evaluationAt: T + 7000,
+    watermark: T + 7000,
+    events: [],
+    checkpoint: captured,
+    runId: 'd12-stale',
+  })
+  assert(conflict.status === 'FAILED' && conflict.errorCode === 'CHECKPOINT_CAS_CONFLICT', `期望 CAS 冲突，实际 ${conflict.status}/${String(conflict.errorCode)}`)
+  return '陈旧检查点 → CHECKPOINT_CAS_CONFLICT（乐观并发生效）'
+})
+
+await scenario('E', 'E-9', '权威视图默认 LEGACY，切换后为 PROCESS', async () => {
+  const equipmentId = 'eq-auth-ok'
+  const legacyView = await authorityView(db, 'eq-never-switched', T)
+  assert(legacyView.authority === 'LEGACY_PRIMARY' && legacyView.source === 'LEGACY', `默认应为 LEGACY，实际 ${legacyView.authority}`)
+  const switchedView = await authorityView(db, equipmentId, T + 1500)
+  assert(switchedView.authority === 'PROCESS_PRIMARY' && switchedView.source === 'PROCESS', `切换后应为 PROCESS，实际 ${switchedView.authority}`)
+  assert(switchedView.approvedBy !== null, '缺少批准人')
+  return `未切换=${legacyView.source} / 已切换=${switchedView.source}（批准人 ${switchedView.approvedBy}）`
+})
+
+await scenario('E', 'E-10', '切换/回滚不影响旧派生数据（legacy 读路径不变）', async () => {
+  const cycleBefore = await countRows('cycle_record')
+  const phaseBefore = await countRows('process_phase')
+  const service = new AuthorityService(db)
+  await service.rollback({ equipmentId: 'eq-auth-ok', effectiveFrom: T + 20_000, approvedBy: 'plant-owner', reason: 'final rollback', createdAt: T + 19_000 })
+  assert((await countRows('cycle_record')) === cycleBefore, '权威切换改写了旧 cycle_record')
+  assert((await countRows('process_phase')) === phaseBefore, '权威切换改写了旧 process_phase')
+  assert((await authorityView(db, 'eq-auth-ok', T + 21_000)).source === 'LEGACY', '回滚后读源应为 LEGACY')
+  return '切换/回滚后旧派生表行数不变，读源回落 LEGACY'
+})
+
+await scenario('F', 'F-9', '迁移 008 回填幂等（重复执行不产生重复 revision）', async () => {
+  const before = await countRows('process_derived_revision')
+  await db.migrate()
+  const after = await countRows('process_derived_revision')
+  assert(after === before, `重新迁移改变了 revision 行数：${before} → ${after}`)
+  return `重复迁移幂等（revision 行数 ${after} 不变）`
+})
+
+await scenario('F', 'F-10', '新旧派生表结构与职责分离（legacy 只读、revision 追加）', async () => {
+  const legacyRows = await db.all<{ table_name: string }>(
+    "SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('process_derived','process_derived_revision')",
+  )
+  assert(legacyRows.length === 2, `派生表数量 ${legacyRows.length} ≠ 2`)
+  const legacyCount = await countRows('process_derived')
+  assert(legacyCount === 0, `新链路仍在写 legacy process_derived（${legacyCount}）`)
+  const revisions = await countRows('process_derived_revision')
+  assert(revisions > 0, 'revision 表为空')
+  return `legacy process_derived=${legacyCount}（只读保留），revision 追加 ${revisions} 行`
 })
 
 /* ------------------------------------------------------------------ */

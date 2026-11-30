@@ -256,6 +256,34 @@ export async function runProcessReplay(input: ProcessReplayInput): Promise<Proce
   })
   const inputDigest = evidenceDigest(events)
 
+  // 既有 manifest：同输入幂等重放；不同输入 → INPUT_DRIFT（不覆盖历史）
+  const existingManifest = await db.get<{ input_digest: string; status: string; result_digest: string | null }>(
+    'SELECT input_digest, status, result_digest FROM process_replay_manifest_v2 WHERE replay_id = ?',
+    [input.replayId],
+  )
+  if (existingManifest) {
+    if (existingManifest.input_digest !== inputDigest) {
+      return {
+        replayId: input.replayId,
+        status: 'FAILED',
+        errorCode: PROCESS_ERRORS.INPUT_DRIFT,
+        eventCount: events.length,
+        inputDigest,
+        resultDigest: null,
+        manifestWritten: false,
+      }
+    }
+    return {
+      replayId: input.replayId,
+      status: existingManifest.status as ProcessRunStatus,
+      errorCode: null,
+      eventCount: events.length,
+      inputDigest,
+      resultDigest: existingManifest.result_digest,
+      manifestWritten: false,
+    }
+  }
+
   if (input.previous && input.previous.inputDigest !== inputDigest) {
     await writeManifest(db, {
       replayId: input.replayId,

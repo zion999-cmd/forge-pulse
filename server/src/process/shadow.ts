@@ -18,6 +18,21 @@ export interface ShadowConfig {
   maxAttempts: number
 }
 
+export interface ShadowMetrics {
+  /** 事实观测到影子开始计算的延迟（毫秒） */
+  lagMs: number
+  /** 本批输入事件数 */
+  inputCount: number
+  /** 批内重复（同 dedupeKey）数量 */
+  dedupeCount: number
+  /** 计算耗时（毫秒） */
+  durationMs: number
+  /** 结束时仍未闭合的实例数（phase+action+cycle） */
+  unclosedInstances: number
+  /** 不可判定条件数（truth=UNKNOWN） */
+  indeterminateCount: number
+}
+
 export interface ShadowOutcome {
   equipmentId: string
   jobKey: string
@@ -25,6 +40,7 @@ export interface ShadowOutcome {
   errorCode: string | null
   runId: string | null
   attempts: number
+  metrics: ShadowMetrics | null
   message?: string
 }
 
@@ -62,6 +78,7 @@ export class ShadowCoordinator {
         errorCode: PROCESS_ERRORS.SHADOW_DISABLED,
         runId: null,
         attempts: 0,
+        metrics: null,
         message: '未在影子白名单中，默认关闭',
       }
     }
@@ -80,6 +97,7 @@ export class ShadowCoordinator {
         errorCode: null,
         runId: existing.run_id,
         attempts: this.attempts.get(jobKey) ?? 0,
+        metrics: null,
         message: '同一 job 已完成（幂等）',
       }
     }
@@ -93,6 +111,7 @@ export class ShadowCoordinator {
         errorCode: PROCESS_ERRORS.MISSING_SNAPSHOT,
         runId: null,
         attempts: 0,
+        metrics: null,
         message: '没有生效的工艺快照',
       }
     }
@@ -103,6 +122,7 @@ export class ShadowCoordinator {
       attempt += 1
       this.attempts.set(jobKey, attempt)
       try {
+        const startedAt = Date.now()
         const checkpoint = await loadCheckpoint(this.db, input.equipmentId, snapshot.profileVersionId, snapshot.policyDigest)
         const run = await runProcess({
           db: this.db,
@@ -118,6 +138,35 @@ export class ShadowCoordinator {
           runId: `shadow-${input.equipmentId}-${input.to}-${attempt}`,
         })
         if (run.status !== 'FAILED') {
+          const dedupeKeys = new Set(input.events.map((event) => event.dedupeKey ?? event.eventId))
+          const dedupeCount = input.events.length - dedupeKeys.size
+          const unclosed =
+            Object.keys(run.state?.phases.active ?? {}).length +
+            Object.keys(run.state?.actions.active ?? {}).length +
+            Object.keys(run.state?.cycles.active ?? {}).length
+          const indeterminateCount = (run.state?.lastEvaluations ?? []).filter((e) => e.truth === 'UNKNOWN').length
+          const metrics: ShadowMetrics = {
+            lagMs: Math.max(0, startedAt - input.to),
+            inputCount: input.events.length,
+            dedupeCount,
+            durationMs: Math.max(0, Date.now() - startedAt),
+            unclosedInstances: unclosed,
+            indeterminateCount,
+          }
+          // 影子指标写入 run 的 provenance（仅诊断，不参与业务判定）
+          try {
+            const row = await this.db.get<{ provenance_json: unknown }>(
+              'SELECT provenance_json FROM process_run WHERE run_id = ?',
+              [run.runId],
+            )
+            const provenance = typeof row?.provenance_json === 'string' ? JSON.parse(row.provenance_json) : (row?.provenance_json ?? {})
+            await this.db.run('UPDATE process_run SET provenance_json = ? WHERE run_id = ?', [
+              JSON.stringify({ ...provenance, shadowMetrics: metrics }),
+              run.runId,
+            ])
+          } catch {
+            // 指标写入失败不影响影子结果
+          }
           return {
             equipmentId: input.equipmentId,
             jobKey,
@@ -125,6 +174,7 @@ export class ShadowCoordinator {
             errorCode: null,
             runId: run.runId,
             attempts: attempt,
+            metrics,
           }
         }
         lastError = run.errorCode ?? PROCESS_ERRORS.RUN_FAILED
@@ -143,6 +193,7 @@ export class ShadowCoordinator {
       errorCode: lastError,
       runId: null,
       attempts: attempt,
+      metrics: null,
       message: `重试 ${attempt} 次后失败（已隔离，不影响事实与 legacy）`,
     }
   }

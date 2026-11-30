@@ -1,9 +1,9 @@
 # P009 验证记录（进行中，自动生成）
 
-- 执行时间：2026-11-30T15:09:08.409Z
+- 执行时间：2026-11-30T15:21:42.038Z
 - 命令：`npm run verify:p009`
-- 结果：**71/71 通过，0 失败**
-- 分组：F01(4) · F02(4) · F03(3) · F04(3) · W4(6) · W3(7) · W5(8) · A(7) · B(6) · C(7) · D(8) · F(8)
+- 结果：**81/81 通过，0 失败**
+- 分组：F01(4) · F02(4) · F03(3) · F04(3) · W4(6) · W3(7) · W5(8) · A(7) · B(8) · C(10) · D(9) · F(10) · E(2)
 - **状态：P009 IN PROGRESS** —— 本文件按工作包持续累加；影子触发（W3）与权威切换（W5）矩阵尚未纳入
 
 | 分组 | 编号 | 内容 | 结果 | 说明 |
@@ -79,3 +79,13 @@
 | F | F-7 | process_run 状态约束拒绝非法值 | PASS | 非法 status 被数据库拒绝 |
 | F | F-8 | 快照唯一键防止同版本同策略重复发布 | PASS | 同设备+版本+策略重复发布被数据库拒绝 |
 | W3 | W3-7 | IngestionService 提交事实后触发影子（失败不影响 ingest） | PASS | 钩子触发 1 次且抛错被隔离；事实写入 2 条不变 |
+| B | B-13 | 影子记录诊断指标（lag/duration/dedupe/未闭合/不可判定） | PASS | metrics: input=4 dedupe=0 dur=71ms unclosed=0 |
+| B | B-14 | 影子记录批内重复事件数（dedupeCount） | PASS | 重复 4 条被计量（dedupeCount=4） |
+| C | C-11 | Replay 截断窗口：事件数与摘要随窗口变化 | PASS | 截断窗口 events=2，摘要与完整窗口不同 |
+| C | C-12 | 同一 replayId 相同输入幂等（不重复写 manifest） | PASS | 同输入重放 → 复用既有 manifest（幂等） |
+| C | C-13 | 同一 replayId 不同输入 → INPUT_DRIFT 且不覆盖 manifest | PASS | 输入变化 → INPUT_DRIFT，原 manifest 保持 |
+| D | D-12 | 陈旧检查点 → CHECKPOINT_CAS_CONFLICT | PASS | 陈旧检查点 → CHECKPOINT_CAS_CONFLICT（乐观并发生效） |
+| E | E-9 | 权威视图默认 LEGACY，切换后为 PROCESS | PASS | 未切换=LEGACY / 已切换=PROCESS（批准人 plant-owner） |
+| E | E-10 | 切换/回滚不影响旧派生数据（legacy 读路径不变） | PASS | 切换/回滚后旧派生表行数不变，读源回落 LEGACY |
+| F | F-9 | 迁移 008 回填幂等（重复执行不产生重复 revision） | PASS | 重复迁移幂等（revision 行数 84 不变） |
+| F | F-10 | 新旧派生表结构与职责分离（legacy 只读、revision 追加） | PASS | legacy process_derived=0（只读保留），revision 追加 84 行 |
