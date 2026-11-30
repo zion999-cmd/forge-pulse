@@ -22,7 +22,7 @@
 | P005.1 | 生产运行安全与一致性收口（R01–R06） | **已完成**：13/13 | `docs/handoffs/P005.1.md`、`docs/p005-1-verification.md` |
 | P005.2 | 正式入口 / ACK 幂等键 / 迁移并发修复（F01–F03） | **已完成（含复审收口）**：9/9；八套回归全绿 | `docs/handoffs/P005.2.md`、`docs/p005-2-verification.md` |
 | P005.3 | Observability / Replay & Recovery Engineering Foundation | **已完成（含 F01–F05、R12–R14、R15–R16、F01–F03 复审修正）**：26/26 验收；八套回归全绿 | `docs/handoffs/P005.3.md`、`docs/p005-3-verification.md`、`docs/architecture/observability.md` |
-| P005.3.1 | Independent Business Validation & Evidence | **Gate 1 ✅ / Gate 2 ✅ 已批准 / Gate 3 已交付待审**：测试有效性审计 + 比对器定点补强（metricKey、逐周期质量、异常次数/时刻/严重度、阶段数量与时长、ruleVersion 缺失即差异、测试库串行闸门）；补强后 Gate 2 重报 PASS 5 / FAIL 14 / INCONCLUSIVE 0 / BLOCKED 1（114 条差异），Replay consistent 11 / inconsistent 0 / unknown 9；Gate 4 未开始 |
+| P005.3.1 | Independent Business Validation & Evidence | **Gate 1 ✅ / Gate 2 ✅ / Gate 3 ✅ / Gate 4 已交付待审**：独立工艺定义 + 20 冻结案例 + 真实链路比对（PASS 5 / FAIL 14 / BLOCKED 1，114 条差异）+ 测试有效性审计 8 项发现 + 工作包 E/F/H（时间精度模型、OEE 可计算性矩阵 17 项、产品方向输入）+ 22 项现场待确认；OEE/Availability/Performance/Quality 当前**不可计算** |
 
 > P000 的「P001 待独立核验」已于 2026-11-28 在干净克隆完成，结论见 `docs/handoffs/P001.md` §2。
 
@@ -44,6 +44,7 @@
 | PostgreSQL 验收 `npm run verify:p005` | ✅ **10/10**（真实 PG 16.16，`docs/p005-verification.md`） |
 | 生产安全收口 `npm run verify:p005.1` | ✅ **13/13**（测试库护栏/幂等键/事务/迁移/启动保护，`docs/p005-1-verification.md`） |
 | 正式入口与迁移并发 `npm run verify:p005.2` | ✅ **9/9**（子进程 API 时间线、ACK 键一致、单连接池真实迁移、确定性并发、解锁失败销毁连接） |
+| P005.3.1 Gate 4 交付 | ✅ `data-trust-boundaries.md`（E）、`oee-metric-feasibility.md`（F）、`product-direction-input.md`（H）、`engineering-debt.md`（DEBT-01）、阶段级 `p005-3-1-verification.md` |
 | P005.3.1 Gate 3 审计 `docs/validation/test-validity-audit.md` | ✅ 已完成：7 项发现（F-01…F-07）+ 5 项比对器补强（G-①②③④⑤），含负向验证；补充后 Gate 2 重报 114 条差异 |
 | P005.3.1 Gate 2 `npm run verify:p005.3.1` | ⚠️ **已执行（允许 FAIL）**：20 案例 · PASS 5 / FAIL 14 / BLOCKED 1；Replay consistent 11 / unknown 9；真实 PG + 真实注入链路 |
 | P005.3.1 Gate 1 基线 `npm run verify:p005.3.1:baseline` | ✅ **18/18**（结构/自洽/语义/覆盖/独立性/矩阵统计重算/电平连续性/抖动分层/冻结证据；不执行生产算法） |
@@ -186,10 +187,11 @@
 | 2026-11-29 | P005.3 完成：pino 结构化日志（字段/错误分类/脱敏/AsyncLocalStorage 关联）、运行指标与分层健康检查、Replay Manifest/Engine（只读隔离、确定性摘要、verify/compare、有界）、投递与时间质量诊断、配置审计（与生效同事务）、SIGTERM 优雅停机、AGENTS.md 工程规范；14/14 |
 | 2026-11-29 | P005.3 复审修收 F01–F05：验证结果与执行状态分离、Manifest 输入漂移检测、Compare 限定单设备、健康未知语义、回滚独立审计；19/19 |
 | 2026-11-29 | P005.3 复审修收 R12–R14：Compare 参数持久化与不可复现错误、漂移校验与计算共用同一事件快照、Verify 严格限定请求设备；并修复 manifest 未回写 event_count/event_digest 导致重跑误判漂移；22/22 |
+| 2026-11-30 | P005.3.1 Gate 4（工作包 E/F/H + 收口）：时间精度与数据可信度模型（5 处误差源、T1/T2/T3 分级）、OEE 可计算性矩阵（17 项 A–F 级，OEE 三要素均不可计算）、产品方向输入（能力/不足/候选复用/候选只读 AI 能力）、工程债 DEBT-01（测试库锁原子性与覆盖范围）、阶段级验证记录；保留 Gate 2/3 的 14 FAIL / 1 BLOCKED / 114 条差异；未改 derive.ts / expected / 领域模型 / Proposal |
 | 2026-11-30 | P005.3.1 Gate 3（工作包 C）：测试有效性审计 7 项发现；比对器定点补强 5 类（metricKey / 逐周期质量+分布 / 异常次数·时刻·严重度 / 阶段数量·起点·时长 / ruleVersion 缺失即差异）+ 测试库串行闸门（并发假失败已实测并负向验证）；补强后 Gate 2 重报 82→114 条差异，裁决分布不变 |
 | 2026-11-29 | P005.3.1 Gate 2（工作包 D+G）：执行器 `server/src/verify/p005-3-1/run.ts` + `npm run verify:p005.3.1`，真实 IngestionService → PostgreSQL → derive.ts 逐字段比对 + 独立 Replay 可复现性；结果 PASS 5 / FAIL 14 / BLOCKED 1（82 条差异），5 类根因归因；未改预期、未改 derive.ts、未进 Gate 3/4 |
 | 2026-11-29 | P005.3.1 Gate 1 复审修订（G1-F01…F05）：矩阵统计按真实 18 行重算为 7/2/9（新增 B15）；补齐 DI-01 复位边沿使输入成为合法电平流（B16，案例 v2，预期值未改）；抖动新增事件层/采集层分层与 `flickerLayer` 标注（B17）；术语改为"可观测动作区间终点"并加兼容映射；新增冻结记录与摘要局限说明（B18）；18/18 |
-| 2026-11-29 | P005.3.1 Gate 1：建立独立工艺定义 `GP-BASE-1`（压力机 2 信号 / 对焊机 1 信号模型）、信号可观测性矩阵（22 项）、20 个冻结 Golden Case、18 项现场待确认清单；基线校验 14/14，全程未运行生产算法；Gate 2–4 待批准 |
+| 2026-11-29 | P005.3.1 Gate 1：建立独立工艺定义 `GP-BASE-1`（压力机 2 信号 / 对焊机 1 信号模型）、信号可观测性矩阵（22 项）、20 个冻结 Golden Case、22 项现场待确认清单；基线校验 14/14，全程未运行生产算法；Gate 2–4 待批准 |
 | 2026-11-29 | P005.3 复审修正 F01–F03：故障注入改到真实计算器调用点（beforeCompute 紧邻 derive 调用，first-call 抛错、重跑恢复）、错误码统一为 REPLAY_SNAPSHOT_UNAVAILABLE、复现前置检查改为「版本 → 排序 → 快照 → 读事件 → 漂移 → 计算」并新增 drift.checked 状态；R16 拆为 calculator / ordering 两例并断言 0 次事件读取；26/26 |
 | 2026-11-29 | P005.3 复审修收 R15–R16：失败 Replay 立即落库输入快照（迁移 006 + 三态判定，新增 REPLAY_SNAPSHOT_UNAVAILABLE）、引擎版本不一致拒绝复现（REPLAY_NOT_REPRODUCIBLE，记录原/当前版本且不执行计算）；R11/R13 证据补强；25/25 |
 

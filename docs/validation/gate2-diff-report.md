@@ -3,7 +3,7 @@
 > 由 `npm run verify:p005.3.1` 生成（真实 IngestionService → PostgreSQL → derive.ts）。
 > 本报告**只陈述差异**，不修改 Golden Case 预期、不裁决业务语义。
 
-- 生成时间：2026-11-30T08:07:39.924Z
+- 生成时间：2026-11-30T08:24:02.798Z
 - 基线：GP-BASE-2（20 案例，仅读取）
 - Git HEAD（执行时）：`ref: refs/heads/main`
 - 裁决分布：PASS **5** / FAIL **14** / INCONCLUSIVE **0** / BLOCKED **1**

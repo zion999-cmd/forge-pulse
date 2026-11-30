@@ -204,7 +204,7 @@ npm run verify:p005.3.1:baseline   # Gate 1 基线完整性（不跑生产算法
 npm run verify:p005.3.1            # Gate 2/3 真实链路比对（强化后 11 类字段）
 ```
 
-强化后的结果见：`docs/validation/gate2-diff-report.md`、`docs/p005-3-1-verification.md`、
+强化后的结果见：`docs/validation/gate2-diff-report.md`、`docs/validation/gate2-execution-record.md`、
 `docs/validation/gate2-evidence/<caseId>.json`。
 
 ---

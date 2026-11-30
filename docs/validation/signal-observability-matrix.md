@@ -155,7 +155,7 @@ L5（现场）**一律未达成**，`fieldVerified = false`。
 - 该统计由 `npm run verify:p005.3.1:baseline`（检查项 B15）**解析本表格重算**并比对，
   不允许只改正文数字。
 - 全部点位 `fieldVerified = false`，即**没有任何一项达到 L5**。
-- 具体待确认清单见 `docs/validation/field-confirmation-checklist.md`（F-01 … F-14）。
+- 具体待确认清单见 `docs/validation/field-confirmation-checklist.md`（F-01 … F-22）。
 
 ---
 

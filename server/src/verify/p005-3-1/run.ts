@@ -45,7 +45,7 @@ const ROOT = resolve(import.meta.dirname, '../../../..')
 const CASE_DIR = resolve(ROOT, 'docs/validation/golden-cases')
 const EVIDENCE_DIR = resolve(ROOT, 'docs/validation/gate2-evidence')
 const DIFF_REPORT = resolve(ROOT, 'docs/validation/gate2-diff-report.md')
-const VERIFICATION = resolve(ROOT, 'docs/p005-3-1-verification.md')
+const VERIFICATION = resolve(ROOT, 'docs/validation/gate2-execution-record.md')
 
 /* ------------------------------------------------------------------ */
 /* PG 连接                                                             */
@@ -907,7 +907,7 @@ const packageName = (() => {
 
 writeFileSync(
   VERIFICATION,
-  `# P005.3.1 验证记录（Gate 2）
+  `# Gate 2 执行记录（自动生成，勿手改）
 
 **阶段：** P005.3.1 · Gate 2（工作包 D + G）
 **实施基线：** \`3289860aad1df8ba9952e1b7ad6d6d9702d92174\`
