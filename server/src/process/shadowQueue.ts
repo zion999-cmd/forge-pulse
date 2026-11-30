@@ -23,6 +23,8 @@ export interface ShadowJob {
   jobKey: string
   equipmentId: string
   snapshotId: string
+  /** F12：任务的事实集合身份（按 eventId 持久化，恢复时据此精确重取） */
+  eventIds: readonly string[]
   inputDigest: string
   from: number
   to: number
@@ -90,6 +92,7 @@ export class ShadowQueue {
       jobKey: String(row.job_key),
       equipmentId: String(row.equipment_id),
       snapshotId: String(row.snapshot_id),
+      eventIds: row.event_ids_json == null ? [] : (typeof row.event_ids_json === 'string' ? JSON.parse(row.event_ids_json) : row.event_ids_json) as string[],
       inputDigest: String(row.input_digest),
       from: Number(row.from_ms),
       to: Number(row.to_ms),
@@ -108,9 +111,9 @@ export class ShadowQueue {
 
   private async saveJob(job: ShadowJob): Promise<void> {
     await this.db.run(
-      `INSERT INTO process_shadow_job (job_key, equipment_id, snapshot_id, input_digest, from_ms, to_ms, evaluation_at_ms,
+      `INSERT INTO process_shadow_job (job_key, equipment_id, snapshot_id, event_ids_json, input_digest, from_ms, to_ms, evaluation_at_ms,
          watermark_ms, status, attempts, max_attempts, last_error, revision, run_id, created_at_ms, updated_at_ms)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
        ON CONFLICT(job_key) DO UPDATE SET
          status = excluded.status, attempts = excluded.attempts, last_error = excluded.last_error,
          revision = excluded.revision, run_id = excluded.run_id, updated_at_ms = excluded.updated_at_ms`,
@@ -118,6 +121,7 @@ export class ShadowQueue {
         job.jobKey,
         job.equipmentId,
         job.snapshotId,
+        JSON.stringify([...job.eventIds]),
         job.inputDigest,
         job.from,
         job.to,
@@ -172,6 +176,7 @@ export class ShadowQueue {
     }
 
     const inputDigest = evidenceDigest(input.events)
+    const eventIds = [...new Set(input.events.map((event) => event.eventId))].sort()
     const jobKey = shadowJobKey({
       equipmentId: input.equipmentId,
       snapshotId: snapshot.snapshotId,
@@ -194,6 +199,7 @@ export class ShadowQueue {
         jobKey,
         equipmentId: input.equipmentId,
         snapshotId: snapshot.snapshotId,
+        eventIds,
         inputDigest,
         from: input.from,
         to: input.to,
@@ -222,6 +228,7 @@ export class ShadowQueue {
       jobKey,
       equipmentId: input.equipmentId,
       snapshotId: snapshot.snapshotId,
+      eventIds,
       inputDigest,
       from: input.from,
       to: input.to,
@@ -307,7 +314,9 @@ export class ShadowQueue {
   async recover(jobKey: string, events: readonly ProcessEvidence[], now: number): Promise<{ status: ShadowJobStatus; job: ShadowJob | null; message?: string }> {
     const job = await this.loadJob(jobKey)
     if (!job) return { status: 'FAILED', job: null, message: '任务不存在' }
-    const suppliedDigest = evidenceDigest(events)
+    const wantedIds = new Set(job.eventIds)
+    const selected = job.eventIds.length === 0 ? events : events.filter((event) => wantedIds.has(event.eventId))
+    const suppliedDigest = evidenceDigest(selected)
     if (suppliedDigest !== job.inputDigest) {
       job.status = 'NEEDS_ATTENTION'
       job.lastError = PROCESS_ERRORS.SHADOW_INPUT_MISMATCH
@@ -322,7 +331,7 @@ export class ShadowQueue {
     job.lastError = null
     job.updatedAt = now
     await this.saveJob(job)
-    return this.runJob(job, snapshot, events, now)
+    return this.runJob(job, snapshot, selected, now)
   }
 
   /**
@@ -332,13 +341,28 @@ export class ShadowQueue {
    */
   async resumeFromFacts(
     jobKey: string,
-    loadFacts: (job: { equipmentId: string; from: number; to: number }) => Promise<readonly ProcessEvidence[]>,
+    loadFacts: (job: {
+      equipmentId: string
+      eventIds: readonly string[]
+      from: number
+      to: number
+    }) => Promise<readonly ProcessEvidence[]>,
     now: number,
   ): Promise<{ status: ShadowJobStatus; job: ShadowJob | null; message?: string; digestVerified: boolean }> {
     const job = await this.loadJob(jobKey)
     if (!job) return { status: 'FAILED', job: null, message: '任务不存在', digestVerified: false }
-    const events = await loadFacts({ equipmentId: job.equipmentId, from: job.from, to: job.to })
+    // F12：只取该任务**持久化的事实集合**（按 eventId），窗口内新增的迟到事实属于新任务
+    const loaded = await loadFacts({ equipmentId: job.equipmentId, eventIds: job.eventIds, from: job.from, to: job.to })
+    const wanted = new Set(job.eventIds)
+    const events = job.eventIds.length === 0 ? loaded : loaded.filter((event) => wanted.has(event.eventId))
     const digest = evidenceDigest(events)
+    if (job.eventIds.length > 0 && events.length !== job.eventIds.length) {
+      job.status = 'NEEDS_ATTENTION'
+      job.lastError = PROCESS_ERRORS.SHADOW_INPUT_MISMATCH
+      job.updatedAt = now
+      await this.saveJob(job)
+      return { status: job.status, job, message: '事实账本缺少任务记录的事件，拒绝恢复', digestVerified: false }
+    }
     if (digest !== job.inputDigest) {
       job.status = 'NEEDS_ATTENTION'
       job.lastError = PROCESS_ERRORS.SHADOW_INPUT_MISMATCH

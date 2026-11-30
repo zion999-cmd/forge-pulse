@@ -184,6 +184,13 @@ export async function runMigrations(
         },
       },
       {
+        version: '011_process_shadow_event_ids',
+        name: 'P009 F12：影子任务持久化事实集合身份（event_ids_json）',
+        up: async (d) => {
+          await addColumnIfMissing(d, 'process_shadow_job', 'event_ids_json', "TEXT DEFAULT '[]'")
+        },
+      },
+      {
         version: '010_process_shadow_job_bigint_times',
         name: 'P009 前向修复：process_shadow_job 时间列 INTEGER → BIGINT（避免 epoch ms 溢出）',
         up: async (d) => {

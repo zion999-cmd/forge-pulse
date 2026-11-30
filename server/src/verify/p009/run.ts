@@ -2914,6 +2914,144 @@ await scenario('F09', 'F09-7', '新服务实例启动：中断任务从事实账
   return `新实例启动：requeued=${recovery.requeued}, recovered=${recovery.recovered}, revision=${revisions[0]?.c}`
 })
 
+/* ================================================================== */
+/* F12 · 事实集合身份（在线提交 ↔ 启动恢复一致）                       */
+/* ================================================================== */
+
+await scenario('F12', 'F12-1', '在线提交批次与启动恢复使用同一事实集合（多批次后仍可恢复）', async () => {
+  const equipmentId = 'eq-f12'
+  const fx = fixtures.pressTwoSignals()
+  await publishPress({ equipmentId, snapshotId: 'snap-f12', profileVersionId: 'profile-f12' })
+  const config = {
+    id: equipmentId,
+    kind: 'press',
+    name: 'F12',
+    shortName: 'f12',
+    code: equipmentId,
+    line: 'L',
+    description: 'p009',
+    points: fx.signalCapabilities.map((c) => ({
+      id: c.pointId,
+      equipmentId,
+      channel: c.pointId,
+      name: c.pointId,
+      sensorName: 'p009',
+      registerType: 'discrete-input' as const,
+      address: 0,
+      activeLevel: 1 as const,
+      triggerEdge: 'both' as const,
+      role: 'aux' as const,
+      simulated: true,
+      verified: false,
+    })),
+    rule: { type: 'unconfigured', version: 'none', reason: 'p009', verified: false, staleSignalMs: 600000, debounceMs: 0, activeLevels: {}, labels: {} },
+    modbus: { host: '127.0.0.1', port: 1502, unitId: 1, pollIntervalMs: 100, timeoutMs: 800 },
+    demo: { timing: { pressMs: [800, 2400], holdMs: [300, 1200], returnMs: [500, 1500], idleMs: [2000, 6000], arcMs: [300, 2000], arcIdleMs: [1000, 4000], anomalyRate: 0 }, uptime: 1 },
+  } as unknown as EquipmentConfig
+  const repo = new Repository(db)
+  await repo.upsertEquipment([config], T - 60_000)
+  const queue = new ShadowQueue(db, { enabledEquipmentIds: [equipmentId], capacity: 8, maxAttempts: 3 })
+
+  const mkBatch = (base: number, tag: string): EquipmentEvent[] =>
+    stroke(base, equipmentId).map((e, index) => ({
+      id: `f12-${tag}-${index}`,
+      kind: 'signal' as const,
+      equipmentId,
+      pointId: e.pointId!,
+      channel: e.pointId!,
+      level: e.level as 0 | 1,
+      edge: e.level === 1 ? ('rising' as const) : ('falling' as const),
+      ts: e.observedAt,
+      observedAt: e.observedAt,
+      receivedAt: e.receivedAt,
+      source: 'live' as const,
+      quality: 'good' as const,
+      sequence: index,
+      dedupeKey: `f12-${tag}-${index}`,
+    }))
+
+  // 第一批 A/B（同一窗口内先提交）
+  const batch1 = mkBatch(T + 2_100_000, 'ab')
+  const service1 = new IngestionService(repo, [config], {
+    onFactsCommitted: async (info: { equipmentIds: readonly string[]; events: readonly EquipmentEvent[]; receivedAt: number }) => {
+      const own = info.events.filter((e) => e.equipmentId === equipmentId)
+      if (own.length === 0) return
+      await queue.submit({
+        equipmentId,
+        events: adaptEvents(own),
+        from: info.receivedAt - 60_000,
+        to: info.receivedAt,
+        evaluationAt: info.receivedAt,
+        watermark: info.receivedAt,
+        now: info.receivedAt,
+      })
+    },
+  })
+  // 显式 receivedAt：让影子窗口与合成时间轴对齐（真实服务中两者本就接近）
+  await service1.ingest(batch1, { now: T + 2_103_000, receivedAt: T + 2_103_000, recompute: false })
+
+  // 第二批 C/D（同一设备、同一窗口范围附近再提交）
+  const batch2 = mkBatch(T + 2_100_500, 'cd')
+  await service1.ingest(batch2, { now: T + 2_103_500, receivedAt: T + 2_103_500, recompute: false })
+
+  let jobs: { job_key: string; input_digest: string; event_ids_json: string; status: string }[] = []
+  for (let i = 0; i < 80; i += 1) {
+    jobs = await db.all<{ job_key: string; input_digest: string; event_ids_json: string; status: string }>(
+      'SELECT job_key, input_digest, event_ids_json, status FROM process_shadow_job WHERE equipment_id = ? ORDER BY created_at_ms',
+      [equipmentId],
+    )
+    if (jobs.length >= 2) break
+    await new Promise((r) => setTimeout(r, 25))
+  }
+  assert(jobs.length === 2, `应有 2 个任务（A/B 与 C/D），实际 ${jobs.length}`)
+  const target = jobs[1]
+  const targetIds: string[] = JSON.parse(target.event_ids_json)
+  assert(targetIds.length === 4, `第二批任务应记录 4 条事实，实际 ${targetIds.length}`)
+  // 置为 RUNNING（模拟崩溃）
+  await db.run("UPDATE process_shadow_job SET status = 'RUNNING', run_id = NULL WHERE job_key = ?", [target.job_key])
+
+  // 新服务实例启动：从事实账本按**任务自己的事件集合**重取
+  const bootQueue = new ShadowQueue(db, { enabledEquipmentIds: [equipmentId], capacity: 8, maxAttempts: 3 })
+  const win = { from: T + 2_043_500, to: T + 2_103_500 }
+  const recovery = await bootQueue.recoverOnStartup(async (job) => {
+    const rows = await db.readOnly(async (ro) => new Repository(ro).loadEvents({ equipmentId: job.equipmentId, from: job.from, to: job.to }))
+    return adaptEvents(rows)
+  }, T + 2_104_000)
+  assert(recovery.recovered >= 1, `启动恢复应成功，实际 ${JSON.stringify(recovery.details)}`)
+  const after = await db.get<{ status: string; last_error: string | null; run_id: string | null }>(
+    'SELECT status, last_error, run_id FROM process_shadow_job WHERE job_key = ?',
+    [target.job_key],
+  )
+  assert(after?.status === 'SUCCEEDED', `恢复后状态 ${String(after?.status)} / ${String(after?.last_error)}`)
+  assert(after?.last_error === null || after?.last_error === undefined, '不应出现 SHADOW_INPUT_MISMATCH')
+
+  // 任务事实集合身份稳定：digest 仍等于"仅该批次事实"的摘要
+  const dbFacts = await db.readOnly(async (ro) => adaptEvents(await new Repository(ro).loadEvents({ equipmentId, from: win.from, to: win.to })))
+  const { evidenceDigest } = await import('../../process/runner')
+  const ownFacts = dbFacts.filter((event) => targetIds.includes(event.eventId))
+  assert(evidenceDigest(ownFacts) === target.input_digest, '任务摘要与持久化事实集合不一致')
+  assert(dbFacts.length > ownFacts.length, '窗口应包含两批事实（用于证明不是靠缩短窗口通过）')
+  return `第二批任务 ${target.job_key.slice(0, 16)}… → 重启恢复 SUCCEEDED（窗口 ${dbFacts.length} 条 vs 任务 ${ownFacts.length} 条）`
+})
+
+await scenario('F12', 'F12-2', '窗口内新增迟到事实不破坏已完成任务的身份', async () => {
+  const equipmentId = 'eq-f12'
+  const jobsBefore = await db.all<{ job_key: string; input_digest: string; event_ids_json: string }>(
+    'SELECT job_key, input_digest, event_ids_json FROM process_shadow_job WHERE equipment_id = ? ORDER BY created_at_ms',
+    [equipmentId],
+  )
+  assert(jobsBefore.length >= 2, '缺少既有任务')
+  const first = jobsBefore[0]
+  const queue = new ShadowQueue(db, { enabledEquipmentIds: [equipmentId], capacity: 8, maxAttempts: 2 })
+  const { evidenceDigest } = await import('../../process/runner')
+  const ids: string[] = JSON.parse(first.event_ids_json)
+  const loaded = await db.readOnly(async (ro) => adaptEvents(await new Repository(ro).loadEvents({ equipmentId, from: 0, to: T + 9_000_000 })))
+  const own = loaded.filter((event) => ids.includes(event.eventId))
+  assert(evidenceDigest(own) === first.input_digest, '迟到事实改变了既有任务摘要')
+  void queue
+  return '既有任务摘要不受窗口内新增事实影响'
+})
+
 /* ------------------------------------------------------------------ */
 /* 汇总                                                               */
 /* ------------------------------------------------------------------ */

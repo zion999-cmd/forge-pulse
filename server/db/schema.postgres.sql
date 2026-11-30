@@ -763,6 +763,7 @@ CREATE TABLE IF NOT EXISTS process_shadow_job (
   job_key          TEXT PRIMARY KEY,
   equipment_id     TEXT NOT NULL,
   snapshot_id      TEXT NOT NULL,
+  event_ids_json   TEXT NOT NULL DEFAULT '[]',
   input_digest     TEXT NOT NULL,
   from_ms          BIGINT NOT NULL,
   to_ms            BIGINT NOT NULL,

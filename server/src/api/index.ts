@@ -123,6 +123,7 @@ if (shadowQueue) {
    */
   void (async () => {
     try {
+      // F12：按任务持久化的 eventIds 精确重取（窗口内新增事实属于新任务，不污染本任务）
       await shadowQueue.recoverOnStartup(async (job) => {
         const rows = await db.readOnly(async (ro) =>
           new Repository(ro).loadEvents({ equipmentId: job.equipmentId, from: job.from, to: job.to }),
