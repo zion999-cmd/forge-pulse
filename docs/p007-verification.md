@@ -1,8 +1,8 @@
 # P007 验证记录（自动生成）
 
-- 执行时间：2026-11-30T12:37:52.811Z
+- 执行时间：2026-11-30T12:57:07.282Z
 - 命令：`npm run verify:p007`
-- 结果：**57/57 通过，0 失败**
+- 结果：**60/60 通过，0 失败**
 - 覆盖：H1 摘要适配器自检、V01–V26 断言矩阵、AC-01/02/03/04/05/11/12 配置表达验收
 
 | 检查 | 内容 | 结果 | 说明 |
@@ -57,6 +57,9 @@
 | F06-3 | 设备 A 未参与计划的点位噪声不进入摘要 | PASS | 额外未绑定点位不影响摘要（摘要只含计划相关输入） |
 | F07-1 | metricReferences 缺省时按可选字段处理 | PASS | metricReferences 缺省（阶段不引用指标）→ 编译通过（可选字段） |
 | F07-2 | metricReferences 显式错误类型必须结构化报错 | PASS | 4 类错误容器 + 1 类错误元素 → PROFILE_FIELD_INVALID（不静默转空数组） |
+| F08-1 | 同一设备跨版本区间重叠被阻断（含两条 assignment） | PASS | v1[from, from+2000) 与 v2[from+1000, ∞) 重叠 → EFFECTIVE_INTERVAL_OVERLAP（v1-wide + v2-overlap） |
+| F08-2 | 跨版本相邻半开区间合法且不进入他人计划 | PASS | v1 与 v2 相邻半开区间 → 编译通过；plan.effectiveTimeline 仅含 v2 |
+| F08-3 | 不同设备的时间线互不影响（含他设备内部重叠） | PASS | 编译 A 时 B 的重叠不影响；编译 B 时同设备跨版本重叠被检出 |
 | AC-01 | 配置表达验收 AC-01 | PASS | 压力机两个逻辑信号（下压/到底） → phases=2 actions=1 cycles=1 |
 | AC-02 | 配置表达验收 AC-02 | PASS | 压力机增加上死点信号（第三个角色） → phases=3 actions=1 cycles=1 |
 | AC-03 | 配置表达验收 AC-03 | PASS | 对焊机仅焊弧信号 → phases=1 actions=1 cycles=1 |

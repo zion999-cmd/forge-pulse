@@ -1290,6 +1290,90 @@ await scenario('F07-2', 'metricReferences 显式错误类型必须结构化报�
 })
 
 /* ================================================================== */
+/* R01 · F08 跨 Profile 版本时间线冲突                                  */
+/* ================================================================== */
+
+await scenario('F08-1', '同一设备跨版本区间重叠被阻断（含两条 assignment）', () => {
+  const t = twoVersionInput()
+  const from = t.effectiveTimeline[0].effectiveFrom
+  const overlapping: EquipmentProcessAssignment[] = [
+    { assignmentId: 'v1-wide', equipmentId: t.equipmentId, profileVersionId: t.v1Id, effectiveFrom: from, effectiveTo: from + 2000 },
+    { assignmentId: 'v2-overlap', equipmentId: t.equipmentId, profileVersionId: t.v2Id, effectiveFrom: from + 1000, effectiveTo: null },
+  ]
+  const result = compile(
+    {
+      profile: t.profileV2,
+      roleBindings: t.v2Bindings,
+      signalCapabilities: t.signalCapabilities,
+      effectiveTimeline: overlapping,
+    },
+    t.equipmentId,
+  )
+  const issues = expectFail(result, 'EFFECTIVE_INTERVAL_OVERLAP', 'effectiveTimeline')
+  const issue = issues.find((i) => i.code === 'EFFECTIVE_INTERVAL_OVERLAP')
+  assert(issue !== undefined, '未返回 EFFECTIVE_INTERVAL_OVERLAP')
+  const related = issue.relatedIds ?? []
+  assert(related.includes('v1-wide') && related.includes('v2-overlap'), `证据缺少 assignment：${related.join(',')}`)
+  assert(/跨 Profile 版本/.test(issue.message), `消息未标明跨版本：${issue.message}`)
+  return `v1[from, from+2000) 与 v2[from+1000, ∞) 重叠 → EFFECTIVE_INTERVAL_OVERLAP（${related.join(' + ')}）`
+})
+
+await scenario('F08-2', '跨版本相邻半开区间合法且不进入他人计划', () => {
+  const t = twoVersionInput()
+  // twoVersionInput 本身即是 [from, from+1000) v1 与 [from+1000, ∞) v2 的相邻半开区间
+  const result = expectOk(
+    compile(
+      {
+        profile: t.profileV2,
+        roleBindings: [...t.staleV1Bindings, ...t.v2Bindings],
+        signalCapabilities: t.signalCapabilities,
+        effectiveTimeline: t.effectiveTimeline,
+      },
+      t.equipmentId,
+    ),
+  )
+  assert(result.plan.effectiveTimeline.length === 1, `计划时间线 ${result.plan.effectiveTimeline.length} ≠ 1`)
+  assert(result.plan.effectiveTimeline[0].profileVersionId === t.v2Id, '计划混入其它版本的时间线')
+  return 'v1 与 v2 相邻半开区间 → 编译通过；plan.effectiveTimeline 仅含 v2'
+})
+
+await scenario('F08-3', '不同设备的时间线互不影响（含他设备内部重叠）', () => {
+  const shared = fixtures.sharedProfileOnTwoDevices()
+  const from = shared.effectiveTimeline[0].effectiveFrom
+  const timeline: EquipmentProcessAssignment[] = [
+    // A：单一版本、无冲突
+    { assignmentId: 'a-1', equipmentId: shared.equipmentA, profileVersionId: shared.profile.profileVersionId, effectiveFrom: from, effectiveTo: null },
+    // B：自身跨版本重叠（不属于 A 的编译上下文）
+    { assignmentId: 'b-v1', equipmentId: shared.equipmentB, profileVersionId: shared.profile.profileVersionId, effectiveFrom: from, effectiveTo: from + 2000 },
+    { assignmentId: 'b-v2', equipmentId: shared.equipmentB, profileVersionId: `${shared.profile.profileVersionId}-v2`, effectiveFrom: from + 1000, effectiveTo: null },
+  ]
+  const resultA = expectOk(
+    compile(
+      {
+        profile: clone(shared.profile),
+        roleBindings: clone(shared.roleBindings),
+        signalCapabilities: clone(shared.signalCapabilities),
+        effectiveTimeline: timeline,
+      },
+      shared.equipmentA,
+    ),
+  )
+  assert(resultA.plan.effectiveTimeline.every((row) => row.equipmentId === shared.equipmentA), '计划混入他设备时间线')
+  // B 的重叠只在编译 B 时才会被发现（本次仅提供 B 的 profileVersionId 为 v1 的绑定，故只验证冲突可检出）
+  const resultB = compile(
+    {
+      profile: clone(shared.profile),
+      roleBindings: clone(shared.roleBindings),
+      signalCapabilities: clone(shared.signalCapabilities),
+      effectiveTimeline: timeline,
+    },
+    shared.equipmentB,
+  )
+  expectFail(resultB, 'EFFECTIVE_INTERVAL_OVERLAP', 'effectiveTimeline')
+  return '编译 A 时 B 的重叠不影响；编译 B 时同设备跨版本重叠被检出'
+})
+
+/* ================================================================== */
 /* AC 配置表达验收                                                     */
 /* ================================================================== */
 

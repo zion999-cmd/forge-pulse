@@ -663,14 +663,25 @@ function validateTimeline(
   issues: Issues,
 ): EquipmentProcessAssignment[] {
   /**
-   * F05 + F06：只处理「目标设备 + 目标 Profile 版本」的时间线条目。
-   * 其它设备或其它版本的条目属于不同的编译上下文，既不是错误，也不进入本次计划与摘要。
+   * F05 + F06：计划与摘要只使用「目标设备 + 目标 Profile 版本」的条目；
+   * 其它设备或其它版本的条目既不是错误，也不进入本次计划与摘要。
    */
-  const rows = timeline.filter(
+  const ownRows = timeline.filter(
     (row) => row.equipmentId === targetEquipmentId && row.profileVersionId === profile.profileVersionId,
   )
-  rows.forEach((row, index) => {
-    const path = `effectiveTimeline[${index}]`
+
+  /**
+   * F08：区间合法性与冲突检测必须覆盖**目标设备的全部 ProfileVersion**。
+   * 同一设备在任一时刻只能有一个生效版本，因此跨版本重叠同样非法。
+   * 其它设备的时间线不参与（不同设备互不影响）。
+   *
+   * 边界：本函数只能验证**本次入参提供的时间线**；无法验证尚未提供的数据库全局发布状态。
+   * 正式发布流程仍需要「完整时间线 + 事务级冲突保护」。
+   */
+  const deviceRows = timeline.filter((row) => row.equipmentId === targetEquipmentId)
+  deviceRows.forEach((row) => {
+    const inputIndex = timeline.indexOf(row)
+    const path = `effectiveTimeline[${inputIndex}]`
     if (row.effectiveTo !== null && row.effectiveTo <= row.effectiveFrom) {
       issues.push(
         ISSUE_CODES.EFFECTIVE_INTERVAL_INVALID,
@@ -681,26 +692,33 @@ function validateTimeline(
     }
   })
 
-  // 重叠检测只在同一（设备, 版本）上下文内进行
-  const sortedOwn = [...rows].sort((a, b) => a.effectiveFrom - b.effectiveFrom)
-  for (let i = 1; i < sortedOwn.length; i += 1) {
-    const prev = sortedOwn[i - 1]
-    const current = sortedOwn[i]
+  // 冲突检测：目标设备内跨全部版本，按开始时间升序比较半开区间 [from, to)
+  const sortedDeviceRows = [...deviceRows].sort((a, b) => {
+    if (a.effectiveFrom !== b.effectiveFrom) return a.effectiveFrom - b.effectiveFrom
+    return a.assignmentId < b.assignmentId ? -1 : a.assignmentId > b.assignmentId ? 1 : 0
+  })
+  for (let i = 1; i < sortedDeviceRows.length; i += 1) {
+    const prev = sortedDeviceRows[i - 1]
+    const current = sortedDeviceRows[i]
     const prevTo = prev.effectiveTo ?? Number.POSITIVE_INFINITY
     if (current.effectiveFrom < prevTo) {
+      const crossVersion = prev.profileVersionId !== current.profileVersionId
       issues.push(
         ISSUE_CODES.EFFECTIVE_INTERVAL_OVERLAP,
         `effectiveTimeline.${targetEquipmentId}`,
-        `设备 ${targetEquipmentId} 的生效区间重叠：[${prev.effectiveFrom}, ${prevTo}) 与 [${current.effectiveFrom}, ${current.effectiveTo ?? '∞'})`,
+        `设备 ${targetEquipmentId} 的生效区间重叠${
+          crossVersion ? '（跨 Profile 版本）' : ''
+        }：${prev.profileVersionId} [${prev.effectiveFrom}, ${prevTo}) 与 ${
+          current.profileVersionId
+        } [${current.effectiveFrom}, ${current.effectiveTo ?? '∞'})`,
         targetEquipmentId,
         [prev.assignmentId, current.assignmentId],
       )
     }
   }
 
-  return rows.sort((a, b) =>
-    a.equipmentId === b.equipmentId ? a.effectiveFrom - b.effectiveFrom : a.equipmentId < b.equipmentId ? -1 : 1,
-  )
+  // 计划只包含目标（设备 + 版本）的条目
+  return ownRows.sort((a, b) => a.effectiveFrom - b.effectiveFrom)
 }
 
 /* ------------------------------------------------------------------ */
