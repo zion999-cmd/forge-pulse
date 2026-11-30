@@ -24,6 +24,20 @@
       "expected": "PRESS_NO_BOTTOM",
       "actual": "",
       "note": ""
+    },
+    {
+      "caseId": "PRESS-05",
+      "field": "anomalies.count",
+      "expected": 1,
+      "actual": 0,
+      "note": "异常条目数（含重复码）"
+    },
+    {
+      "caseId": "PRESS-05",
+      "field": "anomalies.detail",
+      "expected": "PRESS_NO_BOTTOM@9000:error",
+      "actual": "",
+      "note": "码@时刻:严重度 多重集"
     }
   ],
   "actual": {

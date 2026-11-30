@@ -48,10 +48,17 @@
     },
     {
       "caseId": "PRESS-11",
-      "field": "quality",
+      "field": "cycles[0].quality",
       "expected": "uncertain",
       "actual": "good",
-      "note": "首个周期质量"
+      "note": "逐周期质量"
+    },
+    {
+      "caseId": "PRESS-11",
+      "field": "quality.distribution",
+      "expected": "uncertain×1",
+      "actual": "good×1",
+      "note": "质量分布"
     }
   ],
   "actual": {

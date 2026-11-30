@@ -67,6 +67,13 @@
     },
     {
       "caseId": "WELD-05",
+      "field": "phases.count",
+      "expected": 1,
+      "actual": 2,
+      "note": "阶段数量不一致"
+    },
+    {
+      "caseId": "WELD-05",
       "field": "phases.sequence",
       "expected": "arc-active@0",
       "actual": "arc-active@0 → arc-active@40",
@@ -81,10 +88,50 @@
     },
     {
       "caseId": "WELD-05",
+      "field": "phases[0].durationMs",
+      "expected": 1240,
+      "actual": 20,
+      "note": ""
+    },
+    {
+      "caseId": "WELD-05",
+      "field": "phases[1]",
+      "expected": null,
+      "actual": {
+        "phase": "arc-active",
+        "enterOffsetMs": 40,
+        "exitOffsetMs": 1240,
+        "inferred": false
+      },
+      "note": "实际多出阶段"
+    },
+    {
+      "caseId": "WELD-05",
       "field": "anomalies.codes",
       "expected": "SIGNAL_FLICKER",
       "actual": "SIGNAL_FLICKER,WELD_ARC_OUT_OF_RANGE",
       "note": ""
+    },
+    {
+      "caseId": "WELD-05",
+      "field": "anomalies.count",
+      "expected": 1,
+      "actual": 3,
+      "note": "异常条目数（含重复码）"
+    },
+    {
+      "caseId": "WELD-05",
+      "field": "anomalies.detail",
+      "expected": "SIGNAL_FLICKER@20:warning",
+      "actual": "SIGNAL_FLICKER@20:warning | SIGNAL_FLICKER@40:warning | WELD_ARC_OUT_OF_RANGE@20:warning",
+      "note": "码@时刻:严重度 多重集"
+    },
+    {
+      "caseId": "WELD-05",
+      "field": "quality.distribution",
+      "expected": "good×1",
+      "actual": "good×2",
+      "note": "质量分布"
     }
   ],
   "actual": {
@@ -155,16 +202,19 @@
       {
         "code": "SIGNAL_FLICKER",
         "atOffsetMs": 40,
+        "severity": "warning",
         "source": "signal-rule"
       },
       {
         "code": "SIGNAL_FLICKER",
         "atOffsetMs": 20,
+        "severity": "warning",
         "source": "signal-rule"
       },
       {
         "code": "WELD_ARC_OUT_OF_RANGE",
         "atOffsetMs": 20,
+        "severity": "warning",
         "source": "cycle-rule"
       }
     ],
@@ -174,7 +224,7 @@
   "replay": {
     "status": "completed",
     "verificationStatus": "consistent",
-    "cycleFingerprint": "e2fcbb4b6d85798c52d52f47d43d3179eb5753792356ac1f9da1741093ade5e7",
+    "cycleFingerprint": "b2eca33710b5dca3cf96bd1d6615297ecf7fcba5986764a20b034f267ca9a366",
     "liveCompared": true,
     "liveCycles": 2,
     "replayCycles": 2,

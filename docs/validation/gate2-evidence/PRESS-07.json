@@ -67,6 +67,13 @@
     },
     {
       "caseId": "PRESS-07",
+      "field": "phases.count",
+      "expected": 3,
+      "actual": 4,
+      "note": "阶段数量不一致"
+    },
+    {
+      "caseId": "PRESS-07",
       "field": "phases.sequence",
       "expected": "pressing@0 → bottom@1820 → returning@2420",
       "actual": "pressing@0 → pressing@20 → bottom@1820 → returning@2420",
@@ -81,9 +88,23 @@
     },
     {
       "caseId": "PRESS-07",
+      "field": "phases[0].durationMs",
+      "expected": 1820,
+      "actual": 10,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-07",
       "field": "phases[1].phase",
       "expected": "bottom",
       "actual": "pressing",
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-07",
+      "field": "phases[1].enterOffsetMs",
+      "expected": 1820,
+      "actual": 20,
       "note": ""
     },
     {
@@ -95,9 +116,23 @@
     },
     {
       "caseId": "PRESS-07",
+      "field": "phases[1].durationMs",
+      "expected": 600,
+      "actual": 1800,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-07",
       "field": "phases[2].phase",
       "expected": "returning",
       "actual": "bottom",
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-07",
+      "field": "phases[2].enterOffsetMs",
+      "expected": 2420,
+      "actual": 1820,
       "note": ""
     },
     {
@@ -116,10 +151,50 @@
     },
     {
       "caseId": "PRESS-07",
+      "field": "phases[2].durationMs",
+      "expected": null,
+      "actual": 600,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-07",
+      "field": "phases[3]",
+      "expected": null,
+      "actual": {
+        "phase": "returning",
+        "enterOffsetMs": 2420,
+        "exitOffsetMs": null,
+        "inferred": true
+      },
+      "note": "实际多出阶段"
+    },
+    {
+      "caseId": "PRESS-07",
       "field": "anomalies.codes",
       "expected": "SIGNAL_FLICKER",
       "actual": "PRESS_NO_BOTTOM,SIGNAL_FLICKER",
       "note": ""
+    },
+    {
+      "caseId": "PRESS-07",
+      "field": "anomalies.count",
+      "expected": 1,
+      "actual": 3,
+      "note": "异常条目数（含重复码）"
+    },
+    {
+      "caseId": "PRESS-07",
+      "field": "anomalies.detail",
+      "expected": "SIGNAL_FLICKER@10:warning",
+      "actual": "PRESS_NO_BOTTOM@10:error | SIGNAL_FLICKER@10:warning | SIGNAL_FLICKER@20:warning",
+      "note": "码@时刻:严重度 多重集"
+    },
+    {
+      "caseId": "PRESS-07",
+      "field": "quality.distribution",
+      "expected": "good×1",
+      "actual": "good×2",
+      "note": "质量分布"
     }
   ],
   "actual": {
@@ -214,16 +289,19 @@
       {
         "code": "SIGNAL_FLICKER",
         "atOffsetMs": 20,
+        "severity": "warning",
         "source": "signal-rule"
       },
       {
         "code": "SIGNAL_FLICKER",
         "atOffsetMs": 10,
+        "severity": "warning",
         "source": "signal-rule"
       },
       {
         "code": "PRESS_NO_BOTTOM",
         "atOffsetMs": 10,
+        "severity": "error",
         "source": "cycle-rule"
       }
     ],
@@ -233,7 +311,7 @@
   "replay": {
     "status": "completed",
     "verificationStatus": "consistent",
-    "cycleFingerprint": "853dc00d3eef823f7b13a08d3dc179ceca0a4560eb15048b06b113f19b0c9783",
+    "cycleFingerprint": "7422c232e4d767c40680f3e38fb0536355e1303ab2a3e41a577a9b8152234bb4",
     "liveCompared": true,
     "liveCycles": 1,
     "replayCycles": 1,

@@ -41,9 +41,23 @@
     },
     {
       "caseId": "PRESS-10",
+      "field": "cycles[1].ruleVersion",
+      "expected": "GOLDEN-PRESS-GP2",
+      "actual": null,
+      "note": "期望版本缺失也计为差异"
+    },
+    {
+      "caseId": "PRESS-10",
       "field": "phases[2].exitOffsetMs",
       "expected": 12000,
       "actual": 3200,
+      "note": ""
+    },
+    {
+      "caseId": "PRESS-10",
+      "field": "phases[2].durationMs",
+      "expected": 9600,
+      "actual": 800,
       "note": ""
     }
   ],
@@ -161,7 +175,7 @@
   "replay": {
     "status": "completed",
     "verificationStatus": "consistent",
-    "cycleFingerprint": "74693e3281e51eb426da1b2f4bd51b1112b8087f7dbe952e936b0a5f14154d22",
+    "cycleFingerprint": "df51e6f33a8fab166e69cdbc0fb6a0b6fb51f0f6520f411a7835c0b78e2c0f8d",
     "liveCompared": true,
     "liveCycles": 1,
     "replayCycles": 1,

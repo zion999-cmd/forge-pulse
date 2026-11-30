@@ -6,10 +6,24 @@
   "diffs": [
     {
       "caseId": "WELD-06",
-      "field": "quality",
+      "field": "anomalies.detail",
+      "expected": "CYCLE_SPANS_GAP@300:error",
+      "actual": "CYCLE_SPANS_GAP@1600:error",
+      "note": "码@时刻:严重度 多重集"
+    },
+    {
+      "caseId": "WELD-06",
+      "field": "cycles[0].quality",
       "expected": "uncertain",
       "actual": "bad",
-      "note": "首个周期质量"
+      "note": "逐周期质量"
+    },
+    {
+      "caseId": "WELD-06",
+      "field": "quality.distribution",
+      "expected": "uncertain×1",
+      "actual": "bad×1",
+      "note": "质量分布"
     }
   ],
   "actual": {
@@ -48,6 +62,7 @@
       {
         "code": "CYCLE_SPANS_GAP",
         "atOffsetMs": 1600,
+        "severity": "error",
         "source": "cycle-rule"
       }
     ],
@@ -57,7 +72,7 @@
   "replay": {
     "status": "completed",
     "verificationStatus": "consistent",
-    "cycleFingerprint": "f00db1809e76f75a17a9ea8a3ee810610af14fa1850f91ad5f3024e909da01cd",
+    "cycleFingerprint": "e7b6e0872be72604e2e059d281ae216d4da8869c06324dc33879576b86d5c1d6",
     "liveCompared": true,
     "liveCycles": 1,
     "replayCycles": 1,

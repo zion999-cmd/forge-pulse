@@ -38,6 +38,20 @@
       "expected": "PRESS_STROKE_OUT_OF_RANGE",
       "actual": "",
       "note": ""
+    },
+    {
+      "caseId": "PRESS-04",
+      "field": "anomalies.count",
+      "expected": 1,
+      "actual": 0,
+      "note": "异常条目数（含重复码）"
+    },
+    {
+      "caseId": "PRESS-04",
+      "field": "anomalies.detail",
+      "expected": "PRESS_STROKE_OUT_OF_RANGE@600:warning",
+      "actual": "",
+      "note": "码@时刻:严重度 多重集"
     }
   ],
   "actual": {

@@ -40,6 +40,7 @@
       {
         "code": "WELD_ARC_OUT_OF_RANGE",
         "atOffsetMs": 2600,
+        "severity": "warning",
         "source": "cycle-rule"
       }
     ],
@@ -49,7 +50,7 @@
   "replay": {
     "status": "completed",
     "verificationStatus": "consistent",
-    "cycleFingerprint": "0f8331e980ec09c8ded87d9146e0f00c93be2ed5261dc93edf17d91b6e389364",
+    "cycleFingerprint": "c20a44e1d79d4577889a939041d36786a4442ce819aaa000ffa4d6f326917943",
     "liveCompared": true,
     "liveCycles": 1,
     "replayCycles": 1,

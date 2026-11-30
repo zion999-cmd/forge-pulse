@@ -20,6 +20,7 @@ import { compilePlant } from '../../../../src/models/domain/plantConfig'
 import type { EquipmentConfig, EquipmentEvent, SignalEvent } from '../../../../src/models/types'
 
 import { silenceVerifyLogs } from '../support/quiet'
+import { acquireTestDbLock } from '../support/testdb-lock'
 
 silenceVerifyLogs()
 
@@ -92,7 +93,10 @@ function countReads(db: SqlDatabase): { db: SqlDatabase; reads: { count: number 
   return { db: proxy, reads }
 }
 
+let releaseDbLock: (() => void) | null = null
+
 async function pgCtx(): Promise<{ db: SqlDatabase; repo: Repository; close: () => Promise<void> }> {
+  releaseDbLock ??= acquireTestDbLock('verify:p005.3')
   const db = await openDatabase(PG_URL)
   await resetTestDb(db)
   return { db, repo: new Repository(db), close: () => db.close() }
@@ -1289,7 +1293,9 @@ await scenario('R14', 'Verify 只校验请求设备：快照含其它设备也�
 /* R15 失败 Replay 保留输入快照                                        */
 /* ================================================================== */
 
-await scenario('R15-1', '计算器内部失败仍保存输入快照：重跑不误判漂移并能完成', async () => {
+// Gate 3 审计 F-04：本场景注入点在计算器**调用之前**（beforeCompute 紧邻调用处），
+// 因此证明的是"计算调用点故障"，**不是** derive.ts 内部异常。标题据此修正，断言不变。
+await scenario('R15-1', '计算调用点故障仍保存输入快照（边界：非计算器内部异常）：重跑不误判漂移并能完成', async () => {
   const ctx = await pgCtx()
   try {
     const now = Date.now()
@@ -1307,9 +1313,9 @@ await scenario('R15-1', '计算器内部失败仍保存输入快照：重跑不�
     }
 
     /**
-     * F01：一次性故障注入放在**实际计算器调用位置**（beforeCompute 紧邻
-     * computeReplayForEquipment 调用），而不是计算开始之前的钩子。
-     * 只有第一次调用抛错，重跑时不再注入。
+     * F01：一次性故障注入放在计算器**调用位置**（beforeCompute 紧邻 computeReplayForEquipment）。
+     * 边界（Gate 3 审计 F-04）：钩子在调用**之前**执行，因此证明的是"计算调用点故障"，
+     * 不等于 derive.ts 内部抛异常。只有第一次调用抛错，重跑时不再注入。
      */
     const computeCalls: string[] = []
     const failedRun = await runReplay(

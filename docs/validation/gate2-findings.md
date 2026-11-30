@@ -26,7 +26,7 @@
 | unknown（线上无已闭合周期可比，**不是通过**） | 9 |
 | error | 0 |
 
-字段级差异条目合计 **82** 条。
+字段级差异条目合计 **114** 条（Gate 3 比对器补强后；补强前 82 条，详见 §6）。
 
 **重要**：Replay `consistent 11 / inconsistent 0` **不代表**业务正确——
 业务 FAIL 14 个案例中有 4 个同时是 Replay `consistent`
@@ -156,6 +156,31 @@ WELD-01/02/03/07/08 全部 PASS：对焊机以"焊弧有效区间"为唯一定�
 以上任何修改都必须**先提独立修复 Proposal**，不得在验证过程中直接改实现或改预期。
 
 ---
+
+## 6. Gate 3 补强后重报（比对字段 7 → 11 类）
+
+按 Gate 3 测试有效性审计（`test-validity-audit.md` §2），比对器新增 5 类维度：
+`metricKey`、**逐周期**质量 + 质量分布、异常**次数/时刻/严重度**、
+阶段数量 + `enterOffsetMs` + `durationMs`、`ruleVersion` 缺失即差异。
+
+| 指标 | 补强前 | 补强后 |
+| --- | --- | --- |
+| 差异条目 | 82 | **114** |
+| PASS / FAIL / INCONCLUSIVE / BLOCKED | 5 / 14 / 0 / 1 | **5 / 14 / 0 / 1（不变）** |
+| Replay consistent / inconsistent / unknown | 11 / 0 / 9 | **11 / 0 / 9（不变）** |
+
+**新增 32 条差异全部落在已 FAIL 的案例上；5 个 PASS 案例在强化比较下仍为 0 差异。**
+因此：原 PASS **不是**弱比较造成的假 PASS；强化后未出现新的业务根因类别（A–E 不变），
+只是把每类的证据精度提高到"次数/时刻/严重度/逐周期质量/阶段时长"级别。
+
+示例（新增维度的实际价值）：
+
+| 案例 | 新增差异 | 说明 |
+| --- | --- | --- |
+| PRESS-03 | `anomalies.detail`、`phases[i].durationMs` | 期望"下压 2600ms 超限"在 2600ms 处；实现未产生异常（周期未闭合），且阶段时长随之缺失 |
+| PRESS-11 | `quality.distribution`（`good×1` vs 期望 `uncertain×1`） | 逐周期质量证明存疑事件未传播 |
+| WELD-05 | `phases.count`（2 vs 1）、`anomalies.count`（3 vs 1） | 抖动切分导致阶段与异常条目双双增加 |
+| PRESS-02 | `phases[2].enterOffsetMs`、`durationMs` | `returning` 起点一致但终点/时长不同 |
 
 ## 5. 证据边界（不得扩大）
 

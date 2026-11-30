@@ -34,10 +34,31 @@
     },
     {
       "caseId": "PRESS-08",
-      "field": "quality",
+      "field": "anomalies.count",
+      "expected": 1,
+      "actual": 0,
+      "note": "异常条目数（含重复码）"
+    },
+    {
+      "caseId": "PRESS-08",
+      "field": "anomalies.detail",
+      "expected": "CYCLE_SPANS_GAP@500:error",
+      "actual": "",
+      "note": "码@时刻:严重度 多重集"
+    },
+    {
+      "caseId": "PRESS-08",
+      "field": "cycles[0].quality",
       "expected": "uncertain",
       "actual": "good",
-      "note": "首个周期质量"
+      "note": "逐周期质量"
+    },
+    {
+      "caseId": "PRESS-08",
+      "field": "quality.distribution",
+      "expected": "uncertain×1",
+      "actual": "good×1",
+      "note": "质量分布"
     }
   ],
   "actual": {

@@ -37,6 +37,7 @@ import type {
   CommEvent,
 } from '../../../../src/models/types'
 import { silenceVerifyLogs } from '../support/quiet'
+import { acquireTestDbLock } from '../support/testdb-lock'
 
 silenceVerifyLogs()
 
@@ -365,6 +366,15 @@ interface Diff {
   note: string
 }
 
+/**
+ * Gate 3 补强 ①：指标口径映射（golden 词汇 → 生产契约字段值）。
+ * 只做字段名对齐，不改变任何数值预期。
+ */
+const GOLDEN_METRIC_KEY: Record<string, string> = {
+  'press-stroke': 'press-action',
+  'welder-arc': 'arc-duration',
+}
+
 const KNOWN_CODES = new Set([
   'PRESS_NO_BOTTOM',
   'PRESS_STROKE_OUT_OF_RANGE',
@@ -391,7 +401,7 @@ interface CaseResult {
     cycles: ActualCycle[]
     phases: ActualPhase[]
     phasesAll: ActualPhase[]
-    anomalies: { code: string; atOffsetMs: number; source: string }[]
+    anomalies: { code: string; atOffsetMs: number; severity: string; source: string }[]
     quality: DataQuality
     eventCountInDb: number
   } | null
@@ -524,7 +534,12 @@ async function runCase(db: SqlDatabase, c: GoldenCase, base: number): Promise<Ca
 
   const anomalies = runtime.anomalies
     .filter((a) => KNOWN_CODES.has(a.code))
-    .map((a) => ({ code: a.code, atOffsetMs: Math.round(a.ts - base), source: a.source }))
+    .map((a) => ({
+      code: a.code,
+      atOffsetMs: Math.round(a.ts - base),
+      severity: a.severity,
+      source: a.source,
+    }))
 
   /* ------------------------------ 逐字段比较 ------------------------------ */
 
@@ -556,15 +571,30 @@ async function runCase(db: SqlDatabase, c: GoldenCase, base: number): Promise<Ca
     if (e.metricValueMs !== a.metricValueMs) {
       push(`cycles[${i}].metricValueMs`, e.metricValueMs, a.metricValueMs, `golden metricKey=${e.metricKey}`)
     }
+    // Gate 3 补强 ①：指标口径（metricKey）必须比对（golden → production 映射见 GOLDEN_METRIC_KEY）
+    const expectedMetricKey = GOLDEN_METRIC_KEY[e.metricKey] ?? e.metricKey
+    if (expectedMetricKey !== a.metricKey) {
+      push(
+        `cycles[${i}].metricKey`,
+        e.metricKey,
+        a.metricKey,
+        `golden=${e.metricKey} → 生产字段应为 ${expectedMetricKey}`,
+      )
+    }
     if (e.status !== a.status) push(`cycles[${i}].status`, e.status, a.status)
     const eCodes = [...(e.anomalyCodes ?? [])].sort().join(',')
     const aCodes = [...(a.anomalyCodes ?? [])].sort().join(',')
     if (eCodes !== aCodes) push(`cycles[${i}].anomalyCodes`, eCodes, aCodes)
-    if (e.ruleVersion && a.ruleVersion && e.ruleVersion !== a.ruleVersion) {
-      push(`cycles[${i}].ruleVersion`, e.ruleVersion, a.ruleVersion)
+    // Gate 3 补强 ⑤：期望指定规则版本时，实际缺版本（null）同样计为差异，不得静默跳过
+    if (e.ruleVersion != null && e.ruleVersion !== a.ruleVersion) {
+      push(`cycles[${i}].ruleVersion`, e.ruleVersion, a.ruleVersion ?? null, '期望版本缺失也计为差异')
     }
   }
 
+  // 2) 阶段：数量 + 全索引全字段（Gate 3 补强 ④）
+  if (c.expectedPhases.length !== phases.length) {
+    push('phases.count', c.expectedPhases.length, phases.length, '阶段数量不一致')
+  }
   // 2) 阶段序列（phase + 起点 + 终点 + inferred）
   const ePhaseKeys = c.expectedPhases.map((p) => `${p.phase}@${p.enterOffsetMs}`)
   const aPhaseKeys = phases.map((p) => `${p.phase}@${p.enterOffsetMs}`)
@@ -572,12 +602,26 @@ async function runCase(db: SqlDatabase, c: GoldenCase, base: number): Promise<Ca
     push('phases.sequence', ePhaseKeys.join(' → '), aPhaseKeys.join(' → '), '阶段序列不一致')
   }
   const minPhases = Math.min(c.expectedPhases.length, phases.length)
-  for (let i = 0; i < minPhases; i += 1) {
+  void minPhases
+  for (let i = 0; i < Math.max(c.expectedPhases.length, phases.length); i += 1) {
     const e = c.expectedPhases[i]
     const a = phases[i]
+    if (!e) {
+      push(`phases[${i}]`, null, a, '实际多出阶段')
+      continue
+    }
+    if (!a) {
+      push(`phases[${i}]`, e, null, '实际缺少阶段')
+      continue
+    }
     if (e.phase !== a.phase) push(`phases[${i}].phase`, e.phase, a.phase)
+    if (e.enterOffsetMs !== a.enterOffsetMs) push(`phases[${i}].enterOffsetMs`, e.enterOffsetMs, a.enterOffsetMs)
     if (e.exitOffsetMs !== a.exitOffsetMs) push(`phases[${i}].exitOffsetMs`, e.exitOffsetMs, a.exitOffsetMs)
     if (e.inferred !== a.inferred) push(`phases[${i}].inferred`, e.inferred, a.inferred)
+    // 阶段时长由进入/退出决定，单独比对以暴露"起止都对但时长算错"的实现问题
+    const eDur = e.exitOffsetMs == null ? null : e.exitOffsetMs - e.enterOffsetMs
+    const aDur = a.exitOffsetMs == null ? null : a.exitOffsetMs - a.enterOffsetMs
+    if (eDur !== aDur) push(`phases[${i}].durationMs`, eDur, aDur)
   }
 
   // 3) 虚构阶段：出现预期中没有任何证据支撑的阶段
@@ -586,15 +630,39 @@ async function runCase(db: SqlDatabase, c: GoldenCase, base: number): Promise<Ca
   )
   if (phantom.length > 0) push('phases.phantom', [], phantom.map((p) => p.phase), '出现无点位支撑的阶段')
 
-  // 4) 异常集合
+  // 4) 异常：码集合（原有）+ 次数 + 时间 + 严重度（Gate 3 补强 ③）
   const eAnom = [...new Set(c.expectedAnomalies.map((a) => a.code))].sort().join(',')
   const aAnom = [...new Set(anomalies.map((a) => a.code))].sort().join(',')
   if (eAnom !== aAnom) push('anomalies.codes', eAnom, aAnom)
+  if (c.expectedAnomalies.length !== anomalies.length) {
+    push('anomalies.count', c.expectedAnomalies.length, anomalies.length, '异常条目数（含重复码）')
+  }
+  const eTriples = c.expectedAnomalies
+    .map((a) => `${a.code}@${a.atOffsetMs}:${a.severity}`)
+    .sort()
+    .join(' | ')
+  const aTriples = anomalies
+    .map((a) => `${a.code}@${a.atOffsetMs}:${a.severity}`)
+    .sort()
+    .join(' | ')
+  if (eTriples !== aTriples) push('anomalies.detail', eTriples, aTriples, '码@时刻:严重度 多重集')
 
-  // 5) 质量
-  const cycleQuality = cycles.length > 0 ? cycles[0].quality : null
-  if (cycleQuality !== null && cycleQuality !== c.expectedQuality) {
-    push('quality', c.expectedQuality, cycleQuality, '首个周期质量')
+  // 5) 质量：**每个**周期都比（Gate 3 补强 ②），并比较分布
+  for (let i = 0; i < Math.min(c.expectedCycles.length, cycles.length); i += 1) {
+    if (cycles[i].quality !== c.expectedQuality) {
+      push(`cycles[${i}].quality`, c.expectedQuality, cycles[i].quality, '逐周期质量')
+    }
+  }
+  const qualityDistribution = cycles.reduce<Record<string, number>>((acc, cy) => {
+    acc[cy.quality] = (acc[cy.quality] ?? 0) + 1
+    return acc
+  }, {})
+  const expectedDistribution = cycles.length > 0 ? `${c.expectedQuality}×${c.expectedCycles.length}` : ''
+  const actualDistribution = Object.entries(qualityDistribution)
+    .map(([k, v]) => `${k}×${v}`)
+    .join(',')
+  if (cycles.length > 0 && actualDistribution !== expectedDistribution) {
+    push('quality.distribution', expectedDistribution, actualDistribution, '质量分布')
   }
 
   // 6) 去重：重复投递必须被吸收（不产生第二段动作）
@@ -701,7 +769,7 @@ async function runCase(db: SqlDatabase, c: GoldenCase, base: number): Promise<Ca
       phases,
       phasesAll,
       anomalies,
-      quality: cycleQuality ?? 'good',
+      quality: (cycles[0]?.quality ?? 'good') as DataQuality,
       eventCountInDb: stored.length,
     },
     replay,
@@ -714,16 +782,25 @@ async function runCase(db: SqlDatabase, c: GoldenCase, base: number): Promise<Ca
 /* 主流程                                                              */
 /* ------------------------------------------------------------------ */
 
+/** 固定基准时刻（UTC 2026-01-05 06:00:00）。仅用于 Golden Case 物化，不表示真实采集时间。 */
+const BASE_MS = Date.UTC(2026, 0, 5, 6, 0, 0)
+
 const PG_URL = loadPgUrl('FORGEPULSE_PG_URL')
 const cases = loadCases()
 const results: CaseResult[] = []
 
+const releaseLock = acquireTestDbLock('verify:p005.3.1')
 const db = await openDatabase(PG_URL)
 let fatal: string | null = null
 try {
   await resetTestDb(db)
   mkdirSync(EVIDENCE_DIR, { recursive: true })
-  const base = Date.now() - 3 * 3600_000
+  /**
+   * Gate 3 补强（证据可复现）：使用**固定基准时刻**而不是 Date.now()。
+   * 否则 cycleKey / cycleFingerprint 含绝对时间戳，同一实现两次运行的证据字节不同，
+   * 无法用 diff 证明"预期未变、实现未变"。固定基准使证据可逐字节复现。
+   */
+  const base = BASE_MS
 
   for (const c of cases) {
     try {
@@ -746,6 +823,7 @@ try {
   fatal = String(err instanceof Error ? err.message : err)
 } finally {
   await db.close()
+  releaseLock()
 }
 
 /* ------------------------------ 写证据 ------------------------------ */

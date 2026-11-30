@@ -41,7 +41,7 @@
   "replay": {
     "status": "completed",
     "verificationStatus": "consistent",
-    "cycleFingerprint": "5543eb078db6ba8ee9153d797ffa1b29c0de7747fd1eb41f6d9e8db0e291e4c7",
+    "cycleFingerprint": "40df5b88c9885502ef7eae2b3940a89c2bc34fe50bb71905ac714a416d648938",
     "liveCompared": true,
     "liveCycles": 1,
     "replayCycles": 1,

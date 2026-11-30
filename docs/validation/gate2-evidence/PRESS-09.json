@@ -45,6 +45,13 @@
       "expected": 6000,
       "actual": 3200,
       "note": ""
+    },
+    {
+      "caseId": "PRESS-09",
+      "field": "phases[2].durationMs",
+      "expected": 3600,
+      "actual": 800,
+      "note": ""
     }
   ],
   "actual": {
@@ -161,7 +168,7 @@
   "replay": {
     "status": "completed",
     "verificationStatus": "consistent",
-    "cycleFingerprint": "a7a5ab1f7bd0c88b7bc0d29ec5f92987d2d0a8e2e538e1b21464f86124abf25f",
+    "cycleFingerprint": "502ce893d4f4b49ec71db9ae3f383389cbd6fd2d848409910caec58f5f835f35",
     "liveCompared": true,
     "liveCycles": 1,
     "replayCycles": 1,
