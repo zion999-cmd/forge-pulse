@@ -89,6 +89,10 @@ export const ISSUE_CODES = {
   PROCESS_POLICY_INVALID: 'PROCESS_POLICY_INVALID',
   EFFECTIVE_INTERVAL_INVALID: 'EFFECTIVE_INTERVAL_INVALID',
   EFFECTIVE_INTERVAL_OVERLAP: 'EFFECTIVE_INTERVAL_OVERLAP',
+  /** F02：编译未指定目标设备身份 */
+  EQUIPMENT_ID_MISSING: 'EQUIPMENT_ID_MISSING',
+  /** F02：绑定点位存在但不属于目标设备（跨设备错绑） */
+  SIGNAL_POINT_NOT_OWNED: 'SIGNAL_POINT_NOT_OWNED',
 } as const
 
 export type IssueCode = (typeof ISSUE_CODES)[keyof typeof ISSUE_CODES]
@@ -399,6 +403,8 @@ export interface CompiledOperatingState {
 export interface CompiledProcessPlan {
   profileVersionId: string
   templateId: string
+  /** F02：本次编译的目标设备身份（设备实例隔离的锚点） */
+  equipmentId: string
   schemaVersion: number
   /** 已解析的设备身份与角色→逻辑点位绑定（不含物理通道地址） */
   resolvedRoles: readonly ResolvedRole[]
@@ -692,6 +698,7 @@ export function validateProcessProfile(raw: unknown): ProfileValidationResult {
   const actions = raw.actions as unknown[]
   const cycles = raw.cycles as unknown[]
   const states = raw.operatingStates as unknown[]
+  const metricRefs = Array.isArray(raw.metricReferences) ? (raw.metricReferences as unknown[]) : []
 
   /* 角色 */
   const roleKeys = new Map<string, number>()
@@ -771,7 +778,202 @@ export function validateProcessProfile(raw: unknown): ProfileValidationResult {
   idsOf(cycles, 'cycleId', '周期', 'cycles')
   idsOf(states, 'stateKey', '运行状态', 'operatingStates')
 
+  // F01：M2–M4 必需字段与数组元素类型的完整校验（不仅检查 ID）
+  phases.forEach((entry, index) => validatePhaseFields(entry, `phases[${index}]`, out))
+  actions.forEach((entry, index) => validateActionFields(entry, `actions[${index}]`, out))
+  cycles.forEach((entry, index) => validateCycleFields(entry, `cycles[${index}]`, out))
+  states.forEach((entry, index) => validateOperatingStateFields(entry, `operatingStates[${index}]`, out))
+  metricRefs.forEach((entry, index) => validateMetricReferenceFields(entry, `metricReferences[${index}]`, out))
+
   if (out.failed) return { profile: null, issues: out.issues }
 
   return { profile: raw as unknown as ProcessProfileVersion, issues: out.issues }
+}
+
+/* ------------------------------------------------------------------ */
+/* F01 · 字段级校验                                                    */
+/* ------------------------------------------------------------------ */
+
+const isStringArray = (value: unknown): value is string[] =>
+  Array.isArray(value) && value.every((item) => typeof item === 'string' && item.trim().length > 0)
+
+function validatePhaseFields(raw: unknown, path: string, out: IssueCollector): void {
+  if (!isObject(raw)) return // 对象性已在 idsOf 中报错
+  const field = (name: string, ok: boolean, message: string) => {
+    if (!ok) out.error(ISSUE_CODES.PROFILE_FIELD_INVALID, `${path}.${name}`, message)
+  }
+  field('name', isNonEmptyString(raw.name), 'name 必须是非空字符串')
+  field('startConditionId', isNonEmptyString(raw.startConditionId), 'startConditionId 必须是非空字符串')
+  field('endConditionId', isNonEmptyString(raw.endConditionId), 'endConditionId 必须是非空字符串')
+  if (raw.abortConditionId !== undefined) {
+    field('abortConditionId', isNonEmptyString(raw.abortConditionId), 'abortConditionId 必须是非空字符串')
+  }
+  field('completionPolicy', oneOf(COMPLETION_POLICIES, raw.completionPolicy), `completionPolicy 必须是 ${COMPLETION_POLICIES.join('/')}`)
+  field('timeoutPolicy', oneOf(TIMEOUT_POLICIES, raw.timeoutPolicy), `timeoutPolicy 必须是 ${TIMEOUT_POLICIES.join('/')}`)
+  field('observability', oneOf(OBSERVABILITY_KINDS, raw.observability), `observability 必须是 ${OBSERVABILITY_KINDS.join('/')}`)
+  if (raw.maxDurationMs !== undefined) {
+    field('maxDurationMs', isPositiveInt(raw.maxDurationMs), 'maxDurationMs 必须是正整数毫秒')
+  }
+  if (raw.requiredEvidenceRoles !== undefined) {
+    field('requiredEvidenceRoles', isStringArray(raw.requiredEvidenceRoles), 'requiredEvidenceRoles 必须是非空字符串数组')
+  }
+  field('metricDefinitionIds', isStringArray(raw.metricDefinitionIds), 'metricDefinitionIds 必须是非空字符串数组（可为空数组）')
+  if (Array.isArray(raw.metricDefinitionIds) && !raw.metricDefinitionIds.every((m) => typeof m === 'string')) {
+    out.error(ISSUE_CODES.PROFILE_FIELD_INVALID, `${path}.metricDefinitionIds`, 'metricDefinitionIds 元素必须是字符串')
+  }
+}
+
+function validateActionFields(raw: unknown, path: string, out: IssueCollector): void {
+  if (!isObject(raw)) return
+  const field = (name: string, ok: boolean, message: string) => {
+    if (!ok) out.error(ISSUE_CODES.PROFILE_FIELD_INVALID, `${path}.${name}`, message)
+  }
+  field('name', isNonEmptyString(raw.name), 'name 必须是非空字符串')
+  field('startConditionId', isNonEmptyString(raw.startConditionId), 'startConditionId 必须是非空字符串')
+  field('endConditionId', isNonEmptyString(raw.endConditionId), 'endConditionId 必须是非空字符串')
+  field('requiredPhaseIds', isStringArray(raw.requiredPhaseIds), 'requiredPhaseIds 必须是非空字符串数组')
+  field('countable', typeof raw.countable === 'boolean', 'countable 必须是 boolean')
+  field('evidencePolicy', oneOf(EVIDENCE_POLICIES, raw.evidencePolicy), `evidencePolicy 必须是 ${EVIDENCE_POLICIES.join('/')}`)
+  field('overlapPolicy', oneOf(OVERLAP_POLICIES, raw.overlapPolicy), `overlapPolicy 必须是 ${OVERLAP_POLICIES.join('/')}`)
+}
+
+function validateCycleFields(raw: unknown, path: string, out: IssueCollector): void {
+  if (!isObject(raw)) return
+  const field = (name: string, ok: boolean, message: string) => {
+    if (!ok) out.error(ISSUE_CODES.PROFILE_FIELD_INVALID, `${path}.${name}`, message)
+  }
+  field('name', isNonEmptyString(raw.name), 'name 必须是非空字符串')
+  field('startConditionId', isNonEmptyString(raw.startConditionId), 'startConditionId 必须是非空字符串')
+  field('completionConditionId', isNonEmptyString(raw.completionConditionId), 'completionConditionId 必须是非空字符串')
+  field('requiredActionIds', isStringArray(raw.requiredActionIds), 'requiredActionIds 必须是非空字符串数组')
+  if (raw.optionalActionIds !== undefined) {
+    field('optionalActionIds', isStringArray(raw.optionalActionIds), 'optionalActionIds 必须是非空字符串数组')
+  }
+  field('incompletePolicy', oneOf(TIMEOUT_POLICIES, raw.incompletePolicy), `incompletePolicy 必须是 ${TIMEOUT_POLICIES.join('/')}`)
+  field('countingPolicy', oneOf(COUNTING_POLICIES, raw.countingPolicy), `countingPolicy 必须是 ${COUNTING_POLICIES.join('/')}`)
+  if (raw.quantityPerCycle !== undefined) {
+    field('quantityPerCycle', isFiniteNumber(raw.quantityPerCycle) && raw.quantityPerCycle >= 0, 'quantityPerCycle 必须是非负有限数值')
+  }
+  field('overlapPolicy', oneOf(OVERLAP_POLICIES, raw.overlapPolicy), `overlapPolicy 必须是 ${OVERLAP_POLICIES.join('/')}`)
+  field('evidencePolicy', oneOf(EVIDENCE_POLICIES, raw.evidencePolicy), `evidencePolicy 必须是 ${EVIDENCE_POLICIES.join('/')}`)
+}
+
+function validateOperatingStateFields(raw: unknown, path: string, out: IssueCollector): void {
+  if (!isObject(raw)) return
+  const field = (name: string, ok: boolean, message: string) => {
+    if (!ok) out.error(ISSUE_CODES.PROFILE_FIELD_INVALID, `${path}.${name}`, message)
+  }
+  field('name', isNonEmptyString(raw.name), 'name 必须是非空字符串')
+  field('entryConditionId', isNonEmptyString(raw.entryConditionId), 'entryConditionId 必须是非空字符串')
+  field('exitConditionId', isNonEmptyString(raw.exitConditionId), 'exitConditionId 必须是非空字符串')
+  field('priority', isFiniteNumber(raw.priority), 'priority 必须是有限数值')
+  field('sourcePolicy', oneOf(SOURCE_POLICIES, raw.sourcePolicy), `sourcePolicy 必须是 ${SOURCE_POLICIES.join('/')}`)
+  field('unknownPolicy', oneOf(STATE_UNKNOWN_POLICIES, raw.unknownPolicy), `unknownPolicy 必须是 ${STATE_UNKNOWN_POLICIES.join('/')}`)
+  field('evidenceRequirement', isObject(raw.evidenceRequirement), 'evidenceRequirement 必须是对象')
+  if (isObject(raw.evidenceRequirement)) {
+    const requirement = raw.evidenceRequirement
+    field(
+      'evidenceRequirement.requiredRoles',
+      isStringArray(requirement.requiredRoles),
+      'evidenceRequirement.requiredRoles 必须是非空字符串数组',
+    )
+  }
+}
+
+function validateMetricReferenceFields(raw: unknown, path: string, out: IssueCollector): void {
+  if (!isObject(raw)) {
+    out.error(ISSUE_CODES.PROFILE_FIELD_INVALID, path, '指标引用必须是对象')
+    return
+  }
+  const field = (name: string, ok: boolean, message: string) => {
+    if (!ok) out.error(ISSUE_CODES.PROFILE_FIELD_INVALID, `${path}.${name}`, message)
+  }
+  field('metricId', isNonEmptyString(raw.metricId), 'metricId 必须是非空字符串')
+  field('name', isNonEmptyString(raw.name), 'name 必须是非空字符串')
+  field('unit', oneOf(METRIC_UNITS, raw.unit), `unit 必须是 ${METRIC_UNITS.join('/')}`)
+  field('formulaKey', isNonEmptyString(raw.formulaKey), 'formulaKey 必须是非空字符串')
+}
+
+/* ------------------------------------------------------------------ */
+/* F01 · 外部输入结构校验（roleBindings / signalCapabilities / 时间线）  */
+/* ------------------------------------------------------------------ */
+
+export interface StructureValidationResult<T> {
+  items: readonly T[] | null
+  issues: readonly ValidationIssue[]
+}
+
+function validateArray<T>(
+  raw: unknown,
+  label: string,
+  perItem: (entry: unknown, path: string, out: IssueCollector) => boolean,
+): StructureValidationResult<T> {
+  const out = new IssueCollector()
+  if (!Array.isArray(raw)) {
+    out.error(ISSUE_CODES.PROFILE_FIELD_INVALID, label, `${label} 必须是数组`)
+    return { items: null, issues: out.issues }
+  }
+  const items: T[] = []
+  raw.forEach((entry, index) => {
+    const path = `${label}[${index}]`
+    if (!isObject(entry)) {
+      out.error(ISSUE_CODES.PROFILE_FIELD_INVALID, path, `${label} 元素必须是对象`)
+      return
+    }
+    if (perItem(entry, path, out)) items.push(entry as T)
+  })
+  return out.failed ? { items: null, issues: out.issues } : { items, issues: out.issues }
+}
+
+const nonEmptyStringField = (entry: Record<string, unknown>, name: string, path: string, out: IssueCollector): void => {
+  if (!isNonEmptyString(entry[name])) {
+    out.error(ISSUE_CODES.PROFILE_FIELD_INVALID, `${path}.${name}`, `${name} 必须是非空字符串`)
+  }
+}
+
+export function validateRoleBindingsInput(raw: unknown): StructureValidationResult<RoleBinding> {
+  return validateArray<RoleBinding>(raw, 'roleBindings', (entry, path, out) => {
+    const record = entry as Record<string, unknown>
+    for (const field of ['bindingId', 'equipmentId', 'profileVersionId', 'roleKey', 'pointId'] as const) {
+      nonEmptyStringField(record, field, path, out)
+    }
+    return true
+  })
+}
+
+export function validateSignalCapabilitiesInput(raw: unknown): StructureValidationResult<SignalCapability> {
+  return validateArray<SignalCapability>(raw, 'signalCapabilities', (entry, path, out) => {
+    const record = entry as Record<string, unknown>
+    nonEmptyStringField(record, 'pointId', path, out)
+    nonEmptyStringField(record, 'equipmentId', path, out)
+    if (!oneOf(SIGNAL_TYPES, record.signalType)) {
+      out.error(ISSUE_CODES.PROFILE_FIELD_INVALID, `${path}.signalType`, `signalType 必须是 ${SIGNAL_TYPES.join('/')}`)
+    }
+    if (record.unit !== undefined && !isNonEmptyString(record.unit)) {
+      out.error(ISSUE_CODES.PROFILE_FIELD_INVALID, `${path}.unit`, 'unit 必须是非空字符串')
+    }
+    if (record.sampleMode !== undefined && !oneOf(SAMPLE_MODES, record.sampleMode)) {
+      out.error(ISSUE_CODES.PROFILE_FIELD_INVALID, `${path}.sampleMode`, `sampleMode 必须是 ${SAMPLE_MODES.join('/')}`)
+    }
+    if (record.calibrated !== undefined && typeof record.calibrated !== 'boolean') {
+      out.error(ISSUE_CODES.PROFILE_FIELD_INVALID, `${path}.calibrated`, 'calibrated 必须是 boolean')
+    }
+    return true
+  })
+}
+
+export function validateEffectiveTimelineInput(raw: unknown): StructureValidationResult<EquipmentProcessAssignment> {
+  return validateArray<EquipmentProcessAssignment>(raw, 'effectiveTimeline', (entry, path, out) => {
+    const record = entry as Record<string, unknown>
+    for (const field of ['assignmentId', 'equipmentId', 'profileVersionId'] as const) {
+      nonEmptyStringField(record, field, path, out)
+    }
+    if (!isFiniteNumber(record.effectiveFrom)) {
+      out.error(ISSUE_CODES.PROFILE_FIELD_INVALID, `${path}.effectiveFrom`, 'effectiveFrom 必须是有限数值')
+    }
+    if (record.effectiveTo !== null && record.effectiveTo !== undefined && !isFiniteNumber(record.effectiveTo)) {
+      out.error(ISSUE_CODES.PROFILE_FIELD_INVALID, `${path}.effectiveTo`, 'effectiveTo 必须是有限数值或 null')
+    }
+    return true
+  })
 }

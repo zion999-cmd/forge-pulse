@@ -65,8 +65,10 @@ function toCanonical(value: unknown, path: string, seen: WeakSet<object>): Canon
   seen.add(obj)
   const result: { [key: string]: CanonicalValue } = {}
   for (const key of Object.keys(obj).sort()) {
-    const child = obj[key]
-    if (child === undefined) continue // 省略等价于不存在，避免键顺序/写法差异影响摘要
+    const raw = obj[key]
+    if (raw === undefined) continue // 省略等价于不存在，避免键顺序/写法差异影响摘要
+    // F04：集合语义数组在任意嵌套层级都排序（`sequence.conditions` 不在此集合，保持顺序）
+    const child = SET_ARRAY_KEYS.has(key) ? sortSet(raw) : raw
     result[key] = toCanonical(child, `${path}.${key}`, seen)
   }
   seen.delete(obj)
@@ -100,17 +102,30 @@ function canonicalizeCondition(condition: ConditionDefinition): CanonicalValue {
   return toCanonical(asRecord, `$.conditions.${condition.conditionId}`, new WeakSet())
 }
 
-function canonicalizeDefinitions<T extends object>(list: readonly T[], path: string): CanonicalValue {
-  return list.map((entry, index) => {
-    const record: Record<string, unknown> = { ...(entry as Record<string, unknown>) }
-    for (const key of Object.keys(record)) {
-      if (SET_ARRAY_KEYS.has(key)) record[key] = sortSet(record[key])
-    }
-    return toCanonical(record, `${path}[${index}]`, new WeakSet())
-  })
+function canonicalizeDefinitions<T extends object>(
+  list: readonly T[],
+  path: string,
+  idOf: (entry: T) => string,
+): CanonicalValue {
+  // F04：定义数组按稳定 ID 排序（声明顺序不属于业务语义）
+  return [...list]
+    .sort((a, b) => {
+      const ia = idOf(a)
+      const ib = idOf(b)
+      return ia < ib ? -1 : ia > ib ? 1 : 0
+    })
+    .map((entry, index) => {
+      const record: Record<string, unknown> = { ...(entry as Record<string, unknown>) }
+      for (const key of Object.keys(record)) {
+        if (SET_ARRAY_KEYS.has(key)) record[key] = sortSet(record[key])
+      }
+      return toCanonical(record, `${path}[${index}]`, new WeakSet())
+    })
 }
 
 export interface CanonicalInputs {
+  /** F02/F04：目标设备身份参与摘要（同一 Profile 在不同设备上摘要不同） */
+  equipmentId: string
   profile: ProcessProfileVersion
   roleBindings: readonly RoleBinding[]
   signalCapabilities: readonly SignalCapability[]
@@ -123,21 +138,32 @@ export interface CanonicalInputs {
  * 排除 `contentDigest` 自身。
  */
 export function buildDigestInput(inputs: CanonicalInputs): string {
-  const { profile, roleBindings, signalCapabilities, effectiveTimeline } = inputs
+  const { equipmentId, profile, roleBindings, signalCapabilities, effectiveTimeline } = inputs
   const { contentDigest: _ignored, ...profileRest } = profile as unknown as Record<string, unknown>
   void _ignored
 
   const payload: CanonicalValue = {
+    equipmentId,
     profile: {
       ...toCanonical({}, '$', new WeakSet()) as Record<string, CanonicalValue>,
       ...(toCanonical(profileRest, '$.profile', new WeakSet()) as Record<string, CanonicalValue>),
-      roles: canonicalizeDefinitions(profile.roles, '$.profile.roles'),
-      conditions: profile.conditions.map(canonicalizeCondition),
-      phases: canonicalizeDefinitions(profile.phases, '$.profile.phases'),
-      actions: canonicalizeDefinitions(profile.actions, '$.profile.actions'),
-      cycles: canonicalizeDefinitions(profile.cycles, '$.profile.cycles'),
-      operatingStates: canonicalizeDefinitions(profile.operatingStates, '$.profile.operatingStates'),
-      metricReferences: canonicalizeDefinitions(profile.metricReferences ?? [], '$.profile.metricReferences'),
+      roles: canonicalizeDefinitions(profile.roles, '$.profile.roles', (role) => role.roleKey),
+      conditions: [...profile.conditions]
+        .sort((a, b) => (a.conditionId < b.conditionId ? -1 : a.conditionId > b.conditionId ? 1 : 0))
+        .map(canonicalizeCondition),
+      phases: canonicalizeDefinitions(profile.phases, '$.profile.phases', (phase) => phase.phaseId),
+      actions: canonicalizeDefinitions(profile.actions, '$.profile.actions', (action) => action.actionId),
+      cycles: canonicalizeDefinitions(profile.cycles, '$.profile.cycles', (cycle) => cycle.cycleId),
+      operatingStates: canonicalizeDefinitions(
+        profile.operatingStates,
+        '$.profile.operatingStates',
+        (state) => state.stateKey,
+      ),
+      metricReferences: canonicalizeDefinitions(
+        profile.metricReferences ?? [],
+        '$.profile.metricReferences',
+        (metric) => metric.metricId,
+      ),
     },
     roleBindings: [...roleBindings]
       .map((binding) => ({

@@ -71,14 +71,18 @@ function deepFreeze<T>(value: T): T {
 
 const clone = <T>(value: T): T => structuredClone(value)
 
-function compile(input: {
+interface CompileInput {
   profile: ProcessProfileVersion
   roleBindings: readonly RoleBinding[]
   signalCapabilities: readonly SignalCapability[]
   effectiveTimeline: readonly EquipmentProcessAssignment[]
-}): CompileResult {
+}
+
+/** F02：编译必须锚定目标设备；未显式传入时使用样例设备 */
+function compile(input: CompileInput, equipmentId = 'eq-press-01'): CompileResult {
   return compileProcessProfile(input.profile, input.roleBindings, input.signalCapabilities, input.effectiveTimeline, {
     digest: sha256,
+    equipmentId,
   })
 }
 
@@ -189,12 +193,15 @@ await scenario('V04', '非法枚举与缺失字段被阻断', () => {
 await scenario('V05', 'M1 十类条件全部被接受', () => {
   const fx = fixtures.allTenConditionTypes()
   const result = expectOk(
-    compile({
-      profile: clone(fx.profile),
-      roleBindings: clone(fx.roleBindings),
-      signalCapabilities: clone(fx.signalCapabilities),
-      effectiveTimeline: clone(fx.effectiveTimeline),
-    }),
+    compile(
+      {
+        profile: clone(fx.profile),
+        roleBindings: clone(fx.roleBindings),
+        signalCapabilities: clone(fx.signalCapabilities),
+        effectiveTimeline: clone(fx.effectiveTimeline),
+      },
+      fx.equipmentId,
+    ),
   )
   const types = new Set(result.plan.compiledConditions.map((c) => c.type))
   const expected = [
@@ -399,7 +406,8 @@ await scenario('V16', '策略取值与组合非法被阻断', () => {
     },
   ]
   const withBadState = { ...input.profile, operatingStates: states } as unknown as ProcessProfileVersion
-  expectFail(compile({ ...input, profile: withBadState }), 'PROCESS_POLICY_INVALID', 'operatingStates[0].sourcePolicy')
+  // 枚举取值非法由结构校验拦截（F01 后结构校验更严格）
+  expectFail(compile({ ...input, profile: withBadState }), 'PROFILE_FIELD_INVALID', 'operatingStates[0].sourcePolicy')
 
   const withBadCounting = {
     ...input.profile,
@@ -520,12 +528,15 @@ await scenario('V22', '有业务意义的顺序改变会改变摘要（sequence 
 await scenario('V23', 'AC-05 第三类设备零专用代码编译成功', () => {
   const fx = fixtures.thirdKindDevice()
   const result = expectOk(
-    compile({
-      profile: clone(fx.profile),
-      roleBindings: clone(fx.roleBindings),
-      signalCapabilities: clone(fx.signalCapabilities),
-      effectiveTimeline: clone(fx.effectiveTimeline),
-    }),
+    compile(
+      {
+        profile: clone(fx.profile),
+        roleBindings: clone(fx.roleBindings),
+        signalCapabilities: clone(fx.signalCapabilities),
+        effectiveTimeline: clone(fx.effectiveTimeline),
+      },
+      fx.equipmentId,
+    ),
   )
   const source = readProcessSources()
   const forbidden = ['press', 'welder', "from './derive'", 'EquipmentKind', 'RuleConfig']
@@ -581,12 +592,15 @@ await scenario('V25', '与旧引擎严格隔离（不引用 derive/RuleConfig，
     'compiledOperatingStates',
     'compiledPhases',
     'effectiveTimeline',
+    'equipmentId',
     'evaluationOrder',
     'profileVersionId',
     'resolvedRoles',
     'schemaVersion',
     'templateId',
-  ].join(',')
+  ]
+    .sort()
+    .join(',')
   assert(keys === expected, `计划字段与契约不符：${keys}`)
   assert(!('phases' in plan) && !('cycles' in plan), '计划中不得包含运行时阶段/周期结果')
   return '计划仅含编译产物（无 phases/cycles 实例），模块无旧引擎导入'
@@ -610,6 +624,430 @@ await scenario('V26', '纯函数：输入不被修改、无隐藏状态、不触
 })
 
 /* ================================================================== */
+/* R01 · F01 完整运行时结构校验（负向反例）                              */
+/* ================================================================== */
+
+await scenario('F01-1', '缺少 requiredPhaseIds / requiredActionIds 被结构化阻断', () => {
+  const input = pressInput()
+  const actions = [{ ...(input.profile.actions[0] as unknown as Record<string, unknown>) }]
+  delete actions[0].requiredPhaseIds
+  const missingPhaseRefs = compile({ ...input, profile: { ...input.profile, actions } as unknown as ProcessProfileVersion })
+  expectFail(missingPhaseRefs, 'PROFILE_FIELD_INVALID', 'actions[0].requiredPhaseIds')
+
+  const cycles = [{ ...(input.profile.cycles[0] as unknown as Record<string, unknown>) }]
+  delete cycles[0].requiredActionIds
+  const missingActionRefs = compile({ ...input, profile: { ...input.profile, cycles } as unknown as ProcessProfileVersion })
+  expectFail(missingActionRefs, 'PROFILE_FIELD_INVALID', 'cycles[0].requiredActionIds')
+  return '缺少 requiredPhaseIds / requiredActionIds → PROFILE_FIELD_INVALID（定位到字段）'
+})
+
+await scenario('F01-2', 'metricDefinitionIds / requiredRoles 元素类型错误被阻断', () => {
+  const input = pressInput()
+
+  // metricDefinitionIds 元素非字符串
+  const phases = input.profile.phases.map((phase, index) =>
+    index === 0 ? ({ ...phase, metricDefinitionIds: ['m-stroke', 42] } as unknown as typeof phase) : phase,
+  )
+  expectFail(
+    compile({ ...input, profile: { ...input.profile, phases } as ProcessProfileVersion }),
+    'PROFILE_FIELD_INVALID',
+    'phases[0].metricDefinitionIds',
+  )
+
+  // metricDefinitionIds 不是数组
+  const phases2 = input.profile.phases.map((phase, index) =>
+    index === 0 ? ({ ...phase, metricDefinitionIds: 'm-stroke' } as unknown as typeof phase) : phase,
+  )
+  expectFail(
+    compile({ ...input, profile: { ...input.profile, phases: phases2 } as ProcessProfileVersion }),
+    'PROFILE_FIELD_INVALID',
+    'phases[0].metricDefinitionIds',
+  )
+
+  // 运行状态 requiredRoles 不是字符串数组
+  const states = [
+    {
+      stateKey: 'RUNNING',
+      name: '运行',
+      entryConditionId: 'c-start-rise',
+      exitConditionId: 'c-start-fall',
+      priority: 1,
+      sourcePolicy: 'prefer-confirmed',
+      unknownPolicy: 'unknown',
+      evidenceRequirement: { requiredRoles: 'press.start' },
+    },
+  ]
+  expectFail(
+    compile({ ...input, profile: { ...input.profile, operatingStates: states } as unknown as ProcessProfileVersion }),
+    'PROFILE_FIELD_INVALID',
+    'operatingStates[0].evidenceRequirement.requiredRoles',
+  )
+  return 'metricDefinitionIds / requiredRoles 的类型错误均被阻断（元素类型 + 数组类型）'
+})
+
+await scenario('F01-3', '非法时间线 / 绑定 / 能力结构不抛异常且返回结构化错误', () => {
+  const input = pressInput()
+
+  // 时间线不是数组
+  const notArray = compile({ ...input, effectiveTimeline: 'nope' as unknown as EquipmentProcessAssignment[] })
+  assert(notArray.ok === false, '时间线非数组应失败')
+  expectFail(notArray, 'PROFILE_FIELD_INVALID', 'effectiveTimeline')
+
+  // 时间线元素缺 equipmentId、effectiveFrom 非数值
+  const badRows = compile({
+    ...input,
+    effectiveTimeline: [{ assignmentId: 'a1', profileVersionId: input.profile.profileVersionId, effectiveFrom: 'x' }] as unknown as EquipmentProcessAssignment[],
+  })
+  assert(badRows.ok === false, '时间线字段非法应失败')
+  expectFail(badRows, 'PROFILE_FIELD_INVALID', 'effectiveTimeline[0]')
+
+  // 绑定元素非对象
+  const badBindings = compile({ ...input, roleBindings: [null as unknown as RoleBinding] })
+  expectFail(badBindings, 'PROFILE_FIELD_INVALID', 'roleBindings[0]')
+
+  // 信号能力缺 signalType
+  const badCaps = compile({
+    ...input,
+    signalCapabilities: [{ pointId: 'press01.di01', equipmentId: 'eq-press-01' }] as unknown as SignalCapability[],
+  })
+  expectFail(badCaps, 'PROFILE_FIELD_INVALID', 'signalCapabilities[0].signalType')
+
+  return '时间线/绑定/能力三类非法结构均返回 ok:false + PROFILE_FIELD_INVALID（无异常抛出）'
+})
+
+await scenario('F01-4', '恶意/残缺输入不抛异常（null 元素、非对象、缺失 ID）', () => {
+  const input = pressInput()
+  const cases: { name: string; result: CompileResult }[] = [
+    { name: 'conditions 含 null', result: compile({ ...input, profile: { ...input.profile, conditions: [null] } as unknown as ProcessProfileVersion }) },
+    { name: 'phases 含数字', result: compile({ ...input, profile: { ...input.profile, phases: [7] } as unknown as ProcessProfileVersion }) },
+    { name: 'actions 缺 actionId', result: compile({ ...input, profile: { ...input.profile, actions: [{ name: 'x' }] } as unknown as ProcessProfileVersion }) },
+    { name: 'profile 为 null', result: compile({ ...input, profile: null as unknown as ProcessProfileVersion }) },
+    { name: 'profile 为字符串', result: compile({ ...input, profile: 'nope' as unknown as ProcessProfileVersion }) },
+  ]
+  for (const item of cases) {
+    assert(item.result.ok === false, `${item.name} 应失败而不是成功`)
+    assert(
+      item.result.issues.every((issue) => typeof issue.code === 'string' && typeof issue.path === 'string'),
+      `${item.name} 返回了非结构化错误`,
+    )
+    assert(!('plan' in item.result), `${item.name} 失败结果携带了 plan`)
+  }
+  return `${cases.length} 类恶意/残缺输入均返回结构化失败（无异常、无部分计划）`
+})
+
+/* ================================================================== */
+/* R01 · F02 设备实例绑定隔离                                          */
+/* ================================================================== */
+
+await scenario('F02-1', '同一 Profile 用于设备 A/B：角色解析互不混合', () => {
+  const shared = fixtures.sharedProfileOnTwoDevices()
+  const a = expectOk(
+    compile(
+      {
+        profile: clone(shared.profile),
+        roleBindings: clone(shared.roleBindings),
+        signalCapabilities: clone(shared.signalCapabilities),
+        effectiveTimeline: clone(shared.effectiveTimeline),
+      },
+      shared.equipmentA,
+    ),
+  )
+  const b = expectOk(
+    compile(
+      {
+        profile: clone(shared.profile),
+        roleBindings: clone(shared.roleBindings),
+        signalCapabilities: clone(shared.signalCapabilities),
+        effectiveTimeline: clone(shared.effectiveTimeline),
+      },
+      shared.equipmentB,
+    ),
+  )
+  assert(a.plan.equipmentId === shared.equipmentA, '计划未记录目标设备 A')
+  assert(b.plan.equipmentId === shared.equipmentB, '计划未记录目标设备 B')
+  const pointsA = a.plan.resolvedRoles.map((r) => r.pointId)
+  const pointsB = b.plan.resolvedRoles.map((r) => r.pointId)
+  assert(pointsA.every((p) => p.startsWith('pressA01.')), `设备 A 解析到异设备点位：${pointsA.join(',')}`)
+  assert(pointsB.every((p) => p.startsWith('pressB01.')), `设备 B 解析到异设备点位：${pointsB.join(',')}`)
+  assert(
+    a.plan.resolvedRoles.map((r) => r.roleKey).join() === b.plan.resolvedRoles.map((r) => r.roleKey).join(),
+    '同一 Profile 在 A/B 上的角色集合应一致',
+  )
+  assert(a.plan.canonicalDigest !== b.plan.canonicalDigest, '不同设备摘要应不同')
+  return `A→${pointsA.join(',')} / B→${pointsB.join(',')}；摘要不同`
+})
+
+await scenario('F02-2', '不同设备同 roleKey 不再误报绑定冲突', () => {
+  const shared = fixtures.sharedProfileOnTwoDevices()
+  const result = expectOk(
+    compile(
+      {
+        profile: clone(shared.profile),
+        roleBindings: clone(shared.roleBindings),
+        signalCapabilities: clone(shared.signalCapabilities),
+        effectiveTimeline: clone(shared.effectiveTimeline),
+      },
+      shared.equipmentA,
+    ),
+  )
+  assert(result.plan.resolvedRoles.length === 2, `角色数 ${result.plan.resolvedRoles.length} ≠ 2`)
+  return 'A/B 各有同名角色绑定 → 编译 A 时无 ROLE_BINDING_CONFLICT'
+})
+
+await scenario('F02-3', '跨设备错绑被识别为点位不属于目标设备', () => {
+  const bad = fixtures.crossDeviceMisbinding()
+  const result = compile(
+    {
+      profile: clone(bad.profile),
+      roleBindings: clone(bad.roleBindings),
+      signalCapabilities: clone(bad.signalCapabilities),
+      effectiveTimeline: clone(bad.effectiveTimeline),
+    },
+    bad.equipmentA,
+  )
+  const issues = expectFail(result, 'SIGNAL_POINT_NOT_OWNED', 'roles.press.bottom.pointId')
+  const issue = issues.find((i) => i.code === 'SIGNAL_POINT_NOT_OWNED')
+  assert(issue !== undefined, '未返回 SIGNAL_POINT_NOT_OWNED')
+  assert((issue.relatedIds ?? []).includes('pressB01.di02'), '证据未包含被错绑的点位')
+  return `跨设备错绑 → ${issue.code}（点位 ${(issue.relatedIds ?? []).join(',')}）`
+})
+
+await scenario('F02-4', '未指定目标设备或绑定指向不存在点位被阻断', () => {
+  const input = pressInput()
+  const noEquipment = compileProcessProfile(input.profile, input.roleBindings, input.signalCapabilities, input.effectiveTimeline, {
+    digest: sha256,
+    equipmentId: '',
+  })
+  expectFail(noEquipment, 'EQUIPMENT_ID_MISSING', 'options.equipmentId')
+
+  const ghostPoint = compile({
+    ...input,
+    roleBindings: input.roleBindings.map((binding) =>
+      binding.roleKey === 'press.bottom' ? { ...binding, pointId: 'press01.di99' } : binding,
+    ),
+  })
+  expectFail(ghostPoint, 'SIGNAL_POINT_NOT_FOUND', 'roles.press.bottom.pointId')
+  return '空 equipmentId → EQUIPMENT_ID_MISSING；不存在点位 → SIGNAL_POINT_NOT_FOUND（两种错误可区分）'
+})
+
+/* ================================================================== */
+/* R01 · F03 严格类型与条件语义                                        */
+/* ================================================================== */
+
+await scenario('F03-1', 'edge / threshold 的角色类型受限', () => {
+  const input = pressInput()
+
+  // edge 用于 number 角色
+  const numericRole = {
+    ...input.profile,
+    roles: input.profile.roles.map((role) =>
+      role.roleKey === 'press.start' ? { ...role, signalType: 'number' as const, unit: 'mm' } : role,
+    ),
+  } as unknown as ProcessProfileVersion
+  const numericCaps = input.signalCapabilities.map((capability) =>
+    capability.pointId === 'press01.di01'
+      ? { ...capability, signalType: 'number' as const, unit: 'mm', calibrated: true }
+      : capability,
+  )
+  expectFail(
+    compile({ ...input, profile: numericRole, signalCapabilities: numericCaps }),
+    'SIGNAL_TYPE_MISMATCH',
+    'conditions[0].arguments.role',
+  )
+
+  // threshold 用于 boolean 角色
+  const thresholdOnBoolean = input.profile.conditions.map((condition) =>
+    condition.conditionId === 'c-start-rise'
+      ? ({
+          conditionId: 'c-start-rise',
+          type: 'threshold',
+          arguments: { role: 'press.start', operator: 'gt', value: 1 },
+          onUnknown: 'propagate',
+          schemaVersion: PROCESS_SCHEMA_VERSION,
+        } as never)
+      : condition,
+  )
+  expectFail(
+    compile({ ...input, profile: { ...input.profile, conditions: thresholdOnBoolean } as ProcessProfileVersion }),
+    'SIGNAL_TYPE_MISMATCH',
+    'conditions[0].arguments.role',
+  )
+  return 'edge↛number、threshold↛boolean 均返回 SIGNAL_TYPE_MISMATCH'
+})
+
+await scenario('F03-2', 'level.equals 与角色类型不一致被阻断（禁止隐式转换）', () => {
+  const input = pressInput()
+  const conditions = input.profile.conditions.map((condition) =>
+    condition.conditionId === 'c-bottom-rise'
+      ? ({
+          conditionId: 'c-bottom-rise',
+          type: 'level',
+          arguments: { role: 'press.bottom', equals: 'true' },
+          onUnknown: 'propagate',
+          schemaVersion: PROCESS_SCHEMA_VERSION,
+        } as never)
+      : condition,
+  )
+  const issues = expectFail(
+    compile({ ...input, profile: { ...input.profile, conditions } as ProcessProfileVersion }),
+    'CONDITION_ARGUMENT_INVALID',
+    '.arguments.equals',
+  )
+  const issue = issues.find((i) => i.code === 'CONDITION_ARGUMENT_INVALID')
+  assert(issue !== undefined && /boolean/.test(issue.message), `错误信息未说明类型要求：${issue?.message}`)
+  return 'boolean 角色 + equals="true" → CONDITION_ARGUMENT_INVALID（要求 boolean）'
+})
+
+await scenario('F03-3', 'threshold 需要已声明单位且点位已标定', () => {
+  const input = pressInput()
+  const numericProfile = {
+    ...input.profile,
+    roles: [
+      ...input.profile.roles,
+      { roleKey: 'press.torque', name: '扭矩', signalType: 'number' as const, required: false, unit: 'N·m' },
+    ],
+    conditions: [
+      ...input.profile.conditions,
+      {
+        conditionId: 'c-torque',
+        type: 'threshold',
+        arguments: { role: 'press.torque', operator: 'gt', value: 10 },
+        onUnknown: 'propagate',
+        schemaVersion: PROCESS_SCHEMA_VERSION,
+      },
+    ],
+  } as unknown as ProcessProfileVersion
+
+  const bindings = [
+    ...input.roleBindings,
+    {
+      bindingId: 'bind-torque',
+      equipmentId: 'eq-press-01',
+      profileVersionId: input.profile.profileVersionId,
+      roleKey: 'press.torque',
+      pointId: 'press01.ai01',
+    },
+  ]
+
+  const uncalibrated = compile({
+    ...input,
+    profile: numericProfile,
+    roleBindings: bindings,
+    signalCapabilities: [
+      ...input.signalCapabilities,
+      { pointId: 'press01.ai01', equipmentId: 'eq-press-01', signalType: 'number', unit: 'N·m', calibrated: false },
+    ],
+  })
+  const issues = expectFail(uncalibrated, 'SIGNAL_UNIT_MISMATCH', 'conditions[4].arguments.role')
+  assert(
+    issues.some((i) => /标定/.test(i.message)),
+    `未提示标定要求：${issues.map((i) => i.message).join(' | ')}`,
+  )
+
+  const calibrated = expectOk(
+    compile({
+      ...input,
+      profile: numericProfile,
+      roleBindings: bindings,
+      signalCapabilities: [
+        ...input.signalCapabilities,
+        { pointId: 'press01.ai01', equipmentId: 'eq-press-01', signalType: 'number', unit: 'N·m', calibrated: true },
+      ],
+    }),
+  )
+  assert(calibrated.plan.compiledConditions.some((c) => c.conditionId === 'c-torque'), '标定后 threshold 未被接受')
+  return '未标定 → SIGNAL_UNIT_MISMATCH（含"标定"提示）；已标定 → 编译通过'
+})
+
+await scenario('F03-4', '被条件引用的 optional 角色必须有绑定', () => {
+  const input = pressInput()
+  // 把 press.bottom 改为可选角色，但仍被条件引用
+  const profile = {
+    ...input.profile,
+    roles: input.profile.roles.map((role) => (role.roleKey === 'press.bottom' ? { ...role, required: false } : role)),
+  } as unknown as ProcessProfileVersion
+  const roleBindings = input.roleBindings.filter((binding) => binding.roleKey !== 'press.bottom')
+  const issues = expectFail(compile({ ...input, profile, roleBindings }), 'ROLE_BINDING_MISSING', 'roles.press.bottom')
+  const issue = issues.find((i) => i.code === 'ROLE_BINDING_MISSING')
+  assert(issue !== undefined && /被条件\/证据实际引用/.test(issue.message), `消息未说明"被引用"：${issue?.message}`)
+  return 'optional 角色被条件引用但无绑定 → ROLE_BINDING_MISSING（消息标注引用原因）'
+})
+
+/* ================================================================== */
+/* R01 · F04 规范化与计划确定性                                        */
+/* ================================================================== */
+
+await scenario('F04-1', '定义数组重排不改变计划与摘要', () => {
+  const input = pressInput()
+  const reordered = {
+    ...input.profile,
+    roles: [...input.profile.roles].reverse(),
+    conditions: [...input.profile.conditions].reverse(),
+    phases: [...input.profile.phases].reverse(),
+    actions: [...input.profile.actions].reverse(),
+    cycles: [...input.profile.cycles].reverse(),
+  } as unknown as ProcessProfileVersion
+
+  const before = expectOk(compile(input))
+  const after = expectOk(compile({ ...input, profile: reordered }))
+  assert(before.plan.canonicalDigest === after.plan.canonicalDigest, '数组重排后摘要变化（应为集合语义）')
+  assert(JSON.stringify(before.plan) === JSON.stringify(after.plan), '数组重排后计划不一致')
+  return 'roles/conditions/phases/actions/cycles 逆序 → 计划与摘要完全一致'
+})
+
+await scenario('F04-2', '条件乱序不改变稳定拓扑序', () => {
+  const input = pressInput()
+  const withChain = (reverse: boolean): ProcessProfileVersion => {
+    const chain = [
+      { conditionId: 'c-chain-1', type: 'edge', arguments: { role: 'press.start', direction: 'rising' }, onUnknown: 'propagate', schemaVersion: PROCESS_SCHEMA_VERSION },
+      { conditionId: 'c-chain-2', type: 'not', arguments: { condition: 'c-chain-1' }, onUnknown: 'propagate', schemaVersion: PROCESS_SCHEMA_VERSION },
+      { conditionId: 'c-chain-3', type: 'held-for', arguments: { condition: 'c-chain-2', durationMs: 100 }, onUnknown: 'propagate', schemaVersion: PROCESS_SCHEMA_VERSION },
+    ] as never[]
+    const merged = reverse ? [...chain, ...input.profile.conditions] : [...input.profile.conditions, ...chain]
+    return { ...input.profile, conditions: merged } as unknown as ProcessProfileVersion
+  }
+  const forward = expectOk(compile({ ...input, profile: withChain(false) }))
+  const backward = expectOk(compile({ ...input, profile: withChain(true) }))
+  assert(
+    forward.plan.evaluationOrder.join(',') === backward.plan.evaluationOrder.join(','),
+    `拓扑序不一致：${forward.plan.evaluationOrder.join(',')} vs ${backward.plan.evaluationOrder.join(',')}`,
+  )
+  assert(forward.plan.canonicalDigest === backward.plan.canonicalDigest, '乱序导致摘要变化')
+  const order = forward.plan.evaluationOrder
+  assert(order.indexOf('c-chain-1') < order.indexOf('c-chain-2'), '依赖顺序错误：chain-1 应在 chain-2 之前')
+  assert(order.indexOf('c-chain-2') < order.indexOf('c-chain-3'), '依赖顺序错误：chain-2 应在 chain-3 之前')
+  return `拓扑序稳定：${order.slice(0, 3).join(' → ')} …（含 ${order.length} 个条件）`
+})
+
+await scenario('F04-3', 'sequence 顺序改变与语义变化都必须改变摘要', () => {
+  const input = pressInput()
+  const withSequence = (order: string[]): ProcessProfileVersion =>
+    ({
+      ...input.profile,
+      conditions: [
+        ...input.profile.conditions,
+        {
+          conditionId: 'c-seq',
+          type: 'sequence',
+          arguments: { conditions: order, windowMs: 5000 },
+          onUnknown: 'propagate',
+          schemaVersion: PROCESS_SCHEMA_VERSION,
+        },
+      ],
+    }) as unknown as ProcessProfileVersion
+
+  const a = expectOk(compile({ ...input, profile: withSequence(['c-start-rise', 'c-bottom-rise']) }))
+  const b = expectOk(compile({ ...input, profile: withSequence(['c-bottom-rise', 'c-start-rise']) }))
+  assert(a.plan.canonicalDigest !== b.plan.canonicalDigest, 'sequence 顺序变化未改变摘要')
+
+  // 不同语义：修改 phase.maxDurationMs
+  const phases = input.profile.phases.map((phase, index) => (index === 0 ? { ...phase, maxDurationMs: 12345 } : phase))
+  const c = expectOk(compile({ ...input, profile: { ...input.profile, phases } as ProcessProfileVersion }))
+  assert(a.plan.canonicalDigest !== c.plan.canonicalDigest, '语义变化（maxDurationMs）未改变摘要')
+  return 'sequence 改序与 maxDurationMs 变更均改变摘要（无摘要碰撞）'
+})
+
+/* ================================================================== */
 /* AC 配置表达验收                                                     */
 /* ================================================================== */
 
@@ -626,12 +1064,15 @@ for (const item of AC_CASES) {
   await scenario(item.id, `配置表达验收 ${item.id}`, () => {
     const fx = item.build()
     const result = expectOk(
-      compile({
-        profile: clone(fx.profile),
-        roleBindings: clone(fx.roleBindings),
-        signalCapabilities: clone(fx.signalCapabilities),
-        effectiveTimeline: clone(fx.effectiveTimeline),
-      }),
+      compile(
+        {
+          profile: clone(fx.profile),
+          roleBindings: clone(fx.roleBindings),
+          signalCapabilities: clone(fx.signalCapabilities),
+          effectiveTimeline: clone(fx.effectiveTimeline),
+        },
+        fx.equipmentId,
+      ),
     )
     const summary = `phases=${result.plan.compiledPhases.length} actions=${result.plan.compiledActions.length} cycles=${result.plan.compiledCycles.length}`
     return `${fx.title} → ${summary}`

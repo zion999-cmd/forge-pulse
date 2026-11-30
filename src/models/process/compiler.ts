@@ -1,14 +1,23 @@
 /**
- * P007 · 工艺配置编译器
+ * P007 · 工艺配置编译器（R01：F01–F04 整改后）
  *
- * 唯一入口：`compileProcessProfile(profile, roleBindings, signalCapabilities, effectiveTimeline, options)`
+ * 唯一入口：
+ *   compileProcessProfile(profile, roleBindings, signalCapabilities, effectiveTimeline, options)
+ *   options = { digest, equipmentId }
  *
  * 编译过程固定为 P007 §5.1 的十步；纯函数：
  *  - 不读数据库/文件/网络，不用 Date.now()/随机数/隐藏全局状态；
  *  - 不修改入参（调用方可用 Object.freeze 验证）；
- *  - 失败时只返回结构化 issues，绝不返回"部分可执行"的 plan。
+ *  - 失败时只返回结构化 issues，绝不返回"部分可执行"的 plan，也不抛出非预期异常。
  *
- * 本模块**不做条件求值**，只校验结构、引用与时间线，并产出确定性执行计划。
+ * R01 整改点：
+ *  - F01：Profile（M2–M4）与三类外部输入的**完整结构校验**；异常统一转成 issues。
+ *  - F02：以 `options.equipmentId` 作为目标设备锚点，绑定/信号能力按设备隔离，
+ *         并校验点位归属（跨设备错绑 → `SIGNAL_POINT_NOT_OWNED`）。
+ *  - F03：条件与角色类型的严格语义（edge→boolean、level.equals 类型一致、
+ *         threshold→number + 单位/标定），且被引用的 optional 角色必须有绑定。
+ *  - F04：定义数组按稳定 ID 规范化为计划顺序，摘要对集合语义数组不敏感、
+ *         对 `sequence` 顺序敏感。
  */
 
 import {
@@ -16,7 +25,10 @@ import {
   conditionDependencies,
   conditionRoles,
   processValidationUtils,
+  validateEffectiveTimelineInput,
   validateProcessProfile,
+  validateRoleBindingsInput,
+  validateSignalCapabilitiesInput,
   type ActionDefinition,
   type CompileResult,
   type CompiledAction,
@@ -41,9 +53,15 @@ import { buildDigestInput, type DigestProvider } from './canonical'
 export interface CompileOptions {
   /** 摘要能力注入：共享模块不直接依赖 node:crypto */
   digest: DigestProvider
+  /**
+   * F02：本次编译的目标设备身份。
+   * 同一 Profile 可被多台设备复用，编译必须锚定到唯一设备，避免角色绑定跨设备混合解析。
+   * 与 P006 冻结业务语义无关（只是编译输入），不改变任何 M1–M5 定义。
+   */
+  equipmentId: string
 }
 
-const { isObject, isNonEmptyString, isPositiveInt, isFiniteNumber, oneOf } = processValidationUtils
+const { isNonEmptyString } = processValidationUtils
 
 /* ------------------------------------------------------------------ */
 /* 局部工具                                                            */
@@ -63,6 +81,13 @@ class Issues {
     })
   }
 
+  absorb(issues: readonly ValidationIssue[]): void {
+    for (const issue of issues) {
+      if (issue.severity !== 'error') continue
+      this.list.push({ ...issue, relatedIds: issue.relatedIds ? [...issue.relatedIds] : undefined })
+    }
+  }
+
   get hasError(): boolean {
     return this.list.length > 0
   }
@@ -77,8 +102,15 @@ class Issues {
   }
 }
 
+const byKeyAsc = <T>(keyOf: (item: T) => string) =>
+  (a: T, b: T): number => {
+    const ka = keyOf(a)
+    const kb = keyOf(b)
+    return ka < kb ? -1 : ka > kb ? 1 : 0
+  }
+
 /* ------------------------------------------------------------------ */
-/* 步骤 1–3：结构、ID、角色                                            */
+/* 步骤 3：角色                                                       */
 /* ------------------------------------------------------------------ */
 
 function validateRoles(profile: ProcessProfileVersion, issues: Issues): Map<string, ProcessProfileVersion['roles'][number]> {
@@ -94,39 +126,55 @@ function validateRoles(profile: ProcessProfileVersion, issues: Issues): Map<stri
 }
 
 /* ------------------------------------------------------------------ */
-/* 步骤 4：设备实例角色绑定                                             */
+/* 步骤 4：设备实例绑定（F02 隔离 + F03 引用必绑定）                     */
 /* ------------------------------------------------------------------ */
+
+/** 被实际引用的角色：条件引用 + 阶段所需证据 + 运行状态证据 */
+function referencedRoles(profile: ProcessProfileVersion): Set<string> {
+  const referenced = new Set<string>()
+  for (const condition of profile.conditions) {
+    for (const role of conditionRoles(condition)) referenced.add(role)
+  }
+  for (const phase of profile.phases) {
+    for (const role of phase.requiredEvidenceRoles ?? []) referenced.add(role)
+  }
+  for (const state of profile.operatingStates) {
+    for (const role of state.evidenceRequirement.requiredRoles) referenced.add(role)
+  }
+  return referenced
+}
 
 function validateBindings(
   profile: ProcessProfileVersion,
   roleIndex: Map<string, ProcessProfileVersion['roles'][number]>,
   bindings: readonly RoleBinding[],
   capabilities: readonly SignalCapability[],
+  targetEquipmentId: string,
   issues: Issues,
 ): Map<string, ResolvedRole> {
+  // F02：只使用目标设备的信号能力，其余设备的点位不参与本次编译
   const capabilityIndex = new Map<string, SignalCapability>()
   capabilities.forEach((capability, index) => {
-    if (!isNonEmptyString(capability?.pointId)) {
-      issues.push(ISSUE_CODES.SIGNAL_POINT_NOT_FOUND, `signalCapabilities[${index}].pointId`, '信号能力缺少 pointId')
+    if (capability.equipmentId !== targetEquipmentId) return
+    if (capabilityIndex.has(capability.pointId)) {
+      issues.push(
+        ISSUE_CODES.SIGNAL_POINT_NOT_FOUND,
+        `signalCapabilities[${index}].pointId`,
+        `目标设备 ${targetEquipmentId} 重复声明点位 ${capability.pointId}`,
+        capability.pointId,
+      )
       return
     }
     capabilityIndex.set(capability.pointId, capability)
   })
 
-  const appliable = bindings.filter((binding) => binding.profileVersionId === profile.profileVersionId)
+  // F02：只使用目标设备的绑定；其它设备的绑定被忽略（同一 Profile 可被多设备复用）
   const byRole = new Map<string, RoleBinding[]>()
-  appliable.forEach((binding, index) => {
+  bindings.forEach((binding, index) => {
+    if (binding.equipmentId !== targetEquipmentId) return
     const path = `roleBindings[${index}]`
-    if (!isNonEmptyString(binding.roleKey)) {
-      issues.push(ISSUE_CODES.ROLE_NOT_FOUND, `${path}.roleKey`, 'roleKey 缺失')
-      return
-    }
     if (!roleIndex.has(binding.roleKey)) {
       issues.push(ISSUE_CODES.ROLE_NOT_FOUND, `${path}.roleKey`, `绑定了 Profile 中不存在的角色 ${binding.roleKey}`, binding.roleKey)
-      return
-    }
-    if (!isNonEmptyString(binding.pointId)) {
-      issues.push(ISSUE_CODES.SIGNAL_POINT_NOT_FOUND, `${path}.pointId`, 'pointId 缺失')
       return
     }
     const list = byRole.get(binding.roleKey) ?? []
@@ -134,16 +182,20 @@ function validateBindings(
     byRole.set(binding.roleKey, list)
   })
 
+  const referenced = referencedRoles(profile)
   const resolved = new Map<string, ResolvedRole>()
 
   for (const [roleKey, role] of roleIndex) {
     const candidates = byRole.get(roleKey) ?? []
     if (candidates.length === 0) {
-      if (role.required) {
+      // F03：必需角色、以及被实际条件/证据引用的可选角色，都必须有有效绑定
+      if (role.required || referenced.has(roleKey)) {
         issues.push(
           ISSUE_CODES.ROLE_BINDING_MISSING,
           `roles.${roleKey}`,
-          `必需角色 ${roleKey} 没有有效绑定`,
+          role.required
+            ? `必需角色 ${roleKey} 没有有效绑定`
+            : `可选角色 ${roleKey} 被条件/证据实际引用，但没有有效绑定`,
           roleKey,
         )
       }
@@ -153,7 +205,7 @@ function validateBindings(
       issues.push(
         ISSUE_CODES.ROLE_BINDING_CONFLICT,
         `roles.${roleKey}`,
-        `角色 ${roleKey} 存在 ${candidates.length} 个生效绑定`,
+        `角色 ${roleKey} 在设备 ${targetEquipmentId} 上存在 ${candidates.length} 个生效绑定`,
         roleKey,
         candidates.map((c) => c.bindingId),
       )
@@ -161,13 +213,25 @@ function validateBindings(
     const binding = candidates[0]
     const capability = capabilityIndex.get(binding.pointId)
     if (!capability) {
-      issues.push(
-        ISSUE_CODES.SIGNAL_POINT_NOT_FOUND,
-        `roles.${roleKey}.pointId`,
-        `绑定点位 ${binding.pointId} 不存在于信号能力清单`,
-        roleKey,
-        [binding.pointId],
-      )
+      // F02：点位要么不存在，要么属于其它设备
+      const foreign = capabilities.find((c) => c.pointId === binding.pointId)
+      if (foreign) {
+        issues.push(
+          ISSUE_CODES.SIGNAL_POINT_NOT_OWNED,
+          `roles.${roleKey}.pointId`,
+          `点位 ${binding.pointId} 属于设备 ${foreign.equipmentId}，不属于目标设备 ${targetEquipmentId}`,
+          roleKey,
+          [binding.pointId, foreign.equipmentId],
+        )
+      } else {
+        issues.push(
+          ISSUE_CODES.SIGNAL_POINT_NOT_FOUND,
+          `roles.${roleKey}.pointId`,
+          `绑定点位 ${binding.pointId} 不存在于目标设备 ${targetEquipmentId} 的信号能力清单`,
+          roleKey,
+          [binding.pointId],
+        )
+      }
       continue
     }
     if (capability.signalType !== role.signalType) {
@@ -206,18 +270,105 @@ function validateBindings(
 }
 
 /* ------------------------------------------------------------------ */
-/* 步骤 5–6：条件参数与引用、DAG                                        */
+/* 步骤 5–6：条件参数、语义类型、引用、DAG（F03）                        */
 /* ------------------------------------------------------------------ */
+
+function validateConditionSemantics(
+  conditions: readonly ConditionDefinition[],
+  roleIndex: Map<string, ProcessProfileVersion['roles'][number]>,
+  resolved: Map<string, ResolvedRole>,
+  calibration: ReadonlyMap<string, boolean>,
+  issues: Issues,
+): void {
+  conditions.forEach((condition, index) => {
+    const path = `conditions[${index}].arguments`
+    const roleOf = (roleKey: string) => roleIndex.get(roleKey)
+
+    switch (condition.type) {
+      case 'edge': {
+        const role = roleOf(condition.arguments.role)
+        if (role && role.signalType !== 'boolean') {
+          issues.push(
+            ISSUE_CODES.SIGNAL_TYPE_MISMATCH,
+            `${path}.role`,
+            `edge 只能用于 boolean 角色，${role.roleKey} 为 ${role.signalType}`,
+            condition.conditionId,
+            [role.roleKey],
+          )
+        }
+        break
+      }
+      case 'level': {
+        const role = roleOf(condition.arguments.role)
+        if (!role) break
+        const equals = condition.arguments.equals
+        const expected = role.signalType === 'boolean' ? 'boolean' : role.signalType === 'number' ? 'number' : 'string'
+        const actual =
+          typeof equals === 'boolean' ? 'boolean' : typeof equals === 'number' ? 'number' : typeof equals === 'string' ? 'string' : 'invalid'
+        if (actual !== expected) {
+          issues.push(
+            ISSUE_CODES.CONDITION_ARGUMENT_INVALID,
+            `${path}.equals`,
+            `level.equals 类型为 ${actual}，角色 ${role.roleKey} 要求 ${expected}（禁止隐式转换）`,
+            condition.conditionId,
+            [role.roleKey],
+          )
+        }
+        break
+      }
+      case 'threshold': {
+        const role = roleOf(condition.arguments.role)
+        if (!role) break
+        if (role.signalType !== 'number') {
+          issues.push(
+            ISSUE_CODES.SIGNAL_TYPE_MISMATCH,
+            `${path}.role`,
+            `threshold 只能用于 number 角色，${role.roleKey} 为 ${role.signalType}`,
+            condition.conditionId,
+            [role.roleKey],
+          )
+          break
+        }
+        if (!role.unit) {
+          issues.push(
+            ISSUE_CODES.SIGNAL_UNIT_MISMATCH,
+            `${path}.role`,
+            `threshold 引用的数值角色 ${role.roleKey} 未声明单位`,
+            condition.conditionId,
+            [role.roleKey],
+          )
+        }
+        const capability = resolved.get(role.roleKey)
+        if (capability) {
+          const calibrated = calibration.get(capability.pointId) === true
+          if (!calibrated) {
+            issues.push(
+              ISSUE_CODES.SIGNAL_UNIT_MISMATCH,
+              `${path}.role`,
+              `threshold 引用的点位 ${capability.pointId} 未声明已标定（calibrated=true）`,
+              condition.conditionId,
+              [capability.pointId],
+            )
+          }
+        }
+        break
+      }
+      default:
+        break
+    }
+  })
+}
 
 function validateConditions(
   profile: ProcessProfileVersion,
   roleIndex: Map<string, ProcessProfileVersion['roles'][number]>,
+  resolved: Map<string, ResolvedRole>,
+  calibration: ReadonlyMap<string, boolean>,
   issues: Issues,
 ): { compiled: CompiledCondition[]; order: string[] } {
   const byId = new Map<string, ConditionDefinition>()
   profile.conditions.forEach((condition) => byId.set(condition.conditionId, condition))
 
-  // 角色引用 & 引用存在性
   profile.conditions.forEach((condition, index) => {
     for (const roleKey of conditionRoles(condition)) {
       if (!roleIndex.has(roleKey)) {
@@ -241,17 +392,12 @@ function validateConditions(
         )
       }
     }
-    if (condition.onUnknown !== undefined && !oneOf(['propagate', 'block', 'diagnose'] as const, condition.onUnknown)) {
-      issues.push(
-        ISSUE_CODES.CONDITION_ARGUMENT_INVALID,
-        `conditions[${index}].onUnknown`,
-        `onUnknown 非法：${String(condition.onUnknown)}`,
-        condition.conditionId,
-      )
-    }
   })
 
-  // DAG 环检测（含自引用）
+  // F03：类型与语义约束
+  validateConditionSemantics(profile.conditions, roleIndex, resolved, calibration, issues)
+
+  // DAG 环检测（含自引用）；遍历顺序固定为 conditionId 升序，保证拓扑序稳定
   const state = new Map<string, 'visiting' | 'done'>()
   const order: string[] = []
   let cycleReported = false
@@ -276,8 +422,7 @@ function validateConditions(
     state.set(id, 'visiting')
     const condition = byId.get(id)
     if (condition) {
-      const deps = [...conditionDependencies(condition)].sort()
-      for (const dependency of deps) {
+      for (const dependency of [...conditionDependencies(condition)].sort()) {
         if (byId.has(dependency)) visit(dependency, [...stack, id])
       }
     }
@@ -287,13 +432,16 @@ function validateConditions(
 
   for (const id of [...byId.keys()].sort()) visit(id, [])
 
-  const compiled: CompiledCondition[] = profile.conditions.map((condition) => ({
-    conditionId: condition.conditionId,
-    type: condition.type,
-    dependsOn: [...conditionDependencies(condition)],
-    referencedRoles: [...conditionRoles(condition)],
-    arguments: condition.arguments as unknown as Readonly<Record<string, unknown>>,
-  }))
+  // F04：计划中的条件按 conditionId 稳定排序（定义数组的排列不影响计划）
+  const compiled: CompiledCondition[] = [...profile.conditions]
+    .sort(byKeyAsc((condition) => condition.conditionId))
+    .map((condition) => ({
+      conditionId: condition.conditionId,
+      type: condition.type,
+      dependsOn: [...conditionDependencies(condition)],
+      referencedRoles: [...conditionRoles(condition)],
+      arguments: condition.arguments as unknown as Readonly<Record<string, unknown>>,
+    }))
 
   return { compiled, order }
 }
@@ -323,28 +471,16 @@ function validateProcessRefs(
     }
   }
 
-  const phases: CompiledPhase[] = profile.phases.map((phase: ProcessPhaseDefinition, index) => {
-    const base = `phases[${index}]`
-    needCondition(phase.startConditionId, `${base}.startConditionId`, phase.phaseId)
-    needCondition(phase.endConditionId, `${base}.endConditionId`, phase.phaseId)
-    if (phase.abortConditionId !== undefined) {
-      needCondition(phase.abortConditionId, `${base}.abortConditionId`, phase.phaseId)
-    }
-    if (!oneOf(['strict', 'allow-inferred-end'] as const, phase.completionPolicy)) {
-      issues.push(ISSUE_CODES.PROCESS_POLICY_INVALID, `${base}.completionPolicy`, `completionPolicy 非法`, phase.phaseId)
-    }
-    if (!oneOf(['mark-incomplete', 'raise-provisional-anomaly'] as const, phase.timeoutPolicy)) {
-      issues.push(ISSUE_CODES.PROCESS_POLICY_INVALID, `${base}.timeoutPolicy`, `timeoutPolicy 非法`, phase.phaseId)
-    }
-    if (!oneOf(['direct', 'inferred', 'unobservable'] as const, phase.observability)) {
-      issues.push(ISSUE_CODES.PROCESS_POLICY_INVALID, `${base}.observability`, `observability 非法`, phase.phaseId)
-    }
-    if (phase.maxDurationMs !== undefined && !isPositiveInt(phase.maxDurationMs)) {
-      issues.push(ISSUE_CODES.PROCESS_POLICY_INVALID, `${base}.maxDurationMs`, `maxDurationMs 必须是正整数`, phase.phaseId)
-    }
-    if (!Array.isArray(phase.metricDefinitionIds)) {
-      issues.push(ISSUE_CODES.PROCESS_POLICY_INVALID, `${base}.metricDefinitionIds`, `metricDefinitionIds 必须是数组`, phase.phaseId)
-    } else {
+  const phases: CompiledPhase[] = [...profile.phases]
+    .sort(byKeyAsc((phase: ProcessPhaseDefinition) => phase.phaseId))
+    .map((phase) => {
+      const index = profile.phases.indexOf(phase)
+      const base = `phases[${index}]`
+      needCondition(phase.startConditionId, `${base}.startConditionId`, phase.phaseId)
+      needCondition(phase.endConditionId, `${base}.endConditionId`, phase.phaseId)
+      if (phase.abortConditionId !== undefined) {
+        needCondition(phase.abortConditionId, `${base}.abortConditionId`, phase.phaseId)
+      }
       phase.metricDefinitionIds.forEach((metricId, mIndex) => {
         if (!metricIds.has(metricId)) {
           issues.push(
@@ -356,128 +492,108 @@ function validateProcessRefs(
           )
         }
       })
-    }
-    ;(phase.requiredEvidenceRoles ?? []).forEach((roleKey, rIndex) => {
-      if (!roleKeys.has(roleKey)) {
-        issues.push(
-          ISSUE_CODES.ROLE_NOT_FOUND,
-          `${base}.requiredEvidenceRoles[${rIndex}]`,
-          `阶段 ${phase.phaseId} 引用不存在的角色 ${roleKey}`,
-          phase.phaseId,
-          [roleKey],
-        )
-      }
-    })
-    return {
-      phaseId: phase.phaseId,
-      name: phase.name,
-      startConditionId: phase.startConditionId,
-      endConditionId: phase.endConditionId,
-      abortConditionId: phase.abortConditionId ?? null,
-      completionPolicy: phase.completionPolicy,
-      timeoutPolicy: phase.timeoutPolicy,
-      observability: phase.observability,
-      maxDurationMs: phase.maxDurationMs ?? null,
-      requiredEvidenceRoles: [...(phase.requiredEvidenceRoles ?? [])],
-      metricDefinitionIds: [...phase.metricDefinitionIds],
-    }
-  })
-
-  const actions: CompiledAction[] = profile.actions.map((action: ActionDefinition, index) => {
-    const base = `actions[${index}]`
-    needCondition(action.startConditionId, `${base}.startConditionId`, action.actionId)
-    needCondition(action.endConditionId, `${base}.endConditionId`, action.actionId)
-    const seen = new Set<string>()
-    action.requiredPhaseIds.forEach((phaseId, pIndex) => {
-      if (!phaseIds.has(phaseId)) {
-        issues.push(
-          ISSUE_CODES.PROCESS_REFERENCE_MISSING,
-          `${base}.requiredPhaseIds[${pIndex}]`,
-          `动作 ${action.actionId} 引用不存在的阶段 ${phaseId}`,
-          action.actionId,
-          [phaseId],
-        )
-      }
-      if (seen.has(phaseId)) {
-        issues.push(ISSUE_CODES.PROFILE_DUPLICATE_ID, `${base}.requiredPhaseIds[${pIndex}]`, `阶段重复引用 ${phaseId}`, action.actionId, [phaseId])
-      }
-      seen.add(phaseId)
-    })
-    if (typeof action.countable !== 'boolean') {
-      issues.push(ISSUE_CODES.PROCESS_POLICY_INVALID, `${base}.countable`, `countable 必须是 boolean`, action.actionId)
-    }
-    if (!oneOf(['required', 'optional'] as const, action.evidencePolicy)) {
-      issues.push(ISSUE_CODES.PROCESS_POLICY_INVALID, `${base}.evidencePolicy`, `evidencePolicy 非法`, action.actionId)
-    }
-    if (!oneOf(['reject', 'mark-ambiguous', 'allow-distinct-instance'] as const, action.overlapPolicy)) {
-      issues.push(ISSUE_CODES.PROCESS_POLICY_INVALID, `${base}.overlapPolicy`, `overlapPolicy 非法`, action.actionId)
-    }
-    return {
-      actionId: action.actionId,
-      name: action.name,
-      startConditionId: action.startConditionId,
-      endConditionId: action.endConditionId,
-      requiredPhaseIds: [...action.requiredPhaseIds],
-      countable: action.countable,
-      evidencePolicy: action.evidencePolicy,
-      overlapPolicy: action.overlapPolicy,
-    }
-  })
-
-  const cycles: CompiledCycle[] = profile.cycles.map((cycle: ProcessCycleDefinition, index) => {
-    const base = `cycles[${index}]`
-    needCondition(cycle.startConditionId, `${base}.startConditionId`, cycle.cycleId)
-    needCondition(cycle.completionConditionId, `${base}.completionConditionId`, cycle.cycleId)
-
-    const seen = new Set<string>()
-    cycle.requiredActionIds.forEach((actionId, aIndex) => {
-      if (!actionIds.has(actionId)) {
-        issues.push(
-          ISSUE_CODES.PROCESS_REFERENCE_MISSING,
-          `${base}.requiredActionIds[${aIndex}]`,
-          `周期 ${cycle.cycleId} 引用不存在的动作 ${actionId}`,
-          cycle.cycleId,
-          [actionId],
-        )
-      }
-      if (seen.has(actionId)) {
-        issues.push(ISSUE_CODES.PROFILE_DUPLICATE_ID, `${base}.requiredActionIds[${aIndex}]`, `动作重复引用 ${actionId}`, cycle.cycleId, [actionId])
-      }
-      seen.add(actionId)
-    })
-    ;(cycle.optionalActionIds ?? []).forEach((actionId, aIndex) => {
-      if (!actionIds.has(actionId)) {
-        issues.push(
-          ISSUE_CODES.PROCESS_REFERENCE_MISSING,
-          `${base}.optionalActionIds[${aIndex}]`,
-          `周期 ${cycle.cycleId} 引用不存在的可选动作 ${actionId}`,
-          cycle.cycleId,
-          [actionId],
-        )
-      }
-      if (seen.has(actionId)) {
-        issues.push(ISSUE_CODES.PROCESS_POLICY_INVALID, `${base}.optionalActionIds[${aIndex}]`, `动作 ${actionId} 同时出现在必需与可选集合`, cycle.cycleId, [actionId])
+      ;(phase.requiredEvidenceRoles ?? []).forEach((roleKey, rIndex) => {
+        if (!roleKeys.has(roleKey)) {
+          issues.push(
+            ISSUE_CODES.ROLE_NOT_FOUND,
+            `${base}.requiredEvidenceRoles[${rIndex}]`,
+            `阶段 ${phase.phaseId} 引用不存在的角色 ${roleKey}`,
+            phase.phaseId,
+            [roleKey],
+          )
+        }
+      })
+      return {
+        phaseId: phase.phaseId,
+        name: phase.name,
+        startConditionId: phase.startConditionId,
+        endConditionId: phase.endConditionId,
+        abortConditionId: phase.abortConditionId ?? null,
+        completionPolicy: phase.completionPolicy,
+        timeoutPolicy: phase.timeoutPolicy,
+        observability: phase.observability,
+        maxDurationMs: phase.maxDurationMs ?? null,
+        // F04：集合字段稳定排序
+        requiredEvidenceRoles: [...(phase.requiredEvidenceRoles ?? [])].sort(),
+        metricDefinitionIds: [...phase.metricDefinitionIds].sort(),
       }
     })
 
-    if (!oneOf(['none', 'candidate', 'requires-confirmation'] as const, cycle.countingPolicy)) {
-      issues.push(ISSUE_CODES.PROCESS_POLICY_INVALID, `${base}.countingPolicy`, `countingPolicy 非法`, cycle.cycleId)
-    }
-    if (!oneOf(['mark-incomplete', 'raise-provisional-anomaly'] as const, cycle.incompletePolicy)) {
-      issues.push(ISSUE_CODES.PROCESS_POLICY_INVALID, `${base}.incompletePolicy`, `incompletePolicy 非法`, cycle.cycleId)
-    }
-    if (!oneOf(['reject', 'mark-ambiguous', 'allow-distinct-instance'] as const, cycle.overlapPolicy)) {
-      issues.push(ISSUE_CODES.PROCESS_POLICY_INVALID, `${base}.overlapPolicy`, `overlapPolicy 非法`, cycle.cycleId)
-    }
-    if (!oneOf(['required', 'optional'] as const, cycle.evidencePolicy)) {
-      issues.push(ISSUE_CODES.PROCESS_POLICY_INVALID, `${base}.evidencePolicy`, `evidencePolicy 非法`, cycle.cycleId)
-    }
-
-    if (cycle.quantityPerCycle !== undefined) {
-      if (!isFiniteNumber(cycle.quantityPerCycle) || cycle.quantityPerCycle < 0) {
-        issues.push(ISSUE_CODES.PROCESS_POLICY_INVALID, `${base}.quantityPerCycle`, `quantityPerCycle 必须是非负有限数值`, cycle.cycleId)
+  const actions: CompiledAction[] = [...profile.actions]
+    .sort(byKeyAsc((action: ActionDefinition) => action.actionId))
+    .map((action) => {
+      const index = profile.actions.indexOf(action)
+      const base = `actions[${index}]`
+      needCondition(action.startConditionId, `${base}.startConditionId`, action.actionId)
+      needCondition(action.endConditionId, `${base}.endConditionId`, action.actionId)
+      const seen = new Set<string>()
+      action.requiredPhaseIds.forEach((phaseId, pIndex) => {
+        if (!phaseIds.has(phaseId)) {
+          issues.push(
+            ISSUE_CODES.PROCESS_REFERENCE_MISSING,
+            `${base}.requiredPhaseIds[${pIndex}]`,
+            `动作 ${action.actionId} 引用不存在的阶段 ${phaseId}`,
+            action.actionId,
+            [phaseId],
+          )
+        }
+        if (seen.has(phaseId)) {
+          issues.push(ISSUE_CODES.PROFILE_DUPLICATE_ID, `${base}.requiredPhaseIds[${pIndex}]`, `阶段重复引用 ${phaseId}`, action.actionId, [phaseId])
+        }
+        seen.add(phaseId)
+      })
+      return {
+        actionId: action.actionId,
+        name: action.name,
+        startConditionId: action.startConditionId,
+        endConditionId: action.endConditionId,
+        requiredPhaseIds: [...action.requiredPhaseIds].sort(),
+        countable: action.countable,
+        evidencePolicy: action.evidencePolicy,
+        overlapPolicy: action.overlapPolicy,
       }
-      if (cycle.countingPolicy === 'none') {
+    })
+
+  const cycles: CompiledCycle[] = [...profile.cycles]
+    .sort(byKeyAsc((cycle: ProcessCycleDefinition) => cycle.cycleId))
+    .map((cycle) => {
+      const index = profile.cycles.indexOf(cycle)
+      const base = `cycles[${index}]`
+      needCondition(cycle.startConditionId, `${base}.startConditionId`, cycle.cycleId)
+      needCondition(cycle.completionConditionId, `${base}.completionConditionId`, cycle.cycleId)
+
+      const seen = new Set<string>()
+      cycle.requiredActionIds.forEach((actionId, aIndex) => {
+        if (!actionIds.has(actionId)) {
+          issues.push(
+            ISSUE_CODES.PROCESS_REFERENCE_MISSING,
+            `${base}.requiredActionIds[${aIndex}]`,
+            `周期 ${cycle.cycleId} 引用不存在的动作 ${actionId}`,
+            cycle.cycleId,
+            [actionId],
+          )
+        }
+        if (seen.has(actionId)) {
+          issues.push(ISSUE_CODES.PROFILE_DUPLICATE_ID, `${base}.requiredActionIds[${aIndex}]`, `动作重复引用 ${actionId}`, cycle.cycleId, [actionId])
+        }
+        seen.add(actionId)
+      })
+      ;(cycle.optionalActionIds ?? []).forEach((actionId, aIndex) => {
+        if (!actionIds.has(actionId)) {
+          issues.push(
+            ISSUE_CODES.PROCESS_REFERENCE_MISSING,
+            `${base}.optionalActionIds[${aIndex}]`,
+            `周期 ${cycle.cycleId} 引用不存在的可选动作 ${actionId}`,
+            cycle.cycleId,
+            [actionId],
+          )
+        }
+        if (seen.has(actionId)) {
+          issues.push(ISSUE_CODES.PROCESS_POLICY_INVALID, `${base}.optionalActionIds[${aIndex}]`, `动作 ${actionId} 同时出现在必需与可选集合`, cycle.cycleId, [actionId])
+        }
+      })
+
+      if (cycle.quantityPerCycle !== undefined && cycle.countingPolicy === 'none') {
         issues.push(
           ISSUE_CODES.PROCESS_POLICY_INVALID,
           `${base}.quantityPerCycle`,
@@ -485,68 +601,51 @@ function validateProcessRefs(
           cycle.cycleId,
         )
       }
-    }
 
-    return {
-      cycleId: cycle.cycleId,
-      name: cycle.name,
-      startConditionId: cycle.startConditionId,
-      completionConditionId: cycle.completionConditionId,
-      requiredActionIds: [...cycle.requiredActionIds],
-      optionalActionIds: [...(cycle.optionalActionIds ?? [])],
-      incompletePolicy: cycle.incompletePolicy,
-      countingPolicy: cycle.countingPolicy,
-      quantityPerCycle: cycle.quantityPerCycle ?? null,
-      overlapPolicy: cycle.overlapPolicy,
-      evidencePolicy: cycle.evidencePolicy,
-    }
-  })
+      return {
+        cycleId: cycle.cycleId,
+        name: cycle.name,
+        startConditionId: cycle.startConditionId,
+        completionConditionId: cycle.completionConditionId,
+        requiredActionIds: [...cycle.requiredActionIds].sort(),
+        optionalActionIds: [...(cycle.optionalActionIds ?? [])].sort(),
+        incompletePolicy: cycle.incompletePolicy,
+        countingPolicy: cycle.countingPolicy,
+        quantityPerCycle: cycle.quantityPerCycle ?? null,
+        overlapPolicy: cycle.overlapPolicy,
+        evidencePolicy: cycle.evidencePolicy,
+      }
+    })
 
-  const states: CompiledOperatingState[] = profile.operatingStates.map((state, index) => {
-    const base = `operatingStates[${index}]`
-    needCondition(state.entryConditionId, `${base}.entryConditionId`, state.stateKey)
-    needCondition(state.exitConditionId, `${base}.exitConditionId`, state.stateKey)
-    if (!isFiniteNumber(state.priority)) {
-      issues.push(ISSUE_CODES.PROCESS_POLICY_INVALID, `${base}.priority`, `priority 必须是有限数值`, state.stateKey)
-    }
-    if (!oneOf(['authoritative', 'prefer-confirmed', 'report-conflict'] as const, state.sourcePolicy)) {
-      issues.push(ISSUE_CODES.PROCESS_POLICY_INVALID, `${base}.sourcePolicy`, `sourcePolicy 非法`, state.stateKey)
-    }
-    if (!oneOf(['unknown', 'hold-with-stale-flag'] as const, state.unknownPolicy)) {
-      issues.push(ISSUE_CODES.PROCESS_POLICY_INVALID, `${base}.unknownPolicy`, `unknownPolicy 非法`, state.stateKey)
-    }
-    const requirement = state.evidenceRequirement
-    if (!isObject(requirement) || !Array.isArray(requirement.requiredRoles)) {
-      issues.push(
-        ISSUE_CODES.PROCESS_POLICY_INVALID,
-        `${base}.evidenceRequirement`,
-        `evidenceRequirement 必须包含 requiredRoles: string[]`,
-        state.stateKey,
-      )
-    } else {
-      requirement.requiredRoles.forEach((roleKey, rIndex) => {
-        if (!isNonEmptyString(roleKey) || !roleKeys.has(roleKey)) {
+  const states: CompiledOperatingState[] = [...profile.operatingStates]
+    .sort(byKeyAsc((state) => state.stateKey))
+    .map((state) => {
+      const index = profile.operatingStates.indexOf(state)
+      const base = `operatingStates[${index}]`
+      needCondition(state.entryConditionId, `${base}.entryConditionId`, state.stateKey)
+      needCondition(state.exitConditionId, `${base}.exitConditionId`, state.stateKey)
+      state.evidenceRequirement.requiredRoles.forEach((roleKey, rIndex) => {
+        if (!roleKeys.has(roleKey)) {
           issues.push(
             ISSUE_CODES.ROLE_NOT_FOUND,
             `${base}.evidenceRequirement.requiredRoles[${rIndex}]`,
-            `运行状态 ${state.stateKey} 引用不存在的角色 ${String(roleKey)}`,
+            `运行状态 ${state.stateKey} 引用不存在的角色 ${roleKey}`,
             state.stateKey,
-            [String(roleKey)],
+            [roleKey],
           )
         }
       })
-    }
-    return {
-      stateKey: state.stateKey,
-      name: state.name,
-      entryConditionId: state.entryConditionId,
-      exitConditionId: state.exitConditionId,
-      priority: state.priority,
-      sourcePolicy: state.sourcePolicy,
-      unknownPolicy: state.unknownPolicy,
-      requiredRoles: [...(requirement.requiredRoles as string[])],
-    }
-  })
+      return {
+        stateKey: state.stateKey,
+        name: state.name,
+        entryConditionId: state.entryConditionId,
+        exitConditionId: state.exitConditionId,
+        priority: state.priority,
+        sourcePolicy: state.sourcePolicy,
+        unknownPolicy: state.unknownPolicy,
+        requiredRoles: [...state.evidenceRequirement.requiredRoles].sort(),
+      }
+    })
 
   return { phases, actions, cycles, states }
 }
@@ -558,61 +657,45 @@ function validateProcessRefs(
 function validateTimeline(
   profile: ProcessProfileVersion,
   timeline: readonly EquipmentProcessAssignment[],
+  targetEquipmentId: string,
   issues: Issues,
 ): EquipmentProcessAssignment[] {
   const rows = [...timeline]
   rows.forEach((row, index) => {
     const path = `effectiveTimeline[${index}]`
-    if (!isNonEmptyString(row?.assignmentId)) issues.push(ISSUE_CODES.PROFILE_FIELD_INVALID, `${path}.assignmentId`, 'assignmentId 缺失')
-    if (!isNonEmptyString(row?.equipmentId)) issues.push(ISSUE_CODES.PROFILE_FIELD_INVALID, `${path}.equipmentId`, 'equipmentId 缺失')
-    if (row?.profileVersionId !== profile.profileVersionId) {
+    if (row.profileVersionId !== profile.profileVersionId) {
       issues.push(
         ISSUE_CODES.PROCESS_REFERENCE_MISSING,
         `${path}.profileVersionId`,
-        `时间线引用的 Profile ${String(row?.profileVersionId)} 与编译目标不一致`,
-        row?.assignmentId,
+        `时间线引用的 Profile ${row.profileVersionId} 与编译目标不一致`,
+        row.assignmentId,
       )
-    }
-    if (!isFiniteNumber(row?.effectiveFrom)) {
-      issues.push(ISSUE_CODES.EFFECTIVE_INTERVAL_INVALID, `${path}.effectiveFrom`, 'effectiveFrom 必须是有限数值')
-      return
-    }
-    if (row.effectiveTo !== null && !isFiniteNumber(row.effectiveTo)) {
-      issues.push(ISSUE_CODES.EFFECTIVE_INTERVAL_INVALID, `${path}.effectiveTo`, 'effectiveTo 必须是有限数值或 null')
-      return
     }
     if (row.effectiveTo !== null && row.effectiveTo <= row.effectiveFrom) {
       issues.push(
         ISSUE_CODES.EFFECTIVE_INTERVAL_INVALID,
-        `${path}`,
+        path,
         `半开区间 [${row.effectiveFrom}, ${row.effectiveTo}) 非法：to 必须大于 from`,
         row.assignmentId,
       )
     }
   })
 
-  // 同设备重叠检测（半开区间：[from, to)）
-  const byEquipment = new Map<string, EquipmentProcessAssignment[]>()
-  for (const row of rows) {
-    const list = byEquipment.get(row.equipmentId) ?? []
-    list.push(row)
-    byEquipment.set(row.equipmentId, list)
-  }
-  for (const [equipmentId, list] of byEquipment) {
-    const sorted = [...list].sort((a, b) => a.effectiveFrom - b.effectiveFrom)
-    for (let i = 1; i < sorted.length; i += 1) {
-      const prev = sorted[i - 1]
-      const current = sorted[i]
-      const prevTo = prev.effectiveTo ?? Number.POSITIVE_INFINITY
-      if (current.effectiveFrom < prevTo) {
-        issues.push(
-          ISSUE_CODES.EFFECTIVE_INTERVAL_OVERLAP,
-          `effectiveTimeline.${equipmentId}`,
-          `设备 ${equipmentId} 的生效区间重叠：[${prev.effectiveFrom}, ${prevTo}) 与 [${current.effectiveFrom}, ${current.effectiveTo ?? '∞'})`,
-          equipmentId,
-          [prev.assignmentId, current.assignmentId],
-        )
-      }
+  // 只针对目标设备检查重叠（同一 Profile 可被其它设备按各自时间线使用）
+  const own = rows.filter((row) => row.equipmentId === targetEquipmentId)
+  const sortedOwn = [...own].sort((a, b) => a.effectiveFrom - b.effectiveFrom)
+  for (let i = 1; i < sortedOwn.length; i += 1) {
+    const prev = sortedOwn[i - 1]
+    const current = sortedOwn[i]
+    const prevTo = prev.effectiveTo ?? Number.POSITIVE_INFINITY
+    if (current.effectiveFrom < prevTo) {
+      issues.push(
+        ISSUE_CODES.EFFECTIVE_INTERVAL_OVERLAP,
+        `effectiveTimeline.${targetEquipmentId}`,
+        `设备 ${targetEquipmentId} 的生效区间重叠：[${prev.effectiveFrom}, ${prevTo}) 与 [${current.effectiveFrom}, ${current.effectiveTo ?? '∞'})`,
+        targetEquipmentId,
+        [prev.assignmentId, current.assignmentId],
+      )
     }
   }
 
@@ -627,53 +710,113 @@ function validateTimeline(
 
 export function compileProcessProfile(
   rawProfile: ProcessProfileVersion,
-  roleBindings: readonly RoleBinding[],
-  signalCapabilities: readonly SignalCapability[],
-  effectiveTimeline: readonly EquipmentProcessAssignment[],
+  rawRoleBindings: readonly RoleBinding[],
+  rawSignalCapabilities: readonly SignalCapability[],
+  rawEffectiveTimeline: readonly EquipmentProcessAssignment[],
+  options: CompileOptions,
+): CompileResult {
+  try {
+    return compileInternal(rawProfile, rawRoleBindings, rawSignalCapabilities, rawEffectiveTimeline, options)
+  } catch (err) {
+    // F01：任何非预期异常都转成结构化 issue，绝不向外抛出，也不返回部分计划
+    return {
+      ok: false,
+      issues: [
+        {
+          code: ISSUE_CODES.PROFILE_FIELD_INVALID,
+          severity: 'error',
+          path: '$',
+          message: `编译期间出现非预期异常（输入结构未被正确校验）：${err instanceof Error ? err.message : String(err)}`,
+        },
+      ],
+    }
+  }
+}
+
+function compileInternal(
+  rawProfile: ProcessProfileVersion,
+  rawRoleBindings: readonly RoleBinding[],
+  rawSignalCapabilities: readonly SignalCapability[],
+  rawEffectiveTimeline: readonly EquipmentProcessAssignment[],
   options: CompileOptions,
 ): CompileResult {
   const issues = new Issues()
 
-  // 步骤 1–2：Schema 与结构、ID 唯一性（运行时校验，不仅依赖 TS 类型）
-  const validated = validateProcessProfile(rawProfile)
-  for (const issue of validated.issues) {
-    if (issue.severity === 'error') {
-      issues.push(issue.code, issue.path, issue.message, issue.entityId, issue.relatedIds ? [...issue.relatedIds] : undefined)
-    }
+  // F02：目标设备身份必须显式提供
+  if (!isNonEmptyString(options?.equipmentId)) {
+    issues.push(ISSUE_CODES.EQUIPMENT_ID_MISSING, 'options.equipmentId', '编译必须指定目标设备 equipmentId')
+    return { ok: false, issues: issues.sorted() }
   }
-  if (!validated.profile || issues.hasError) {
+  const targetEquipmentId = options.equipmentId
+
+  // 步骤 1–2：Profile 结构、字段类型与 ID 唯一性（运行时校验）
+  const validated = validateProcessProfile(rawProfile)
+  issues.absorb(validated.issues)
+
+  // F01：三类外部输入的结构校验（元素非对象、字段类型错误都不得抛异常）
+  const bindingsValidation = validateRoleBindingsInput(rawRoleBindings)
+  issues.absorb(bindingsValidation.issues)
+  const capabilitiesValidation = validateSignalCapabilitiesInput(rawSignalCapabilities)
+  issues.absorb(capabilitiesValidation.issues)
+  const timelineValidation = validateEffectiveTimelineInput(rawEffectiveTimeline)
+  issues.absorb(timelineValidation.issues)
+
+  if (!validated.profile || !bindingsValidation.items || !capabilitiesValidation.items || !timelineValidation.items || issues.hasError) {
     return { ok: false, issues: issues.sorted() }
   }
   const profile = validated.profile
 
-  // 步骤 3–4：角色与设备实例绑定
+  // 步骤 3–4：角色与设备实例绑定（按目标设备隔离）
   const roleIndex = validateRoles(profile, issues)
-  const resolvedRoles = validateBindings(profile, roleIndex, roleBindings, signalCapabilities, issues)
 
-  // 步骤 5–6：条件参数、引用与 DAG
-  const { compiled: compiledConditions, order } = validateConditions(profile, roleIndex, issues)
+  // 标定信息索引（局部变量，供条件语义校验；不进入计划、不跨调用共享）
+  const calibration = new Map<string, boolean>()
+  for (const capability of capabilitiesValidation.items) {
+    if (capability.equipmentId === targetEquipmentId) {
+      calibration.set(capability.pointId, capability.calibrated === true)
+    }
+  }
+
+  const resolvedRoles = validateBindings(
+    profile,
+    roleIndex,
+    bindingsValidation.items,
+    capabilitiesValidation.items,
+    targetEquipmentId,
+    issues,
+  )
+
+  // 步骤 5–6：条件参数、语义类型（F03）、引用与 DAG
+  const { compiled: compiledConditions, order } = validateConditions(profile, roleIndex, resolvedRoles, calibration, issues)
 
   // 步骤 7：阶段 / 动作 / 周期 / 状态
   const { phases, actions, cycles, states } = validateProcessRefs(profile, issues)
 
   // 步骤 8：生效时间线
-  const sortedTimeline = validateTimeline(profile, effectiveTimeline, issues)
+  const sortedTimeline = validateTimeline(profile, timelineValidation.items, targetEquipmentId, issues)
 
   if (issues.hasError) {
     return { ok: false, issues: issues.sorted() }
   }
 
-  // 步骤 9–10：稳定排序的编译结果 + 规范化摘要
-  const resolvedRolesSorted = [...resolvedRoles.values()].sort((a, b) => (a.roleKey < b.roleKey ? -1 : 1))
+  // 步骤 9–10：稳定排序的编译结果 + 规范化摘要（F04：摘要含目标设备身份）
+  const resolvedRolesSorted = [...resolvedRoles.values()].sort(byKeyAsc((role) => role.roleKey))
   const canonicalDigest = options.digest.sha256Hex(
     new TextEncoder().encode(
-      buildDigestInput({ profile, roleBindings, signalCapabilities, effectiveTimeline: sortedTimeline }),
+      buildDigestInput({
+        equipmentId: targetEquipmentId,
+        profile,
+        roleBindings: bindingsValidation.items,
+        signalCapabilities: capabilitiesValidation.items,
+        effectiveTimeline: sortedTimeline,
+      }),
     ),
   )
 
   const plan: CompiledProcessPlan = {
     profileVersionId: profile.profileVersionId,
     templateId: profile.templateId,
+    equipmentId: targetEquipmentId,
     schemaVersion: profile.schemaVersion,
     resolvedRoles: resolvedRolesSorted,
     compiledConditions,

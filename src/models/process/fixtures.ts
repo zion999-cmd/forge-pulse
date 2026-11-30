@@ -24,6 +24,8 @@ export interface ProcessFixture {
   /** 验收项编号（AC-01 …） */
   acceptance: string
   title: string
+  /** F02：样例对应的目标设备（编译必须显式指定） */
+  equipmentId: string
   profile: ProcessProfileVersion
   roleBindings: RoleBinding[]
   signalCapabilities: SignalCapability[]
@@ -254,10 +256,18 @@ function fixture(spec: FixtureSpec): ProcessFixture {
       return { pointId, equipmentId: spec.equipmentId, signalType: 'boolean', sampleMode: 'polling' }
     }
     if (capability === 'number') {
-      return { pointId, equipmentId: spec.equipmentId, signalType: 'number', sampleMode: 'polling' }
+      return { pointId, equipmentId: spec.equipmentId, signalType: 'number', sampleMode: 'polling', calibrated: true }
     }
     const [, unit] = capability.split(':')
-    return { pointId, equipmentId: spec.equipmentId, signalType: 'number', unit, sampleMode: 'polling' }
+    return {
+      pointId,
+      equipmentId: spec.equipmentId,
+      signalType: 'number',
+      unit,
+      sampleMode: 'polling',
+      // F03：数值阈值条件要求已声明标定；样例显式声明
+      calibrated: true,
+    }
   })
 
   const effectiveTimeline: EquipmentProcessAssignment[] = [
@@ -270,7 +280,15 @@ function fixture(spec: FixtureSpec): ProcessFixture {
     },
   ]
 
-  return { acceptance: spec.acceptance, title: spec.title, profile, roleBindings, signalCapabilities, effectiveTimeline }
+  return {
+    acceptance: spec.acceptance,
+    title: spec.title,
+    equipmentId: spec.equipmentId,
+    profile,
+    roleBindings,
+    signalCapabilities,
+    effectiveTimeline,
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -619,5 +637,81 @@ export function invalidProfile(): ProcessFixture {
         base.profile.phases[1] as ProcessPhaseDefinition,
       ],
     },
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* F02 · 双设备 / 跨设备错绑（同一 Profile 被多台设备复用）              */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 同一 Profile 绑定到两台设备（A：press-a01，B：press-b01）。
+ * 每台设备各有自己的角色绑定与信号能力；编译必须按目标设备隔离。
+ */
+export function sharedProfileOnTwoDevices(): {
+  profile: ProcessProfileVersion
+  roleBindings: RoleBinding[]
+  signalCapabilities: SignalCapability[]
+  effectiveTimeline: EquipmentProcessAssignment[]
+  equipmentA: string
+  equipmentB: string
+  pointsA: Record<string, string>
+  pointsB: Record<string, string>
+} {
+  const base = pressTwoSignals()
+  const equipmentA = 'eq-press-a01'
+  const equipmentB = 'eq-press-b01'
+  const pointsA = { 'press.start': 'pressA01.di01', 'press.bottom': 'pressA01.di02' }
+  const pointsB = { 'press.start': 'pressB01.di01', 'press.bottom': 'pressB01.di02' }
+
+  const roleBindings: RoleBinding[] = [
+    ...base.roleBindings.map((binding, index) => ({
+      ...binding,
+      bindingId: `bind-a-${index + 1}`,
+      equipmentId: equipmentA,
+      pointId: pointsA[binding.roleKey as keyof typeof pointsA],
+    })),
+    ...base.roleBindings.map((binding, index) => ({
+      ...binding,
+      bindingId: `bind-b-${index + 1}`,
+      equipmentId: equipmentB,
+      pointId: pointsB[binding.roleKey as keyof typeof pointsB],
+    })),
+  ]
+
+  const signalCapabilities: SignalCapability[] = [
+    ...Object.values(pointsA).map((pointId) => ({ pointId, equipmentId: equipmentA, signalType: 'boolean' as const })),
+    ...Object.values(pointsB).map((pointId) => ({ pointId, equipmentId: equipmentB, signalType: 'boolean' as const })),
+  ]
+
+  const from = base.effectiveTimeline[0].effectiveFrom
+  const effectiveTimeline: EquipmentProcessAssignment[] = [
+    { assignmentId: 'assign-a', equipmentId: equipmentA, profileVersionId: base.profile.profileVersionId, effectiveFrom: from, effectiveTo: null },
+    { assignmentId: 'assign-b', equipmentId: equipmentB, profileVersionId: base.profile.profileVersionId, effectiveFrom: from, effectiveTo: null },
+  ]
+
+  return { profile: base.profile, roleBindings, signalCapabilities, effectiveTimeline, equipmentA, equipmentB, pointsA, pointsB }
+}
+
+/** F02 反例：设备 A 的绑定指向设备 B 的点位（跨设备错绑） */
+export function crossDeviceMisbinding(): {
+  profile: ProcessProfileVersion
+  roleBindings: RoleBinding[]
+  signalCapabilities: SignalCapability[]
+  effectiveTimeline: EquipmentProcessAssignment[]
+  equipmentA: string
+} {
+  const shared = sharedProfileOnTwoDevices()
+  const roleBindings = shared.roleBindings.map((binding) =>
+    binding.equipmentId === shared.equipmentA && binding.roleKey === 'press.bottom'
+      ? { ...binding, pointId: shared.pointsB['press.bottom'] }
+      : binding,
+  )
+  return {
+    profile: shared.profile,
+    roleBindings,
+    signalCapabilities: shared.signalCapabilities,
+    effectiveTimeline: shared.effectiveTimeline,
+    equipmentA: shared.equipmentA,
   }
 }
