@@ -45,6 +45,7 @@ export function createInitialProcessState(options: InitialStateOptions): Process
     finalizedThrough: null,
     lastEvaluatedAt: null,
     lastEvaluations: [],
+    lastLogicalEvents: [],
     diagnostics: [],
   }
 }
@@ -179,6 +180,7 @@ export function advanceProcess(input: AdvanceInput): AdvanceResult {
   const nextState: ProcessRuntimeState = {
     ...derived.nextState,
     lastEvaluations: conditionResult.evaluations,
+    lastLogicalEvents: confirmation.logicalEvents,
     finalizedThrough: Math.max(derived.nextState.finalizedThrough ?? input.watermark, input.watermark),
     diagnostics: [
       ...derived.nextState.diagnostics,

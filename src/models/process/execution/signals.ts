@@ -340,8 +340,6 @@ export function confirmLogicalSignals(
     }
 
     const confirmNow = requiredStableMs === 0 || pointPolicy.sampleMode === 'edge-interrupt'
-    const confirmedAtOf = (rawAt: number) =>
-      policy.timestampPolicy === 'raw-observed' ? rawAt : item.observedAt
 
     if (pending !== undefined) {
       if (pending.level !== item.level) {
@@ -381,7 +379,7 @@ export function confirmLogicalSignals(
           pointId,
           pending.level,
           pending.rawObservedAt,
-          confirmedAtOf(pending.rawObservedAt),
+          item.observedAt, // F07：确认时刻 = 实际确认观测时刻（与 timestampPolicy 无关）
           true,
           item.quality,
           [pending.evidenceEventId, item.eventId],
@@ -414,7 +412,7 @@ export function confirmLogicalSignals(
     }
 
     if (confirmNow) {
-      emit(pointId, item.level, item.observedAt, confirmedAtOf(item.observedAt), true, item.quality, [item.eventId], pointPolicy.sampleMode)
+      emit(pointId, item.level, item.observedAt, item.observedAt, true, item.quality, [item.eventId], pointPolicy.sampleMode)
       state.levels[pointId] = { value: item.level, numberValue: null, enumValue: null, kind: 'boolean', at: item.observedAt, quality: item.quality, evidenceEventIds: [item.eventId] }
       continue
     }

@@ -1,6 +1,6 @@
 # P008 验证记录（自动生成）
 
-- 执行时间：2026-11-30T14:19:33.262Z
+- 执行时间：2026-11-30T14:30:02.122Z
 - 命令：`npm run verify:p008`
 - 结果：**106/106 通过，0 失败**
 - 分组：A(8) · B(18) · C(10) · D(10) · E(14) · F(10) · G(7) · F01(5) · F02(5) · F03(5) · F04(4) · F06(3) · F07(3) · F08(4)
@@ -108,7 +108,7 @@
 | F06 | F06-3 | 单批与分批在 F06 场景下结果一致 | PASS | 单批/分批：阶段集合与活动实例一致（均无 T 处激活） |
 | F07 | F07-1 | raw-observed：执行时间取原始观测时刻 T | PASS | raw-observed：阶段起点=1000000，证据=2 条 |
 | F07 | F07-2 | confirmation-time：执行时间取确认时刻 T+200 | PASS | confirmation-time：阶段起点=1000200（确认时刻） |
-| F07 | F07-3 | 两种策略下 raw/confirmed 时刻与证据均保留，且分批一致 | PASS | 两种策略：raw/confirmed 均保留、证据为原始 eventId、分批一致 |
+| F07 | F07-3 | 三时间字段：rawObservedAt=T、confirmedAt=T+200、effectiveAt 按策略选择；分批一致 | PASS | raw-observed: raw=1000000 confirmed=1000200 effective=1000000 · confirmation-time: raw=1000000 confirmed=1000200 effective=1000200 |
 | F08 | F08-1 | snapshot → level 的证据可追溯到原始事件 | PASS | level 证据 = sig-p-signal.start-1000000-1（含 snapshot 原始 eventId） |
 | F08 | F08-2 | 跨批 level 证据保持原始事件 ID | PASS | 跨批证据 = sig-p-signal.start-1000000-1 |
 | F08 | F08-3 | 数值 threshold 证据可追溯到原始观测 | PASS | threshold 证据 = sig-p-signal.torque-1000000-15 |

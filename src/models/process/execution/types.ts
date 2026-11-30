@@ -388,6 +388,8 @@ export interface ProcessRuntimeState {
   lastEvaluatedAt: number | null
   /** 最近一次条件求值结果（含证据 ID，供可追溯性与测试使用） */
   lastEvaluations: readonly ConditionEvaluation[]
+  /** 最近一批逻辑事件（保留 rawObservedAt / confirmedAt / effectiveAt 三个时间字段） */
+  lastLogicalEvents: readonly LogicalEvent[]
   diagnostics: readonly Diagnostic[]
 }
 

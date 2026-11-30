@@ -1514,22 +1514,61 @@ await scenario('F07', 'F07-2', 'confirmation-time：执行时间取确认时刻 
   return `confirmation-time：阶段起点=${phase.startAt}（确认时刻）`
 })
 
-await scenario('F07', 'F07-3', '两种策略下 raw/confirmed 时刻与证据均保留，且分批一致', () => {
+await scenario('F07', 'F07-3', '三时间字段：rawObservedAt=T、confirmedAt=T+200、effectiveAt 按策略选择；分批一致', () => {
+  const expectedEffective: Record<'raw-observed' | 'confirmation-time', number> = {
+    'raw-observed': T,
+    'confirmation-time': T + 200,
+  }
+  const summary: string[] = []
   for (const policyKind of ['raw-observed', 'confirmation-time'] as const) {
     const policy = deferredPolicy(policyKind)
     const evidence = deferredEvidence()
     const single = run(pressPlan, policy, evidence, { evaluationAt: T + 400, watermark: T + 400 })
     const b1 = run(pressPlan, policy, [evidence[0]], { evaluationAt: T + 100, watermark: T + 100 })
     const b2 = run(pressPlan, policy, [evidence[1]], { evaluationAt: T + 400, watermark: T + 400, state: b1.state })
+
+    const logicalOf = (result: typeof single) =>
+      result.state.lastLogicalEvents.find((e) => e.pointId === 'press01.di01' && e.origin === 'transition')
+
+    const singleLogical = logicalOf(single)
+    const batchLogical = logicalOf(b2)
+    assert(singleLogical !== undefined && batchLogical !== undefined, `${policyKind}: 缺少逻辑事件`)
+
+    // 1) rawObservedAt 永远是首次原始观测时刻
+    assert(singleLogical.rawObservedAt === T, `${policyKind}: rawObservedAt=${singleLogical.rawObservedAt} ≠ T`)
+    assert(batchLogical.rawObservedAt === T, `${policyKind}(分批): rawObservedAt=${batchLogical.rawObservedAt} ≠ T`)
+    // 2) confirmedAt 永远是实际确认观测时刻（与策略无关）
+    assert(singleLogical.confirmedAt === T + 200, `${policyKind}: confirmedAt=${singleLogical.confirmedAt} ≠ T+200`)
+    assert(batchLogical.confirmedAt === T + 200, `${policyKind}(分批): confirmedAt=${batchLogical.confirmedAt} ≠ T+200`)
+    // 3) effectiveAt 由策略在两者之间选择
+    assert(
+      singleLogical.effectiveAt === expectedEffective[policyKind],
+      `${policyKind}: effectiveAt=${singleLogical.effectiveAt} ≠ ${expectedEffective[policyKind]}`,
+    )
+    assert(
+      batchLogical.effectiveAt === expectedEffective[policyKind],
+      `${policyKind}(分批): effectiveAt=${batchLogical.effectiveAt} ≠ ${expectedEffective[policyKind]}`,
+    )
+
+    // 4) 状态机消费 effectiveAt 作为实例起点，分批=单批
     const sPhase = single.state.phases.active['ph-pressing']
     const bPhase = b2.state.phases.active['ph-pressing']
     assert(sPhase !== undefined && bPhase !== undefined, `${policyKind}: 缺少阶段实例`)
-    assert(sPhase.startAt === bPhase.startAt, `${policyKind}: 分批起点 ${bPhase.startAt} ≠ 单批 ${sPhase.startAt}`)
-    const logical = b2.state.signals.levels['press01.di01']
-    assert(logical?.evidenceEventIds.length === 2, `${policyKind}: 证据链应为两条原始事件，实际 ${logical?.evidenceEventIds.length}`)
-    assert(!logical.evidenceEventIds.some((id) => id.startsWith('logical@')), `${policyKind}: 出现合成证据 ID`)
+    assert(sPhase.startAt === expectedEffective[policyKind], `${policyKind}: 单批起点 ${sPhase.startAt} ≠ effectiveAt`)
+    assert(bPhase.startAt === sPhase.startAt, `${policyKind}: 分批起点 ${bPhase.startAt} ≠ 单批 ${sPhase.startAt}`)
+
+    // 5) 两条原始证据 ID 保留，且不是合成字符串
+    const level = b2.state.signals.levels['press01.di01']
+    assert(level?.evidenceEventIds.length === 2, `${policyKind}: 证据链 ${level?.evidenceEventIds.length} ≠ 2`)
+    assert(
+      level.evidenceEventIds[0] === evidence[0].eventId && level.evidenceEventIds[1] === evidence[1].eventId,
+      `${policyKind}: 证据 ID 非原始事件：${level.evidenceEventIds.join(',')}`,
+    )
+    assert(!level.evidenceEventIds.some((id) => id.startsWith('logical@')), `${policyKind}: 出现合成证据 ID`)
+
+    summary.push(`${policyKind}: raw=${singleLogical.rawObservedAt} confirmed=${singleLogical.confirmedAt} effective=${singleLogical.effectiveAt}`)
   }
-  return '两种策略：raw/confirmed 均保留、证据为原始 eventId、分批一致'
+  return summary.join(' · ')
 })
 
 /* ================================================================== */
