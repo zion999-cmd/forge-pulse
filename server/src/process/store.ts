@@ -270,7 +270,11 @@ export class SnapshotStore {
       return { ok: false, errorCode: PROCESS_ERRORS.SNAPSHOT_PLAN_MISMATCH, message: recomputed.issues[0]?.message ?? 'compile failed' }
     }
     if (recomputed.plan.canonicalDigest !== snapshot.planDigest) {
-      return { ok: false, errorCode: PROCESS_ERRORS.SNAPSHOT_PLAN_MISMATCH, message: 'plan digest 不一致' }
+      return { ok: false, errorCode: PROCESS_ERRORS.SNAPSHOT_PLAN_MISMATCH, message: 'plan digest 不一致（重编译）' }
+    }
+    // 快照内保存的 plan 必须与摘要列一致（防止仅篡改 JSON 内容）
+    if (snapshot.plan.canonicalDigest !== snapshot.planDigest) {
+      return { ok: false, errorCode: PROCESS_ERRORS.SNAPSHOT_PLAN_MISMATCH, message: '快照内 plan digest 与登记值不一致（疑似篡改）' }
     }
     const policyDigest = sha256Hex(canonicalStringify(snapshot.policy))
     if (policyDigest !== snapshot.policyDigest) {

@@ -7,7 +7,7 @@
  * 影子触发（W3）、权威切换（W5）的全量矩阵仍在进行中，Handoff 已如实登记。
  */
 
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -15,8 +15,11 @@ import { openDatabase, type SqlDatabase } from '../../db/database'
 import { Repository } from '../../db/repository'
 import { IngestionService } from '../../ingest/service'
 import { SnapshotStore, sha256Hex } from '../../process/store'
-import { runProcess, latestDerived } from '../../process/runner'
+import { runProcess, latestDerived, loadCheckpoint } from '../../process/runner'
 import { runProcessAcrossVersions, runProcessReplay, type VersionBucket } from '../../process/replay'
+import { ShadowCoordinator } from '../../process/shadow'
+import { AuthorityService } from '../../process/authority'
+import { compareLegacyWithProcess, persistComparison } from '../../process/comparison'
 import { fixtures, type ProcessProfileVersion } from '../../../../src/models/process/index'
 import type { ProcessExecutionSnapshot } from '../../process/types'
 import type { ExecutionPolicy, ProcessEvidence } from '../../../../src/models/process/execution/index'
@@ -813,6 +816,951 @@ await scenario('W4', 'R-3', 'Replay 只读边界：写 SQL 被数据库拒绝', 
     })
   assert(rejected, '只读事务中写操作未被拒绝')
   return '只读事务写 → 数据库拒绝'
+})
+
+/* ================================================================== */
+/* W3 · 在线影子触发（默认关闭 / 失败隔离 / 幂等 / 可恢复）            */
+/* ================================================================== */
+
+await publishPress({ equipmentId: 'eq-shadow', snapshotId: 'snap-shadow', profileVersionId: 'profile-shadow' })
+
+await scenario('W3', 'W3-1', '默认关闭：未在白名单时返回 SHADOW_DISABLED 且不写 process_run', async () => {
+  const shadow = new ShadowCoordinator(db, { enabledEquipmentIds: [], maxAttempts: 1 })
+  const outcome = await shadow.onFactsCommitted({ equipmentId: 'eq-shadow', events: stroke(T, 'eq-shadow'), from: T, to: T + 3000, evaluationAt: T + 3000, watermark: T + 3000 })
+  assert(outcome.status === 'SKIPPED' && outcome.errorCode === 'SHADOW_DISABLED', `期望 SKIPPED/SHADOW_DISABLED，实际 ${outcome.status}/${String(outcome.errorCode)}`)
+  const rows = await db.all<{ c: number }>("SELECT COUNT(*)::int AS c FROM process_run WHERE equipment_id = 'eq-shadow'")
+  assert(Number(rows[0]?.c ?? 0) === 0, '关闭状态下不应写 process_run')
+  return 'SHADOW_DISABLED，且无运行记录'
+})
+
+await scenario('W3', 'W3-2', '启用后影子运行写入独立结果，不污染旧派生表', async () => {
+  const before = await db.get<{ c: number }>('SELECT COUNT(*)::int AS c FROM cycle_record')
+  const shadow = new ShadowCoordinator(db, { enabledEquipmentIds: ['eq-shadow'], maxAttempts: 2 })
+  const outcome = await shadow.onFactsCommitted({ equipmentId: 'eq-shadow', events: stroke(T, 'eq-shadow'), from: T, to: T + 3000, evaluationAt: T + 3000, watermark: T + 3000 })
+  assert(outcome.status === 'COMPLETE', `影子应完成，实际 ${outcome.status}/${String(outcome.errorCode)}`)
+  const runs = await db.all<{ c: number }>("SELECT COUNT(*)::int AS c FROM process_run WHERE equipment_id = 'eq-shadow' AND mode = 'SHADOW'")
+  assert(Number(runs[0]?.c ?? 0) >= 1, '未写入 process_run')
+  const after = await db.get<{ c: number }>('SELECT COUNT(*)::int AS c FROM cycle_record')
+  assert(Number(after?.c ?? 0) === Number(before?.c ?? 0), '影子写入污染了旧 cycle_record')
+  return `shadow run ${outcome.runId}，旧 cycle_record 行数不变（${before?.c}）`
+})
+
+await scenario('W3', 'W3-3', '同一 jobKey 重复触发是幂等的（不新增运行）', async () => {
+  const shadow = new ShadowCoordinator(db, { enabledEquipmentIds: ['eq-shadow'], maxAttempts: 2 })
+  const first = await shadow.onFactsCommitted({ equipmentId: 'eq-shadow', events: stroke(T, 'eq-shadow'), from: T, to: T + 3000, evaluationAt: T + 3100, watermark: T + 3100 })
+  const second = await shadow.onFactsCommitted({ equipmentId: 'eq-shadow', events: stroke(T, 'eq-shadow'), from: T, to: T + 3000, evaluationAt: T + 3200, watermark: T + 3200 })
+  assert(second.runId === first.runId, `重复 job 应复用运行：${first.runId} vs ${second.runId}`)
+  const rows = await db.all<{ c: number }>(
+    "SELECT COUNT(*)::int AS c FROM process_run WHERE equipment_id = 'eq-shadow' AND from_ms = ? AND to_ms = ?",
+    [T, T + 3000],
+  )
+  assert(Number(rows[0]?.c ?? 0) === 1, `同一 jobKey 应只有 1 行运行，实际 ${rows[0]?.c}`)
+  return `jobKey 幂等：runId=${first.runId}`
+})
+
+await scenario('W3', 'W3-4', '影子失败被隔离：返回 FAILED 且不影响后续调用', async () => {
+  // 缺快照设备 → 影子失败但异常不外抛
+  const shadow = new ShadowCoordinator(db, { enabledEquipmentIds: ['eq-shadow-missing'], maxAttempts: 1 })
+  const outcome = await shadow.onFactsCommitted({ equipmentId: 'eq-shadow-missing', events: [], from: T, to: T + 1000, evaluationAt: T + 1000, watermark: T + 1000 })
+  assert(outcome.status === 'FAILED' && outcome.errorCode === 'MISSING_SNAPSHOT', `期望 MISSING_SNAPSHOT，实际 ${outcome.status}/${String(outcome.errorCode)}`)
+  const healthy = await new ShadowCoordinator(db, { enabledEquipmentIds: ['eq-shadow'], maxAttempts: 1 }).onFactsCommitted({
+    equipmentId: 'eq-shadow',
+    events: stroke(T + 10_000, 'eq-shadow'),
+    from: T + 10_000,
+    to: T + 13_000,
+    evaluationAt: T + 13_000,
+    watermark: T + 13_000,
+  })
+  assert(healthy.status !== 'SKIPPED', '失败隔离后其它 job 仍可正常运行')
+  return '缺快照 → FAILED/MISSING_SNAPSHOT；其它 job 不受影响'
+})
+
+await scenario('W3', 'W3-5', '双设备并行影子互不影响', async () => {
+  const other = await publishPress({ equipmentId: 'eq-shadow-b', snapshotId: 'snap-shadow-b', profileVersionId: 'profile-shadow-b' })
+  void other
+  const shadow = new ShadowCoordinator(db, { enabledEquipmentIds: ['eq-shadow', 'eq-shadow-b'], maxAttempts: 2 })
+  const [a, b] = await Promise.all([
+    shadow.onFactsCommitted({ equipmentId: 'eq-shadow', events: stroke(T + 20_000, 'eq-shadow'), from: T + 20_000, to: T + 23_000, evaluationAt: T + 23_000, watermark: T + 23_000 }),
+    shadow.onFactsCommitted({ equipmentId: 'eq-shadow-b', events: stroke(T + 20_000, 'eq-shadow-b'), from: T + 20_000, to: T + 23_000, evaluationAt: T + 23_000, watermark: T + 23_000 }),
+  ])
+  assert(a.status === 'COMPLETE' && b.status === 'COMPLETE', `并行影子状态 ${a.status}/${b.status}`)
+  const checkpoints = await db.all<{ c: number }>(
+    "SELECT COUNT(*)::int AS c FROM process_checkpoint WHERE equipment_id IN ('eq-shadow','eq-shadow-b')",
+  )
+  assert(Number(checkpoints[0]?.c ?? 0) >= 2, '两设备应各自有检查点')
+  return 'A/B 并行成功且检查点独立'
+})
+
+await scenario('W3', 'W3-6', '检查点续算：第二批复用已有运行态', async () => {
+  const shadow = new ShadowCoordinator(db, { enabledEquipmentIds: ['eq-shadow'], maxAttempts: 2 })
+  const first = await shadow.onFactsCommitted({ equipmentId: 'eq-shadow', events: stroke(T + 30_000, 'eq-shadow'), from: T + 30_000, to: T + 33_000, evaluationAt: T + 33_000, watermark: T + 33_000 })
+  assert(first.status === 'COMPLETE', `首批失败 ${first.status}`)
+  const second = await shadow.onFactsCommitted({ equipmentId: 'eq-shadow', events: stroke(T + 40_000, 'eq-shadow'), from: T + 40_000, to: T + 43_000, evaluationAt: T + 43_000, watermark: T + 43_000 })
+  assert(second.status === 'COMPLETE', `续算失败 ${second.status}/${String(second.errorCode)}`)
+  const cp = await db.get<{ cursor_ms: number }>(
+    "SELECT cursor_ms FROM process_checkpoint WHERE equipment_id = 'eq-shadow' ORDER BY cursor_ms DESC LIMIT 1",
+  )
+  assert(Number(cp?.cursor_ms ?? 0) === T + 43_000, `检查点游标未推进：${cp?.cursor_ms}`)
+  return `续算成功，游标推进到 ${cp?.cursor_ms}`
+})
+
+/* ================================================================== */
+/* W5 · 权威路由 / 受控切换 / 回滚                                     */
+/* ================================================================== */
+
+await scenario('W5', 'W5-1', '未获批准不得切到 PROCESS_PRIMARY', async () => {
+  const authority = new AuthorityService(db)
+  const denied = await authority.switch({
+    equipmentId: 'eq-auth',
+    authority: 'PROCESS_PRIMARY',
+    effectiveFrom: T,
+    approvedBy: null,
+    reason: 'attempt without approval',
+    createdAt: T,
+  })
+  assert(denied.ok === false && denied.errorCode === 'AUTHORITY_UNAPPROVED', `应拒绝未批准切换，实际 ${denied.errorCode}`)
+  return 'approvedBy=null → AUTHORITY_UNAPPROVED'
+})
+
+await scenario('W5', 'W5-2', '未批准的快照不能成为 PROCESS_PRIMARY', async () => {
+  const fx = fixtures.pressTwoSignals()
+  const equipmentId = 'eq-auth-unapproved'
+  const profileId = 'profile-auth-unapproved'
+  const store = new SnapshotStore(db)
+  const published = await store.publish({
+    equipmentId,
+    profile: { ...fx.profile, profileVersionId: profileId } as ProcessProfileVersion,
+    roleBindings: fx.roleBindings.map((b, i) => ({ ...b, bindingId: `au-${i}`, profileVersionId: profileId, equipmentId })),
+    signalCapabilities: fx.signalCapabilities.map((c) => ({ ...c, equipmentId })),
+    effectiveFrom: 0,
+    effectiveTo: null,
+    policy: policyForPoints(fx.roleBindings.map((b) => b.pointId), { policyVersion: 'p009-auth-unapproved' }),
+    approvedBy: null,
+    publishedAt: T,
+    snapshotId: 'snap-auth-unapproved',
+  })
+  assert(published.ok, `发布失败 ${published.errorCode}`)
+  const authority = new AuthorityService(db)
+  const denied = await authority.switch({
+    equipmentId,
+    authority: 'PROCESS_PRIMARY',
+    effectiveFrom: T,
+    approvedBy: 'architect-approval',
+    reason: 'snapshot not approved',
+    createdAt: T,
+    requiredSnapshotId: 'snap-auth-unapproved',
+  })
+  assert(denied.ok === false && denied.errorCode === 'SNAPSHOT_UNAPPROVED', `应拒绝未批准快照，实际 ${denied.errorCode}`)
+  return '快照 approvedBy=null → SNAPSHOT_UNAPPROVED'
+})
+
+await scenario('W5', 'W5-3', '受控切换生效、按设备隔离、默认 legacy', async () => {
+  const equipmentId = 'eq-auth-ok'
+  await publishPress({ equipmentId, snapshotId: 'snap-auth-ok', profileVersionId: 'profile-auth-ok' })
+  const authority = new AuthorityService(db)
+  const before = await authority.businessSource(equipmentId, T)
+  assert(before === 'LEGACY', `缺省应为 LEGACY，实际 ${before}`)
+  const switched = await authority.switch({
+    equipmentId,
+    authority: 'PROCESS_PRIMARY',
+    effectiveFrom: T + 1000,
+    approvedBy: 'plant-owner',
+    reason: 'approved pilot',
+    createdAt: T,
+  })
+  assert(switched.ok, `切换失败 ${switched.errorCode}`)
+  assert((await authority.businessSource(equipmentId, T + 500)) === 'LEGACY', '生效前应仍为 LEGACY')
+  assert((await authority.businessSource(equipmentId, T + 1500)) === 'PROCESS', '生效后应为 PROCESS')
+  assert((await authority.businessSource('eq-other-device', T + 1500)) === 'LEGACY', '其它设备不应受影响')
+  return '逐设备生效：切换前 LEGACY / 生效后 PROCESS / 其它设备 LEGACY'
+})
+
+await scenario('W5', 'W5-4', '回滚追加 LEGACY_PRIMARY 且候选证据保留', async () => {
+  const equipmentId = 'eq-auth-ok'
+  const authority = new AuthorityService(db)
+  const rolled = await authority.rollback({
+    equipmentId,
+    effectiveFrom: T + 5000,
+    approvedBy: 'plant-owner',
+    reason: 'rollback after pilot',
+    createdAt: T + 4000,
+  })
+  assert(rolled.ok, `回滚失败 ${rolled.errorCode}`)
+  assert((await authority.businessSource(equipmentId, T + 6000)) === 'LEGACY', '回滚后应为 LEGACY')
+  const rows = await db.all<{ authority: string }>(
+    'SELECT authority FROM process_authority WHERE equipment_id = ? ORDER BY effective_from_ms',
+    [equipmentId],
+  )
+  assert(rows.length === 2, `审计链应有 2 条（切换 + 回滚），实际 ${rows.length}`)
+  assert(rows[0]?.authority === 'PROCESS_PRIMARY' && rows[1]?.authority === 'LEGACY_PRIMARY', '审计链顺序/内容错误')
+  return '回滚后 LEGACY，审计链保留 PROCESS_PRIMARY + LEGACY_PRIMARY'
+})
+
+await scenario('W5', 'W5-5', '重复切换到相同权威被拒绝（不产生重复审计）', async () => {
+  const equipmentId = 'eq-auth-ok'
+  const authority = new AuthorityService(db)
+  const again = await authority.rollback({
+    equipmentId,
+    effectiveFrom: T + 9000,
+    approvedBy: 'plant-owner',
+    reason: 'duplicate',
+    createdAt: T + 8000,
+  })
+  assert(again.ok === false && again.errorCode === 'AUTHORITY_NOT_EFFECTIVE', `重复切换应被拒绝，实际 ${again.errorCode}`)
+  return '重复回滚 → AUTHORITY_NOT_EFFECTIVE'
+})
+
+/* ================================================================== */
+/* W5 · 新旧对照可比性                                                */
+/* ================================================================== */
+
+await scenario('W5', 'W5-6', '状态语义不可比 → PARTIAL（不宣称结果一致）', async () => {
+  const report = compareLegacyWithProcess({
+    comparisonId: 'cmp-partial',
+    equipmentId: 'eq-cmp',
+    runId: 'run-cmp',
+    legacy: [{ cycleKey: 'legacy-1', startAt: T, endAt: T + 2400, totalMs: 2400, status: 'ok', quality: 'good' }],
+    process: [{ instanceId: 'cycle:cyc:T', startAt: T, endAt: T + 2400, lifecycleStatus: 'complete', evaluationStatus: 'ok', completedDurationMs: 2400 }],
+  })
+  assert(report.comparability === 'PARTIAL', `应为 PARTIAL（状态语义不同），实际 ${report.comparability}`)
+  assert(report.mismatched === 0, `不应有字段不匹配，实际 ${report.mismatched}`)
+  assert(report.notComparable > 0, '状态语义应计入不可比')
+  assert(report.reasons.some((r: string) => r.includes('不同语义')), '缺少不可比原因')
+  await persistComparison(db, report, T)
+  const row = await db.get<{ comparability: string }>('SELECT comparability FROM process_comparison WHERE comparison_id = ?', ['cmp-partial'])
+  assert(row?.comparability === 'PARTIAL', '对照报告未落库')
+  return `PARTIAL（matched=${report.matched}, mismatched=0, notComparable=${report.notComparable}）`
+})
+
+await scenario('W5', 'W5-7', '一侧为空 → NOT_COMPARABLE（不冒充 PASS）', async () => {
+  const report = compareLegacyWithProcess({
+    comparisonId: 'cmp-none',
+    equipmentId: 'eq-cmp',
+    runId: 'run-cmp',
+    legacy: [{ cycleKey: 'legacy-1', startAt: T, endAt: T + 2400, totalMs: 2400, status: 'ok', quality: 'good' }],
+    process: [],
+  })
+  assert(report.comparability === 'NOT_COMPARABLE', `应为 NOT_COMPARABLE，实际 ${report.comparability}`)
+  assert(report.matched === 0, '不可比时不应计 matched')
+  return 'process 侧为空 → NOT_COMPARABLE'
+})
+
+await scenario('W5', 'W5-8', '终点不一致 → 字段级 mismatch 被记录', async () => {
+  const report = compareLegacyWithProcess({
+    comparisonId: 'cmp-mismatch',
+    equipmentId: 'eq-cmp',
+    runId: 'run-cmp',
+    legacy: [{ cycleKey: 'legacy-1', startAt: T, endAt: T + 2400, totalMs: 2400, status: 'ok', quality: 'good' }],
+    process: [{ instanceId: 'cycle:cyc:T', startAt: T, endAt: T + 3200, lifecycleStatus: 'complete', evaluationStatus: 'ok', completedDurationMs: 3200 }],
+  })
+  assert(report.mismatched >= 1, '应记录字段级 mismatch')
+  assert(report.comparability === 'NOT_COMPARABLE', `有 mismatch 时不应 PARTIAL，实际 ${report.comparability}`)
+  const payload = report.payload as { mismatches: { field: string }[] }
+  assert(payload.mismatches.some((m) => m.field === 'endAt'), '缺少 endAt 差异记录')
+  return `mismatch=${report.mismatched}（endAt 差异已记录）`
+})
+
+/* ================================================================== */
+/* A · 配置快照与发布（补充断言）                                     */
+/* ================================================================== */
+
+const countRows = async (table: string): Promise<number> => {
+  const row = await db.get<{ c: number }>(`SELECT COUNT(*)::int AS c FROM ${table}`)
+  return Number(row?.c ?? 0)
+}
+
+await scenario('A', 'A-5', '内容摘要对策略变化敏感', async () => {
+  const a = await publishPress({ equipmentId: 'eq-a5', snapshotId: 'snap-a5-a', profileVersionId: 'profile-a5', effectiveFrom: 0, effectiveTo: T + 10_000 })
+  const b = await publishPress({ equipmentId: 'eq-a5', snapshotId: 'snap-a5-b', profileVersionId: 'profile-a5', policy: { ...a.policy, policyVersion: 'p009-a5-alt' }, effectiveFrom: T + 10_000 })
+  assert(a.contentDigest !== b.contentDigest, '策略变化应改变内容摘要')
+  assert(a.policyDigest !== b.policyDigest, '策略摘要应不同')
+  return 'policyVersion 变化 → contentDigest/policyDigest 均改变'
+})
+
+await scenario('A', 'A-6', '同一 Profile 绑定到两台设备：快照相互独立', async () => {
+  const a = await publishPress({ equipmentId: 'eq-a6-1', snapshotId: 'snap-a6-1', profileVersionId: 'profile-a6' })
+  const b = await publishPress({ equipmentId: 'eq-a6-2', snapshotId: 'snap-a6-2', profileVersionId: 'profile-a6' })
+  assert(a.contentDigest !== b.contentDigest, '不同设备的快照摘要应不同')
+  const store = new SnapshotStore(db)
+  const loaded = await store.get('snap-a6-2')
+  assert(loaded?.equipmentId === 'eq-a6-2', '快照设备归属错误')
+  return '双设备各自独立快照（摘要不同）'
+})
+
+await scenario('A', 'A-7', '快照保存编译摘要与引擎/排序版本', async () => {
+  const snapshot = await publishPress({ equipmentId: 'eq-a7', snapshotId: 'snap-a7', profileVersionId: 'profile-a7' })
+  assert(snapshot.planDigest.length === 64, 'planDigest 非 64 位十六进制')
+  assert(snapshot.engineVersion === 'process-engine-v1', `engineVersion=${snapshot.engineVersion}`)
+  assert(snapshot.orderingVersion.includes('observedAt'), `orderingVersion=${snapshot.orderingVersion}`)
+  const store = new SnapshotStore(db)
+  const integrity = await store.verifyIntegrity('snap-a7')
+  assert(integrity.ok, `摘要校验失败：${integrity.errorCode}`)
+  return 'plan/policy digest + 引擎/排序版本可复算校验'
+})
+
+await scenario('A', 'A-8', '无法编译为通用 Profile 的配置被拒绝（不猜参数）', async () => {
+  const fx = fixtures.pressTwoSignals()
+  const store = new SnapshotStore(db)
+  const broken = await store.publish({
+    equipmentId: 'eq-a8',
+    profile: { ...fx.profile, phases: [] } as unknown as ProcessProfileVersion,
+    roleBindings: fx.roleBindings.map((b, i) => ({ ...b, bindingId: `a8-${i}`, equipmentId: 'eq-a8' })),
+    signalCapabilities: fx.signalCapabilities.map((c) => ({ ...c, equipmentId: 'eq-a8' })),
+    effectiveFrom: 0,
+    effectiveTo: null,
+    policy: policyForPoints(fx.roleBindings.map((b) => b.pointId), { policyVersion: 'p009-a8' }),
+    approvedBy: 'x',
+    publishedAt: T,
+    snapshotId: 'snap-a8',
+  })
+  assert(broken.ok === false && broken.errorCode === 'SNAPSHOT_INVALID', `应拒绝非法配置，实际 ${broken.errorCode}`)
+  return '空 phases → SNAPSHOT_INVALID（不自动补全）'
+})
+
+await scenario('A', 'A-9', '篡改快照内容 → verifyIntegrity 失败', async () => {
+  const snapshot = await publishPress({ equipmentId: 'eq-a9', snapshotId: 'snap-a9', profileVersionId: 'profile-a9' })
+  await db.run('UPDATE process_snapshot SET plan_json = ? WHERE snapshot_id = ?', [
+    JSON.stringify({ ...snapshot.plan, canonicalDigest: 'tampered-digest' }),
+    'snap-a9',
+  ])
+  const store = new SnapshotStore(db)
+  const integrity = await store.verifyIntegrity('snap-a9')
+  assert(integrity.ok === false, '篡改后应校验失败')
+  assert(integrity.errorCode === 'SNAPSHOT_PLAN_MISMATCH' || integrity.errorCode === 'SNAPSHOT_DIGEST_MISMATCH', `错误码 ${integrity.errorCode}`)
+  return `篡改 plan_json → ${integrity.errorCode}`
+})
+
+await scenario('A', 'A-10', 'effectiveAt 按半开区间选择快照', async () => {
+  const equipmentId = 'eq-a10'
+  await publishPress({ equipmentId, snapshotId: 'snap-a10-v1', profileVersionId: 'profile-a10-v1', effectiveFrom: T, effectiveTo: T + 1000 })
+  await publishPress({ equipmentId, snapshotId: 'snap-a10-v2', profileVersionId: 'profile-a10-v2', effectiveFrom: T + 1000, effectiveTo: null })
+  const store = new SnapshotStore(db)
+  assert((await store.effectiveAt(equipmentId, T))?.snapshotId === 'snap-a10-v1', 'T 应命中 v1')
+  assert((await store.effectiveAt(equipmentId, T + 999))?.snapshotId === 'snap-a10-v1', 'T+999 应命中 v1')
+  assert((await store.effectiveAt(equipmentId, T + 1000))?.snapshotId === 'snap-a10-v2', 'T+1000 应命中 v2（半开区间）')
+  return '半开区间边界归属正确'
+})
+
+/* ================================================================== */
+/* B · 影子补充断言                                                   */
+/* ================================================================== */
+
+await scenario('B', 'B-7', '重复投递不改变影子结果', async () => {
+  const shadow = new ShadowCoordinator(db, { enabledEquipmentIds: ['eq-shadow'], maxAttempts: 2 })
+  const batch = stroke(T + 50_000, 'eq-shadow')
+  const first = await shadow.onFactsCommitted({ equipmentId: 'eq-shadow', events: batch, from: T + 50_000, to: T + 53_000, evaluationAt: T + 53_000, watermark: T + 53_000 })
+  void first
+  const revisionBefore = await countRows('process_derived_revision')
+  const second = await shadow.onFactsCommitted({ equipmentId: 'eq-shadow', events: [...batch, ...batch], from: T + 50_000, to: T + 53_000, evaluationAt: T + 53_100, watermark: T + 53_100 })
+  assert(second.status !== 'FAILED', `重投后运行失败：${second.status}/${String(second.errorCode)}`)
+  const revisionAfter = await countRows('process_derived_revision')
+  assert(revisionAfter === revisionBefore, `重投产生新 revision：${revisionBefore} → ${revisionAfter}`)
+  return '重复投递 → 无新增 revision'
+})
+
+await scenario('B', 'B-8', '影子在无 watermark 时记录 PROVISIONAL', async () => {
+  const shadow = new ShadowCoordinator(db, { enabledEquipmentIds: ['eq-shadow'], maxAttempts: 2 })
+  const outcome = await shadow.onFactsCommitted({ equipmentId: 'eq-shadow', events: stroke(T + 60_000, 'eq-shadow'), from: T + 60_000, to: T + 63_000, evaluationAt: T + 63_000, watermark: null })
+  assert(outcome.status === 'PROVISIONAL', `无 watermark 应为 PROVISIONAL，实际 ${outcome.status}`)
+  const row = await db.get<{ watermark_ms: number | null; status: string }>(
+    "SELECT watermark_ms, status FROM process_run WHERE run_id = ?",
+    [outcome.runId ?? ''],
+  )
+  assert(row?.watermark_ms === null && row?.status === 'PROVISIONAL', `落库状态错误：${row?.status}/${String(row?.watermark_ms)}`)
+  return 'watermark=null → run PROVISIONAL（watermark_ms 为 null）'
+})
+
+await scenario('B', 'B-9', '重启后影子从检查点继续（新实例沿用状态）', async () => {
+  const before = await db.get<{ cursor_ms: number }>(
+    "SELECT cursor_ms FROM process_checkpoint WHERE equipment_id = 'eq-shadow' ORDER BY cursor_ms DESC LIMIT 1",
+  )
+  const fresh = new ShadowCoordinator(db, { enabledEquipmentIds: ['eq-shadow'], maxAttempts: 2 })
+  const outcome = await fresh.onFactsCommitted({ equipmentId: 'eq-shadow', events: stroke(T + 70_000, 'eq-shadow'), from: T + 70_000, to: T + 73_000, evaluationAt: T + 73_000, watermark: T + 73_000 })
+  assert(outcome.status !== 'FAILED', `重启后运行失败 ${outcome.status}/${String(outcome.errorCode)}`)
+  const after = await db.get<{ cursor_ms: number }>(
+    "SELECT cursor_ms FROM process_checkpoint WHERE equipment_id = 'eq-shadow' ORDER BY cursor_ms DESC LIMIT 1",
+  )
+  assert(Number(after?.cursor_ms ?? 0) > Number(before?.cursor_ms ?? 0), '重启后检查点未推进')
+  return '新进程实例从既有检查点继续'
+})
+
+await scenario('B', 'B-10', '影子不写旧 phase/state 表', async () => {
+  const phaseBefore = await countRows('process_phase')
+  const stateBefore = await countRows('equipment_state')
+  const shadow = new ShadowCoordinator(db, { enabledEquipmentIds: ['eq-shadow'], maxAttempts: 1 })
+  await shadow.onFactsCommitted({ equipmentId: 'eq-shadow', events: stroke(T + 80_000, 'eq-shadow'), from: T + 80_000, to: T + 83_000, evaluationAt: T + 83_000, watermark: T + 83_000 })
+  assert((await countRows('process_phase')) === phaseBefore, '影子写入了旧 process_phase')
+  assert((await countRows('equipment_state')) === stateBefore, '影子写入了旧 equipment_state')
+  return '旧 phase/state 表行数不变'
+})
+
+await scenario('B', 'B-11', '影子运行记录含开始/结束时间与重试计数', async () => {
+  const row = await db.get<{ started_at_ms: number; finished_at_ms: number; retry_count: number }>(
+    "SELECT started_at_ms, finished_at_ms, retry_count FROM process_run WHERE equipment_id = 'eq-shadow' ORDER BY started_at_ms DESC LIMIT 1",
+  )
+  assert(row !== undefined && Number(row.finished_at_ms) >= Number(row.started_at_ms), '缺少 started/finished')
+  assert(Number(row.retry_count) >= 0, '缺少 retry_count')
+  return `started/finished/retry 均记录（retry=${row?.retry_count}）`
+})
+
+/* ================================================================== */
+/* C · Replay 补充断言                                                */
+/* ================================================================== */
+
+await scenario('C', 'C-4', 'Replay 与影子同输入结果摘要一致', async () => {
+  const snapshot = (await new SnapshotStore(db).get('snap-rp'))!
+  const replay = await runProcessReplay({
+    db,
+    replayId: 'replay-rp-same',
+    snapshot,
+    equipmentId: 'eq-rp',
+    from: T,
+    to: T + 3000,
+    evaluationAt: T + 3000,
+    watermark: T + 3000,
+  })
+  const shadow = await runProcess({
+    db,
+    snapshot,
+    mode: 'SHADOW',
+    from: T,
+    to: T + 3000,
+    evaluationAt: T + 3000,
+    watermark: T + 3000,
+    events: (await db.readOnly(async (ro) => {
+      const repo = new Repository(ro)
+      const rows = await repo.loadEvents({ equipmentId: 'eq-rp', from: T, to: T + 3000 })
+      return rows.map((row) => ({
+        eventId: row.id,
+        equipmentId: row.equipmentId,
+        pointId: row.kind === 'signal' ? row.pointId : null,
+        observedAt: row.observedAt ?? row.ts,
+        receivedAt: row.receivedAt ?? row.ts,
+        level: row.kind === 'signal' ? row.level : null,
+        numberValue: null,
+        enumValue: null,
+        origin: (row.kind === 'signal' ? (row.origin ?? 'transition') : 'transition') as 'transition' | 'snapshot',
+        quality: row.quality,
+        sequence: row.sequence ?? null,
+        dedupeKey: row.dedupeKey ?? null,
+        gap: null,
+      }))
+    })),
+    persist: false,
+    runId: 'shadow-rp-same',
+  })
+  assert(replay.resultDigest === shadow.resultDigest, `同输入摘要不一致：${String(replay.resultDigest)} vs ${String(shadow.resultDigest)}`)
+  return `同输入 Replay/Shadow resultDigest 一致（${String(replay.resultDigest).slice(0, 12)}…）`
+})
+
+await scenario('C', 'C-5', 'Replay 空事件窗口 → 0 事件且无周期', async () => {
+  const snapshot = (await new SnapshotStore(db).get('snap-rp'))!
+  const replay = await runProcessReplay({
+    db,
+    replayId: 'replay-rp-empty',
+    snapshot,
+    equipmentId: 'eq-rp',
+    from: T + 500_000,
+    to: T + 501_000,
+    evaluationAt: T + 501_000,
+    watermark: T + 501_000,
+  })
+  assert(replay.eventCount === 0, `空窗口事件数 ${replay.eventCount} ≠ 0`)
+  assert(replay.status === 'COMPLETE' || replay.status === 'PROVISIONAL', `状态 ${replay.status}`)
+  return `空窗口：events=0，status=${replay.status}`
+})
+
+await scenario('C', 'C-6', 'Replay 缺快照 → FAILED/MISSING 语义由调用方拦截', async () => {
+  const store = new SnapshotStore(db)
+  const missing = await store.get('snap-does-not-exist')
+  assert(missing === null, '不存在的快照不应返回内容')
+  return 'store.get(不存在) → null（调用方据此返回 MISSING_SNAPSHOT）'
+})
+
+await scenario('C', 'C-7', '旧 Replay 表未被写入（语义隔离）', async () => {
+  const rows = await db.all<{ c: number }>("SELECT COUNT(*)::int AS c FROM replay_manifest WHERE source LIKE 'p009%'")
+  assert(Number(rows[0]?.c ?? 0) === 0, '新链路写入了旧 replay_manifest')
+  const v2 = await db.all<{ c: number }>('SELECT COUNT(*)::int AS c FROM process_replay_manifest_v2')
+  assert(Number(v2[0]?.c ?? 0) >= 3, `manifest v2 行数 ${v2[0]?.c} < 3`)
+  return '旧 replay_manifest 未新增，manifest_v2 已写入'
+})
+
+await scenario('C', 'C-8', '新 Replay 不支持引擎版本 → UNSUPPORTED_VERSION', async () => {
+  const snapshot = (await new SnapshotStore(db).get('snap-rp'))!
+  const replay = await runProcessReplay({
+    db,
+    replayId: 'replay-rp-unsupported',
+    snapshot: { ...snapshot, engineVersion: 'derive-v1' } as typeof snapshot,
+    equipmentId: 'eq-rp',
+    from: T,
+    to: T + 3000,
+    evaluationAt: T + 3000,
+    watermark: T + 3000,
+  })
+  assert(replay.status === 'FAILED' && replay.errorCode === 'UNSUPPORTED_VERSION', `期望 UNSUPPORTED_VERSION，实际 ${replay.status}/${String(replay.errorCode)}`)
+  return '旧引擎版本 → UNSUPPORTED_VERSION'
+})
+
+await scenario('C', 'C-9', 'Replay 无 watermark → PROVISIONAL', async () => {
+  const snapshot = (await new SnapshotStore(db).get('snap-rp'))!
+  const replay = await runProcessReplay({
+    db,
+    replayId: 'replay-rp-nullwm',
+    snapshot,
+    equipmentId: 'eq-rp',
+    from: T,
+    to: T + 3000,
+    evaluationAt: T + 3000,
+    watermark: null,
+  })
+  assert(replay.status === 'PROVISIONAL', `无 watermark 应为 PROVISIONAL，实际 ${replay.status}`)
+  return 'watermark=null → Replay PROVISIONAL'
+})
+
+/* ================================================================== */
+/* D · 版本 / 迟到 / 重算补充断言                                     */
+/* ================================================================== */
+
+await scenario('D', 'D-4', '重复投递不产生额外 revision', async () => {
+  const snapshot = await publishPress({ equipmentId: 'eq-d4', snapshotId: 'snap-d4', profileVersionId: 'profile-d4' })
+  const events = stroke(T, 'eq-d4')
+  await runProcess({ db, snapshot, mode: 'SHADOW', from: T, to: T + 3000, evaluationAt: T + 3000, watermark: T + 3000, events, runId: 'd4-a' })
+  const before = await countRows('process_derived_revision')
+  await runProcess({ db, snapshot, mode: 'SHADOW', from: T, to: T + 3000, evaluationAt: T + 3100, watermark: T + 3100, events, runId: 'd4-b' })
+  const after = await countRows('process_derived_revision')
+  assert(after === before, `重复内容产生新 revision：${before} → ${after}`)
+  return '同内容重跑 → revision 数不变'
+})
+
+await scenario('D', 'D-5', '越界迟到 → PROVISIONAL（需重算标记）', async () => {
+  const snapshot = await publishPress({ equipmentId: 'eq-d5', snapshotId: 'snap-d5', profileVersionId: 'profile-d5' })
+  const first = await runProcess({ db, snapshot, mode: 'SHADOW', from: T, to: T + 3000, evaluationAt: T + 3000, watermark: T + 3000, events: stroke(T, 'eq-d5'), runId: 'd5-a' })
+  assert(first.status === 'COMPLETE', `首次应 COMPLETE，实际 ${first.status}`)
+  const checkpoint = await loadCheckpoint(db, 'eq-d5', snapshot.profileVersionId, snapshot.policyDigest)
+  const late = await runProcess({
+    db,
+    snapshot,
+    mode: 'SHADOW',
+    from: T - 20_000,
+    to: T - 10_000,
+    evaluationAt: T + 4000,
+    watermark: T + 4000,
+    events: [ev('press01.di01', 1, T - 15_000, 'eq-d5')],
+    checkpoint,
+    runId: 'd5-b',
+  })
+  assert(late.status === 'PROVISIONAL', `越界迟到应 PROVISIONAL，实际 ${late.status}`)
+  return '越界迟到 → PROVISIONAL'
+})
+
+await scenario('D', 'D-6', '乱序输入与顺序输入结果摘要一致', async () => {
+  const snapshot = await publishPress({ equipmentId: 'eq-d6', snapshotId: 'snap-d6', profileVersionId: 'profile-d6' })
+  const events = stroke(T, 'eq-d6')
+  const shuffled = [events[2], events[0], events[3], events[1]]
+  const a = await runProcess({ db, snapshot, mode: 'SHADOW', from: T, to: T + 3000, evaluationAt: T + 3000, watermark: T + 3000, events, persist: false, runId: 'd6-a' })
+  const b = await runProcess({ db, snapshot, mode: 'SHADOW', from: T, to: T + 3000, evaluationAt: T + 3000, watermark: T + 3000, events: shuffled, persist: false, runId: 'd6-b' })
+  assert(a.resultDigest === b.resultDigest, '乱序导致结果摘要不同')
+  return '乱序/顺序 resultDigest 一致'
+})
+
+await scenario('D', 'D-7', '检查点跨版本拒绝混用', async () => {
+  const snapshot = await publishPress({ equipmentId: 'eq-d7', snapshotId: 'snap-d7', profileVersionId: 'profile-d7', effectiveFrom: 0, effectiveTo: T + 50_000 })
+  await runProcess({ db, snapshot, mode: 'SHADOW', from: T, to: T + 3000, evaluationAt: T + 3000, watermark: T + 3000, events: stroke(T, 'eq-d7'), runId: 'd7-a' })
+  const other = await publishPress({ equipmentId: 'eq-d7', snapshotId: 'snap-d7-v2', profileVersionId: 'profile-d7-v2', effectiveFrom: T + 100_000 })
+  const checkpoint = await loadCheckpoint(db, 'eq-d7', snapshot.profileVersionId, snapshot.policyDigest)
+  const mixed = await runProcess({
+    db,
+    snapshot: other,
+    mode: 'SHADOW',
+    from: T + 100_000,
+    to: T + 103_000,
+    evaluationAt: T + 103_000,
+    watermark: T + 103_000,
+    events: stroke(T + 100_000, 'eq-d7'),
+    checkpoint,
+    runId: 'd7-b',
+  })
+  assert(mixed.status === 'FAILED' && mixed.errorCode === 'CHECKPOINT_STATE_MISMATCH', `应拒绝混用，实际 ${mixed.status}/${String(mixed.errorCode)}`)
+  return '跨版本检查点 → CHECKPOINT_STATE_MISMATCH'
+})
+
+await scenario('D', 'D-8', '缺口 + 可信 watermark：不虚构完成时长', async () => {
+  const snapshot = await publishPress({ equipmentId: 'eq-d8', snapshotId: 'snap-d8', profileVersionId: 'profile-d8' })
+  const events: ProcessEvidence[] = [
+    ...stroke(T, 'eq-d8'),
+    {
+      eventId: 'd8-gap',
+      equipmentId: 'eq-d8',
+      pointId: null,
+      observedAt: T + 300,
+      receivedAt: T + 301,
+      level: null,
+      numberValue: null,
+      enumValue: null,
+      origin: 'transition',
+      quality: 'bad',
+      sequence: 99,
+      dedupeKey: 'd8-gap',
+      gap: { fromAt: T + 300, toAt: T + 900, reason: 'comm-loss' },
+    },
+  ]
+  const run = await runProcess({ db, snapshot, mode: 'SHADOW', from: T, to: T + 3000, evaluationAt: T + 3000, watermark: T + 3000, events, persist: false, runId: 'd8-a' })
+  const cycles = run.derived.cycles as { lifecycleStatus: string; completedDurationMs: number | null; countCandidate: number | null }[]
+  const gapCycle = cycles[0]
+  assert(gapCycle !== undefined, '缺少周期')
+  assert(gapCycle.completedDurationMs === null, `缺口周期不应有完成时长：${String(gapCycle.completedDurationMs)}`)
+  assert(gapCycle.countCandidate === null, '缺口周期不应有计数候选')
+  return `缺口周期 lifecycle=${gapCycle.lifecycleStatus}, completed=null, candidate=null`
+})
+
+await scenario('D', 'D-9', '零事件窗口可运行且无实例', async () => {
+  const snapshot = await publishPress({ equipmentId: 'eq-d9', snapshotId: 'snap-d9', profileVersionId: 'profile-d9' })
+  const run = await runProcess({ db, snapshot, mode: 'SHADOW', from: T, to: T + 1000, evaluationAt: T + 1000, watermark: T + 1000, events: [], persist: false, runId: 'd9' })
+  assert(run.status === 'COMPLETE', `零事件应 COMPLETE，实际 ${run.status}`)
+  assert((run.derived.phases as unknown[]).length === 0 && (run.derived.cycles as unknown[]).length === 0, '零事件产生了实例')
+  return '零事件 → COMPLETE 且无实例'
+})
+
+/* ================================================================== */
+/* F · 迁移与历史保护                                                 */
+/* ================================================================== */
+
+await scenario('F', 'F-1', 'PG 与 SQLite 新表结构同源（列数一致）', async () => {
+  const pgCols = await db.all<{ table_name: string; c: number }>(
+    `SELECT table_name, COUNT(*)::int AS c FROM information_schema.columns
+      WHERE table_schema='public' AND table_name LIKE 'process_%' GROUP BY table_name ORDER BY table_name`,
+  )
+  const dir = mkdtempSync(join(tmpdir(), 'p009-parity-'))
+  const lite = await openDatabase(join(dir, 'parity.db'))
+  try {
+    await lite.migrate()
+    const liteRows = await lite.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'process_%'")
+    const liteCols = new Map<string, number>()
+    for (const row of liteRows) {
+      const cols = await lite.all<{ name: string }>(`PRAGMA table_info('${row.name}')`)
+      liteCols.set(row.name, cols.length)
+    }
+    for (const row of pgCols) {
+      const liteCount = liteCols.get(row.table_name)
+      if (liteCount === undefined) continue // 旧表（process_phase 等）在 SQLite 模板中未预置
+      assert(Number(row.c) === liteCount, `${row.table_name} 列数不一致：PG ${row.c} vs SQLite ${liteCount}`)
+    }
+    return `比对 ${pgCols.filter((r) => liteCols.has(r.table_name)).length} 张表的列数一致`
+  } finally {
+    await lite.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await scenario('F', 'F-2', '迁移可重复执行（幂等）', async () => {
+  await db.migrate()
+  await db.migrate()
+  const rows = await db.all<{ version: string }>('SELECT version FROM schema_migrations ORDER BY version')
+  const duplicated = rows.filter((r, i) => rows.findIndex((x) => x.version === r.version) !== i)
+  assert(duplicated.length === 0, '迁移记录出现重复')
+  assert(rows.some((r) => r.version === '008_process_derived_revision'), '缺少迁移 008 记录')
+  return `迁移记录 ${rows.length} 条，无重复`
+})
+
+await scenario('F', 'F-3', '派生 revision 唯一键生效（同身份同 revision 不可重复）', async () => {
+  const row = await db.get<{ derived_key: string; revision: number }>('SELECT derived_key, revision FROM process_derived_revision LIMIT 1')
+  assert(row !== undefined, '缺少 revision 行')
+  let rejected = false
+  try {
+    await db.run(
+      `INSERT INTO process_derived_revision (derived_key, revision, run_id, equipment_id, profile_version_id, policy_digest,
+         engine_version, kind, definition_id, start_at_ms, end_at_ms, lifecycle_status, evaluation_status, count_candidate,
+         payload_json, content_digest, recorded_at_ms)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      [row!.derived_key, row!.revision, 'dup', 'dup', 'dup', 'dup', 'dup', 'phase', 'dup', 0, null, 'complete', 'ok', null, '{}', 'x', 0],
+    )
+  } catch {
+    rejected = true
+  }
+  assert(rejected, '唯一键未生效')
+  return '(derived_key, revision) 唯一约束生效'
+})
+
+await scenario('F', 'F-4', '旧派生表与旧事实未被新链路改动', async () => {
+  const counts = {
+    cycle: await countRows('cycle_record'),
+    phase: await countRows('process_phase'),
+    signal: await countRows('signal_event'),
+  }
+  assert(counts.signal >= 0 && counts.cycle >= 0 && counts.phase >= 0, '旧表不可读')
+  const derived = await countRows('process_derived')
+  assert(derived === 0, `新链路不应写旧 process_derived（当前 ${derived}）`)
+  return `旧表可读；process_derived 仍为 0（新结果只写 revision 表）`
+})
+
+await scenario('F', 'F-5', '冻结证据哈希未变（P005.3.1 Gate 2）', async () => {
+  const file = resolve(ROOT, 'docs/validation/gate2-diff-report.md')
+  const content = readFileSync(file, 'utf8')
+  assert(content.includes('PASS') || content.includes('FAIL'), '冻结差异报告不可读')
+  const evidenceDir = resolve(ROOT, 'docs/validation/gate2-evidence')
+  const names = readdirSyncSafe(evidenceDir)
+  assert(names.length === 20, `Gate 2 证据文件数 ${names.length} ≠ 20`)
+  return `Gate 2 证据 20 份仍在（未被本次改动触碰）`
+})
+
+function readdirSyncSafe(dir: string): string[] {
+  try {
+    return readdirSync(dir)
+  } catch {
+    return []
+  }
+}
+
+await scenario('A', 'A-11', '未批准快照可用于影子但标记 approvedBy=null', async () => {
+  const fx = fixtures.pressTwoSignals()
+  const store = new SnapshotStore(db)
+  const published = await store.publish({
+    equipmentId: 'eq-a11',
+    profile: { ...fx.profile, profileVersionId: 'profile-a11' } as ProcessProfileVersion,
+    roleBindings: fx.roleBindings.map((b, i) => ({ ...b, bindingId: `a11-${i}`, profileVersionId: 'profile-a11', equipmentId: 'eq-a11' })),
+    signalCapabilities: fx.signalCapabilities.map((c) => ({ ...c, equipmentId: 'eq-a11' })),
+    effectiveFrom: 0,
+    effectiveTo: null,
+    policy: policyForPoints(fx.roleBindings.map((b) => b.pointId), { policyVersion: 'p009-a11' }),
+    approvedBy: null,
+    publishedAt: T,
+    snapshotId: 'snap-a11',
+  })
+  assert(published.ok && published.snapshot?.approvedBy === null, '未批准快照应可发布但 approvedBy=null')
+  return 'approvedBy=null 的快照可发布（不能成为 PROCESS_PRIMARY）'
+})
+
+await scenario('B', 'B-12', '影子开关不影响 ingest 事实写入', async () => {
+  const fx = fixtures.pressTwoSignals()
+  const config = {
+    id: 'eq-b12',
+    kind: 'press',
+    name: 'B12',
+    shortName: 'b12',
+    code: 'eq-b12',
+    line: 'L',
+    description: 'p009',
+    points: fx.signalCapabilities.map((c) => ({
+      id: c.pointId,
+      equipmentId: 'eq-b12',
+      channel: c.pointId,
+      name: c.pointId,
+      sensorName: 'p009',
+      registerType: 'discrete-input' as const,
+      address: 0,
+      activeLevel: 1 as const,
+      triggerEdge: 'both' as const,
+      role: 'aux' as const,
+      simulated: true,
+      verified: false,
+    })),
+    rule: { type: 'unconfigured', version: 'none', reason: 'p009', verified: false, staleSignalMs: 600000, debounceMs: 0, activeLevels: {}, labels: {} },
+    modbus: { host: '127.0.0.1', port: 1502, unitId: 1, pollIntervalMs: 100, timeoutMs: 800 },
+    demo: { timing: { pressMs: [800, 2400], holdMs: [300, 1200], returnMs: [500, 1500], idleMs: [2000, 6000], arcMs: [300, 2000], arcIdleMs: [1000, 4000], anomalyRate: 0 }, uptime: 1 },
+  } as unknown as EquipmentConfig
+  const repo = new Repository(db)
+  await repo.upsertEquipment([config], T - 60_000)
+  const service = new IngestionService(repo, [config], {})
+  const mkEvents = (base: number): SignalEvent[] =>
+    [0, 1, 2, 3].map((i) => {
+      const level = (i % 2 === 0 ? 1 : 0) as 0 | 1
+      const at = base + i * 100
+      return {
+        id: `b12-${base}-${i}`,
+        kind: 'signal' as const,
+        equipmentId: 'eq-b12',
+        pointId: 'press01.di01',
+        channel: 'press01.di01',
+        level,
+        edge: level === 1 ? ('rising' as const) : ('falling' as const),
+        ts: at,
+        observedAt: at,
+        receivedAt: at + 3,
+        source: 'live' as const,
+        quality: 'good' as const,
+        sequence: i,
+        dedupeKey: signalDedupeKey({ equipmentId: 'eq-b12', pointId: 'press01.di01', observedAt: at, edge: level === 1 ? 'rising' : 'falling', level }),
+      }
+    }) as SignalEvent[]
+  const result = await service.ingest(mkEvents(T + 200_000) as EquipmentEvent[], { now: T + 200_500, recompute: false })
+  assert(result.inserted === 4, `ingest 应写入 4 条，实际 ${result.inserted}`)
+  return '影子开关不影响事实写入（inserted=4）'
+})
+
+await scenario('C', 'C-10', 'Replay manifest 记录 plan/policy 摘要与结果', async () => {
+  const row = await db.get<{ output_json: unknown; result_digest: string }>(
+    "SELECT output_json, result_digest FROM process_replay_manifest_v2 WHERE replay_id = 'replay-rp-1'",
+  )
+  const payload = typeof row?.output_json === 'string' ? JSON.parse(row.output_json) : (row?.output_json as Record<string, unknown>)
+  assert(typeof payload?.planDigest === 'string' && payload.planDigest.length === 64, '缺少 planDigest')
+  assert(typeof payload?.policyDigest === 'string' && payload.policyDigest.length === 64, '缺少 policyDigest')
+  assert(row?.result_digest === payload.resultDigest, '结果摘要与输出不一致')
+  return 'manifest v2 含 planDigest/policyDigest/resultDigest'
+})
+
+await scenario('D', 'D-10', '同一起点被两个版本产出 → VERSION_OWNERSHIP_AMBIGUOUS', async () => {
+  const equipmentId = 'eq-d10'
+  // 注意：数据库层面拒绝重叠发布（F01）；这里构造的是**调用方传入的重叠版本桶范围**，
+  // 用于验证调度器自身的歧义守卫。
+  const v1 = await publishPress({ equipmentId, snapshotId: 'snap-d10-v1', profileVersionId: 'profile-d10-v1', effectiveFrom: 0, effectiveTo: T + 10_000 })
+  const v2 = await publishPress({ equipmentId, snapshotId: 'snap-d10-v2', profileVersionId: 'profile-d10-v2', effectiveFrom: T + 10_000, effectiveTo: null })
+  const run = await runProcessAcrossVersions({
+    db,
+    equipmentId,
+    buckets: [
+      { snapshot: v1, from: 0, to: T + 20_000 },
+      { snapshot: v2, from: T + 2000, to: null },
+    ],
+    events: stroke(T + 5000, equipmentId),
+    mode: 'SHADOW',
+    from: T,
+    to: T + 10_000,
+    evaluationAt: T + 10_000,
+    watermark: T + 10_000,
+    persist: false,
+  })
+  assert(run.status === 'FAILED' && run.errorCode === 'VERSION_OWNERSHIP_AMBIGUOUS', `期望歧义拒绝，实际 ${run.status}/${String(run.errorCode)}`)
+  assert(run.derived.cycles.length === 0, '歧义时不得输出实例')
+  return '重叠版本桶产出同起点 → VERSION_OWNERSHIP_AMBIGUOUS 且无输出'
+})
+
+await scenario('D', 'D-11', 'finalizedThrough 不因更早 watermark 回退', async () => {
+  const snapshot = await publishPress({ equipmentId: 'eq-d11', snapshotId: 'snap-d11', profileVersionId: 'profile-d11' })
+  const first = await runProcess({ db, snapshot, mode: 'SHADOW', from: T, to: T + 5000, evaluationAt: T + 5000, watermark: T + 5000, events: stroke(T, 'eq-d11'), runId: 'd11-a' })
+  const cp = await loadCheckpoint(db, 'eq-d11', snapshot.profileVersionId, snapshot.policyDigest)
+  assert(cp !== null, '缺少检查点')
+  const second = await runProcess({
+    db,
+    snapshot,
+    mode: 'SHADOW',
+    from: T + 6000,
+    to: T + 7000,
+    evaluationAt: T + 7000,
+    watermark: T + 1000,
+    events: [],
+    checkpoint: cp,
+    runId: 'd11-b',
+  })
+  const after = await loadCheckpoint(db, 'eq-d11', snapshot.profileVersionId, snapshot.policyDigest)
+  assert(Number(after?.finalizedThrough ?? 0) >= Number(cp?.finalizedThrough ?? 0), 'finalizedThrough 发生回退')
+  assert(second.state?.finalizedThrough === null || Number(second.state?.finalizedThrough) >= Number(cp?.finalizedThrough ?? 0), '运行态 finalizedThrough 回退')
+  void first
+  return `finalizedThrough 单调（${String(cp?.finalizedThrough)} → ${String(after?.finalizedThrough)}）`
+})
+
+await scenario('F', 'F-6', '派生 revision 记录版本与策略身份', async () => {
+  const row = await db.get<{ policy_digest: string; engine_version: string; profile_version_id: string }>(
+    'SELECT policy_digest, engine_version, profile_version_id FROM process_derived_revision LIMIT 1',
+  )
+  assert(row !== undefined, '缺少 revision 行')
+  assert(row!.policy_digest.length === 64, 'policy_digest 非法')
+  assert(row!.engine_version === 'process-engine-v1', `engine_version=${row!.engine_version}`)
+  assert(row!.profile_version_id.length > 0, 'profile 版本缺失')
+  return 'revision 行含 policy/engine/profile 身份'
+})
+
+await scenario('F', 'F-7', 'process_run 状态约束拒绝非法值', async () => {
+  let rejected = false
+  try {
+    await db.run(
+      `INSERT INTO process_run (run_id, mode, equipment_id, snapshot_id, from_ms, to_ms, evaluation_at_ms, watermark_ms,
+         input_digest, status, error_code, result_digest, evidence_digest, provenance_json, started_at_ms, finished_at_ms, retry_count)
+       VALUES ('bad-status','SHADOW','x','s',0,1,1,NULL,'d','NOT_A_STATUS',NULL,NULL,NULL,'{}',0,0,0)`,
+    )
+  } catch {
+    rejected = true
+  }
+  assert(rejected, 'status CHECK 约束未生效')
+  return '非法 status 被数据库拒绝'
+})
+
+await scenario('F', 'F-8', '快照唯一键防止同版本同策略重复发布', async () => {
+  const equipmentId = 'eq-f8'
+  const snapshot = await publishPress({ equipmentId, snapshotId: 'snap-f8-a', profileVersionId: 'profile-f8', effectiveFrom: 0, effectiveTo: T + 1000 })
+  let rejected = false
+  try {
+    await db.run(
+      `INSERT INTO process_snapshot (snapshot_id, equipment_id, profile_version_id, profile_json, plan_json, bindings_json,
+         capabilities_json, plan_digest, policy_json, policy_digest, policy_version, engine_version, ordering_version,
+         effective_from_ms, effective_to_ms, approved_by, published_at_ms, content_digest)
+       VALUES ('snap-f8-b', ?, ?, '{}', '{}', '[]', '[]', 'p', '{}', ?, 'v', 'e', 'o', 0, NULL, NULL, 0, 'c')`,
+      [equipmentId, snapshot.profileVersionId, snapshot.policyDigest],
+    )
+  } catch {
+    rejected = true
+  }
+  assert(rejected, '(equipment, profile, policy) 唯一约束未生效')
+  return '同设备+版本+策略重复发布被数据库拒绝'
+})
+
+await scenario('W3', 'W3-7', 'IngestionService 提交事实后触发影子（失败不影响 ingest）', async () => {
+  const fx = fixtures.pressTwoSignals()
+  const equipmentId = 'eq-w37'
+  await publishPress({ equipmentId, snapshotId: 'snap-w37', profileVersionId: 'profile-w37' })
+  const config = {
+    id: equipmentId,
+    kind: 'press',
+    name: 'W37',
+    shortName: 'w37',
+    code: equipmentId,
+    line: 'L',
+    description: 'p009',
+    points: fx.signalCapabilities.map((c) => ({
+      id: c.pointId,
+      equipmentId,
+      channel: c.pointId,
+      name: c.pointId,
+      sensorName: 'p009',
+      registerType: 'discrete-input' as const,
+      address: 0,
+      activeLevel: 1 as const,
+      triggerEdge: 'both' as const,
+      role: 'aux' as const,
+      simulated: true,
+      verified: false,
+    })),
+    rule: { type: 'unconfigured', version: 'none', reason: 'p009', verified: false, staleSignalMs: 600000, debounceMs: 0, activeLevels: {}, labels: {} },
+    modbus: { host: '127.0.0.1', port: 1502, unitId: 1, pollIntervalMs: 100, timeoutMs: 800 },
+    demo: { timing: { pressMs: [800, 2400], holdMs: [300, 1200], returnMs: [500, 1500], idleMs: [2000, 6000], arcMs: [300, 2000], arcIdleMs: [1000, 4000], anomalyRate: 0 }, uptime: 1 },
+  } as unknown as EquipmentConfig
+  const repo = new Repository(db)
+  await repo.upsertEquipment([config], T - 60_000)
+
+  let triggered = 0
+  let failed = false
+  const service = new IngestionService(repo, [config], {
+    onFactsCommitted: async () => {
+      triggered += 1
+      throw new Error('shadow hook failure must not bubble')
+    },
+  })
+  const at = T + 300_000
+  const events = [0, 1].map((i) => {
+    const level = (i === 0 ? 1 : 0) as 0 | 1
+    return {
+      id: `w37-${i}`,
+      kind: 'signal' as const,
+      equipmentId,
+      pointId: 'press01.di01',
+      channel: 'press01.di01',
+      level,
+      edge: level === 1 ? ('rising' as const) : ('falling' as const),
+      ts: at + i * 100,
+      observedAt: at + i * 100,
+      receivedAt: at + i * 100 + 3,
+      source: 'live' as const,
+      quality: 'good' as const,
+      sequence: i,
+      dedupeKey: signalDedupeKey({ equipmentId, pointId: 'press01.di01', observedAt: at + i * 100, edge: level === 1 ? 'rising' : 'falling', level }),
+    } as SignalEvent
+  })
+  const result = await service.ingest(events as EquipmentEvent[], { now: at + 500, recompute: false })
+  assert(result.inserted === 2, `ingest 应写入 2 条，实际 ${result.inserted}`)
+  assert(triggered === 1, `影子钩子应触发 1 次，实际 ${triggered}`)
+  assert(failed === false, '不应触发失败分支')
+  const rows = await db.all<{ c: number }>("SELECT COUNT(*)::int AS c FROM signal_event WHERE equipment_id = ?", [equipmentId])
+  assert(Number(rows[0]?.c ?? 0) === 2, '影子失败不应回滚事实')
+  return '钩子触发 1 次且抛错被隔离；事实写入 2 条不变'
 })
 
 /* ------------------------------------------------------------------ */

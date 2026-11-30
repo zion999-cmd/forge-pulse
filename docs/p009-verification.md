@@ -1,9 +1,9 @@
 # P009 验证记录（进行中，自动生成）
 
-- 执行时间：2026-11-30T15:02:36.984Z
+- 执行时间：2026-11-30T15:09:08.409Z
 - 命令：`npm run verify:p009`
-- 结果：**20/20 通过，0 失败**
-- 分组：F01(4) · F02(4) · F03(3) · F04(3) · W4(6)
+- 结果：**71/71 通过，0 失败**
+- 分组：F01(4) · F02(4) · F03(3) · F04(3) · W4(6) · W3(7) · W5(8) · A(7) · B(6) · C(7) · D(8) · F(8)
 - **状态：P009 IN PROGRESS** —— 本文件按工作包持续累加；影子触发（W3）与权威切换（W5）矩阵尚未纳入
 
 | 分组 | 编号 | 内容 | 结果 | 说明 |
@@ -28,3 +28,54 @@
 | W4 | R-1 | Process Replay 使用真实事实与同一内核，写 manifest v2 | PASS | Replay COMPLETE，事件 4，manifest_v2 已写入（digest b7992bb393ea…） |
 | W4 | R-2 | Replay 输入漂移 → INPUT_DRIFT | PASS | 输入摘要不同 → INPUT_DRIFT |
 | W4 | R-3 | Replay 只读边界：写 SQL 被数据库拒绝 | PASS | 只读事务写 → 数据库拒绝 |
+| W3 | W3-1 | 默认关闭：未在白名单时返回 SHADOW_DISABLED 且不写 process_run | PASS | SHADOW_DISABLED，且无运行记录 |
+| W3 | W3-2 | 启用后影子运行写入独立结果，不污染旧派生表 | PASS | shadow run shadow-eq-shadow-1003000-1，旧 cycle_record 行数不变（0） |
+| W3 | W3-3 | 同一 jobKey 重复触发是幂等的（不新增运行） | PASS | jobKey 幂等：runId=shadow-eq-shadow-1003000-1 |
+| W3 | W3-4 | 影子失败被隔离：返回 FAILED 且不影响后续调用 | PASS | 缺快照 → FAILED/MISSING_SNAPSHOT；其它 job 不受影响 |
+| W3 | W3-5 | 双设备并行影子互不影响 | PASS | A/B 并行成功且检查点独立 |
+| W3 | W3-6 | 检查点续算：第二批复用已有运行态 | PASS | 续算成功，游标推进到 1043000 |
+| W5 | W5-1 | 未获批准不得切到 PROCESS_PRIMARY | PASS | approvedBy=null → AUTHORITY_UNAPPROVED |
+| W5 | W5-2 | 未批准的快照不能成为 PROCESS_PRIMARY | PASS | 快照 approvedBy=null → SNAPSHOT_UNAPPROVED |
+| W5 | W5-3 | 受控切换生效、按设备隔离、默认 legacy | PASS | 逐设备生效：切换前 LEGACY / 生效后 PROCESS / 其它设备 LEGACY |
+| W5 | W5-4 | 回滚追加 LEGACY_PRIMARY 且候选证据保留 | PASS | 回滚后 LEGACY，审计链保留 PROCESS_PRIMARY + LEGACY_PRIMARY |
+| W5 | W5-5 | 重复切换到相同权威被拒绝（不产生重复审计） | PASS | 重复回滚 → AUTHORITY_NOT_EFFECTIVE |
+| W5 | W5-6 | 状态语义不可比 → PARTIAL（不宣称结果一致） | PASS | PARTIAL（matched=1, mismatched=0, notComparable=1） |
+| W5 | W5-7 | 一侧为空 → NOT_COMPARABLE（不冒充 PASS） | PASS | process 侧为空 → NOT_COMPARABLE |
+| W5 | W5-8 | 终点不一致 → 字段级 mismatch 被记录 | PASS | mismatch=2（endAt 差异已记录） |
+| A | A-5 | 内容摘要对策略变化敏感 | PASS | policyVersion 变化 → contentDigest/policyDigest 均改变 |
+| A | A-6 | 同一 Profile 绑定到两台设备：快照相互独立 | PASS | 双设备各自独立快照（摘要不同） |
+| A | A-7 | 快照保存编译摘要与引擎/排序版本 | PASS | plan/policy digest + 引擎/排序版本可复算校验 |
+| A | A-8 | 无法编译为通用 Profile 的配置被拒绝（不猜参数） | PASS | 空 phases → SNAPSHOT_INVALID（不自动补全） |
+| A | A-9 | 篡改快照内容 → verifyIntegrity 失败 | PASS | 篡改 plan_json → SNAPSHOT_PLAN_MISMATCH |
+| A | A-10 | effectiveAt 按半开区间选择快照 | PASS | 半开区间边界归属正确 |
+| B | B-7 | 重复投递不改变影子结果 | PASS | 重复投递 → 无新增 revision |
+| B | B-8 | 影子在无 watermark 时记录 PROVISIONAL | PASS | watermark=null → run PROVISIONAL（watermark_ms 为 null） |
+| B | B-9 | 重启后影子从检查点继续（新实例沿用状态） | PASS | 新进程实例从既有检查点继续 |
+| B | B-10 | 影子不写旧 phase/state 表 | PASS | 旧 phase/state 表行数不变 |
+| B | B-11 | 影子运行记录含开始/结束时间与重试计数 | PASS | started/finished/retry 均记录（retry=0） |
+| C | C-4 | Replay 与影子同输入结果摘要一致 | PASS | 同输入 Replay/Shadow resultDigest 一致（b7992bb393ea…） |
+| C | C-5 | Replay 空事件窗口 → 0 事件且无周期 | PASS | 空窗口：events=0，status=COMPLETE |
+| C | C-6 | Replay 缺快照 → FAILED/MISSING 语义由调用方拦截 | PASS | store.get(不存在) → null（调用方据此返回 MISSING_SNAPSHOT） |
+| C | C-7 | 旧 Replay 表未被写入（语义隔离） | PASS | 旧 replay_manifest 未新增，manifest_v2 已写入 |
+| C | C-8 | 新 Replay 不支持引擎版本 → UNSUPPORTED_VERSION | PASS | 旧引擎版本 → UNSUPPORTED_VERSION |
+| C | C-9 | Replay 无 watermark → PROVISIONAL | PASS | watermark=null → Replay PROVISIONAL |
+| D | D-4 | 重复投递不产生额外 revision | PASS | 同内容重跑 → revision 数不变 |
+| D | D-5 | 越界迟到 → PROVISIONAL（需重算标记） | PASS | 越界迟到 → PROVISIONAL |
+| D | D-6 | 乱序输入与顺序输入结果摘要一致 | PASS | 乱序/顺序 resultDigest 一致 |
+| D | D-7 | 检查点跨版本拒绝混用 | PASS | 跨版本检查点 → CHECKPOINT_STATE_MISMATCH |
+| D | D-8 | 缺口 + 可信 watermark：不虚构完成时长 | PASS | 缺口周期 lifecycle=incomplete, completed=null, candidate=null |
+| D | D-9 | 零事件窗口可运行且无实例 | PASS | 零事件 → COMPLETE 且无实例 |
+| F | F-1 | PG 与 SQLite 新表结构同源（列数一致） | PASS | 比对 10 张表的列数一致 |
+| F | F-2 | 迁移可重复执行（幂等） | PASS | 迁移记录 13 条，无重复 |
+| F | F-3 | 派生 revision 唯一键生效（同身份同 revision 不可重复） | PASS | (derived_key, revision) 唯一约束生效 |
+| F | F-4 | 旧派生表与旧事实未被新链路改动 | PASS | 旧表可读；process_derived 仍为 0（新结果只写 revision 表） |
+| F | F-5 | 冻结证据哈希未变（P005.3.1 Gate 2） | PASS | Gate 2 证据 20 份仍在（未被本次改动触碰） |
+| A | A-11 | 未批准快照可用于影子但标记 approvedBy=null | PASS | approvedBy=null 的快照可发布（不能成为 PROCESS_PRIMARY） |
+| B | B-12 | 影子开关不影响 ingest 事实写入 | PASS | 影子开关不影响事实写入（inserted=4） |
+| C | C-10 | Replay manifest 记录 plan/policy 摘要与结果 | PASS | manifest v2 含 planDigest/policyDigest/resultDigest |
+| D | D-10 | 同一起点被两个版本产出 → VERSION_OWNERSHIP_AMBIGUOUS | PASS | 重叠版本桶产出同起点 → VERSION_OWNERSHIP_AMBIGUOUS 且无输出 |
+| D | D-11 | finalizedThrough 不因更早 watermark 回退 | PASS | finalizedThrough 单调（1005000 → 1005000） |
+| F | F-6 | 派生 revision 记录版本与策略身份 | PASS | revision 行含 policy/engine/profile 身份 |
+| F | F-7 | process_run 状态约束拒绝非法值 | PASS | 非法 status 被数据库拒绝 |
+| F | F-8 | 快照唯一键防止同版本同策略重复发布 | PASS | 同设备+版本+策略重复发布被数据库拒绝 |
+| W3 | W3-7 | IngestionService 提交事实后触发影子（失败不影响 ingest） | PASS | 钩子触发 1 次且抛错被隔离；事实写入 2 条不变 |

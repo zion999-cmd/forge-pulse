@@ -63,6 +63,17 @@ export class IngestionService {
       onPersisted?: (events: EquipmentEvent[], info: { batchId: string; receivedAt: number }) => void
       /** 设备规则版本时间线：历史周期按"起点所在区间"的版本计算（P005 §7） */
       timelines?: Record<string, RuleTimelineEntry[]>
+      /**
+       * P009 W3：事实提交后的影子计算钩子。
+       * 仅在事实与批次账本**提交成功之后**调用；任何失败都在这里隔离，
+       * 不得回滚事实、不得影响 legacy 派生或 API。
+       */
+      onFactsCommitted?: (info: {
+        equipmentIds: readonly string[]
+        events: readonly EquipmentEvent[]
+        receivedAt: number
+        insertedCount: number
+      }) => void | Promise<void>
     } = {},
   ) {}
 
@@ -99,6 +110,24 @@ export class IngestionService {
     })
 
     const derived = opts.recompute === false ? [] : await this.recomputeAll(opts.now ?? receivedAt)
+
+    // P009 W3：影子钩子在事实提交后异步触发（失败隔离，不影响本方法返回）
+    if (insertedEvents.length > 0 && this.options.onFactsCommitted) {
+      try {
+        const equipmentIds = [...new Set(insertedEvents.map((e) => e.equipmentId))]
+        const result = this.options.onFactsCommitted({
+          equipmentIds,
+          events: insertedEvents,
+          receivedAt,
+          insertedCount: insertedEvents.length,
+        })
+        if (result && typeof (result as Promise<void>).catch === 'function') {
+          void (result as Promise<void>).catch(() => undefined)
+        }
+      } catch {
+        // 影子失败绝不冒泡到 ingest
+      }
+    }
 
     if (insertedEvents.length > 0 && this.options.onPersisted) {
       try {
