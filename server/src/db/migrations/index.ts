@@ -184,6 +184,16 @@ export async function runMigrations(
         },
       },
       {
+        version: '010_process_shadow_job_bigint_times',
+        name: 'P009 前向修复：process_shadow_job 时间列 INTEGER → BIGINT（避免 epoch ms 溢出）',
+        up: async (d) => {
+          if (d.dialect !== 'postgres') return
+          for (const column of ['from_ms', 'to_ms']) {
+            await d.exec(`ALTER TABLE process_shadow_job ALTER COLUMN ${column} TYPE BIGINT`)
+          }
+        },
+      },
+      {
         version: '009_process_replay_request_and_shadow_queue',
         name: 'P009 F05/F06：Replay 请求签名列 + 影子任务持久化队列',
         up: async (d) => {

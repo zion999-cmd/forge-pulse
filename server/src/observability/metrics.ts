@@ -172,6 +172,15 @@ export const METRIC = {
   queueUnacked: 'forgepulse_collector_queue_unacked',
   collectorUptime: 'forgepulse_collector_uptime_seconds',
 
+  // P009：影子队列/计算可观测性（复用现有注册表，不新增体系）
+  shadowQueueDepth: 'forgepulse_process_shadow_queue_depth',
+  shadowBackpressure: 'forgepulse_process_shadow_backpressure_total',
+  shadowJobsFailed: 'forgepulse_process_shadow_jobs_failed_total',
+  shadowJobsRecovered: 'forgepulse_process_shadow_jobs_recovered_total',
+  shadowJobDuration: 'forgepulse_process_shadow_job_duration_ms',
+  shadowLag: 'forgepulse_process_shadow_lag_ms',
+  processRunFailed: 'forgepulse_process_run_failed_total',
+
   ingestRequests: 'forgepulse_ingest_requests_total',
   ingestInserted: 'forgepulse_ingest_inserted_total',
   ingestDuplicates: 'forgepulse_ingest_duplicates_total',

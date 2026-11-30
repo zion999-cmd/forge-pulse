@@ -12,6 +12,8 @@ import type { SqlDatabase } from '../db/database'
 import { PROCESS_ERRORS, type ProcessExecutionSnapshot } from './types'
 import { loadCheckpoint, runProcess } from './runner'
 import { SnapshotStore, sha256Hex } from './store'
+import { gauge, inc, observe, METRIC } from '../observability/metrics'
+import { log } from '../observability/logger'
 import { canonicalStringify } from '../../../src/models/process/canonical'
 import type { ProcessEvidence } from '../../../src/models/process/execution/index'
 
@@ -209,6 +211,12 @@ export class ShadowQueue {
         updatedAt: input.now,
       }
       await this.saveJob(blocked)
+      inc(METRIC.shadowBackpressure, 1, { equipmentId: input.equipmentId })
+      log().warn('process.shadow.backpressure', '影子队列已满，任务持久化为 BACKPRESSURE', {
+        component: 'process',
+        equipmentId: input.equipmentId,
+        jobKey,
+      })
       return { status: 'BACKPRESSURE', job: blocked, errorCode: PROCESS_ERRORS.SHADOW_BACKPRESSURE, message: '队列已满，任务持久化为 BACKPRESSURE' }
     }
 
@@ -265,6 +273,9 @@ export class ShadowQueue {
         job.lastError = null
         job.updatedAt = now
         await this.saveJob(job)
+        observe(METRIC.shadowJobDuration, Math.max(0, now - job.createdAt), { equipmentId: job.equipmentId })
+        observe(METRIC.shadowLag, Math.max(0, now - job.to), { equipmentId: job.equipmentId })
+        void this.recordDepth()
         return { status: 'SUCCEEDED', job }
       }
       job.lastError = run.errorCode ?? PROCESS_ERRORS.RUN_FAILED
@@ -273,18 +284,39 @@ export class ShadowQueue {
     job.status = job.attempts >= job.maxAttempts ? 'NEEDS_ATTENTION' : 'FAILED'
     job.updatedAt = now
     await this.saveJob(job)
+    inc(METRIC.shadowJobsFailed, 1, { equipmentId: job.equipmentId, status: job.status })
+    if (job.status === 'NEEDS_ATTENTION') {
+      log().error('process.shadow.needs_attention', '影子任务重试耗尽，需人工恢复', {
+        component: 'process',
+        equipmentId: job.equipmentId,
+        jobKey: job.jobKey,
+        errorCode: 'PROCESS_SHADOW_NEEDS_ATTENTION',
+      })
+    }
+    void this.recordDepth()
     return {
       status: job.status,
       job,
-      errorCode: job.lastError ?? PROCESS_ERRORS.SHADOW_NEEDS_ATTENTION,
+      errorCode: 'PROCESS_SHADOW_NEEDS_ATTENTION',
       message: `重试 ${job.attempts} 次后失败（已持久化，需人工恢复）`,
     }
   }
 
-  /** 人工恢复：把失败/背压任务重新排队并立即执行 */
+  /**
+   * 人工恢复（F07）：必须校验传入证据的 inputDigest 与任务身份一致；
+   * 不匹配时拒绝执行并保持原状态（不得用别的证据"救活"旧任务）。
+   */
   async recover(jobKey: string, events: readonly ProcessEvidence[], now: number): Promise<{ status: ShadowJobStatus; job: ShadowJob | null; message?: string }> {
     const job = await this.loadJob(jobKey)
     if (!job) return { status: 'FAILED', job: null, message: '任务不存在' }
+    const suppliedDigest = evidenceInputDigest(events)
+    if (suppliedDigest !== job.inputDigest) {
+      job.status = 'NEEDS_ATTENTION'
+      job.lastError = PROCESS_ERRORS.SHADOW_INPUT_MISMATCH
+      job.updatedAt = now
+      await this.saveJob(job)
+      return { status: job.status, job, message: '恢复证据与任务 inputDigest 不一致，拒绝执行' }
+    }
     const snapshot = await this.store.get(job.snapshotId)
     if (!snapshot) return { status: 'FAILED', job, message: '快照缺失' }
     job.status = 'QUEUED'
@@ -293,6 +325,52 @@ export class ShadowQueue {
     job.updatedAt = now
     await this.saveJob(job)
     return this.runJob(job, snapshot, events, now)
+  }
+
+  /**
+   * F07：从**不可变事实源**恢复执行（重启闭环）。
+   * `loadFacts` 由调用方从数据库读取同一设备/区间的原始事实；
+   * 重新计算 inputDigest 并与任务身份比对，不匹配即拒绝（不覆盖、不跳算）。
+   */
+  async resumeFromFacts(
+    jobKey: string,
+    loadFacts: (job: { equipmentId: string; from: number; to: number }) => Promise<readonly ProcessEvidence[]>,
+    now: number,
+  ): Promise<{ status: ShadowJobStatus; job: ShadowJob | null; message?: string; digestVerified: boolean }> {
+    const job = await this.loadJob(jobKey)
+    if (!job) return { status: 'FAILED', job: null, message: '任务不存在', digestVerified: false }
+    const events = await loadFacts({ equipmentId: job.equipmentId, from: job.from, to: job.to })
+    const digest = evidenceInputDigest(events)
+    if (digest !== job.inputDigest) {
+      job.status = 'NEEDS_ATTENTION'
+      job.lastError = PROCESS_ERRORS.SHADOW_INPUT_MISMATCH
+      job.updatedAt = now
+      await this.saveJob(job)
+      return { status: job.status, job, message: '事实源摘要与任务身份不一致，拒绝恢复', digestVerified: false }
+    }
+    const snapshot = await this.store.get(job.snapshotId)
+    if (!snapshot) {
+      job.status = 'NEEDS_ATTENTION'
+      job.lastError = PROCESS_ERRORS.MISSING_SNAPSHOT
+      job.updatedAt = now
+      await this.saveJob(job)
+      return { status: job.status, job, message: '快照缺失', digestVerified: false }
+    }
+    job.status = 'QUEUED'
+    job.attempts = 0
+    job.lastError = null
+    job.updatedAt = now
+    await this.saveJob(job)
+    const result = await this.runJob(job, snapshot, events, now)
+    inc(METRIC.shadowJobsRecovered, 1, { equipmentId: job.equipmentId, status: result.status })
+    log().info('process.shadow.recovered', '影子任务已从事实源恢复', {
+      component: 'process',
+      equipmentId: job.equipmentId,
+      jobKey: job.jobKey,
+      status: result.status,
+      digestVerified: true,
+    })
+    return { ...result, digestVerified: true }
   }
 
   /** 重启恢复：把中断的 RUNNING 任务置回 QUEUED（不依赖内存态） */
@@ -307,6 +385,18 @@ export class ShadowQueue {
       )
     }
     return rows.length
+  }
+
+  /** 把队列深度写入指标（诊断用，不参与业务判定） */
+  private async recordDepth(): Promise<void> {
+    try {
+      const depth = await this.depth()
+      gauge(METRIC.shadowQueueDepth, depth.queued + depth.running, { status: 'active' })
+      gauge(METRIC.shadowQueueDepth, depth.backpressure, { status: 'backpressure' })
+      gauge(METRIC.shadowQueueDepth, depth.needsAttention, { status: 'needs_attention' })
+    } catch {
+      // 指标失败不影响任务
+    }
   }
 
   async list(status?: ShadowJobStatus): Promise<ShadowJob[]> {

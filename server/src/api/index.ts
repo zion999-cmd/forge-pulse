@@ -8,6 +8,9 @@ import { EventHub } from './hub'
 import { createApiServer } from './server'
 import { createLogger, log, setRootLogger } from '../observability/logger'
 import { buildConfigSnapshot } from '../replay/engine'
+import { ShadowQueue } from '../process/shadowQueue'
+import { adaptEvents } from '../../../src/models/process/execution/evidence'
+import type { EquipmentEvent } from '../../../src/models/types'
 import { DEFAULT_EQUIPMENT } from '../../../src/mock/equipmentConfig'
 
 /**
@@ -95,6 +98,24 @@ if (plantConfigPath) {
 }
 
 const hub = new EventHub()
+/**
+ * P009 F09：影子任务入口（**默认关闭**）。
+ * 仅当显式配置 `FORGEPULSE_PROCESS_SHADOW=1` 且给出设备白名单时启用；
+ * 任何失败都在 ShadowQueue 内部隔离，不影响事实入库、legacy 派生与 API。
+ */
+const shadowWhitelist = (process.env.FORGEPULSE_PROCESS_SHADOW_EQUIPMENT ?? '')
+  .split(',')
+  .map((id) => id.trim())
+  .filter((id) => id.length > 0)
+const shadowEnabled = process.env.FORGEPULSE_PROCESS_SHADOW === '1' && shadowWhitelist.length > 0
+const shadowQueue = shadowEnabled
+  ? new ShadowQueue(db, {
+      enabledEquipmentIds: shadowWhitelist,
+      capacity: Number(process.env.FORGEPULSE_PROCESS_SHADOW_CAPACITY ?? 32),
+      maxAttempts: Number(process.env.FORGEPULSE_PROCESS_SHADOW_MAX_ATTEMPTS ?? 3),
+    })
+  : null
+
 const service = new IngestionService(repo, configs, {
   defaultCollectorId: 'collector-01',
   timelines,
@@ -102,6 +123,28 @@ const service = new IngestionService(repo, configs, {
     hub.publish(events)
     void info
   },
+  ...(shadowQueue
+    ? {
+        onFactsCommitted: async (info: { equipmentIds: readonly string[]; events: readonly EquipmentEvent[]; receivedAt: number }) => {
+          for (const equipmentId of info.equipmentIds) {
+            if (!shadowWhitelist.includes(equipmentId)) continue
+            try {
+              await shadowQueue.submit({
+                equipmentId,
+                events: adaptEvents(info.events),
+                from: info.receivedAt - 60 * 60_000,
+                to: info.receivedAt,
+                evaluationAt: info.receivedAt,
+                watermark: null,
+                now: info.receivedAt,
+              })
+            } catch {
+              // 影子失败隔离：不影响 ingest 与 legacy
+            }
+          }
+        },
+      }
+    : {}),
 })
 
 const lifecycle = { readyForTraffic: true as boolean }

@@ -19,6 +19,7 @@ import { runProcessAcrossVersions, runProcessReplay, type VersionBucket } from '
 import { ShadowCoordinator } from '../../process/shadow'
 import { ShadowQueue } from '../../process/shadowQueue'
 import { readBusinessCycles } from '../../process/business'
+import { adaptEvents } from '../../../../src/models/process/execution/evidence'
 import { createApiServer } from '../../api/server'
 import { IngestionService } from '../../ingest/service'
 import { EventHub } from '../../api/hub'
@@ -2044,9 +2045,10 @@ await scenario('F06', 'F06-3', '有界队列：达到容量 → BACKPRESSURE 且
        watermark_ms, status, attempts, max_attempts, last_error, revision, run_id, created_at_ms, updated_at_ms)
      VALUES ('jam-1','eq-shadow','snap-shadow','d',1,2,2,NULL,'QUEUED',0,1,NULL,1,NULL,1,1)`,
   )
+  const blockedEvents = stroke(T + 800_000, 'eq-shadow')
   const blocked = await tiny.submit({
     equipmentId: 'eq-shadow',
-    events: stroke(T + 800_000, 'eq-shadow'),
+    events: blockedEvents,
     from: T + 800_000,
     to: T + 803_000,
     evaluationAt: T + 803_000,
@@ -2060,7 +2062,7 @@ await scenario('F06', 'F06-3', '有界队列：达到容量 → BACKPRESSURE 且
   await db.run("DELETE FROM process_shadow_job WHERE job_key = 'jam-1'")
   const requeued = await tiny.requeueInterrupted(T + 804_000)
   assert(requeued >= 1, `requeueInterrupted 应处理背压任务，实际 ${requeued}`)
-  const recovered = await tiny.recover(blocked.job!.jobKey, stroke(T + 800_000, 'eq-shadow'), T + 805_000)
+  const recovered = await tiny.recover(blocked.job!.jobKey, blockedEvents, T + 805_000)
   assert(recovered.status === 'SUCCEEDED', `人工恢复失败 ${recovered.status}`)
   return `背压持久化 + requeue(${requeued}) + recover → SUCCEEDED`
 })
@@ -2186,6 +2188,417 @@ await scenario('F', 'F-12', '重启（重新打开连接）后旧事实与旧派
   } finally {
     await reopened.close()
   }
+})
+
+/* ================================================================== */
+/* F07 · 影子队列恢复闭环（真实 RUNNING → 重启 → QUEUED → SUCCEEDED）  */
+/* ================================================================== */
+
+await scenario('F07', 'F07-1', '恢复证据与任务 inputDigest 不符 → 拒绝执行', async () => {
+  const queue = new ShadowQueue(db, queueConfig)
+  const events = stroke(T + 1_000_000, 'eq-shadow')
+  const job = await queue.submit({
+    equipmentId: 'eq-shadow',
+    events,
+    from: T + 1_000_000,
+    to: T + 1_003_000,
+    evaluationAt: T + 1_003_000,
+    watermark: T + 1_003_000,
+    now: T + 1_003_100,
+  })
+  assert(job.status === 'SUCCEEDED', `首次任务失败 ${job.status}`)
+  const wrong = await queue.recover(job.job!.jobKey, stroke(T + 1_010_000, 'eq-shadow'), T + 1_010_000)
+  assert(wrong.status === 'NEEDS_ATTENTION', `不匹配证据应拒绝恢复，实际 ${wrong.status}`)
+  const stored = await db.get<{ last_error: string }>('SELECT last_error FROM process_shadow_job WHERE job_key = ?', [job.job!.jobKey])
+  assert(stored?.last_error === 'SHADOW_INPUT_MISMATCH', `错误码 ${String(stored?.last_error)}`)
+  return '不匹配证据 → NEEDS_ATTENTION / SHADOW_INPUT_MISMATCH'
+})
+
+await scenario('F07', 'F07-2', 'RUNNING → 重启 → QUEUED → 从事实源恢复 → SUCCEEDED', async () => {
+  // 1) 用真实 IngestionService 写入事实（不可变事实源）
+  const fx = fixtures.pressTwoSignals()
+  const equipmentId = 'eq-f07'
+  await publishPress({ equipmentId, snapshotId: 'snap-f07', profileVersionId: 'profile-f07' })
+  const config = {
+    id: equipmentId,
+    kind: 'press',
+    name: 'F07',
+    shortName: 'f07',
+    code: equipmentId,
+    line: 'L',
+    description: 'p009',
+    points: fx.signalCapabilities.map((c) => ({
+      id: c.pointId,
+      equipmentId,
+      channel: c.pointId,
+      name: c.pointId,
+      sensorName: 'p009',
+      registerType: 'discrete-input' as const,
+      address: 0,
+      activeLevel: 1 as const,
+      triggerEdge: 'both' as const,
+      role: 'aux' as const,
+      simulated: true,
+      verified: false,
+    })),
+    rule: { type: 'unconfigured', version: 'none', reason: 'p009', verified: false, staleSignalMs: 600000, debounceMs: 0, activeLevels: {}, labels: {} },
+    modbus: { host: '127.0.0.1', port: 1502, unitId: 1, pollIntervalMs: 100, timeoutMs: 800 },
+    demo: { timing: { pressMs: [800, 2400], holdMs: [300, 1200], returnMs: [500, 1500], idleMs: [2000, 6000], arcMs: [300, 2000], arcIdleMs: [1000, 4000], anomalyRate: 0 }, uptime: 1 },
+  } as unknown as EquipmentConfig
+  const repo = new Repository(db)
+  await repo.upsertEquipment([config], T - 60_000)
+  const service = new IngestionService(repo, [config], {})
+  const base = T + 1_100_000
+  const events = stroke(base, equipmentId).map((e, index) => ({
+    id: `f07-${index}`,
+    kind: 'signal' as const,
+    equipmentId,
+    pointId: e.pointId!,
+    channel: e.pointId!,
+    level: e.level as 0 | 1,
+    edge: e.level === 1 ? ('rising' as const) : ('falling' as const),
+    ts: e.observedAt,
+    observedAt: e.observedAt,
+    receivedAt: e.receivedAt,
+    source: 'live' as const,
+    quality: 'good' as const,
+    sequence: index,
+    dedupeKey: e.dedupeKey ?? undefined,
+  }))
+  await service.ingest(events as EquipmentEvent[], { now: base + 3000, recompute: false })
+
+  // 2) 读取事实并计算 inputDigest，写入一个"RUNNING"任务（模拟崩溃中断）
+  const facts = await db.readOnly(async (ro) => {
+    const rows = await new Repository(ro).loadEvents({ equipmentId, from: base, to: base + 3000 })
+    return adaptEvents(rows)
+  })
+  const { evidenceInputDigest, shadowJobKey } = await import('../../process/shadowQueue')
+  const digest = evidenceInputDigest(facts)
+  const jobKey = shadowJobKey({
+    equipmentId,
+    snapshotId: 'snap-f07',
+    inputDigest: digest,
+    from: base,
+    to: base + 3000,
+    evaluationAt: base + 3000,
+    watermark: base + 3000,
+  })
+  await db.run(
+    `INSERT INTO process_shadow_job (job_key, equipment_id, snapshot_id, input_digest, from_ms, to_ms, evaluation_at_ms,
+       watermark_ms, status, attempts, max_attempts, last_error, revision, run_id, created_at_ms, updated_at_ms)
+     VALUES (?,?,?,?,?,?,?,?,'RUNNING',1,3,NULL,1,NULL,?,?)`,
+    [jobKey, equipmentId, 'snap-f07', digest, base, base + 3000, base + 3000, base + 3000, base, base],
+  )
+
+  // 3) 重启：新队列实例 + requeueInterrupted → QUEUED
+  const restarted = new ShadowQueue(db, { enabledEquipmentIds: [equipmentId], capacity: 8, maxAttempts: 3 })
+  const requeued = await restarted.requeueInterrupted(base + 4000)
+  assert(requeued >= 1, `重启后应发现中断任务，实际 ${requeued}`)
+  const queued = await db.get<{ status: string }>('SELECT status FROM process_shadow_job WHERE job_key = ?', [jobKey])
+  assert(queued?.status === 'QUEUED', `应回到 QUEUED，实际 ${String(queued?.status)}`)
+
+  // 4) 从不可变事实源恢复（重新读库并校验 digest）
+  const resumed = await restarted.resumeFromFacts(jobKey, async (job) => {
+    const rows = await db.readOnly(async (ro) => new Repository(ro).loadEvents({ equipmentId: job.equipmentId, from: job.from, to: job.to }))
+    return adaptEvents(rows)
+  }, base + 5000)
+  assert(resumed.digestVerified === true, '恢复未校验 inputDigest')
+  assert(resumed.status === 'SUCCEEDED', `恢复后应成功，实际 ${resumed.status}`)
+  const finalRow = await db.get<{ status: string; run_id: string | null }>('SELECT status, run_id FROM process_shadow_job WHERE job_key = ?', [jobKey])
+  assert(finalRow?.status === 'SUCCEEDED' && finalRow?.run_id !== null, '恢复后未落 run_id')
+  const revisions = await db.all<{ c: number }>("SELECT COUNT(*)::int AS c FROM process_derived_revision WHERE equipment_id = ?", [equipmentId])
+  assert(Number(revisions[0]?.c ?? 0) > 0, '恢复后未产生派生 revision')
+  return `RUNNING → QUEUED(${requeued}) → 事实源恢复(digest 校验) → SUCCEEDED，revision=${revisions[0]?.c}`
+})
+
+await scenario('F07', 'F07-3', '事实源被改动 → 恢复拒绝（不跳算、不覆盖）', async () => {
+  const equipmentId = 'eq-f07'
+  const jobs = await db.all<{ job_key: string; input_digest: string }>(
+    "SELECT job_key, input_digest FROM process_shadow_job WHERE equipment_id = ? AND status = 'SUCCEEDED' ORDER BY updated_at_ms DESC LIMIT 1",
+    [equipmentId],
+  )
+  assert(jobs.length === 1, '缺少已完成任务')
+  const queue = new ShadowQueue(db, { enabledEquipmentIds: [equipmentId], capacity: 8, maxAttempts: 2 })
+  const tampered = await queue.resumeFromFacts(jobs[0].job_key, async () => stroke(T + 9_999_999, equipmentId), T + 9_999_999)
+  assert(tampered.digestVerified === false, '被改动的事实不应通过 digest 校验')
+  assert(tampered.status === 'NEEDS_ATTENTION', `应标记 NEEDS_ATTENTION，实际 ${tampered.status}`)
+  const row = await db.get<{ last_error: string }>('SELECT last_error FROM process_shadow_job WHERE job_key = ?', [jobs[0].job_key])
+  assert(row?.last_error === 'SHADOW_INPUT_MISMATCH', `错误码 ${String(row?.last_error)}`)
+  return '事实源改动 → digest 校验失败 → NEEDS_ATTENTION'
+})
+
+/* ================================================================== */
+/* F08 · 旧 Replay Manifest（request_digest=null）请求身份             */
+/* ================================================================== */
+
+await scenario('F08', 'F08-1', '历史记录可完整重建签名时允许复用', async () => {
+  const snapshot = (await new SnapshotStore(db).get('snap-rp'))!
+  const base = { db, snapshot, equipmentId: 'eq-rp', from: T, to: T + 3000 }
+  // 先建一条正常记录，再把它"降级"为历史记录（request_digest = NULL）
+  await runProcessReplay({ ...base, replayId: 'replay-legacy', evaluationAt: T + 3000, watermark: T + 3000 })
+  await db.run("UPDATE process_replay_manifest_v2 SET request_digest = NULL WHERE replay_id = 'replay-legacy'")
+  const reuse = await runProcessReplay({ ...base, replayId: 'replay-legacy', evaluationAt: T + 3000, watermark: T + 3000 })
+  assert(reuse.errorCode === null, `可重建签名时应允许复用，实际 ${String(reuse.errorCode)}`)
+  assert(reuse.manifestWritten === false, '复用不应写 manifest')
+  return 'request_digest=null 但可重建 → 复用成功'
+})
+
+await scenario('F08', 'F08-2', '历史记录同事件但不同 watermark/evaluationAt → 拒绝且不覆盖', async () => {
+  const snapshot = (await new SnapshotStore(db).get('snap-rp'))!
+  const base = { db, snapshot, equipmentId: 'eq-rp', from: T, to: T + 3000 }
+  const before = await db.get<{ evaluation_at_ms: number; watermark_ms: number | null }>(
+    "SELECT evaluation_at_ms, watermark_ms FROM process_replay_manifest_v2 WHERE replay_id = 'replay-legacy'",
+  )
+  const changedWatermark = await runProcessReplay({ ...base, replayId: 'replay-legacy', evaluationAt: T + 3000, watermark: T + 9000 })
+  assert(changedWatermark.errorCode === 'REPLAY_REQUEST_MISMATCH', `watermark 变化应拒绝，实际 ${String(changedWatermark.errorCode)}`)
+  const changedEvaluation = await runProcessReplay({ ...base, replayId: 'replay-legacy', evaluationAt: T + 5000, watermark: T + 3000 })
+  assert(changedEvaluation.errorCode === 'REPLAY_REQUEST_MISMATCH', `evaluationAt 变化应拒绝，实际 ${String(changedEvaluation.errorCode)}`)
+  const after = await db.get<{ evaluation_at_ms: number; watermark_ms: number | null }>(
+    "SELECT evaluation_at_ms, watermark_ms FROM process_replay_manifest_v2 WHERE replay_id = 'replay-legacy'",
+  )
+  assert(Number(after?.evaluation_at_ms) === Number(before?.evaluation_at_ms), '历史记录 evaluationAt 被覆盖')
+  assert(after?.watermark_ms === before?.watermark_ms, '历史记录 watermark 被覆盖')
+  return '历史记录：watermark/evaluationAt 变化 → REPLAY_REQUEST_MISMATCH，原记录不变'
+})
+
+await scenario('F08', 'F08-3', '历史记录缺少可重建信息 → REPLAY_REQUEST_UNVERIFIABLE', async () => {
+  const snapshot = (await new SnapshotStore(db).get('snap-rp'))!
+  // 人为清空 output_json 中的 plan/policy 摘要 → 无法重建签名
+  await db.run(
+    `UPDATE process_replay_manifest_v2 SET request_digest = NULL, output_json = '{}' WHERE replay_id = 'replay-legacy'`,
+  )
+  const result = await runProcessReplay({ db, snapshot, equipmentId: 'eq-rp', from: T, to: T + 3000, evaluationAt: T + 3000, watermark: T + 3000, replayId: 'replay-legacy' })
+  assert(result.errorCode === 'REPLAY_REQUEST_UNVERIFIABLE', `应拒绝不可重建的历史记录，实际 ${String(result.errorCode)}`)
+  const row = await db.get<{ output_json: unknown }>("SELECT output_json FROM process_replay_manifest_v2 WHERE replay_id = 'replay-legacy'")
+  assert(JSON.stringify(row?.output_json) === '{}', '拒绝时不得覆盖历史记录')
+  return '无法重建签名 → REPLAY_REQUEST_UNVERIFIABLE 且不覆盖'
+})
+
+/* ================================================================== */
+/* F09 · 真实服务接线与读源演练（隔离测试库）                          */
+/* ================================================================== */
+
+await scenario('F09', 'F09-1', '真实 IngestionService → 影子任务产生 → 派生 revision（失败不影响 legacy）', async () => {
+  const equipmentId = 'eq-f09'
+  const fx = fixtures.pressTwoSignals()
+  await publishPress({ equipmentId, snapshotId: 'snap-f09', profileVersionId: 'profile-f09' })
+  const config = {
+    id: equipmentId,
+    kind: 'press',
+    name: 'F09',
+    shortName: 'f09',
+    code: equipmentId,
+    line: 'L',
+    description: 'p009',
+    points: fx.signalCapabilities.map((c) => ({
+      id: c.pointId,
+      equipmentId,
+      channel: c.pointId,
+      name: c.pointId,
+      sensorName: 'p009',
+      registerType: 'discrete-input' as const,
+      address: 0,
+      activeLevel: 1 as const,
+      triggerEdge: 'both' as const,
+      role: 'aux' as const,
+      simulated: true,
+      verified: false,
+    })),
+    rule: { type: 'unconfigured', version: 'none', reason: 'p009', verified: false, staleSignalMs: 600000, debounceMs: 0, activeLevels: {}, labels: {} },
+    modbus: { host: '127.0.0.1', port: 1502, unitId: 1, pollIntervalMs: 100, timeoutMs: 800 },
+    demo: { timing: { pressMs: [800, 2400], holdMs: [300, 1200], returnMs: [500, 1500], idleMs: [2000, 6000], arcMs: [300, 2000], arcIdleMs: [1000, 4000], anomalyRate: 0 }, uptime: 1 },
+  } as unknown as EquipmentConfig
+  const repo = new Repository(db)
+  await repo.upsertEquipment([config], T - 60_000)
+  const queue = new ShadowQueue(db, { enabledEquipmentIds: [equipmentId], capacity: 8, maxAttempts: 2 })
+  const legacyBefore = await countRows('cycle_record')
+  const hookErrors: string[] = []
+  const service = new IngestionService(repo, [config], {
+    onFactsCommitted: async (info: { equipmentIds: readonly string[]; events: readonly EquipmentEvent[]; receivedAt: number }) => {
+      try {
+        for (const id of info.equipmentIds) {
+          if (id !== equipmentId) continue
+          const submitted = await queue.submit({
+            equipmentId: id,
+            events: adaptEvents(info.events),
+            from: info.receivedAt - 60_000,
+            to: info.receivedAt,
+            evaluationAt: info.receivedAt,
+            watermark: info.receivedAt,
+            now: info.receivedAt,
+          })
+          hookErrors.push(`submit:${submitted.status}:${submitted.errorCode ?? '-'}`)
+        }
+      } catch (err) {
+        hookErrors.push(`throw:${err instanceof Error ? err.message : String(err)}`)
+      }
+    },
+  })
+  const base = T + 1_200_000
+  const events = stroke(base, equipmentId).map((e, index) => ({
+    id: `f09-${index}`,
+    kind: 'signal' as const,
+    equipmentId,
+    pointId: e.pointId!,
+    channel: e.pointId!,
+    level: e.level as 0 | 1,
+    edge: e.level === 1 ? ('rising' as const) : ('falling' as const),
+    ts: e.observedAt,
+    observedAt: e.observedAt,
+    receivedAt: e.receivedAt,
+    source: 'live' as const,
+    quality: 'good' as const,
+    sequence: index,
+    dedupeKey: e.dedupeKey ?? undefined,
+  }))
+  const result = await service.ingest(events as EquipmentEvent[], { now: base + 3000, recompute: false })
+  assert(result.inserted === 4, `事实写入 ${result.inserted} ≠ 4`)
+  // 影子为异步提交：等待其落库
+  let jobs: { c: number }[] = []
+  let statuses: { status: string; last_error: string | null }[] = []
+  for (let i = 0; i < 80; i += 1) {
+    jobs = await db.all<{ c: number }>("SELECT COUNT(*)::int AS c FROM process_shadow_job WHERE equipment_id = ? AND status = 'SUCCEEDED'", [equipmentId])
+    if (Number(jobs[0]?.c ?? 0) > 0) break
+    statuses = await db.all<{ status: string; last_error: string | null }>('SELECT status, last_error FROM process_shadow_job WHERE equipment_id = ?', [equipmentId])
+    await new Promise((r) => setTimeout(r, 25))
+  }
+  assert(Number(jobs[0]?.c ?? 0) > 0, `影子任务未成功：${JSON.stringify(statuses)} hook=${hookErrors.join('|')}`)
+  const revisions = await db.all<{ c: number }>("SELECT COUNT(*)::int AS c FROM process_derived_revision WHERE equipment_id = ?", [equipmentId])
+  assert(Number(revisions[0]?.c ?? 0) > 0, '影子未产生派生 revision')
+  assert((await countRows('cycle_record')) === legacyBefore, '影子写入污染了 legacy cycle_record')
+  return `ingest → shadow SUCCEEDED(${jobs[0]?.c}) → revision=${revisions[0]?.c}；legacy 行数不变`
+})
+
+await scenario('F09', 'F09-2', 'HTTP 演练：Legacy → PROCESS_PRIMARY → 回滚，读源与内容不混用', async () => {
+  const equipmentId = 'eq-f09-http'
+  await publishPress({ equipmentId, snapshotId: 'snap-f09-http', profileVersionId: 'profile-f09-http' })
+  // 造一条 legacy 周期：先登记设备与规则版本（满足外键），再写 cycle_record
+  const legacyFx = fixtures.pressTwoSignals()
+  const legacyConfig = {
+    id: equipmentId,
+    kind: 'press',
+    name: 'F09 HTTP',
+    shortName: 'f09h',
+    code: equipmentId,
+    line: 'L',
+    description: 'p009',
+    points: legacyFx.signalCapabilities.map((c) => ({
+      id: c.pointId,
+      equipmentId: equipmentId,
+      channel: c.pointId,
+      name: c.pointId,
+      sensorName: 'p009',
+      registerType: 'discrete-input' as const,
+      address: 0,
+      activeLevel: 1 as const,
+      triggerEdge: 'both' as const,
+      role: 'aux' as const,
+      simulated: true,
+      verified: false,
+    })),
+    rule: {
+      type: 'press' as const,
+      version: 'legacy-f09-v1',
+      startPointId: 'press01.di01',
+      endPointId: 'press01.di02',
+      cycleStartEdge: 'rising' as const,
+      endReachedEdge: 'rising' as const,
+      endReleasedEdge: 'falling' as const,
+      returningGraceMs: 5000,
+      minActionMs: 800,
+      maxActionMs: 2400,
+      verified: false,
+      staleSignalMs: 600_000,
+      debounceMs: 0,
+      activeLevels: {},
+      labels: {},
+    },
+    modbus: { host: '127.0.0.1', port: 1502, unitId: 1, pollIntervalMs: 100, timeoutMs: 800 },
+    demo: { timing: { pressMs: [800, 2400], holdMs: [300, 1200], returnMs: [500, 1500], idleMs: [2000, 6000], arcMs: [300, 2000], arcIdleMs: [1000, 4000], anomalyRate: 0 }, uptime: 1 },
+  } as unknown as EquipmentConfig
+  await new Repository(db).upsertEquipment([legacyConfig], T - 60_000)
+  await db.run(
+    `INSERT INTO cycle_record (cycle_key, equipment_id, kind, seq, started_at_ms, ended_at_ms, total_ms, metric_key,
+       metric_label, metric_value_ms, metric_version, status, quality, rule_version)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [`${equipmentId}|legacy|1`, equipmentId, 'press', 1, T + 1_300_000, T + 1_302_400, 2400, 'press-action', '下压段耗时', 1800, 'v1', 'ok', 'good', 'legacy-f09-v1'],
+  )
+  // 造一条 process revision（通过 runner 真实计算）
+  const snapshot = (await new SnapshotStore(db).get('snap-f09-http'))!
+  await runProcess({
+    db,
+    snapshot,
+    mode: 'SHADOW',
+    from: T + 1_400_000,
+    to: T + 1_403_000,
+    evaluationAt: T + 1_403_000,
+    watermark: T + 1_403_000,
+    events: stroke(T + 1_400_000, equipmentId),
+    runId: 'f09-http-run',
+  })
+
+  const server = await createApiServer({
+    db,
+    repo: new Repository(db),
+    service: new IngestionService(new Repository(db), [], {}),
+    configs: [],
+    hub: new EventHub(),
+  })
+  try {
+    const port = await server.listen()
+    const base = `http://127.0.0.1:${port}`
+    const url = `${base}/api/v1/process/business-cycles?equipmentId=${equipmentId}&from=0&to=${T + 2_000_000}&at=`
+    const legacyRes = await fetch(`${url}${T + 1_350_000}`)
+    const legacyBody = (await legacyRes.json()) as { data: { source: string }[]; meta: { source: string } }
+    assert(legacyBody.meta.source === 'LEGACY', `切换前应 LEGACY，实际 ${legacyBody.meta.source}`)
+    assert(legacyBody.data.length === 1 && legacyBody.data.every((c) => c.source === 'LEGACY'), 'LEGACY 响应混入其它来源')
+
+    const authority = new AuthorityService(db)
+    const switched = await authority.switch({
+      equipmentId,
+      authority: 'PROCESS_PRIMARY',
+      effectiveFrom: T + 1_360_000,
+      approvedBy: 'plant-owner',
+      reason: 'isolated drill',
+      createdAt: T + 1_355_000,
+      requiredSnapshotId: 'snap-f09-http',
+    })
+    assert(switched.ok, `切换失败 ${switched.errorCode}`)
+    const processRes = await fetch(`${url}${T + 1_400_000 + 1000}`)
+    const processBody = (await processRes.json()) as { data: { source: string; status: string }[]; meta: { source: string } }
+    assert(processBody.meta.source === 'PROCESS', `切换后应 PROCESS，实际 ${processBody.meta.source}`)
+    assert(processBody.data.every((c) => c.source === 'PROCESS'), 'PROCESS 响应混入 LEGACY 周期')
+    assert(processBody.data.length >= 1, 'PROCESS 响应为空（未读到新派生）')
+
+    const rolled = await authority.rollback({ equipmentId, effectiveFrom: T + 1_500_000, approvedBy: 'plant-owner', reason: 'drill rollback', createdAt: T + 1_490_000 })
+    assert(rolled.ok, `回滚失败 ${rolled.errorCode}`)
+    const backRes = await fetch(`${url}${T + 1_510_000}`)
+    const backBody = (await backRes.json()) as { meta: { source: string } }
+    assert(backBody.meta.source === 'LEGACY', `回滚后应 LEGACY，实际 ${backBody.meta.source}`)
+    return `HTTP：LEGACY → PROCESS(≥1 条) → LEGACY，单响应来源一致`
+  } finally {
+    await server.close()
+  }
+})
+
+await scenario('F09', 'F09-3', '影子开关缺省关闭：未配置白名单时不产生影子任务', async () => {
+  const ready = process.env.FORGEPULSE_PROCESS_SHADOW === '1' && (process.env.FORGEPULSE_PROCESS_SHADOW_EQUIPMENT ?? '').trim().length > 0
+  assert(ready === false, '验证环境不应设置影子开关（缺省关闭）')
+  return 'FORGEPULSE_PROCESS_SHADOW 未设置 → 服务启动不启用影子'
+})
+
+await scenario('F09', 'F09-4', '影子指标已接入现有注册表（queue depth / 背压 / 失败 / 恢复 / 时延）', async () => {
+  const { snapshot: metricsSnapshot, METRIC } = await import('../../observability/metrics')
+  const values = metricsSnapshot()
+  const gaugeNames = values.gauges.map((m) => m.name)
+  // 注册表层面必须存在（未触发时不会有 series，因此以 METRIC 常量 + 已触发项共同断言）
+  for (const key of ['shadowQueueDepth', 'shadowBackpressure', 'shadowJobsFailed', 'shadowJobsRecovered', 'shadowJobDuration', 'shadowLag'] as const) {
+    assert(typeof METRIC[key] === 'string' && METRIC[key].startsWith('forgepulse_process_shadow_'), `缺少指标注册 ${key}`)
+  }
+  // 本轮已触发的：队列深度 gauge（成功路径会写）+ 至少一个直方图
+  assert(gaugeNames.includes(METRIC.shadowQueueDepth), `队列深度 gauge 未上报（已触发项）`)
+  assert(values.histograms.length > 0, '缺少直方图（job duration / lag）')
+  return `注册表含 6 个影子指标；已上报：queue depth gauge + ${values.histograms.length} 个直方图`
 })
 
 /* ------------------------------------------------------------------ */

@@ -17,6 +17,7 @@ export type ErrorDomain =
   | 'rule'
   | 'config'
   | 'replay'
+  | 'process'
   | 'lifecycle'
   | 'api'
 
@@ -65,7 +66,11 @@ export const ERROR_CATALOG = {
   REPLAY_RANGE_TOO_LARGE: { domain: 'replay', retryable: false, affectsData: false, needsHuman: false, description: 'Replay 事件范围超出上限' },
   REPLAY_ISOLATION_BROKEN: { domain: 'replay', retryable: false, affectsData: true, needsHuman: true, description: 'Replay 试图写入生产数据（已阻断）' },
   REPLAY_NOT_REPRODUCIBLE: { domain: 'replay', retryable: false, affectsData: false, needsHuman: true, description: 'Manifest 缺少重跑所需参数（不猜测）' },
+  REPLAY_REQUEST_MISMATCH: { domain: 'replay', retryable: false, affectsData: false, needsHuman: true, description: 'Replay 请求与原记录不一致（区间/水位/版本/策略）' },
+  REPLAY_REQUEST_UNVERIFIABLE: { domain: 'replay', retryable: false, affectsData: false, needsHuman: true, description: '历史 Replay 缺少请求签名且无法完整重建，拒绝复用' },
   REPLAY_SNAPSHOT_UNAVAILABLE: { domain: 'replay', retryable: false, affectsData: false, needsHuman: true, description: 'Manifest 未建立输入快照，无法判定漂移' },
+  PROCESS_SHADOW_INPUT_MISMATCH: { domain: 'process', retryable: false, affectsData: false, needsHuman: true, description: '影子任务恢复证据与任务身份(inputDigest)不一致' },
+  PROCESS_SHADOW_NEEDS_ATTENTION: { domain: 'process', retryable: false, affectsData: false, needsHuman: true, description: '影子任务重试耗尽，需人工恢复' },
   REPLAY_INPUT_DRIFT: { domain: 'replay', retryable: false, affectsData: false, needsHuman: true, description: 'Replay 输入事件与 Manifest 不一致（已保留原记录）' },
   REPLAY_EXEC_FAILED: { domain: 'replay', retryable: true, affectsData: false, needsHuman: true, description: 'Replay 执行失败' },
 

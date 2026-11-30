@@ -309,10 +309,26 @@ export async function runProcessReplay(input: ProcessReplayInput): Promise<Proce
      * F05：复用必须校验**完整不可变请求**。
      * 旧记录（request_digest 为空）以 input_digest 为最低可用判据，但仍要求区间/版本一致。
      */
-    const storedSignature = existingManifest.request_digest
-    const compatible = storedSignature === null
-      ? existingManifest.input_digest === inputDigest
-      : storedSignature === requestDigest
+    let storedSignature = existingManifest.request_digest
+    if (storedSignature === null) {
+      /**
+       * F08：历史记录没有 request_digest，**不得仅凭 inputDigest 复用**。
+       * 只有在能从持久化内容完整重建签名时，才允许比较；否则拒绝（不覆盖原记录）。
+       */
+      storedSignature = await reconstructLegacySignature(db, input.replayId, inputDigest)
+      if (storedSignature === null) {
+        return {
+          replayId: input.replayId,
+          status: 'FAILED',
+          errorCode: PROCESS_ERRORS.REPLAY_REQUEST_UNVERIFIABLE,
+          eventCount: events.length,
+          inputDigest,
+          resultDigest: null,
+          manifestWritten: false,
+        }
+      }
+    }
+    const compatible = storedSignature === requestDigest
     if (!compatible) {
       // 事实内容不同 → INPUT_DRIFT；同一事实但区间/版本/水位不同 → REPLAY_REQUEST_MISMATCH
       const code =
@@ -421,6 +437,69 @@ interface ManifestInput {
   status: ProcessRunStatus
   errorCode: string | null
   resultDigest: string | null
+}
+
+/**
+ * F08：从既有 manifest 记录重建请求签名。
+ * 需要：设备、快照（plan/policy 摘要与版本）、区间、evaluationAt、watermark、inputDigest。
+ * 任一缺失 → 返回 null（调用方拒绝复用）。
+ */
+async function reconstructLegacySignature(
+  db: SqlDatabase,
+  replayId: string,
+  inputDigest: string,
+): Promise<string | null> {
+  const row = await db.get<{
+    equipment_id: string
+    snapshot_id: string
+    from_ms: number
+    to_ms: number
+    watermark_ms: number | null
+    evaluation_at_ms: number
+    input_digest: string
+    output_json: unknown
+    engine_family: string
+  }>(
+    `SELECT equipment_id, snapshot_id, from_ms, to_ms, watermark_ms, evaluation_at_ms, input_digest, output_json, engine_family
+       FROM process_replay_manifest_v2 WHERE replay_id = ?`,
+    [replayId],
+  )
+  if (!row) return null
+  const payload = typeof row.output_json === 'string' ? JSON.parse(row.output_json) : (row.output_json as Record<string, unknown> | null)
+  const planDigest = typeof payload?.planDigest === 'string' ? payload.planDigest : null
+  const policyDigest = typeof payload?.policyDigest === 'string' ? payload.policyDigest : null
+  if (!planDigest || !policyDigest) return null
+  if (row.input_digest !== inputDigest) return null
+
+  const snapshot = await db.get<{
+    profile_version_id: string
+    policy_version: string
+    engine_version: string
+    ordering_version: string
+  }>(
+    `SELECT profile_version_id, policy_version, engine_version, ordering_version FROM process_snapshot WHERE snapshot_id = ?`,
+    [row.snapshot_id],
+  )
+  if (!snapshot) return null
+
+  return replayRequestSignature({
+    equipmentId: row.equipment_id,
+    snapshot: {
+      snapshotId: row.snapshot_id,
+      equipmentId: row.equipment_id,
+      profileVersionId: snapshot.profile_version_id,
+      planDigest,
+      policyDigest,
+      policyVersion: snapshot.policy_version,
+      engineVersion: snapshot.engine_version,
+      orderingVersion: snapshot.ordering_version,
+    } as ProcessExecutionSnapshot,
+    from: Number(row.from_ms),
+    to: Number(row.to_ms),
+    evaluationAt: Number(row.evaluation_at_ms),
+    watermark: row.watermark_ms === null ? null : Number(row.watermark_ms),
+    inputDigest,
+  })
 }
 
 async function writeManifest(db: SqlDatabase, input: ManifestInput): Promise<void> {
