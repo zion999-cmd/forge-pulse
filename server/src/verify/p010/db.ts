@@ -74,6 +74,50 @@ function pgUrlInSchema(schema: string): string {
   return `${PG_URL}${sep}options=${encodeURIComponent(`-c search_path=${schema}`)}`
 }
 
+/**
+ * **F02 安全护栏（必须先于任何可能写库的动作）**
+ *
+ * 顺序契约：
+ *   ① `pgProbeDatabaseName()` —— 用一个**不会自动迁移**的连接执行只读查询
+ *      `SELECT current_database()`（不建表、不建 schema、不跑迁移）；
+ *   ② `assertIsolatedTestDatabase()` —— 严格等于 `forgepulse_test` 才继续，否则抛错；
+ *   ③ 通过 ② 之后才允许 `CREATE SCHEMA`、`runMigrations()`、测试写入与清理。
+ *
+ * 写入类动作全部经带计数器的辅助函数（`createIsolatedSchema` / `migrateDb`），
+ * 以便用"可失败反例"证明：非测试库下二者的调用次数均为 0。
+ */
+const guardCounters = { probe: 0, createSchema: 0, migration: 0 }
+
+/** 建立**只读**探测连接（不迁移、不 DDL），返回 current_database() */
+async function pgProbeDatabaseName(): Promise<string> {
+  guardCounters.probe += 1
+  const client = new pg.Client({ connectionString: PG_URL })
+  await client.connect()
+  try {
+    const row = await client.query('SELECT current_database() AS database')
+    return String((row.rows[0] as { database?: string } | undefined)?.database ?? '')
+  } finally {
+    await client.end()
+  }
+}
+
+/** 护栏判定：非隔离测试库一律拒绝（任何写动作之前调用） */
+function assertIsolatedTestDatabase(name: string, required: string = REQUIRED_DB): void {
+  if (name !== required) throw new Error(`拒绝执行：${name || '(未知)'} ≠ ${required}（未进行任何写操作）`)
+}
+
+/** 建隔离 schema（计数器用于反例断言） */
+async function createIsolatedSchema(admin: pg.Client, schema: string): Promise<void> {
+  guardCounters.createSchema += 1
+  await admin.query(`CREATE SCHEMA ${schema}`)
+}
+
+/** 跑迁移（计数器用于反例断言） */
+async function migrateDb(db: SqlDatabase, options?: Parameters<typeof runMigrations>[1]) {
+  guardCounters.migration += 1
+  return runMigrations(db, options)
+}
+
 async function adminClient(): Promise<pg.Client> {
   const client = new pg.Client({ connectionString: PG_URL })
   await client.connect()
@@ -172,16 +216,27 @@ const ISO_UPGRADE = `b1_iso_up_${SUFFIX}` // 前向升级 + 历史保全 + 并�
 const ISO_FRESH = `b1_fresh_${SUFFIX}` // 全新库初始化（与升级区分）
 const ISO_ROLLBACK = `b1_rb_${SUFFIX}` // 部分失败回滚
 
+/**
+ * 启动顺序（F02）：
+ *   ① 只读探测 → ② 护栏判定 → ③（通过后）建隔离 schema / 打开库 / 迁移
+ * 共享库连接显式 `migrate:false`，避免"校验之前自动迁移"。
+ */
+const probedDatabase = await pgProbeDatabaseName()
+assertIsolatedTestDatabase(probedDatabase) // ← 任何写操作之前；非测试库在此终止
+
 const admin = await adminClient()
 for (const schema of [ISO_UPGRADE, ISO_FRESH, ISO_ROLLBACK]) {
-  await admin.query(`CREATE SCHEMA ${schema}`)
+  await createIsolatedSchema(admin, schema)
 }
 
-const shared = await openDatabase(PG_URL) // 共享库：只读断言 + 幂等重跑
+const shared = await openDatabase(PG_URL, { migrate: false }) // 共享库：不自动迁移
 await assertSafeTestDb(shared)
+/** 共享库的显式迁移（幂等；通过护栏后才执行） */
+await migrateDb(shared)
 
 const liteDir = mkdtempSync(join(tmpdir(), 'p010-b1-'))
-const lite = await openDatabase(join(liteDir, 'b1.sqlite'))
+const lite = await openDatabase(join(liteDir, 'b1.sqlite'), { migrate: false }) // 临时库：不隐式迁移
+await migrateDb(lite)
 
 const T = 1_700_000_000_000
 
@@ -509,8 +564,9 @@ await scenario('A', 'B1-6', 'D-09/D-11 与 F02/F03 的列落库到位', async ()
 /* B · 约束负例（**隔离 schema + SQLite**，不写共享 public）            */
 /* ================================================================== */
 
-const iso = await openDatabase(pgUrlInSchema(ISO_UPGRADE))
+const iso = await openDatabase(pgUrlInSchema(ISO_UPGRADE), { migrate: false })
 await assertSafeTestDb(iso)
+await migrateDb(iso) // 隔离 schema 的显式迁移（护栏通过后）
 
 const FACT_COLUMNS = [
   'root_fact_id', 'revision', 'fact_id', 'kind', 'equipment_id', 'effective_from_ms', 'effective_to_ms', 'payload_json',
@@ -806,20 +862,20 @@ await scenario('B', 'B1-15', 'JSON 行为差异登记：PG 强制合法 JSON，S
 
 await scenario('C', 'B1-16', '重复迁移幂等：共享库与 SQLite 均 applied=0、版本数稳定', async () => {
   const before = await listAppliedMigrations(shared)
-  const again = await runMigrations(shared)
+  const again = await migrateDb(shared)
   assert(again.applied.length === 0, `重复迁移仍应用：${again.applied.join(',')}`)
   assert(again.baselineDetected === false, '重复迁移误报 baseline')
   const after = await listAppliedMigrations(shared)
   assert(after.length === before.length, `版本数变化 ${before.length} → ${after.length}`)
-  const liteAgain = await runMigrations(lite)
+  const liteAgain = await migrateDb(lite)
   assert(liteAgain.applied.length === 0, `SQLite 重复迁移仍应用：${liteAgain.applied.join(',')}`)
   return `共享库与 SQLite 重复迁移 applied=0，版本数稳定 ${after.length}（对本库无破坏性操作）`
 })
 
 await scenario('C', 'B1-17', 'PG 双连接并发迁移（隔离 schema，不删除共享库任何对象）', async () => {
   // 在隔离 schema 上构造 012 之前的真实前置态，再让两个连接**同时**跑完整迁移
-  const prep = await openDatabase(pgUrlInSchema(ISO_UPGRADE))
-  await runMigrations(prep) // 先建出完整结构
+  const prep = await openDatabase(pgUrlInSchema(ISO_UPGRADE), { migrate: false })
+  await migrateDb(prep) // 先建出完整结构
   await preparePre012(prep) // 再降到 012 之前（仅隔离 schema 内的对象）
   await prep.close()
 
@@ -827,7 +883,7 @@ await scenario('C', 'B1-17', 'PG 双连接并发迁移（隔离 schema，不删�
   const db2 = await openDatabase(pgUrlInSchema(ISO_UPGRADE), { migrate: false })
   try {
     const started = Date.now()
-    const [a, b] = await Promise.all([runMigrations(db1), runMigrations(db2)])
+    const [a, b] = await Promise.all([migrateDb(db1), migrateDb(db2)])
     const elapsed = Date.now() - started
     const versions = (await listAppliedMigrations(db1)).map((v) => v.version)
     assert(versions.includes(PRE_012) && versions.includes('013_business_identity_and_metric_evaluation'), `并发后缺 012/013：${versions.join(',')}`)
@@ -845,14 +901,14 @@ await scenario('C', 'B1-17', 'PG 双连接并发迁移（隔离 schema，不删�
 })
 
 await scenario('C', 'B1-18', '部分失败整事务回滚（隔离 schema：DDL+数据回滚、版本不推进）', async () => {
-  const db = await openDatabase(pgUrlInSchema(ISO_ROLLBACK))
-  await runMigrations(db)
+  const db = await openDatabase(pgUrlInSchema(ISO_ROLLBACK), { migrate: false })
+  await migrateDb(db)
   await preparePre012(db)
   const failVersion = '900_b1_injected_failure'
   const before = (await listAppliedMigrations(db)).map((v) => v.version)
   let threw = false
   try {
-    await runMigrations(db, {
+    await migrateDb(db, {
       migrations: [
         {
           version: failVersion,
@@ -882,8 +938,8 @@ await scenario('C', 'B1-18', '部分失败整事务回滚（隔离 schema：DDL+
 
 await scenario('C', 'B1-19', '真实前向升级：预置 P004/P009/审计历史 → 执行 012/013 → 历史行不变', async () => {
   // 隔离 schema 上重建"012 之前的旧库"，写入真实历史记录，再执行 012/013
-  const db = await openDatabase(pgUrlInSchema(ISO_FRESH))
-  await runMigrations(db)
+  const db = await openDatabase(pgUrlInSchema(ISO_FRESH), { migrate: false })
+  await migrateDb(db)
   await preparePre012(db)
   const preVersions = (await listAppliedMigrations(db)).map((v) => v.version)
   assert(!preVersions.includes(PRE_012), '前置态不应包含 012')
@@ -902,7 +958,7 @@ await scenario('C', 'B1-19', '真实前向升级：预置 P004/P009/审计历史
     beforeColNames[table] = cols.map((c) => c.name)
   }
 
-  const upgrade = await runMigrations(db)
+  const upgrade = await migrateDb(db)
   assert(upgrade.applied.includes(PRE_012) && upgrade.applied.includes('013_business_identity_and_metric_evaluation'), `升级未应用 012/013：${upgrade.applied.join(',')}`)
 
   // 用**升级前已存在的列集合**比较（config_audit 会新增 scope 列，新列不参与摘要）
@@ -925,7 +981,7 @@ await scenario('C', 'B1-19', '真实前向升级：预置 P004/P009/审计历史
   const p010Tables = await tablesOf(db, ISO_FRESH)
   for (const table of P010_W5A_TABLES) assert(p010Tables.includes(table), `升级后缺 ${table}`)
   // 升级后再重复执行：幂等、历史仍不变
-  const again = await runMigrations(db)
+  const again = await migrateDb(db)
   assert(again.applied.length === 0, `升级后重复迁移仍应用：${again.applied.join(',')}`)
   const afterIdem = await historyEvidence(db, beforeColNames)
   for (const table of HISTORY_TABLES) assert(before[table] === afterIdem[table], `${table} 在幂等重跑后发生变化`)
@@ -953,10 +1009,10 @@ await scenario('C', 'B1-20', '护栏：仅在 forgepulse_test 上执行；非测
 
 await scenario('D', 'B1-21', '全新库初始化：空 schema 从 001 跑到 013（不依赖任何既有表）', async () => {
   const freshSchema = `b1_new_${SUFFIX}`
-  await admin.query(`CREATE SCHEMA ${freshSchema}`)
+  await createIsolatedSchema(admin, freshSchema)
   const db = await openDatabase(pgUrlInSchema(freshSchema), { migrate: false })
   try {
-    const result = await runMigrations(db)
+    const result = await migrateDb(db)
     assert(result.baselineDetected === false, '全新库不应识别为既有库 baseline')
     assert(result.applied.includes('001_baseline'), `全新库应应用 001：${result.applied.join(',')}`)
     assert(result.applied.includes(PRE_012) && result.applied.includes('013_business_identity_and_metric_evaluation'), '全新库应应用 012/013')
@@ -974,7 +1030,7 @@ await scenario('D', 'B1-22', '全新 SQLite 临时库初始化（与 PG 全新�
   const dir = mkdtempSync(join(tmpdir(), 'p010-b1-fresh-'))
   try {
     const db = await openDatabase(join(dir, 'fresh.sqlite'), { migrate: false })
-    const result = await runMigrations(db)
+    const result = await migrateDb(db)
     assert(result.applied.includes('001_baseline'), 'SQLite 全新库应应用 001')
     assert(result.applied.includes(PRE_012) && result.applied.includes('013_business_identity_and_metric_evaluation'), 'SQLite 全新库应应用 012/013')
     const tables = await tablesOf(db)
@@ -1042,6 +1098,111 @@ await scenario('E', 'B1-25', '隔离对象清理：本运行自建 schema 全部
 })
 
 /* ================================================================== */
+/* F · 入口安全护栏（F02）                                             */
+/* ================================================================== */
+
+/** 与真实启动一致的受控序列（可注入，用于反例）：探测 → 护栏 → 建 schema → 迁移 */
+async function guardedBootstrap(deps: {
+  probe: () => Promise<string>
+  createSchema: () => Promise<void>
+  migrate: () => Promise<void>
+}): Promise<string> {
+  const name = await deps.probe()
+  assertIsolatedTestDatabase(name) // ← 任何写动作之前
+  await deps.createSchema()
+  await deps.migrate()
+  return name
+}
+
+await scenario('F', 'B1-26', '护栏先于写库：非测试库时 CREATE SCHEMA 与迁移调用次数均为 0', async () => {
+  // 用对象计数，避免闭包内自增被 TS 窄化
+  const negProd = { createSchema: 0, migration: 0 }
+  await assertReject(
+    () =>
+      guardedBootstrap({
+        probe: async () => 'forgepulse_prod',
+        createSchema: async () => {
+          negProd.createSchema += 1
+        },
+        migrate: async () => {
+          negProd.migration += 1
+        },
+      }),
+    '非测试库（forgepulse_prod）',
+  )
+  assert(negProd.createSchema === 0, `非测试库时 CREATE SCHEMA 调用次数应为 0，实际 ${negProd.createSchema}`)
+  assert(negProd.migration === 0, `非测试库时迁移调用次数应为 0，实际 ${negProd.migration}`)
+
+  // 反例 2：探测返回空值（连接异常/无法判定）同样必须在写之前终止
+  const negEmpty = { createSchema: 0, migration: 0 }
+  await assertReject(
+    () =>
+      guardedBootstrap({
+        probe: async () => '',
+        createSchema: async () => {
+          negEmpty.createSchema += 1
+        },
+        migrate: async () => {
+          negEmpty.migration += 1
+        },
+      }),
+    '空库名',
+  )
+  assert(negEmpty.createSchema === 0 && negEmpty.migration === 0, `空库名时写操作应全为 0，实际 createSchema=${negEmpty.createSchema} migration=${negEmpty.migration}`)
+
+  // 正例：测试库通过，且写操作确实被触发（证明受控序列覆盖写路径，不是"永远不写"的空断言）
+  const pos = { createSchema: 0, migration: 0 }
+  const okName = await guardedBootstrap({
+    probe: async () => REQUIRED_DB,
+    createSchema: async () => {
+      pos.createSchema += 1
+    },
+    migrate: async () => {
+      pos.migration += 1
+    },
+  })
+  assert(okName === REQUIRED_DB, `正例库名异常：${okName}`)
+  assert(pos.createSchema === 1 && pos.migration === 1, `测试库路径应 1 次建 schema + 1 次迁移，实际 ${pos.createSchema}/${pos.migration}`)
+
+  // 真实启动计数证据：本运行确实先探测、护栏通过后才建 schema 与迁移
+  assert(guardCounters.probe > 0, '未执行只读探测')
+  assert(guardCounters.createSchema >= 3, `隔离 schema 建库次数异常：${guardCounters.createSchema}`)
+  assert(guardCounters.migration > 0, '未执行任何迁移')
+  return `非测试库 → createSchema=${negProd.createSchema}/migration=${negProd.migration}；空库名 → 0/0；测试库 → 1/1；真实运行 probe=${guardCounters.probe}、createSchema=${guardCounters.createSchema}、migration=${guardCounters.migration}（全部在护栏之后）`
+})
+
+await scenario('F', 'B1-27', '静态审计：所有 openDatabase 均 migrate:false，且护栏调用先于首个写操作', async () => {
+  const source = readFileSync(resolve(ROOT, 'server/src/verify/p010/db.ts'), 'utf8')
+  const lines = source.split('\n')
+  // 只匹配真实调用点（赋值语句形式），排除注释与报告模板行
+  const callRegex = /(?:const|let)\s+\w+\s*=\s*await\s+openDatabase\(|await\s+openDatabase\(/
+  const openCalls = lines.filter((line) => callRegex.test(line) && !line.includes('\\`'))
+  const implicit = openCalls.filter((line) => !line.includes('migrate: false'))
+  assert(implicit.length === 0, `存在隐式自动迁移的 openDatabase 调用：${implicit.map((l) => l.trim()).join(' / ')}`)
+
+  // 顺序：首个只读探测 → 护栏 → 首个 CREATE SCHEMA / 迁移调用
+  const probeIdx = source.indexOf('const probedDatabase = await pgProbeDatabaseName()')
+  const guardIdx = source.indexOf('assertIsolatedTestDatabase(probedDatabase)')
+  const firstSchemaIdx = source.indexOf('await createIsolatedSchema(admin, schema)')
+  const firstMigrateIdx = source.indexOf('await migrateDb(shared)') // 共享库显式迁移
+  assert(probeIdx >= 0, '未找到只读探测调用')
+  assert(guardIdx > probeIdx, '护栏未在探测之后')
+  assert(firstSchemaIdx > guardIdx, `CREATE SCHEMA 出现在护栏之前（${firstSchemaIdx} < ${guardIdx}）`)
+  assert(firstMigrateIdx > guardIdx, `迁移调用出现在护栏之前（${firstMigrateIdx} < ${guardIdx}）`)
+
+  // 受控序列内部顺序：护栏调用必须在 createSchema/migrate 之前
+  const bootstrapStart = source.indexOf('async function guardedBootstrap')
+  const bootstrapEnd = source.indexOf('await scenario(', bootstrapStart)
+  const body = source.slice(bootstrapStart, bootstrapEnd > 0 ? bootstrapEnd : undefined)
+  const guardInBody = body.indexOf('assertIsolatedTestDatabase(name)')
+  const writeInBody = body.indexOf('await deps.createSchema()')
+  const migrateInBody = body.indexOf('await deps.migrate()')
+  assert(guardInBody > 0, 'guardedBootstrap 中缺少护栏调用')
+  assert(writeInBody > guardInBody && migrateInBody > guardInBody, 'guardedBootstrap 中护栏未先于写操作')
+  return `${openCalls.length} 处 openDatabase 全部 migrate:false；探测(${probeIdx}) < 护栏(${guardIdx}) < 建 schema(${firstSchemaIdx}) < 迁移(${firstMigrateIdx})`
+})
+
+/* ================================================================== */
 /* 报告                                                               */
 /* ================================================================== */
 
@@ -1064,6 +1225,7 @@ writeFileSync(
 | 共享测试库 \`forgepulse_test.public\` | A 组 + B1-16 + B1-20 + E 组 | **只读断言**与**幂等重跑**；B1-24 在全程前后比对 public 的表清单/列定义/行数摘要，证明零破坏；**无任何 DROP/TRUNCATE/无条件 DELETE** |
 | 隔离 PG schema | B 组（约束负例）、C 组（升级/并发/回滚） | 运行期 \`CREATE SCHEMA b1_*\` + 连接串 \`options=-c search_path=…\`，结束 \`DROP SCHEMA … CASCADE\`（B1-25 断言无残留） |
 | 临时 SQLite | 结构对照、约束负例、全新库 | \`mkdtemp\` 临时目录，结束整目录删除 |
+| 入口安全护栏（F02） | 全脚本启动路径 | **顺序契约**：① 只读探测 \`SELECT current_database()\`（不建表/不建 schema/不迁移）→ ② 严格等于 \`forgepulse_test\` 才继续 → ③ 之后才 \`CREATE SCHEMA\` / \`runMigrations()\` / 测试写入 / 清理。所有 \`openDatabase()\` 显式 \`migrate:false\`，无隐式迁移；写入类动作经带计数器的受控辅助（B1-26 反例证明非测试库下 \`createSchema=0\`、\`migration=0\`） |
 | 前向升级前置态 | B1-19 / B1-17 / B1-18 | 在**隔离对象内**降到"012 之前"（删 012/013 表与版本行、移除 scope 列）后写入真实历史行，再执行 012/013；**不使用"清空重建后的共享库"证明历史保全** |
 
 ### 修复前风险（原 B1-17）
