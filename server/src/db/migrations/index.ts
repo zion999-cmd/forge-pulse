@@ -119,7 +119,9 @@ function withSqliteMigrationLock<T>(fn: () => Promise<T>): Promise<T> {
 async function hasTable(db: SqlDatabase, table: string): Promise<boolean> {
   if (db.dialect === 'postgres') {
     const row = await db.get<{ c: number }>(
-      "SELECT COUNT(*)::int AS c FROM information_schema.tables WHERE table_schema='public' AND table_name = ?",
+      // schema-scoped（默认 search_path=public 时与旧行为一致）：隔离验证可用独立 schema，
+      // 避免"public 有表"被误判为本 schema 的既有业务表（baseline 误识别）。
+      'SELECT COUNT(*)::int AS c FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?',
       [table],
     )
     return Number(row?.c ?? 0) > 0
@@ -134,7 +136,7 @@ async function hasTable(db: SqlDatabase, table: string): Promise<boolean> {
 async function tableCount(db: SqlDatabase): Promise<number> {
   if (db.dialect === 'postgres') {
     const row = await db.get<{ c: number }>(
-      "SELECT COUNT(*)::int AS c FROM information_schema.tables WHERE table_schema='public'",
+      'SELECT COUNT(*)::int AS c FROM information_schema.tables WHERE table_schema = current_schema()',
     )
     return Number(row?.c ?? 0)
   }
