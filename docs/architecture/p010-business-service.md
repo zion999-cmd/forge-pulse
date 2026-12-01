@@ -25,8 +25,10 @@
 | 迁移 | 迁移 `012_business_fact_ledger` + `013_business_identity_and_metric_evaluation`（PG/SQLite 同源、幂等、前向、不删审计） |
 | 交付顺序 | W5-B（事实/授权/审计 + 最小查询）→ W5-C（OEE 评价/证据/重算/Replay 对比）；验收矩阵见 §7 |
 
-**决策点 10 项**见 §8：**D-01 / D-03 / D-05 / D-07 已获架构侧批准**；D-02 / D-04 / D-06 / D-08 原则接受；**D-09 / D-10 为本轮复审新增、待确认**。
-**本轮复审整改（F01–F04）**：F01 决策编号引用一致性；F02 评价身份完整性与冲突规则；F03 历史 Replay 两种模式与完整输入恢复；F04 审计事务一致性。对应验收项见 §7.2（W5-23…W5-31）。
+**决策点 11 项**见 §8：**D-01 / D-03 / D-05 / D-07 / D-09 / D-10 已获架构侧批准**（D-09 W5 `identity_digest`、D-10 ORIGINAL/CURRENT 双 Replay）；D-02 / D-04 / D-06 / D-08 原则接受；**D-11（Evaluated Fact Set 并入 identity）随 F05 指令批准**。
+**首轮复审整改（F01–F04）**：F01 决策编号引用一致性；F02 评价身份完整性与冲突规则；F03 历史 Replay 两种模式与完整输入恢复；F04 审计事务一致性（W5-23…W5-31）。
+
+**最终复审整改（F05）**：**Evaluated Fact Set（受检事实集合）** —— W4 的 `excludedFacts` 并不覆盖"参与了冲突判断但既未采纳也未显式排除"的已确认事实（实测见 §2.5b），因此 W5 必须自行定义完整受检集合并把其摘要纳入评价身份，`replay_input_json` 按**该集合**恢复而不是按 `adoptedFacts`/`excludedFacts`（W5-32…W5-34）。
 
 ---
 
@@ -219,7 +221,8 @@ CREATE TABLE IF NOT EXISTS metric_evaluation (
   missing_inputs      TEXT    NOT NULL DEFAULT '[]',
   input_facts_digest  TEXT    NOT NULL,
   input_digest        TEXT    NOT NULL,          -- W4 MetricInputIdentity（冻结，不改）
-  identity_digest     TEXT    NOT NULL,          -- W5 完整评价身份（含 gaps/evaluationAt/formula/班次）
+  identity_digest     TEXT    NOT NULL,          -- W5 完整评价身份（含 gaps/evaluationAt/formula/班次/受检集合）
+  fact_set_digest     TEXT    NOT NULL,          -- F05 受检集合身份（Evaluated Fact Set）
   result_digest       TEXT    NOT NULL,
   snapshot_json       <JSON>  NOT NULL,
   snapshot_digest     TEXT    NOT NULL,
@@ -242,7 +245,9 @@ CREATE TABLE IF NOT EXISTS metric_evaluation_evidence (
   fact_id        TEXT    NOT NULL,
   fact_revision  INTEGER NOT NULL,
   content_digest TEXT    NOT NULL,
-  used_by        TEXT    NOT NULL DEFAULT '[]',
+  -- F05：角色（consulted/adopted/excluded/conflict_evidence），可多值 JSON
+  roles          TEXT    NOT NULL DEFAULT '[]',
+  used_by        TEXT    NOT NULL DEFAULT '[]',   -- 参与的指标键（availability/performance/quality/oee）
   PRIMARY KEY (evaluation_key, revision, fact_id, fact_revision)
 );
 ```
@@ -251,7 +256,7 @@ CREATE TABLE IF NOT EXISTS metric_evaluation_evidence (
 
 - `evaluation_key` = 业务身份（设备/指标/窗口/口径/上下文），`revision` 追加式；`ux_metric_evaluation_identity (evaluation_key, identity_digest)` 保证**同一完整评价身份**不会重复落库（幂等）；`identity_digest` 定义见 §2.5a（**不是** W4 `input_digest`）。
 - `ux_metric_evaluation_id` 保证 `evaluation_id` 全局唯一（对外引用）。
-- 证据表归一化，支持"按 factId 反查受影响评价"（审计/V11 追溯必需），避免只靠 `snapshot_json` 扫描。
+- 证据表归一化，支持"按 factId 反查受影响评价"（审计/V11 追溯必需），避免只靠 `snapshot_json` 扫描；**F05：证据表覆盖整个受检集合（含 `conflict_evidence` 与 `excluded`），`roles` 字段区分用途**。
 - **历史评价不可变**：重算 = 新 `revision`；旧行保留（对应 V11「历史修订不污染已发布旧结果」）。
 
 ### 2.5a 评价身份完整性（F02：不得仅凭 `input_digest` 宣称结果幂等）
@@ -288,6 +293,7 @@ evaluationIdentity = {
   // —— W5 补齐 W4 未覆盖的计算输入 ——
   evaluationAt,                      // 声明的评价时刻（含"当前不影响数值"标注）
   gapsDigest:        SHA256(sorted [{from,to}])           // 采集缺口（空集也求摘要）
+  evaluatedFactSetDigest: SHA256(sorted [{factId,revision,contentDigest,kind,status}])  // F05 完整受检集合
   occurrencesDigest: SHA256(sorted 完整 ShiftOccurrence)  // 含 breaks/invalidBreaks/templateId/scopeId/crossesMidnight
   plannedStopsDigest:SHA256(sorted 完整 PlannedStop)      // stopId/from/to/reasonRef/confirmed/(factId,revision,contentDigest)
   formulaDigest:     SHA256(canonical(OEE_FORMULA 实际使用对象))   // 覆盖可覆盖的 formula 定义内容
@@ -307,8 +313,82 @@ evaluationIdentity = {
 | 同 `evaluation_key` + 同 `identity_digest` + **不同** `result_digest` 或 **不同** `snapshot_digest` | **身份碰撞/计算不可复现** | **拒绝落库** → `METRIC_IDENTITY_RESULT_MISMATCH`（409，`needsHuman=true`）；**绝不**静默新增 revision、绝不覆盖 |
 | 同 `evaluation_key` + **不同** `identity_digest` | 新输入（含新增缺口/班次变化/策略版本变化） | 追加新 `revision`（`revision+1`），旧行不变 |
 | 同 `evaluation_key` + 同 `identity_digest` + 同 `result_digest` 但 `snapshot_digest` 不同 | 快照非确定性 | 同上拒绝（说明快照存在非确定字段，属缺陷，需修） |
+| 受检集合存在无法归类的事实（`unclassified > 0`）或角色分区摘要与集合不一致 | 受检集合不完备 | **拒绝落库** → `METRIC_FACT_SET_INCOMPLETE`（不产生半可信评价） |
 
 > 该规则意味着：**"同一输入身份 → 必须得到同一结果"** 从"假设"升级为**可检测的约束**。若检测到不一致，说明 W4 计算或 W5 输入收集存在非确定性，必须人工介入，而不是产生两份互相矛盾的"幂等"记录。
+
+### 2.5b Evaluated Fact Set（F05：完整受检事实集合）
+
+**问题实测（在本仓库 W4 实现上跑出的真实结果，非推测）：**
+
+| 场景 | `performance.readiness` | `snapshot.adoptedFacts` | `snapshot.excludedFacts` | 该事实是否可从快照恢复 |
+| --- | --- | --- | --- | --- |
+| 基线（P-1 上下文/节拍/RUNNING/产量/质量） | `READY` | `cnt,ctx,q,run,std` | 空 | — |
+| **A**：新增窗口内、同设备、**已确认** `ideal.cycle(P-2)`（与 P-1 业务身份不同 → 不参与解析） | `READY`（不变） | `cnt,ctx,q,run,std`（**不变**） | 空 | **否**（`std-p2` 不在任何列表；`inputDigest` **完全不变**） |
+| **B**：新增窗口内、同设备、**已确认** `production.context`（同产品/工单，内容不同 → 互斥） | `INSUFFICIENT_DATA` | `q,run`（`ctx` **消失**） | 空 | **否**（冲突双方 `ctx`/`ctx-2` 均不在列表，仅在 `evidenceRefs` 里以**裸 factId**出现，无 revision、无摘要） |
+
+**结论：`adoptedFacts ∪ excludedFacts` 不是完整受检集合。** W4 只在两种情形调用 `recordExcluded()`：非 `CONFIRMED`（DRAFT/REJECTED/SUPERSEDED）与"被链取代"；而**参与冲突判断的已确认事实**（案例 B 双方）只进入 `evidenceRefs` 字符串，**既不在 adopted 也不在 excluded**。因此 F03 原定的 `adopted + excluded` 定义会产生"漏事实的输入包"，R-C1 用它恢复会改变 readiness（B 场景下可能得到 `READY`）。
+
+**W5 层定义（不改 W4 任何字段/算法）：**
+
+```ts
+interface EvaluatedFactRef {
+  factId: string
+  revision: number
+  contentDigest: string            // W1 factContentDigest()，恢复时重算校验
+  kind: FactKind
+  status: FactStatus
+  roles: readonly EvaluatedFactRole[]
+  note?: string                    // 未归入 adopted/excluded/conflict 时必须说明
+}
+
+type EvaluatedFactRole = 'consulted' | 'adopted' | 'excluded' | 'conflict_evidence'
+
+interface EvaluatedFactSet {
+  setVersion: 'evaluated-fact-set@1'
+  equipmentId: string
+  window: { from: number; to: number }
+  /** 受检集合身份（仅含 factId+revision+contentDigest，与角色无关） */
+  setDigest: string
+  /** 角色分区身份（含 roles；R-C1 校验用，不进 evaluationIdentityDigest） */
+  rolePartitionDigest: string
+  facts: readonly EvaluatedFactRef[]
+  counts: { consulted: number; adopted: number; excluded: number; conflict_evidence: number; unclassified: number }
+}
+```
+
+**`consulted` 的精确定义（可与 W4 内部同一过滤条件对齐、且可测试）：**
+
+`consulted` = 传入 `evaluateOee()` 的 `facts` 中满足以下全部条件者：
+1. `equipmentId === 评价设备`；
+2. `kind ∈ {operating.state, production.context, ideal.cycle, production.count, quality.count, planned.stop, downtime.event, shift.*}`（即 W4 实际消费的事实类型）；
+3. W4 自身窗口过滤成立：`effectiveFrom < window.to && (effectiveTo ?? +∞) > window.from`。
+
+> 即"**可能影响本次评价决策的事实**"——包括被修订链取代的旧 revision（它参与链收敛语义）、DRAFT、以及**冲突双方**。窗口外事实不计入（它们不可能影响决策，实测案例"窗口外 ctx"既不 adopted 也不改变身份，属正确行为）。
+
+**角色语义（用途必须分开，禁止混用）：**
+
+| 角色 | 含义 | 用途 | **禁止** |
+| --- | --- | --- | --- |
+| `consulted` | 进入受检集合（所有条目暗含此角） | 身份、Replay 恢复、审计完整性 | — |
+| `adopted` | 实际参与数值计算（W4 `snapshot.adoptedFacts.usedBy`） | 正式产量/质量的唯一来源 | 不得把 `conflict_evidence`/`excluded` 当作采纳 |
+| `excluded` | W4 显式排除（DRAFT/被取代/幂等冲突等，带 reason） | 诊断、审计留痕 | 不得计入任何汇总 |
+| `conflict_evidence` | 参与冲突判断但未被采纳（互斥上下文双方、同槽矛盾、未裁决策略冲突） | 冲突说明、证据链、Replay 恢复 | **绝不可作为正式产量/质量/节拍/上下文** |
+
+**分区完备性不变量（必须可测）：** 对每个 `consulted` 事实，`roles` 至少含 `consulted` 且**恰好落入**以下之一：`adopted` / `excluded` / `conflict_evidence` / 由 `note` 说明的"受检但无效果"（如业务身份不匹配、未进入该指标解析）。`unclassified > 0` 时**禁止**落库（`METRIC_FACT_SET_INCOMPLETE`），**不允许**静默丢弃。
+
+**摘要纳入身份（D-11，并入已批准的 D-09）：**
+
+```
+evaluatedFactSetDigest = SHA256(canonical(sorted by (factId, revision)) [
+  { factId, revision, contentDigest, kind, status }     // 不含 roles
+])
+rolePartitionDigest    = SHA256(...含 roles...)          // 仅记录/校验，不进 identity
+```
+
+- `evaluatedFactSetDigest` **加入** `evaluationIdentityDigest`（§2.5a）；
+- **不改变** W4 `inputFactsDigest` / `inputDigest` 的任何定义（W1/W4 冻结）；
+- 效果：案例 A 中 adopted 与 W4 `inputDigest` 均不变，但受检集合变化 → **W5 身份必须变化**（原设计无法区分，F05 修复点）。
 
 ### 2.6 身份与授权
 
@@ -548,6 +628,7 @@ interface BusinessService {
 | `METRIC_EVALUATION_NOT_FOUND` | ✗ | ✗ | ✗ | 评价不存在 |
 | `METRIC_NOT_COMPUTABLE` | ✗ | ✗ | ✗ | 评价未 READY/ESTIMATED，禁止落库为正式值 |
 | `METRIC_IDENTITY_RESULT_MISMATCH` | ✗ | ✗ | ✓ | **同评价身份但结果/快照不一致**（身份碰撞或非确定性；拒绝落库，不新增 revision） |
+| `METRIC_FACT_SET_INCOMPLETE` | ✗ | ✗ | ✓ | 受检集合存在无法归类事实（`unclassified>0`）或角色分区与集合不一致；拒绝落库 |
 | `METRIC_REPLAY_INPUT_UNAVAILABLE` | ✗ | ✗ | ✓ | R-C1 原始输入不可完整恢复（事实/策略/公式摘要不符或缺行）；**不得用当前配置冒充** |
 | `METRIC_REPLAY_VERSION_INCOMPATIBLE` | ✗ | ✗ | ✓ | 摘要算法/口径版本升级导致历史结果不可等价复现（按 `CURRENT` 标注重算） |
 | `METRIC_COMPARE_MISMATCH` | ✗ | ✗ | ✓ | 重放可复算但 `resultDigest` 不同（保留原行，供排查） |
@@ -608,6 +689,8 @@ interface BusinessService {
 | T-19 | R-C1 原始重放（只读）期间写审计 | 计算保持只读 | 计算在 `readOnly()` 事务内；审计在**另起**独立写事务 | 审计失败：仍返回计算结果，但 `replayAuditWritten=false` + `x-audit-degraded: 1` | 补记审计（事后对账脚本），**不覆盖**旧评价 |
 | T-20 | R-C2 当前重评（写入新 revision + 审计） | 单事务 | 新 revision 与新审计**同事务** | 失败 → 无新 revision | 重试（幂等由身份摘要保证） |
 | T-21 | 同身份不同结果（身份碰撞） | 拒绝 | `ux_metric_evaluation_identity` + 结果摘要比对 | 409 `METRIC_IDENTITY_RESULT_MISMATCH` | 人工排查（禁止自动新增/覆盖） |
+| T-22 | 受检集合不完备（冲突事实未归类） | 拒绝落库 | 分区完备性校验 + `METRIC_FACT_SET_INCOMPLETE` | 500/409（不落库） | 修正采集/查询范围后重算 |
+| T-23 | R-C1 受检集合中任一事实缺失/摘要不符 | `IRRECOVERABLE`，**不得** `REPRODUCED` | 逐条 `(factId,revision)` 恢复 + `contentDigest` 重算 | 200 + `reproduced=false` + `METRIC_REPLAY_INPUT_UNAVAILABLE` | 人工排查（不补数、不用当前配置） |
 
 ### 5.3 审计事务语义（F04）
 
@@ -681,7 +764,10 @@ POST /business/metrics/evaluate
 
 | 输入 | 存储内容 | 恢复来源 | 恢复校验 |
 | --- | --- | --- | --- |
-| 事实（采纳 + 排除） | `{adopted:[{factId,revision,contentDigest}], excluded:[{factId,revision,reason}]}` | `business_fact` 按 `(root_fact_id, revision)` 或 `fact_id` 取行 | 重算 `factContentDigest()` **必须等于**记录值；不等 → `IRRECOVERABLE` |
+| **受检事实集合（F05）** | `evaluatedFacts: [{factId, revision, contentDigest, kind, status, roles}]` + `factSetDigest` + `rolePartitionDigest`（**完整集合，不是 adopted+excluded**） | `business_fact` 按 `(fact_id, revision)` 取行 | 逐条重算 `factContentDigest()` **必须等于**记录值；任一条缺失或不等 → `IRRECOVERABLE`（见下） |
+| 采纳（派生视图，仅供展示） | `adoptedFacts` | 由 `evaluatedFacts` 中 `roles∋adopted` 派生 | 与受检集合一致 |
+| 排除（派生视图，仅供展示） | `excludedFacts` + reason | 由 `evaluatedFacts` 中 `roles∋excluded` 派生 | 与受检集合一致 |
+| 冲突证据（派生视图） | `conflictEvidence` | 由 `evaluatedFacts` 中 `roles∋conflict_evidence` 派生 | **不得当产量** |
 | 采集缺口 `gaps` | `[{fromAt, toAt\|null}]` **原样列表** | 记录本身 | 直接使用；**不得**用 `unverifiedIntervals` 反推 |
 | 班次 `occurrences` | **完整 `ShiftOccurrence`**（含 `breaks`/`invalidBreaks`/`templateId`/`scopeId`/`crossesMidnight`） | 记录本身（另附产生它的 `shift.*` 事实引用供溯源） | `materializeOccurrence()` 重算需与记录一致；W5-B 提供 `occurrence_digest` 校验 |
 | 计划停机 `plannedStops` | 完整 `PlannedStop`（`stopId/scopeId/fromAt/toAt/reasonRef/confirmed` + `(factId,revision,contentDigest)`） | 记录 + `business_fact` | 同上摘要校验 |
@@ -704,9 +790,21 @@ POST /business/metrics/evaluate
 
 **R-C1 执行规则**：
 1. 全程 `readOnly()`；不写评价行；
-2. 计算**必须**用记录中的 `evaluationAt`/`gaps`/`occurrences`/`plannedStops`/策略副本/公式副本，**逐项来自记录**，任一来自"当前"即判为 `B` 模式并标注；
-3. 比对 `resultDigest` 与 `snapshotDigest`；
-4. 结果分三类：`REPRODUCED`（两者一致）/ `DIVERGED`（可复算但摘要不同 → 说明非确定性，`needsHuman`）/ `IRRECOVERABLE`（输入不全）。
+2. **事实输入必须按 `evaluatedFacts` 的 `(factId, revision)` 逐条恢复**（含 `conflict_evidence` 与 `excluded`），**禁止**只取 `adoptedFacts`/`excludedFacts`；恢复后重算集合摘要必须等于 `factSetDigest`；
+3. 计算**必须**用记录中的 `evaluationAt`/`gaps`/`occurrences`/`plannedStops`/策略副本/公式副本，**逐项来自记录**，任一来自"当前"即判为 `B` 模式并标注；
+4. 比对 `resultDigest` 与 `snapshotDigest`；角色分区摘要须与 `rolePartitionDigest` 一致；
+5. 结果分三类：`REPRODUCED`（全部一致）/ `DIVERGED`（可复算但摘要不同 → 非确定性，`needsHuman`）/ `IRRECOVERABLE`（输入不全或摘要不符）。
+
+**F05 硬规则（改写 F03 的"不可恢复"判据，覆盖**任一**原始事实）：**
+
+| 情形 | 返回 | 说明 |
+| --- | --- | --- |
+| `evaluatedFacts` 中**任一条**（无论 `adopted`/`excluded`/`conflict_evidence`）在 `business_fact` 中缺失 | `IRRECOVERABLE` + `METRIC_REPLAY_INPUT_UNAVAILABLE` + `reproduced=false` | **缺一条即不可复算**，不得用 part of set 复算并声称 REPRODUCED |
+| 任一条事实 `contentDigest` 不符（历史被改写/摘要算法变更） | 同上 | 审计 `business.metric.replay_integrity_failed` |
+| 恢复后 `factSetDigest` 或 `rolePartitionDigest` 不符 | 同上 | 集合身份不一致 |
+| 集合本身 `unclassified > 0`（历史行不合规） | 同上 | 早期缺陷数据不得冒充可复算 |
+
+> 反例（W5-32/33/34）：**B 场景**只按 `adoptedFacts` 恢复 → 丢弃冲突双方 → 得到 `READY`，而原评价是 `INSUFFICIENT_DATA` → 必须判 `DIVERGED`/`IRRECOVERABLE` 而不是 `REPRODUCED`。
 
 **R-C2 执行规则**：写事务追加 `revision`，`basis_mode='CURRENT'`，`replay_input_json` 记录**本次**完整输入；旧行不变；查询接口必须显式返回 `basisMode`，禁止把 C2 结果当作历史复核结论。
 
@@ -786,12 +884,15 @@ POST /business/metrics/evaluate
 | W5-29 | **F03** 不可恢复时不得冒充 | 删/改策略行、篡改事实 `content_digest`、同 `definitionVersion` 换 `formula` → `METRIC_REPLAY_INPUT_UNAVAILABLE` + `reproduced=false`；**不得**返回"当前配置"结果并标记为 ORIGINAL |
 | W5-30 | **F04** 审计事务分离 | 成功写入审计失败 → 整体回滚（`BUSINESS_AUDIT_FAILED`）；失败请求审计失败 → 原错误码照常返回 + `x-audit-degraded:1`；R-C1 期间 `readOnly()` 内无审计写（数据库拒绝注入验证） |
 | W5-31 | **附加** 凭据强度 | 低于 128 位熵拒绝创建（`AUTH_CREDENTIAL_WEAK`）；库中仅存 SHA-256 摘要；日志/审计不含 token 与摘要 |
+| W5-32 | **F05** 受检集合进入评价身份 | 实测基线 vs 新增**窗口内、同设备、已确认** `ideal.cycle(P-2)`（与 P-1 业务身份不同 → 不参与解析）：`adoptedFacts` 与 W4 `inputDigest` **均不变**，但 `evaluatedFactSetDigest` 与 W5 `identity_digest` **必须变化**；且该事实必须可在 `evaluatedFacts` 中恢复（原设计两条都不满足） |
+| W5-33 | **F05** 冲突双方必须可恢复并复现原 readiness | 实测基线 `READY` vs 新增冲突上下文 `ctx-2`（`ctx` 从 adopted **消失**、双方均不在 adopted/excluded）：R-C1 按 `evaluatedFacts` 恢复**双方** → `INSUFFICIENT_DATA`（与原评价一致 → `REPRODUCED`）；**若只按 `adoptedFacts` 恢复 → 得到 `READY` → 必须判 `DIVERGED`/`IRRECOVERABLE`，不得 REPRODUCED** |
+| W5-34 | **F05** 任一原始事实不可恢复即拒绝 `REPRODUCED` | 删除 `conflict_evidence` 中的一条（非 adopted）→ `IRRECOVERABLE` + `reproduced=false`；篡改其 `contentDigest` → 同上 + `replay_integrity_failed` 审计；角色应为 `conflict_evidence` 的事实**不得**被计入 `production.count`/`quality.count` 汇总（分区用途隔离） |
 
-> 首版 PR 至少实现 W5-B 的 W5-1…W5-11、W5-21、W5-23、W5-30(b)、W5-31；W5-C 的 W5-12…W5-20、W5-22、W5-24…W5-30(a,c) 在 C 阶段完成。真实 PG 样例（V04/V05）用 `forgepulse_test`，串行闸门沿用 P005.3.1。
+> 首版 PR 至少实现 W5-B 的 W5-1…W5-11、W5-21、W5-23、W5-30(b)、W5-31；W5-C 的 W5-12…W5-20、W5-22、W5-24…W5-30(a,c)、W5-32…W5-34 在 C 阶段完成。真实 PG 样例（V04/V05）用 `forgepulse_test`，串行闸门沿用 P005.3.1。
 
 ---
 
-## 8. 决策点（架构侧已确认：D-01/D-03/D-05/D-07 批准；D-02/D-04/D-06/D-08 原则接受）
+## 8. 决策点（架构侧已确认：D-01/D-03/D-05/D-07/D-09/D-10/D-11 批准；D-02/D-04/D-06/D-08 原则接受）
 
 | ID | 决策 | 备选 | 建议 | 影响 |
 | --- | --- | --- | --- | --- |
@@ -803,8 +904,9 @@ POST /business/metrics/evaluate
 | **D-06** ✓ 原则接受 | 认证形式：Bearer + SHA-256 token 摘要（+ CSPRNG ≥128 位熵） | OIDC/JWT | **Bearer + 摘要**（W5） | 无 IdP 依赖、可离线；JWT/OIDC 留 W6+ 适配位 |
 | **D-07** ✅ **已批准** | `PLANT` scope | 立即实现 | **默认拒绝** | 跨设备聚合口径未定，避免"看起来有权限" |
 | **D-08** ✓ 原则接受 | 评价落库入口 | 客户端 POST 数值 / 服务端重算 | **服务端重算后落库** | 防止伪造指标；值与快照一致可验证 |
-| **D-09** 🆕 需确认 | 评价唯一性改用 **W5 `identity_digest`**（含 gaps/evaluationAt/formula/班次），不改 W4 `input_digest` 定义 | 直接用 W4 `input_digest` 作唯一键 | **W5 身份** | W4 身份不含 gaps/formula 内容，直接用作唯一键会把"不同输入"误判为幂等（F02） |
-| **D-10** 🆕 需确认 | Replay 拆为 R-C1（原始重放，只读）/ R-C2（当前重评，新 revision）两条接口 | 单一 `compare` 接口 | **拆两条** | 单一接口无法同时表达"复现历史"与"按当前重算"，易用当前配置冒充历史（F03） |
+| **D-09** ✅ **已批准** | 评价唯一性改用 **W5 `identity_digest`**（含 gaps/evaluationAt/formula/班次），不改 W4 `input_digest` 定义 | 直接用 W4 `input_digest` 作唯一键 | **W5 身份** | W4 身份不含 gaps/formula 内容，直接用作唯一键会把"不同输入"误判为幂等（F02） |
+| **D-10** ✅ **已批准** | Replay 拆为 R-C1（原始重放，只读）/ R-C2（当前重评，新 revision）两条接口 | 单一 `compare` 接口 | **拆两条** | 单一接口无法同时表达"复现历史"与"按当前重算"，易用当前配置冒充历史（F03） |
+| **D-11** ✅ **已批准（F05 指令）** | 引入 **Evaluated Fact Set**（consulted ⊇ adopted ∪ excluded ∪ conflict_evidence），其摘要并入 W5 `identity_digest`；`replay_input_json` 按该集合恢复 | 沿用 `adoptedFacts ∪ excludedFacts` | **Evaluated Fact Set** | 实测 `excludedFacts` 不含"参与冲突判断但未采纳"的已确认事实；用它做 Replay 输入会漏冲突双方、改变 readiness（F05） |
 
 ---
 
