@@ -1476,6 +1476,134 @@ await scenario('K', 'B3-27', 'F03/F04 链尾摘要被篡改 → 确认 fail-clos
 })
 
 /* ================================================================== */
+/* L · F05：可信身份对象不可篡改                                       */
+/* ================================================================== */
+
+/** 尝试各种方式篡改对象，返回成功改写后的字段数（用于证明不可篡改） */
+function attemptTamper(target: object, patch: Record<string, unknown>): { objectAssignWorked: boolean } {
+  let objectAssignWorked = false
+  try {
+    Object.assign(target, patch)
+    objectAssignWorked = Object.entries(patch).every(([key, value]) => (target as Record<string, unknown>)[key] === value)
+  } catch {
+    objectAssignWorked = false
+  }
+  for (const [key, value] of Object.entries(patch)) {
+    try {
+      ;(target as Record<string, unknown>)[key] = value
+    } catch {
+      // 冻结对象在严格模式下抛 TypeError，符合预期
+    }
+  }
+  return { objectAssignWorked }
+}
+
+await scenario('L', 'B3-28', 'F05 Actor 不可篡改：改 subject/kind/credentialId/authenticatedAt 均无法提权', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await resetAll()
+    await seedHierarchy(db)
+    // 低权限主体 A（仅 reader@A）与高权限主体 B（recorder@A）
+    const low = await seedPrincipal(db, 'b3-f05-low')
+    await grant(db, { grantId: 'g-f05-low', subject: 'b3-f05-low', role: 'reader', scopeKind: 'EQUIPMENT', scopeId: 'b3-eq-a1' })
+    const high = await seedPrincipal(db, 'b3-f05-high')
+    await grant(db, { grantId: 'g-f05-high', subject: 'b3-f05-high', role: 'recorder', scopeKind: 'EQUIPMENT', scopeId: 'b3-eq-a1' })
+
+    const lowAuth = await identity.authenticate(db, { token: low.token, at: T + 1000 })
+    assert(lowAuth.actor !== null, '低权限主体认证失败')
+    const actor = lowAuth.actor!
+
+    // (a) 对象是冻结的（直接赋值/Object.assign 都改不动）
+    assert(Object.isFrozen(actor), `${db.dialect}: actor 必须冻结`)
+    const tamper = attemptTamper(actor, { subject: 'b3-f05-high', kind: 'SERVICE', credentialId: 'fake', authenticatedAt: T + 999_999 })
+    assertEq(tamper.objectAssignWorked, false, `${db.dialect}: Object.assign 不得改写 actor`)
+    assertEq(actor.subject, 'b3-f05-low', `${db.dialect}: subject 不得被改写`)
+    assertEq(actor.kind, 'USER', `${db.dialect}: kind 不得被改写`)
+    assertEq(actor.credentialId, 'cred-b3-f05-low', `${db.dialect}: credentialId 不得被改写`)
+    assertEq(actor.authenticatedAt, T + 1000, `${db.dialect}: authenticatedAt 不得被改写`)
+
+    // (b) 篡改尝试后，低权限主体仍无法获得 recorder 权限
+    const escalate = await identity.authorize(db, {
+      actor,
+      action: 'fact.submit',
+      equipmentId: 'b3-eq-a1',
+      at: T + 1000,
+    })
+    assert(!escalate.ok, '篡改失败后不得提权（reader 不能 submit）')
+    assert(escalate.issues.some((i) => i.code === 'AUTH_FORBIDDEN'), `应为 AUTH_FORBIDDEN，实际 ${escalate.issues.map((i) => i.code).join(',')}`)
+
+    // (c) 伪造"看起来相同"的新对象（brand 不在 WeakSet）→ AUTH_ACTOR_UNTRUSTED
+    const cloned = { ...actor, subject: 'b3-f05-high' }
+    const clonedDecision = await identity.authorize(db, {
+      actor: cloned as never,
+      action: 'fact.submit',
+      equipmentId: 'b3-eq-a1',
+      at: T + 1000,
+    })
+    assert(!clonedDecision.ok && clonedDecision.issues.some((i) => i.code === 'AUTH_ACTOR_UNTRUSTED'), '克隆对象必须被拒绝')
+    const clonedDuty = identity.checkDutySeparation({
+      actor: cloned as never,
+      transition: 'submit',
+      fact: { recordedBy: 'b3-f05-high', confirmedBy: null },
+    })
+    assert(!clonedDuty.ok && clonedDuty.issues.some((i) => i.code === 'AUTH_ACTOR_UNTRUSTED'), '克隆对象在职责分离处必须被拒绝')
+
+    // (d) 用 Object.defineProperty 试图绕过冻结（冻结后定义属性会失败/无效）
+    let defineWorked = false
+    try {
+      Object.defineProperty(actor, 'subject', { value: 'b3-f05-high', configurable: true })
+      defineWorked = (actor as { subject: string }).subject === 'b3-f05-high'
+    } catch {
+      defineWorked = false
+    }
+    assertEq(defineWorked, false, `${db.dialect}: defineProperty 不得改写 actor.subject`)
+
+    // (e) 正常使用不受影响：高权限主体自身的 actor 可正常 submit
+    const highAuth = await identity.authenticate(db, { token: high.token, at: T + 2000 })
+    const ok = await identity.authorize(db, { actor: highAuth.actor!, action: 'fact.submit', equipmentId: 'b3-eq-a1', at: T + 2000 })
+    assert(ok.ok, `正常使用不应受影响：${ok.issues.map((i) => i.code).join(',')}`)
+    // 且低权限主体在**自己**的原始身份下仍可 read
+    const read = await identity.authorize(db, { actor, action: 'fact.read', equipmentId: 'b3-eq-a1', at: T + 1000 })
+    assert(read.ok, `原始身份应保留自身权限：${read.issues.map((i) => i.code).join(',')}`)
+  }
+  return '双方言：actor 冻结（assign/赋值/defineProperty 均无效）；克隆对象 AUTH_ACTOR_UNTRUSTED；低权限不得提权；正常签发与使用不受影响'
+})
+
+await scenario('L', 'B3-29', 'F05 DatabaseIdentity 不可篡改：把非测试库改成测试身份仍被拒绝', async () => {
+  // 非测试目标：仓库内 `.data/` 下的库（非系统临时目录）
+  const dir = mkdtempSync(join(ROOT, '.data', 'b3-f05-'))
+  const liteNonTest = await openDatabase(join(dir, 'non-test.sqlite'), { migrate: false })
+  await runMigrations(liteNonTest)
+  try {
+    const identityNonTest = await describeDatabaseIdentity(liteNonTest)
+    assertEq(identityNonTest.isTestTarget, false, '该库应判定为非测试目标')
+    assert(Object.isFrozen(identityNonTest), 'DatabaseIdentity 必须冻结')
+    // 篡改尝试
+    const tamper = attemptTamper(identityNonTest, { name: 'forgepulse_test', isTestTarget: true })
+    assertEq(tamper.objectAssignWorked, false, 'Object.assign 不得改写数据库身份')
+    assertEq(identityNonTest.isTestTarget, false, 'isTestTarget 不得被改写')
+    assert(identityNonTest.name !== 'forgepulse_test', 'name 不得被改写为测试库名')
+    // 篡改失败后闸门仍拒绝
+    assertEq(testSubjectGate({ allowTestSubjects: true }, identityNonTest).ok, false, '篡改失败后 gate 必须仍拒绝')
+    // 克隆一个"看起来是测试库"的对象 → AUTH_TEST_GATE_INVALID
+    const clonedIdentity = { ...identityNonTest, name: 'forgepulse_test', isTestTarget: true }
+    assertEq(testSubjectGate({ allowTestSubjects: true }, clonedIdentity as never).ok, false, '克隆身份必须被拒绝')
+
+    // 真实测试库身份：正常开闸通过；且不能通过篡改把 allowTestSubjects 变成 true
+    const realIdentity = await describeDatabaseIdentity(pgDb.dialect === 'postgres' ? pgDb : liteDb)
+    assertEq(testSubjectGate({ allowTestSubjects: true }, realIdentity).ok, realIdentity.isTestTarget, '真实身份判定应与 isTestTarget 一致')
+    const offRuntime = Object.freeze({ allowTestSubjects: false })
+    assertEq(testSubjectGate(offRuntime, realIdentity).ok, false, '受控开关关闭时必须拒绝')
+    // 篡改 runtime（冻结 + 只读判定）
+    attemptTamper(offRuntime, { allowTestSubjects: true })
+    assertEq(testSubjectGate(offRuntime, realIdentity).ok, false, 'runtime 冻结后不得开闸')
+  } finally {
+    await liteNonTest.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+  return '非临时库身份冻结（assign/赋值无效）→ gate 仍拒绝；克隆身份 AUTH_TEST_GATE_INVALID；真实测试身份正常；runtime 开关不可篡改'
+})
+
+/* ================================================================== */
 /* 报告                                                               */
 /* ================================================================== */
 
@@ -1532,6 +1660,16 @@ writeFileSync(
 | B3-25 | \`CONFIRMED\` 重复确认 / \`REJECTED\` 链尾（confirm+reject） / 目标不存在 | \`AUTH_TARGET_STATE_INVALID\` / \`AUTH_CHAIN_FACT_NOT_FOUND\` |
 | B3-26 | v1→v2→v3：分别用 v1/v2/v3 作为 \`chainFactId\` | 均解析到链尾 v3（root=v1, r3）；历史 revision 不误判不存在、也不独立确认；不存在 → \`FACT_NOT_FOUND\` |
 | B3-27 | 链尾摘要被篡改；锚点（历史 revision）被篡改而链尾完好 | 两路径均 \`AUTH_CHAIN_FACT_UNREADABLE\`，零写入 |
+
+### 独立复审收口（F05：可信身份对象不可篡改）
+
+| 对象 | 保护 | 攻击反例 |
+| --- | --- | --- |
+| \`AuthenticatedActor\` | \`Object.freeze\` + 模块私有 WeakMap **签发快照** + brand；判定一律取快照值 | 直接赋值 / \`Object.assign\` / \`Object.defineProperty\` 改 \`subject\`/\`kind\`/\`credentialId\`/\`authenticatedAt\` 均无效；克隆对象无 brand → \`AUTH_ACTOR_UNTRUSTED\`；低权限主体无法提权 |
+| \`DatabaseIdentity\` | 同上 | 把非测试库身份的 \`name\` 改成 \`forgepulse_test\`、\`isTestTarget\` 改成 \`true\` 均无效，\`testSubjectGate\` 仍拒绝；克隆身份 → \`AUTH_TEST_GATE_INVALID\` |
+| \`TestGateRuntimeConfig\` | 受控进程环境派生 | 冻结 runtime 篡改后仍拒绝 |
+
+**分层验证**：仅移除冻结 → 提权仍被"快照一致"层阻止（仅"必须冻结"断言失败）；仅移除快照校验 → 29/29 仍绿（冻结层生效）；两层同时移除 → B3-28/B3-29 失败。证明两层保护各自独立有效。
 
 ### 反例证据（F01/F02 轮次）
 

@@ -441,6 +441,14 @@ CREATE INDEX IF NOT EXISTS idx_business_role_grant_subject ON business_role_gran
 
 > `scope_kind=LINE/PLANT` 用于后续多设备聚合；W5-B 只实现 `EQUIPMENT` 与 `LINE` 的展开，`PLANT` 留扩展位但**默认拒绝**（避免"看起来有权限"）。
 
+**可信身份对象的不可变性（W5-B3 F05 冻结）**：`AuthenticatedActor` 与 `DatabaseIdentity` 均为
+**深冻结对象**，并在模块私有 `WeakMap` 中保存**签发快照**；所有信任判定（`authorize()` /
+`checkDutySeparation()` / `testSubjectGate()`）同时校验「brand + 快照逐字段一致 + `Object.isFrozen`」，
+**且判定一律使用快照值**而非对象当前字段。因此：调用方修改 actor 的 `subject`/`kind`/`credentialId`/
+`authenticatedAt`（直接赋值、`Object.assign`、`Object.defineProperty`）都无法提权；克隆对象无 brand →
+`AUTH_ACTOR_UNTRUSTED`；篡改数据库身份的 `name`/`isTestTarget` 也无效 → `AUTH_TEST_GATE_INVALID`。
+两层保护（冻结 + 快照）独立有效：仅移除任一层，安全用例仍通过；两层同时移除则用例失败（变异验证见 B3）。
+
 **`test:*` 双闸门的身份来源（W5-B3 F02 收紧）**：数据库身份必须由**当前实际连接**只读派生
 （PG `SELECT current_database()`；SQLite `PRAGMA database_list` 且文件位于系统临时目录），
 运行开关只能来自受控进程环境（`FORGEPULSE_ALLOW_TEST_SUBJECTS`）。

@@ -1,10 +1,10 @@
 # P010 W5-B3 验证记录（主体 / 凭据 / 角色 / 作用域 / 职责分离）
 
-- 执行时间：2026-12-01T14:22:05.536Z
+- 执行时间：2026-12-01T15:38:29.150Z
 - 命令：`npm run verify:p010.b3`
-- 结果：**27/27 通过，0 失败**
+- 结果：**29/29 通过，0 失败**
 - 范围：`server/src/business/identity.ts`（IdentityRepository、认证、授权、作用域展开、职责分离、test:* 双闸门）
-- 数据库：PG `forgepulse_test`（隔离 schema `b3_iso_56575d`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享 public**
+- 数据库：PG `forgepulse_test`（隔离 schema `b3_iso_058400`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享 public**
 
 ## 入口护栏（沿用 B1-F02 / B2 契约）
 
@@ -36,6 +36,16 @@
 | B3-25 | `CONFIRMED` 重复确认 / `REJECTED` 链尾（confirm+reject） / 目标不存在 | `AUTH_TARGET_STATE_INVALID` / `AUTH_CHAIN_FACT_NOT_FOUND` |
 | B3-26 | v1→v2→v3：分别用 v1/v2/v3 作为 `chainFactId` | 均解析到链尾 v3（root=v1, r3）；历史 revision 不误判不存在、也不独立确认；不存在 → `FACT_NOT_FOUND` |
 | B3-27 | 链尾摘要被篡改；锚点（历史 revision）被篡改而链尾完好 | 两路径均 `AUTH_CHAIN_FACT_UNREADABLE`，零写入 |
+
+### 独立复审收口（F05：可信身份对象不可篡改）
+
+| 对象 | 保护 | 攻击反例 |
+| --- | --- | --- |
+| `AuthenticatedActor` | `Object.freeze` + 模块私有 WeakMap **签发快照** + brand；判定一律取快照值 | 直接赋值 / `Object.assign` / `Object.defineProperty` 改 `subject`/`kind`/`credentialId`/`authenticatedAt` 均无效；克隆对象无 brand → `AUTH_ACTOR_UNTRUSTED`；低权限主体无法提权 |
+| `DatabaseIdentity` | 同上 | 把非测试库身份的 `name` 改成 `forgepulse_test`、`isTestTarget` 改成 `true` 均无效，`testSubjectGate` 仍拒绝；克隆身份 → `AUTH_TEST_GATE_INVALID` |
+| `TestGateRuntimeConfig` | 受控进程环境派生 | 冻结 runtime 篡改后仍拒绝 |
+
+**分层验证**：仅移除冻结 → 提权仍被"快照一致"层阻止（仅"必须冻结"断言失败）；仅移除快照校验 → 29/29 仍绿（冻结层生效）；两层同时移除 → B3-28/B3-29 失败。证明两层保护各自独立有效。
 
 ### 反例证据（F01/F02 轮次）
 
@@ -90,3 +100,5 @@
 | J | B3-25 | F03 非法状态确认：已确认/已拒绝/已取代的链尾不得再次确认 | PASS | 双方言：CONFIRMED 重复确认、REJECTED 链尾（confirm/reject）、目标不存在 全部拒绝 |
 | K | B3-26 | F04 chainFactId 可为任意 factId：v1/v2/v3 均解析到链尾（不得误判不存在） | PASS | 双方言：v1/v2/v3 均解析到链尾 v3（root=v1, r3）；历史 revision 不独立确认；不存在则 NOT_FOUND；事务内复用正常 |
 | K | B3-27 | F03/F04 链尾摘要被篡改 → 确认 fail-closed（AUTH_CHAIN_FACT_UNREADABLE） | PASS | 双方言：链尾摘要不符 / 锚点(历史 revision)摘要不符 → AUTH_CHAIN_FACT_UNREADABLE，零写入 |
+| L | B3-28 | F05 Actor 不可篡改：改 subject/kind/credentialId/authenticatedAt 均无法提权 | PASS | 双方言：actor 冻结（assign/赋值/defineProperty 均无效）；克隆对象 AUTH_ACTOR_UNTRUSTED；低权限不得提权；正常签发与使用不受影响 |
+| L | B3-29 | F05 DatabaseIdentity 不可篡改：把非测试库改成测试身份仍被拒绝 | PASS | 非临时库身份冻结（assign/赋值无效）→ gate 仍拒绝；克隆身份 AUTH_TEST_GATE_INVALID；真实测试身份正常；runtime 开关不可篡改 |

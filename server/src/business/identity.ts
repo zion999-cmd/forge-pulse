@@ -96,6 +96,14 @@ export interface AuthzIssue {
  */
 const ACTOR_BRAND: unique symbol = Symbol('forgepulse.business.authenticated-actor')
 const actorBrands = new WeakSet<object>()
+/** 签发时的**私有不可变快照**：信任判定与授权判定都以它为准（F05） */
+interface ActorSnapshot {
+  subject: string
+  kind: PrincipalKind
+  credentialId: string
+  authenticatedAt: number
+}
+const actorSnapshots = new WeakMap<object, Readonly<ActorSnapshot>>()
 
 export interface AuthenticatedActor {
   readonly [ACTOR_BRAND]: true
@@ -107,15 +115,44 @@ export interface AuthenticatedActor {
   authenticatedAt: number
 }
 
+/** 签发 actor：**深冻结** + 记录私有快照（两层保护，任一被绕过都不可提权） */
 function issueActor(actor: Omit<AuthenticatedActor, typeof ACTOR_BRAND>): AuthenticatedActor {
-  const issued = { [ACTOR_BRAND]: true as const, ...actor } as AuthenticatedActor
+  const issued = Object.freeze({ [ACTOR_BRAND]: true as const, ...actor }) as AuthenticatedActor
   actorBrands.add(issued)
+  actorSnapshots.set(
+    issued,
+    Object.freeze({
+      subject: actor.subject,
+      kind: actor.kind,
+      credentialId: actor.credentialId,
+      authenticatedAt: actor.authenticatedAt,
+    }),
+  )
   return issued
 }
 
-function isTrustedActor(actor: unknown): actor is AuthenticatedActor {
-  return typeof actor === 'object' && actor !== null && actorBrands.has(actor as object)
+/**
+ * 校验 actor 可信并返回**签发时快照**（F05）：
+ *  - 必须是本模块签发（brand + WeakSet）；
+ *  - 当前字段必须与私有快照逐一相等（即使冻结被绕过、或对象被替换字段，也会被识别）；
+ *  - 返回快照而非活对象字段，后续判定一律用快照值。
+ */
+function actorSnapshotOf(actor: unknown): Readonly<ActorSnapshot> | null {
+  if (typeof actor !== 'object' || actor === null) return null
+  if (!actorBrands.has(actor as object)) return null
+  const snapshot = actorSnapshots.get(actor as object)
+  if (!snapshot) return null
+  const current = actor as AuthenticatedActor
+  const intact =
+    current.subject === snapshot.subject &&
+    current.kind === snapshot.kind &&
+    current.credentialId === snapshot.credentialId &&
+    current.authenticatedAt === snapshot.authenticatedAt &&
+    Object.isFrozen(current)
+  return intact ? snapshot : null
 }
+
+
 
 export interface AuthzDecision {
   ok: boolean
@@ -170,6 +207,34 @@ function safeEqualHex(a: string, b: string): boolean {
 
 const DB_IDENTITY_BRAND: unique symbol = Symbol('forgepulse.business.database-identity')
 const dbIdentities = new WeakSet<object>()
+interface DatabaseIdentitySnapshot {
+  dialect: 'postgres' | 'sqlite'
+  name: string
+  isTestTarget: boolean
+}
+const dbIdentitySnapshots = new WeakMap<object, Readonly<DatabaseIdentitySnapshot>>()
+
+/** 落库前深冻结 + 记录快照（F05：调用方不得把非测试库改成测试库身份） */
+function issueDatabaseIdentity(snapshot: DatabaseIdentitySnapshot): DatabaseIdentity {
+  const identity = Object.freeze({ [DB_IDENTITY_BRAND]: true as const, ...snapshot }) as DatabaseIdentity
+  dbIdentities.add(identity)
+  dbIdentitySnapshots.set(identity, Object.freeze({ ...snapshot }))
+  return identity
+}
+
+function databaseIdentitySnapshotOf(identity: unknown): Readonly<DatabaseIdentitySnapshot> | null {
+  if (typeof identity !== 'object' || identity === null) return null
+  if (!dbIdentities.has(identity as object)) return null
+  const snapshot = dbIdentitySnapshots.get(identity as object)
+  if (!snapshot) return null
+  const current = identity as DatabaseIdentity
+  const intact =
+    current.dialect === snapshot.dialect &&
+    current.name === snapshot.name &&
+    current.isTestTarget === snapshot.isTestTarget &&
+    Object.isFrozen(current)
+  return intact ? snapshot : null
+}
 
 /**
  * 数据库身份（**只能**由 `describeDatabaseIdentity()` 从真实连接只读查询得到）。
@@ -194,9 +259,7 @@ export async function describeDatabaseIdentity(db: SqlDatabase): Promise<Databas
   if (db.dialect === 'postgres') {
     const row = await db.get<{ database: string }>('SELECT current_database() AS database')
     const name = String(row?.database ?? '')
-    const identity = { [DB_IDENTITY_BRAND]: true as const, dialect: 'postgres' as const, name, isTestTarget: name === 'forgepulse_test' }
-    dbIdentities.add(identity)
-    return identity
+    return issueDatabaseIdentity({ dialect: 'postgres', name, isTestTarget: name === 'forgepulse_test' })
   }
   const rows = await db.all<{ name: string; file: string }>('PRAGMA database_list')
   const main = rows.find((row) => row.name === 'main')
@@ -211,13 +274,7 @@ export async function describeDatabaseIdentity(db: SqlDatabase): Promise<Databas
   }
   const tmpRoot = canonical(tmpdir())
   const inTemp = file.length > 0 && canonical(file).startsWith(tmpRoot)
-  const identity = { [DB_IDENTITY_BRAND]: true as const, dialect: 'sqlite' as const, name: file || ':memory:', isTestTarget: inTemp }
-  dbIdentities.add(identity)
-  return identity
-}
-
-function isTrustedDatabaseIdentity(identity: unknown): identity is DatabaseIdentity {
-  return typeof identity === 'object' && identity !== null && dbIdentities.has(identity as object)
+  return issueDatabaseIdentity({ dialect: 'sqlite', name: file || ':memory:', isTestTarget: inTemp })
 }
 
 /** 受控运行配置（来自进程环境，**不来自请求**） */
@@ -241,12 +298,17 @@ export function testSubjectGate(
   runtime: TestGateRuntimeConfig,
   identity: DatabaseIdentity,
 ): { ok: boolean; reason: string | null } {
-  if (!isTrustedDatabaseIdentity(identity)) {
+  const snapshot = databaseIdentitySnapshotOf(identity)
+  if (!snapshot) {
     return { ok: false, reason: 'AUTH_TEST_GATE_INVALID: 数据库身份未由真实连接派生（禁止调用方填写）' }
   }
-  if (!runtime.allowTestSubjects) return { ok: false, reason: '未开启 FORGEPULSE_ALLOW_TEST_SUBJECTS' }
-  if (!identity.isTestTarget) {
-    return { ok: false, reason: `当前数据库不是测试目标（${identity.dialect}:${identity.name || '(未知)'}）` }
+  // 运行开关只能来自受控配置：显式拒绝看起来像 env 对象但来源不明的输入
+  if (runtime === null || typeof runtime !== 'object' || runtime.allowTestSubjects !== true) {
+    return { ok: false, reason: '未开启 FORGEPULSE_ALLOW_TEST_SUBJECTS（或开关来源不可信）' }
+  }
+  // 判定使用**签发快照**（防止调用方把非测试库身份改成测试库）
+  if (!snapshot.isTestTarget) {
+    return { ok: false, reason: `当前数据库不是测试目标（${snapshot.dialect}:${snapshot.name || '(未知)'}）` }
   }
   return { ok: true, reason: null }
 }
@@ -528,17 +590,18 @@ export class IdentityRepository {
     input: { actor: AuthenticatedActor; action: BusinessAction; equipmentId: string; at: number },
   ): Promise<AuthzDecision> {
     const deny = (issue: AuthzIssue): AuthzDecision => ({ ok: false, actor: input.actor, via: null, issues: [issue] })
-    // F02-6：只接受 authenticate() 签发的 actor（禁止生产服务构造 actor 绕过认证）
-    if (!isTrustedActor(input.actor)) {
+    // F02-6 / F05：只接受 authenticate() 签发的 actor，且**内容必须与签发快照一致**（冻结不可篡改）
+    const snapshot = actorSnapshotOf(input.actor)
+    if (!snapshot) {
       return {
         ok: false,
         actor: null,
         via: null,
-        issues: [{ code: 'AUTH_ACTOR_UNTRUSTED', path: 'actor', message: 'actor 未由 authenticate() 签发（禁止伪造）' }],
+        issues: [{ code: 'AUTH_ACTOR_UNTRUSTED', path: 'actor', message: 'actor 未由 authenticate() 签发或其内容已被篡改（禁止伪造）' }],
       }
     }
-    // F02-7：授权判定必须与认证时刻一致，不得凭过期判断继续写
-    if (input.actor.authenticatedAt !== input.at) {
+    // F02-7：授权判定必须与认证时刻一致，不得凭过期判断继续写（用快照值）
+    if (snapshot.authenticatedAt !== input.at) {
       return {
         ok: false,
         actor: input.actor,
@@ -547,7 +610,7 @@ export class IdentityRepository {
           {
             code: 'AUTH_STALE_ACTOR',
             path: 'at',
-            message: `actor 认证时刻 ${input.actor.authenticatedAt} 与本次判定时刻 ${input.at} 不一致（需重新认证）`,
+            message: `actor 认证时刻 ${snapshot.authenticatedAt} 与本次判定时刻 ${input.at} 不一致（需重新认证）`,
           },
         ],
       }
@@ -556,11 +619,12 @@ export class IdentityRepository {
     if (!allowedRoles) {
       return deny({ code: 'AUTH_FORBIDDEN', path: 'action', message: `未知业务操作 ${String(input.action)}` })
     }
-    const principal = await this.findPrincipal(db, input.actor.subject)
+    // F05：一律用签发快照的身份查询主体与授权（不看可能被改写过的活对象字段）
+    const principal = await this.findPrincipal(db, snapshot.subject)
     if (!principal || principal.status !== 'ACTIVE') {
       return deny({ code: 'AUTH_PRINCIPAL_DISABLED', path: 'subject', message: '主体不可用' })
     }
-    const grants = (await this.listGrants(db, input.actor.subject, input.at)).filter((grant) =>
+    const grants = (await this.listGrants(db, snapshot.subject, input.at)).filter((grant) =>
       (allowedRoles as readonly string[]).includes(grant.role),
     )
     if (grants.length === 0) {
@@ -597,7 +661,7 @@ export class IdentityRepository {
     return deny({
       code: 'AUTH_SCOPE_FORBIDDEN',
       path: 'equipmentId',
-      message: `主体 ${input.actor.subject} 的作用域不包含设备 ${input.equipmentId}`,
+      message: `主体 ${snapshot.subject} 的作用域不包含设备 ${input.equipmentId}`,
     })
   }
 
@@ -617,31 +681,34 @@ export class IdentityRepository {
     chainRecordedBy?: string | null
   }): { ok: boolean; issues: readonly AuthzIssue[] } {
     const issues: AuthzIssue[] = []
-    if (!isTrustedActor(input.actor)) {
-      return { ok: false, issues: [{ code: 'AUTH_ACTOR_UNTRUSTED', path: 'actor', message: 'actor 未由 authenticate() 签发（禁止伪造）' }] }
+    // F05：职责分离同样以**签发快照**的主体身份为准
+    const snapshot = actorSnapshotOf(input.actor)
+    if (!snapshot) {
+      return { ok: false, issues: [{ code: 'AUTH_ACTOR_UNTRUSTED', path: 'actor', message: 'actor 未由 authenticate() 签发或其内容已被篡改（禁止伪造）' }] }
     }
+    const actorSubject = snapshot.subject
     const recordedBy = input.transition === 'confirm' || input.transition === 'reject'
       ? (input.chainRecordedBy ?? input.fact.recordedBy)
       : input.fact.recordedBy
-    if (recordedBy !== input.actor.subject) {
+    if (recordedBy !== actorSubject) {
       // submit / revise：事实录入人必须是当前主体
       if (input.transition === 'submit' || input.transition === 'revise') {
         issues.push({
           code: 'AUTH_ACTOR_MISMATCH',
           path: 'recordedBy',
-          message: `事实录入人 ${recordedBy} 与认证主体 ${input.actor.subject} 不一致（禁止冒充他人身份）`,
+          message: `事实录入人 ${recordedBy} 与认证主体 ${actorSubject} 不一致（禁止冒充他人身份）`,
         })
       }
     }
     if (input.transition === 'confirm' || input.transition === 'reject') {
-      if (input.fact.confirmedBy !== input.actor.subject) {
+      if (input.fact.confirmedBy !== actorSubject) {
         issues.push({
           code: 'AUTH_ACTOR_MISMATCH',
           path: 'confirmedBy',
-          message: `确认人 ${String(input.fact.confirmedBy)} 与认证主体 ${input.actor.subject} 不一致（禁止冒充他人身份）`,
+          message: `确认人 ${String(input.fact.confirmedBy)} 与认证主体 ${actorSubject} 不一致（禁止冒充他人身份）`,
         })
       }
-      if (recordedBy === input.actor.subject) {
+      if (recordedBy === actorSubject) {
         issues.push({
           code: 'AUTH_DUTY_SEPARATION',
           path: 'confirmedBy',
@@ -827,7 +894,11 @@ export class IdentityRepository {
     confirmedBy: string
   }): { ok: boolean; issues: readonly AuthzIssue[] } {
     const issues: AuthzIssue[] = []
-    if (input.confirmedBy !== input.actor.subject) {
+    const snapshot = actorSnapshotOf(input.actor)
+    if (!snapshot) {
+      return { ok: false, issues: [{ code: 'AUTH_ACTOR_UNTRUSTED', path: 'actor', message: 'actor 未由 authenticate() 签发或其内容已被篡改（禁止伪造）' }] }
+    }
+    if (input.confirmedBy !== snapshot.subject) {
       issues.push({
         code: 'AUTH_ACTOR_MISMATCH',
         path: 'confirmedBy',
