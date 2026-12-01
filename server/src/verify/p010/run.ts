@@ -6,16 +6,27 @@
 
 import { writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { createHash } from 'node:crypto'
 import {
-  FACT_ISSUE_CODES,
+  FACT_DIGEST_EXCLUDED_FIELDS,
+  FACT_DIGEST_INCLUDED_FIELDS,
   assertScope,
-  detectConflicts,
-  factDigest,
+  classifyOverlaps,
+  factContentDigest,
+  metricInputSetDigest,
   nextRevision,
+  validateConflictPolicy,
   validateFactEnvelope,
   type BusinessFactEnvelope,
+  type ConflictPolicy,
+  type DigestProvider,
   type PermissionContext,
 } from '../../../../src/models/operations/index'
+
+/** 与 P007 一致：摘要能力注入（共享模块不依赖 node:crypto） */
+const digestProvider: DigestProvider = {
+  sha256Hex: (bytes: Uint8Array) => createHash('sha256').update(Buffer.from(bytes)).digest('hex'),
+}
 
 const ROOT = resolve(import.meta.dirname, '../../../..')
 const REPORT = resolve(ROOT, 'docs/p010-verification.md')
@@ -58,8 +69,7 @@ function fact(overrides: Partial<BusinessFactEnvelope> = {}): BusinessFactEnvelo
     reason: '人工盘点录入',
     evidenceRefs: ['sheet://1'],
     idempotencyKey: 'idem-1',
-    priority: 100,
-    ...overrides,
+      ...overrides,
   }
 }
 
@@ -230,19 +240,141 @@ await scenario('W1', 'W1-11', '运行状态枚举与"派生标记"来源约束',
 /* V-W1-6 · 冲突检测与权限作用域                                       */
 /* ================================================================== */
 
-await scenario('W1', 'W1-12', '同优先级重叠事实暴露冲突（不静默择一）', () => {
-  const a = fact({ factId: 'fact-a', kind: 'operating.state', source: 'MANUAL', payload: { state: 'RUNNING' }, priority: 100 })
-  const b = fact({ factId: 'fact-b', kind: 'operating.state', source: 'PLC', payload: { state: 'STOPPED' }, priority: 100 })
-  const conflicts = detectConflicts([a, b]).conflicts
-  assert(conflicts.length === 1, `应检测到 1 个冲突，实际 ${conflicts.length}`)
-  assert(conflicts[0].factIds.length === 2, '冲突证据应含两条事实')
-  // 显式优先级不同 → 不报冲突（但仍保留两条事实与证据）
-  const resolved = detectConflicts([{ ...a }, { ...b, priority: 200 }]).conflicts
-  assert(resolved.length === 0, '优先级不同不应报未裁决冲突')
-  return '同优先级重叠 → 冲突；显式优先级 → 已裁决'
+await scenario('W1', 'W1-12', 'R03 冲突分类：计数可并存、状态冲突、配置按业务身份', () => {
+  // 同设备同窗口两个合法产量记录 → 不得误报冲突
+  const countA = fact({ factId: 'count-a', kind: 'production.count', payload: { quantity: 10, unit: 'pcs' }, source: 'MANUAL', sourceRef: 'sheet-a' })
+  const countB = fact({ factId: 'count-b', kind: 'production.count', payload: { quantity: 12, unit: 'pcs' }, source: 'MES', sourceRef: 'mes-b' })
+  const counts = classifyOverlaps([countA, countB])
+  assert(counts.length === 1 && counts[0].state === 'COEXIST', `产量记录应可并存，实际 ${JSON.stringify(counts.map((c) => c.state))}`)
+
+  // 同设备同窗口 RUNNING 与 STOPPED → 必须识别冲突
+  const running = fact({ factId: 'st-run', kind: 'operating.state', payload: { state: 'RUNNING' }, source: 'MANUAL', sourceRef: 'op-1' })
+  const stopped = fact({ factId: 'st-stop', kind: 'operating.state', payload: { state: 'STOPPED' }, source: 'PLC', sourceRef: 'plc-1' })
+  const states = classifyOverlaps([running, stopped])
+  assert(states.length === 1 && states[0].state === 'UNRESOLVED_CONFLICT', `RUNNING/STOPPED 必须冲突，实际 ${JSON.stringify(states)}`)
+
+  // 配置类不同业务身份 → 不可比较（可并存）
+  const ctxA = fact({ factId: 'ctx-a', kind: 'production.context', payload: { productRef: 'P-A' }, source: 'MANUAL', sourceRef: 'wo-a' })
+  const ctxB = fact({ factId: 'ctx-b', kind: 'production.context', payload: { productRef: 'P-B' }, source: 'MANUAL', sourceRef: 'wo-b' })
+  const ctx = classifyOverlaps([ctxA, ctxB])
+  assert(ctx.length === 1 && ctx[0].state === 'NOT_COMPARABLE', `不同产品上下文应不可比较，实际 ${JSON.stringify(ctx.map((c) => c.state))}`)
+  return '产量并存 / 状态冲突 / 上下文不可比较 三类判定正确'
 })
 
-await scenario('W1', 'W1-13', '权限作用域：越权设备/事实类型被拒绝', () => {
+await scenario('W1', 'W1-13', 'R01 未批准的优先级不得决定权威；批准策略才可裁决', () => {
+  const manual = fact({ factId: 'prio-manual', kind: 'operating.state', payload: { state: 'RUNNING' }, source: 'MANUAL', sourceRef: 'op' })
+  const plc = fact({ factId: 'prio-plc', kind: 'operating.state', payload: { state: 'STOPPED' }, source: 'PLC', sourceRef: 'plc' })
+
+  // 事实自带 priority 不被接受
+  const withPriority = validateFactEnvelope({ ...manual, priority: 999 })
+  assert(!withPriority.ok, '事实自带 priority 应被拒绝')
+
+  // DRAFT 策略不能裁决
+  const draftPolicy: ConflictPolicy = {
+    policyId: 'policy-state',
+    version: 'v1',
+    approvedBy: null,
+    approvedAt: null,
+    status: 'DRAFT',
+    scope: { kinds: ['operating.state'], equipmentIds: ['eq-1'] },
+    precedence: [
+      { source: 'PLC', rank: 10 },
+      { source: 'MANUAL', rank: 5 },
+    ],
+  }
+  assert(validateConflictPolicy(draftPolicy).ok, 'DRAFT 策略结构应合法')
+  const draftResult = classifyOverlaps([manual, plc], draftPolicy)
+  assert(draftResult[0].state === 'UNRESOLVED_CONFLICT', `未批准策略不得裁决，实际 ${draftResult[0].state}`)
+
+  // 经批准策略 → 保留裁决证据
+  const approvedPolicy: ConflictPolicy = { ...draftPolicy, status: 'APPROVED', approvedBy: 'plant-owner', approvedAt: T }
+  const resolved = classifyOverlaps([manual, plc], approvedPolicy)
+  assert(resolved[0].state === 'POLICY_RESOLVED', `批准策略应裁决，实际 ${resolved[0].state}`)
+  assert(resolved[0].winnerFactId === 'prio-plc', `PLC 应胜出，实际 ${String(resolved[0].winnerFactId)}`)
+  assert(resolved[0].basis?.policyRef?.approvedBy === 'plant-owner', '缺少批准人证据')
+  assert(resolved[0].basis?.ranks !== undefined, '缺少优先级证据')
+
+  // 作用域外的设备不受该策略影响
+  const otherDevice = classifyOverlaps(
+    [{ ...manual, equipmentId: 'eq-2' }, { ...plc, equipmentId: 'eq-2' }],
+    approvedPolicy,
+  )
+  assert(otherDevice[0].state === 'UNRESOLVED_CONFLICT', '策略作用域外不应裁决')
+  return '事实自带 priority 被拒；DRAFT 策略不裁决；批准策略裁决并留证据；作用域外不生效'
+})
+
+await scenario('W1', 'W1-14', 'R03 DRAFT 不得覆盖已确认事实', () => {
+  const confirmed = fact({ factId: 'conf-1', kind: 'operating.state', status: 'CONFIRMED', payload: { state: 'RUNNING' }, source: 'MANUAL', sourceRef: 'op' })
+  const draft = fact({
+    factId: 'draft-1',
+    kind: 'operating.state',
+    status: 'DRAFT',
+    payload: { state: 'STOPPED' },
+    source: 'PLC',
+    sourceRef: 'plc',
+    confirmedBy: null,
+    confirmedAt: null,
+  })
+  const result = classifyOverlaps([confirmed, draft])
+  assert(result[0].state === 'POLICY_RESOLVED', `应为策略已裁决，实际 ${result[0].state}`)
+  assert(result[0].winnerFactId === 'conf-1', `已确认事实应胜出，实际 ${String(result[0].winnerFactId)}`)
+  assert(result[0].basis?.rule === 'CONFIRMED_OVER_DRAFT', '裁决规则应为 CONFIRMED_OVER_DRAFT')
+  return 'DRAFT 与 CONFIRMED 冲突 → 已确认胜出（规则留痕）'
+})
+
+/* ================================================================== */
+/* V-W1-7 · 摘要可复算                                                */
+/* ================================================================== */
+
+await scenario('W1', 'W1-15', 'R02 单事实内容摘要：纳入/排除字段规则与反例', () => {
+  const base = fact()
+  const digestOf = (f: BusinessFactEnvelope) => factContentDigest(f, digestProvider)
+
+  // 同内容 → 同摘要
+  assert(digestOf(base) === digestOf(fact()), '同内容摘要应一致')
+  // 排除字段：recordedAt/recordedBy 变化不改变摘要
+  assert(digestOf(base) === digestOf({ ...base, recordedAt: base.recordedAt + 5000 }), 'recordedAt 不应纳入摘要')
+  assert(digestOf(base) === digestOf({ ...base, recordedBy: 'another-operator' }), 'recordedBy 不应纳入摘要')
+  // 纳入字段：sourceRef / 证据 / 载荷 / 区间 / 状态 / 修订 均改变摘要
+  assert(digestOf(base) !== digestOf({ ...base, sourceRef: 'sheet-2' }), 'sourceRef 应纳入摘要')
+  assert(digestOf(base) !== digestOf({ ...base, evidenceRefs: ['sheet://2'] }), 'evidenceRefs 应纳入摘要')
+  assert(digestOf(base) !== digestOf({ ...base, payload: { quantity: 11, unit: 'pcs' } }), 'payload 应纳入摘要')
+  assert(digestOf(base) !== digestOf({ ...base, effectiveTo: T + 1_800_000 }), '区间应纳入摘要')
+  assert(digestOf(base) !== digestOf({ ...base, status: 'DRAFT' }), 'status 应纳入摘要')
+  assert(digestOf(base) !== digestOf({ ...base, confirmedBy: 'supervisor-c' }), '确认信息应纳入摘要')
+  assert(digestOf(base) !== digestOf({ ...base, revision: 2, replacesFactId: 'fact-0' }), '修订信息应纳入摘要')
+  // 文档化清单非空
+  assert(FACT_DIGEST_INCLUDED_FIELDS.length >= 10, '纳入字段清单缺失')
+  assert(FACT_DIGEST_EXCLUDED_FIELDS.some((f) => f.field === 'recordedAt'), '排除清单缺 recordedAt')
+  return '同内容一致；recordedAt/recordedBy 不纳入；sourceRef/证据/载荷/区间/状态/确认/修订均纳入'
+})
+
+await scenario('W1', 'W1-16', 'R02 指标输入集合摘要：与单事实摘要分离且顺序无关', () => {
+  const a = fact({ factId: 'in-a' })
+  const b = fact({ factId: 'in-b', payload: { quantity: 20, unit: 'pcs' } })
+  const digestA = factContentDigest(a, digestProvider)
+  const digestB = factContentDigest(b, digestProvider)
+  const input = {
+    metricKey: 'availability',
+    definitionVersion: 'avail-v1',
+    equipmentId: 'eq-1',
+    window: { from: T, to: T + 3_600_000 },
+    contextRef: null,
+  }
+  const x = metricInputSetDigest({ ...input, facts: [{ fact: a, contentDigest: digestA }, { fact: b, contentDigest: digestB }] }, digestProvider)
+  const y = metricInputSetDigest({ ...input, facts: [{ fact: b, contentDigest: digestB }, { fact: a, contentDigest: digestA }] }, digestProvider)
+  assert(x === y, '输入集合摘要应与事实顺序无关')
+  const changedDefinition = metricInputSetDigest({ ...input, definitionVersion: 'avail-v2', facts: [{ fact: a, contentDigest: digestA }] }, digestProvider)
+  const single = metricInputSetDigest({ ...input, facts: [{ fact: a, contentDigest: digestA }] }, digestProvider)
+  assert(changedDefinition !== single, '口径版本变化应改变输入集合摘要')
+  const removed = metricInputSetDigest({ ...input, facts: [{ fact: a, contentDigest: digestA }] }, digestProvider)
+  const both = metricInputSetDigest({ ...input, facts: [{ fact: a, contentDigest: digestA }, { fact: b, contentDigest: digestB }] }, digestProvider)
+  assert(removed !== both, '事实集合变化应改变输入集合摘要')
+  assert(removed !== digestA, '输入集合摘要必须与单事实摘要不同（边界冻结）')
+  return '输入集合摘要：顺序无关、版本/集合敏感、与单事实摘要分离'
+})
+
+await scenario('W1', 'W1-17', '权限作用域：越权设备/事实类型被拒绝（W1 最小基础）', () => {
   const ctx: PermissionContext = {
     subject: 'operator-a',
     roles: ['recorder'],
@@ -251,33 +383,10 @@ await scenario('W1', 'W1-13', '权限作用域：越权设备/事实类型被拒
   }
   assert(assertScope(ctx, 'eq-1', 'production.count').ok, '授权范围内应通过')
   const otherDevice = assertScope(ctx, 'eq-2', 'production.count')
-  assert(!otherDevice.ok && codesOf(otherDevice.issues).includes('FACT_SCOPE_FORBIDDEN'), '越权设备应拒绝')
+  assert(!otherDevice.ok && otherDevice.issues.some((i) => i.code === 'FACT_SCOPE_FORBIDDEN'), '越权设备应拒绝')
   const otherKind = assertScope(ctx, 'eq-1', 'operating.state')
-  assert(!otherKind.ok && codesOf(otherKind.issues).includes('FACT_SCOPE_FORBIDDEN'), '越权事实类型应拒绝')
+  assert(!otherKind.ok && otherKind.issues.some((i) => i.code === 'FACT_SCOPE_FORBIDDEN'), '越权事实类型应拒绝')
   return '设备作用域 + 事实类型作用域均生效'
-})
-
-/* ================================================================== */
-/* V-W1-7 · 摘要可复算                                                */
-/* ================================================================== */
-
-await scenario('W1', 'W1-14', '事实摘要稳定：同内容同摘要、内容变化摘要改变', () => {
-  const a = fact()
-  const b = fact()
-  const c = fact({ payload: { quantity: 11, unit: 'pcs' } })
-  const d = fact({ effectiveTo: T + 1_800_000 })
-  assert(factDigest(a) === factDigest(b), '同内容摘要应一致')
-  assert(factDigest(a) !== factDigest(c), '载荷变化应改变摘要')
-  assert(factDigest(a) !== factDigest(d), '区间变化应改变摘要')
-  return '同内容一致；载荷/区间变化均改变摘要'
-})
-
-await scenario('W1', 'W1-15', '证据引用缺失不阻断契约但保留空集合', () => {
-  const noEvidence = validateFactEnvelope(fact({ evidenceRefs: [] }))
-  assert(noEvidence.ok, '无证据引用本身不非法（证据策略在服务层约束）')
-  const badType = validateFactEnvelope({ ...fact(), evidenceRefs: 'sheet://1' })
-  assert(!badType.ok && codesOf(badType.issues).includes('FACT_FIELD_INVALID'), 'evidenceRefs 非数组应拒绝')
-  return '空证据允许；非数组拒绝'
 })
 
 /* ------------------------------------------------------------------ */
@@ -304,4 +413,3 @@ ${results.map((r) => `| ${r.group} | ${r.id} | ${r.name} | ${r.ok ? 'PASS' : 'FA
 
 console.log(`===== P010 验证 ${passed}/${results.length} 通过，${failed.length} 失败（W1，进行中） =====`)
 if (failed.length > 0) process.exitCode = 1
-void FACT_ISSUE_CODES

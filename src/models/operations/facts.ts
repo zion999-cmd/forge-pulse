@@ -63,8 +63,11 @@ export interface BusinessFactEnvelope<T = Record<string, unknown>> {
   reason: string
   evidenceRefs: readonly string[]
   idempotencyKey: string
-  /** 来源中立：同一时刻多来源冲突时使用的显式优先级（数字越大越优先） */
-  priority: number
+  /**
+   * R01：**事实本身不携带优先级**。
+   * 权威由「经批准的版本化冲突策略」解析（见 `ConflictPolicy`），
+   * 单条事实无法通过填写数值取得权威。
+   */
 }
 
 export interface FactIssue {
@@ -203,7 +206,9 @@ export function validateFactEnvelope(raw: unknown): FactValidationResult {
 
   // 证据与幂等
   if (!Array.isArray(fact.evidenceRefs)) push('FACT_FIELD_INVALID', 'evidenceRefs', 'evidenceRefs 必须是数组')
-  if (!isFiniteNumber(fact.priority)) push('FACT_FIELD_INVALID', 'priority', 'priority 必须是有限数值')
+  if ((fact as Record<string, unknown>).priority !== undefined) {
+    push('FACT_FIELD_INVALID', 'priority', '事实不得自带 priority：权威必须由经批准的冲突策略解析')
+  }
 
   // 载荷不变量
   const payload = (fact.payload ?? {}) as Record<string, unknown>
@@ -244,6 +249,58 @@ export function validateFactEnvelope(raw: unknown): FactValidationResult {
 }
 
 /* ------------------------------------------------------------------ */
+/* R01：冲突策略（版本化、需批准）                                     */
+/* ------------------------------------------------------------------ */
+
+export interface ConflictPolicy {
+  policyId: string
+  version: string
+  /** 批准人（无认证系统时保留为空 → 策略不可用于裁决） */
+  approvedBy: string | null
+  approvedAt: number | null
+  status: 'APPROVED' | 'DRAFT'
+  /** 适用范围：仅对列出的 kind/设备生效（空数组=不适用任何设备） */
+  scope: {
+    kinds: readonly FactKind[]
+    equipmentIds: readonly string[]
+  }
+  /** 来源优先级（rank 越大越权威）；未列出的来源 rank=0 */
+  precedence: readonly { source: FactSource; rank: number }[]
+}
+
+export function validateConflictPolicy(raw: unknown): FactValidationResult {
+  const issues: FactIssue[] = []
+  const push = (code: FactIssueCode, path: string, message: string) => issues.push({ code, path, message })
+  if (typeof raw !== 'object' || raw === null) {
+    return { ok: false, issues: [{ code: 'FACT_FIELD_INVALID', path: '$', message: '策略必须是对象' }] }
+  }
+  const policy = raw as Partial<ConflictPolicy>
+  if (!isNonEmpty(policy.policyId)) push('FACT_FIELD_INVALID', 'policyId', 'policyId 必须是非空字符串')
+  if (!isNonEmpty(policy.version)) push('FACT_FIELD_INVALID', 'version', 'version 必须是非空字符串')
+  if (policy.status !== 'APPROVED' && policy.status !== 'DRAFT') {
+    push('FACT_FIELD_INVALID', 'status', "status 必须是 APPROVED 或 DRAFT")
+  }
+  if (policy.status === 'APPROVED') {
+    if (!isNonEmpty(policy.approvedBy) || !isFiniteNumber(policy.approvedAt)) {
+      push('FACT_CONFIRMATION_REQUIRED', 'approvedBy', 'APPROVED 策略必须记录 approvedBy 与 approvedAt')
+    }
+  }
+  const scope = policy.scope
+  if (!scope || !Array.isArray(scope.kinds) || !Array.isArray(scope.equipmentIds)) {
+    push('FACT_FIELD_INVALID', 'scope', 'scope 必须包含 kinds 与 equipmentIds 数组')
+  }
+  if (!Array.isArray(policy.precedence) || policy.precedence.length === 0) {
+    push('FACT_FIELD_INVALID', 'precedence', 'precedence 至少包含一个来源')
+  } else {
+    for (const entry of policy.precedence) {
+      if (!oneOf(FACT_SOURCES, entry.source)) push('FACT_SOURCE_UNSUPPORTED', 'precedence.source', `未知来源 ${String(entry.source)}`)
+      if (!isFiniteNumber(entry.rank)) push('FACT_FIELD_INVALID', 'precedence.rank', 'rank 必须是有限数值')
+    }
+  }
+  return { ok: issues.length === 0, issues }
+}
+
+/* ------------------------------------------------------------------ */
 /* 修订与冲突                                                          */
 /* ------------------------------------------------------------------ */
 
@@ -278,21 +335,37 @@ export function nextRevision(previous: BusinessFactEnvelope, patch: {
   }
 }
 
-/** 事实内容摘要（用于指标输入快照与可复算性） */
-export function factDigest(fact: BusinessFactEnvelope): string {
-  // 使用稳定序列化（键排序）避免字段顺序影响摘要
-  const canonical = (value: unknown): string => {
-    if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`
-    if (value && typeof value === 'object') {
-      return `{${Object.entries(value as Record<string, unknown>)
-        .filter(([, v]) => v !== undefined)
-        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-        .map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`)
-        .join(',')}}`
-    }
-    return JSON.stringify(value) ?? 'null'
-  }
-  const body = canonical({
+/* ------------------------------------------------------------------ */
+/* R02：内容摘要（单事实）与指标输入集合摘要（W4）的边界              */
+/* ------------------------------------------------------------------ */
+
+/** 摘要能力注入（与 P007 一致：共享模块不直接依赖 node:crypto） */
+export interface DigestProvider {
+  sha256Hex(bytes: Uint8Array): string
+}
+
+import { canonicalStringify } from '../process/canonical'
+
+/**
+ * **单条完整事实的内容摘要**（W1 实现）：用于事实身份、审计与输入快照项。
+ *
+ * 纳入（任何变化都必须改变摘要）：
+ *   factId, kind, equipmentId, effectiveFrom, effectiveTo, payload,
+ *   source, sourceRef, status, revision, replacesFactId,
+ *   confirmedAt, confirmedBy, evidenceRefs（排序后）
+ *
+ * 不纳入（显式排除，附理由）：
+ *   - `recordedAt` / `recordedBy`：录入元数据，补录同一业务事实不应改变其内容身份；
+ *   - 任何诊断/展示派生字段（如 reason 文本仅用于审计说明）；
+ *   - 冲突裁决结果（`ConflictResolution`）：裁决是策略的产物，不能回写到事实内容身份里。
+ * 反例：仅修改 `recordedAt` → 摘要不变；仅修改 `sourceRef` 或证据引用 → 摘要改变。
+ */
+export function factContentDigest(fact: BusinessFactEnvelope, digest: DigestProvider): string {
+  return digest.sha256Hex(new TextEncoder().encode(canonicalStringify(FACT_DIGEST_INCLUDED_OF(fact))))
+}
+
+function FACT_DIGEST_INCLUDED_OF(fact: BusinessFactEnvelope): Record<string, unknown> {
+  return {
     factId: fact.factId,
     kind: fact.kind,
     equipmentId: fact.equipmentId,
@@ -300,25 +373,159 @@ export function factDigest(fact: BusinessFactEnvelope): string {
     effectiveTo: fact.effectiveTo,
     payload: fact.payload,
     source: fact.source,
+    sourceRef: fact.sourceRef,
     status: fact.status,
     revision: fact.revision,
+    replacesFactId: fact.replacesFactId,
+    confirmedAt: fact.confirmedAt,
     confirmedBy: fact.confirmedBy,
     evidenceRefs: [...fact.evidenceRefs].sort(),
-  })
-  return body
+  }
 }
 
-export interface ConflictResult {
-  conflicts: readonly { kind: FactKind; equipmentId: string; factIds: readonly string[]; reason: string }[]
+/** 摘要纳入字段清单（供文档与测试引用；顺序即规范化前的语义顺序） */
+export const FACT_DIGEST_INCLUDED_FIELDS = [
+  'factId',
+  'kind',
+  'equipmentId',
+  'effectiveFrom',
+  'effectiveTo',
+  'payload',
+  'source',
+  'sourceRef',
+  'status',
+  'revision',
+  'replacesFactId',
+  'confirmedAt',
+  'confirmedBy',
+  'evidenceRefs',
+] as const
+
+/** 摘要显式排除字段（附理由，禁止"顺手纳入"） */
+export const FACT_DIGEST_EXCLUDED_FIELDS: readonly { field: string; reason: string }[] = [
+  { field: 'recordedAt', reason: '录入元数据：补录同一业务事实不应改变内容身份' },
+  { field: 'recordedBy', reason: '录入主体属于审计属性，不改变事实内容' },
+  { field: 'reason', reason: '更正说明文本，属于审计描述' },
+  { field: 'idempotencyKey', reason: '幂等键属于写入协议，不属于业务内容' },
+  { field: 'conflictResolution', reason: '裁决是策略产物，不得回写事实内容身份' },
+]
+
+/**
+ * **指标有效输入集合摘要**（W4 实现；W1 仅冻结边界与规范化形态）。
+ *
+ * 定义：对同一（设备, 指标, 口径版本, 上下文, 闭合窗口）内**被采纳的事实集合**，
+ * 按 `(factId, revision, factContentDigest)` 排序后与指标定义版本一起做 SHA-256。
+ * 显式排除：`evaluationAt`、诊断/展示字段、裁决过程（改用被采纳事实表示）。
+ */
+export function metricInputSetDigest(
+  input: {
+    metricKey: string
+    definitionVersion: string
+    equipmentId: string
+    window: { from: number; to: number }
+    contextRef: string | null
+    facts: readonly { fact: BusinessFactEnvelope; contentDigest: string }[]
+  },
+  digest: DigestProvider,
+): string {
+  const payload = {
+    metricKey: input.metricKey,
+    definitionVersion: input.definitionVersion,
+    equipmentId: input.equipmentId,
+    window: input.window,
+    contextRef: input.contextRef,
+    facts: [...input.facts]
+      .map((entry) => ({ factId: entry.fact.factId, revision: entry.fact.revision, contentDigest: entry.contentDigest }))
+      .sort((a, b) => (a.factId === b.factId ? a.revision - b.revision : a.factId < b.factId ? -1 : 1)),
+  }
+  return digest.sha256Hex(new TextEncoder().encode(canonicalStringify(payload)))
+}
+
+/* ------------------------------------------------------------------ */
+/* R03：冲突分类（可并存 / 未解决 / 策略已裁决 / 不可比较）           */
+/* ------------------------------------------------------------------ */
+
+export type OverlapState = 'COEXIST' | 'UNRESOLVED_CONFLICT' | 'POLICY_RESOLVED' | 'NOT_COMPARABLE'
+
+/** 计数类事实是"各自贡献"，同一窗口可以有多条（不得据此报冲突） */
+const ADDITIVE_KINDS = new Set<FactKind>(['production.count', 'quality.count'])
+/** 独占状态类事实：同一设备重叠区间内取值不同即冲突 */
+const EXCLUSIVE_STATE_KINDS = new Set<FactKind>(['operating.state'])
+/** 配置/区间类事实：按**业务身份**比较（如产品/工单/班次键），不同身份可并存 */
+const CONFIG_KINDS = new Set<FactKind>([
+  'shift.template',
+  'shift.occurrence',
+  'planned.stop',
+  'production.context',
+  'ideal.cycle',
+  'downtime.event',
+  'downtime.reason',
+])
+
+export interface OverlapEntry {
+  kind: FactKind
+  equipmentId: string
+  factIds: readonly string[]
+  state: OverlapState
+  reason: string
+  /** 被策略裁决出的权威事实（仅 POLICY_RESOLVED） */
+  winnerFactId?: string
+  /** 裁决依据（供审计） */
+  basis?: {
+    rule: 'CONFIRMED_OVER_DRAFT' | 'PRECEDENCE' | 'CONFLICT_UNRESOLVED' | 'NOT_COMPARABLE' | 'ADDITIVE'
+    ranks?: Record<string, number>
+    policyRef?: { policyId: string; version: string; approvedBy: string; approvedAt: number }
+    businessKey?: string | null
+  }
+}
+
+function businessKeyOf(fact: BusinessFactEnvelope): string | null {
+  const payload = fact.payload as Record<string, unknown>
+  for (const key of ['businessKey', 'productRef', 'workOrderRef', 'lineId', 'shiftId', 'contextId'] as const) {
+    const value = payload[key]
+    if (typeof value === 'string' && value.trim().length > 0) return value
+  }
+  return null
+}
+
+function valueOf(fact: BusinessFactEnvelope): string {
+  const payload = fact.payload as Record<string, unknown>
+  if (fact.kind === 'operating.state') return String(payload.state ?? '')
+  if (fact.kind === 'production.count' || fact.kind === 'quality.count') {
+    return `${String(payload.unit ?? '')}|${String(payload.quantity ?? `${String(payload.good ?? '')}/${String(payload.scrap ?? '')}/${String(payload.rework ?? '')}`)}`
+  }
+  if (fact.kind === 'downtime.event') return `${String(payload.reasonRef ?? '')}|${String(payload.lossCategory ?? '')}`
+  return canonicalStringify(payload)
+}
+
+function policyApplies(
+  policy: ConflictPolicy | null,
+  kind: FactKind,
+  equipmentId: string,
+): policy is ConflictPolicy {
+  return (
+    policy !== null &&
+    policy.status === 'APPROVED' &&
+    policy.scope.kinds.includes(kind) &&
+    policy.scope.equipmentIds.includes(equipmentId)
+  )
+}
+
+function rankOf(policy: ConflictPolicy, source: FactSource): number {
+  return policy.precedence.find((entry) => entry.source === source)?.rank ?? 0
 }
 
 /**
- * 多来源/多事实冲突检测：
- *  - 同一设备、同一事实类型、区间重叠且优先级相同 → 冲突必须显式暴露（不静默择一）；
- *  - 优先级不同 → 记录为"已裁决"，但仍保留全部事实与证据。
+ * R03：按**事实类型与业务身份**比较重叠事实，输出四态分类。
+ *  - ADDITIVE（计数类）：默认 COEXIST；仅当声明了同一 `countSlotId` 且值不同才冲突；
+ *  - 独占状态类：重叠且取值不同 → 冲突（再按确认状态/策略裁决）；
+ *  - 配置类：业务身份不同 → NOT_COMPARABLE（可并存）。
  */
-export function detectConflicts(facts: readonly BusinessFactEnvelope[]): ConflictResult {
-  const conflicts: { kind: FactKind; equipmentId: string; factIds: readonly string[]; reason: string }[] = []
+export function classifyOverlaps(
+  facts: readonly BusinessFactEnvelope[],
+  policy: ConflictPolicy | null = null,
+): OverlapEntry[] {
+  const entries: OverlapEntry[] = []
   const active = facts.filter((fact) => fact.status === 'CONFIRMED' || fact.status === 'DRAFT')
   for (let i = 0; i < active.length; i += 1) {
     for (let j = i + 1; j < active.length; j += 1) {
@@ -328,19 +535,106 @@ export function detectConflicts(facts: readonly BusinessFactEnvelope[]): Conflic
       if (a.replacesFactId === b.factId || b.replacesFactId === a.factId) continue
       const aTo = a.effectiveTo ?? Number.POSITIVE_INFINITY
       const bTo = b.effectiveTo ?? Number.POSITIVE_INFINITY
-      const overlap = a.effectiveFrom < bTo && b.effectiveFrom < aTo
-      if (!overlap) continue
-      if (a.priority === b.priority) {
-        conflicts.push({
-          kind: a.kind,
-          equipmentId: a.equipmentId,
-          factIds: [a.factId, b.factId],
-          reason: `同优先级(${a.priority})的 ${a.source} 与 ${b.source} 事实区间重叠，需人工裁决`,
-        })
+      if (!(a.effectiveFrom < bTo && b.effectiveFrom < aTo)) continue
+
+      const base = { kind: a.kind, equipmentId: a.equipmentId, factIds: [a.factId, b.factId] as const }
+
+      // 1) 计数类：各自贡献，可并存
+      if (ADDITIVE_KINDS.has(a.kind)) {
+        const slotA = (a.payload as Record<string, unknown>).countSlotId
+        const slotB = (b.payload as Record<string, unknown>).countSlotId
+        if (typeof slotA === 'string' && slotA === slotB && valueOf(a) !== valueOf(b)) {
+          entries.push({ ...base, state: 'UNRESOLVED_CONFLICT', reason: `同一计数口径位(${slotA})取值不同`, basis: { rule: 'CONFLICT_UNRESOLVED' } })
+        } else {
+          entries.push({ ...base, state: 'COEXIST', reason: '计数类事实各自贡献，可并存', basis: { rule: 'ADDITIVE' } })
+        }
+        continue
       }
+
+      // 2) 配置类：业务身份不同 → 不可比较（可并存）
+      if (CONFIG_KINDS.has(a.kind)) {
+        const keyA = businessKeyOf(a)
+        const keyB = businessKeyOf(b)
+        if (keyA !== null && keyB !== null && keyA !== keyB) {
+          entries.push({
+            ...base,
+            state: 'NOT_COMPARABLE',
+            reason: `业务身份不同（${keyA} vs ${keyB}），不构成冲突`,
+            basis: { rule: 'NOT_COMPARABLE', businessKey: `${keyA}|${keyB}` },
+          })
+          continue
+        }
+      }
+
+      // 3) 取值相同 → 一致，无冲突（保留为可并存）
+      if (valueOf(a) === valueOf(b)) {
+        entries.push({ ...base, state: 'COEXIST', reason: '取值一致，无需裁决', basis: { rule: 'ADDITIVE' } })
+        continue
+      }
+
+      // 4) DRAFT 不得覆盖已确认事实
+      if (a.status === 'CONFIRMED' && b.status === 'DRAFT') {
+        entries.push({
+          ...base,
+          state: 'POLICY_RESOLVED',
+          winnerFactId: a.factId,
+          reason: 'DRAFT 不得覆盖已确认事实',
+          basis: { rule: 'CONFIRMED_OVER_DRAFT' },
+        })
+        continue
+      }
+      if (b.status === 'CONFIRMED' && a.status === 'DRAFT') {
+        entries.push({
+          ...base,
+          state: 'POLICY_RESOLVED',
+          winnerFactId: b.factId,
+          reason: 'DRAFT 不得覆盖已确认事实',
+          basis: { rule: 'CONFIRMED_OVER_DRAFT' },
+        })
+        continue
+      }
+
+      // 5) 独占状态类（配置类同身份重叠且值不同也走此路径）：需要经批准的策略
+      if (!EXCLUSIVE_STATE_KINDS.has(a.kind) && !CONFIG_KINDS.has(a.kind)) {
+        entries.push({ ...base, state: 'UNRESOLVED_CONFLICT', reason: '重叠且取值不同，缺少适用的冲突语义', basis: { rule: 'CONFLICT_UNRESOLVED' } })
+        continue
+      }
+      if (!policyApplies(policy, a.kind, a.equipmentId)) {
+        entries.push({
+          ...base,
+          state: 'UNRESOLVED_CONFLICT',
+          reason: '缺少经批准且适用的冲突策略（未批准的优先级不得决定权威）',
+          basis: { rule: 'CONFLICT_UNRESOLVED' },
+        })
+        continue
+      }
+      const ranks = { [a.factId]: rankOf(policy, a.source), [b.factId]: rankOf(policy, b.source) }
+      const policyRef = {
+        policyId: policy.policyId,
+        version: policy.version,
+        approvedBy: policy.approvedBy as string,
+        approvedAt: policy.approvedAt as number,
+      }
+      if (ranks[a.factId] === ranks[b.factId]) {
+        entries.push({
+          ...base,
+          state: 'UNRESOLVED_CONFLICT',
+          reason: `策略 ${policy.policyId}@${policy.version} 对 ${a.source}/${b.source} 给出相同优先级`,
+          basis: { rule: 'CONFLICT_UNRESOLVED', ranks, policyRef },
+        })
+        continue
+      }
+      const winnerFactId = ranks[a.factId] > ranks[b.factId] ? a.factId : b.factId
+      entries.push({
+        ...base,
+        state: 'POLICY_RESOLVED',
+        winnerFactId,
+        reason: `按经批准策略 ${policy.policyId}@${policy.version} 裁决`,
+        basis: { rule: 'PRECEDENCE', ranks, policyRef },
+      })
     }
   }
-  return { conflicts }
+  return entries
 }
 
 /**
