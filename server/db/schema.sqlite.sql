@@ -564,7 +564,8 @@ CREATE TABLE IF NOT EXISTS config_audit (
   error_code   TEXT,
   detail       TEXT NOT NULL DEFAULT '{}',
   request_id   TEXT,
-  trace_id     TEXT
+  trace_id     TEXT,
+  scope_equipment_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_config_audit_target ON config_audit (target_kind, target_id, at_ms DESC);
@@ -734,3 +735,197 @@ CREATE TABLE IF NOT EXISTS process_shadow_job (
   updated_at_ms    INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_shadow_job_status ON process_shadow_job (status, updated_at_ms);
+
+-- =============================================================================
+-- P010 W5-A 冻结设计：业务事实账本 / 策略 / 授权 / 指标评价（迁移 012 + 013）
+-- 与 schema.postgres.sql 表/列一一对应；方言差异：BIGINT→INTEGER、JSONB→TEXT、
+-- DOUBLE PRECISION→REAL。CHECK 约束两方言语义一致。
+-- =============================================================================
+
+-- 012_business_fact_ledger · 事实账本（PK 即 expectedRevision CAS；可空唯一阻止分叉）
+CREATE TABLE IF NOT EXISTS business_fact (
+  root_fact_id      TEXT   NOT NULL,
+  revision          INTEGER NOT NULL,
+  fact_id           TEXT   NOT NULL,
+  kind              TEXT   NOT NULL,
+  equipment_id      TEXT   NOT NULL,
+  effective_from_ms INTEGER NOT NULL,
+  effective_to_ms   INTEGER,
+  payload_json      TEXT   NOT NULL,
+  source            TEXT   NOT NULL,
+  source_ref        TEXT   NOT NULL,
+  recorded_at_ms    INTEGER NOT NULL,
+  recorded_by       TEXT   NOT NULL,
+  confirmed_at_ms   INTEGER,
+  confirmed_by      TEXT,
+  status            TEXT   NOT NULL,
+  replaces_fact_id  TEXT,
+  reason            TEXT   NOT NULL DEFAULT '',
+  evidence_refs     TEXT   NOT NULL DEFAULT '[]',
+  idempotency_key   TEXT   NOT NULL,
+  content_digest    TEXT   NOT NULL,
+  applied_at_ms     INTEGER NOT NULL,
+  PRIMARY KEY (root_fact_id, revision),
+  CONSTRAINT business_fact_revision_order CHECK (revision >= 1),
+  CONSTRAINT business_fact_interval_order CHECK (effective_to_ms IS NULL OR effective_to_ms > effective_from_ms),
+  CONSTRAINT business_fact_replacement CHECK (
+    (revision = 1 AND replaces_fact_id IS NULL) OR (revision > 1 AND replaces_fact_id IS NOT NULL)
+  ),
+  CONSTRAINT business_fact_no_self_replace CHECK (replaces_fact_id IS NULL OR replaces_fact_id <> fact_id),
+  CONSTRAINT business_fact_confirmation CHECK (
+    status <> 'CONFIRMED' OR (confirmed_by IS NOT NULL AND confirmed_at_ms IS NOT NULL)
+  ),
+  CONSTRAINT business_fact_status CHECK (status IN ('DRAFT','CONFIRMED','SUPERSEDED','REJECTED')),
+  CONSTRAINT business_fact_source CHECK (
+    source IN ('MANUAL','PLC','SENSOR','RULE_DERIVED','MES','QMS','OTHER_SYSTEM')
+  ),
+  CONSTRAINT business_fact_kind CHECK (
+    kind IN ('shift.template','shift.occurrence','planned.stop','production.context','ideal.cycle',
+             'production.count','quality.count','operating.state','downtime.event','downtime.reason')
+  )
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_business_fact_id ON business_fact (fact_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_business_fact_idem ON business_fact (idempotency_key);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_business_fact_replace ON business_fact (replaces_fact_id);
+CREATE INDEX IF NOT EXISTS idx_business_fact_scope_time ON business_fact (equipment_id, kind, effective_from_ms, effective_to_ms);
+CREATE INDEX IF NOT EXISTS idx_business_fact_status ON business_fact (equipment_id, status, effective_from_ms);
+
+CREATE TABLE IF NOT EXISTS business_fact_supersession (
+  fact_id                TEXT PRIMARY KEY,
+  superseded_by_revision INTEGER NOT NULL,
+  superseded_by_fact_id  TEXT NOT NULL,
+  superseded_at_ms       INTEGER NOT NULL,
+  CONSTRAINT business_fact_supersession_revision CHECK (superseded_by_revision >= 2)
+);
+CREATE INDEX IF NOT EXISTS idx_business_fact_supersession_successor ON business_fact_supersession (superseded_by_fact_id);
+
+CREATE TABLE IF NOT EXISTS business_policy (
+  policy_id            TEXT   NOT NULL,
+  version              TEXT   NOT NULL,
+  kind                 TEXT   NOT NULL,
+  status               TEXT   NOT NULL,
+  approved_by          TEXT,
+  approved_at_ms       INTEGER,
+  scope_kinds          TEXT   NOT NULL DEFAULT '[]',
+  scope_equipment_ids  TEXT   NOT NULL DEFAULT '[]',
+  precedence_json      TEXT   NOT NULL DEFAULT '[]',
+  content_digest       TEXT   NOT NULL,
+  created_at_ms        INTEGER NOT NULL,
+  PRIMARY KEY (policy_id, version),
+  CONSTRAINT business_policy_status CHECK (status IN ('APPROVED','DRAFT')),
+  CONSTRAINT business_policy_approval CHECK (
+    status <> 'APPROVED' OR (approved_by IS NOT NULL AND approved_at_ms IS NOT NULL)
+  )
+);
+
+CREATE TABLE IF NOT EXISTS business_approval_policy (
+  policy_id      TEXT   NOT NULL,
+  version        TEXT   NOT NULL,
+  status         TEXT   NOT NULL,
+  approved_by    TEXT,
+  approved_at_ms INTEGER,
+  bindings_json  TEXT   NOT NULL DEFAULT '[]',
+  content_digest TEXT   NOT NULL,
+  created_at_ms  INTEGER NOT NULL,
+  PRIMARY KEY (policy_id, version),
+  CONSTRAINT business_approval_policy_status CHECK (status IN ('APPROVED','DRAFT')),
+  CONSTRAINT business_approval_policy_approval CHECK (
+    status <> 'APPROVED' OR (approved_by IS NOT NULL AND approved_at_ms IS NOT NULL)
+  )
+);
+
+CREATE TABLE IF NOT EXISTS business_principal (
+  subject        TEXT   PRIMARY KEY,
+  display_name   TEXT   NOT NULL DEFAULT '',
+  kind           TEXT   NOT NULL,
+  status         TEXT   NOT NULL,
+  created_at_ms  INTEGER NOT NULL,
+  disabled_at_ms INTEGER,
+  CONSTRAINT business_principal_kind CHECK (kind IN ('USER','SERVICE')),
+  CONSTRAINT business_principal_status CHECK (status IN ('ACTIVE','DISABLED'))
+);
+
+CREATE TABLE IF NOT EXISTS business_credential (
+  credential_id TEXT   PRIMARY KEY,
+  subject       TEXT   NOT NULL REFERENCES business_principal (subject),
+  token_digest  TEXT   NOT NULL,
+  token_bits    INTEGER NOT NULL DEFAULT 256,
+  created_at_ms INTEGER NOT NULL,
+  revoked_at_ms INTEGER,
+  expires_at_ms INTEGER,
+  CONSTRAINT business_credential_token_bits CHECK (token_bits >= 128)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_business_credential_digest ON business_credential (token_digest);
+CREATE INDEX IF NOT EXISTS idx_business_credential_subject ON business_credential (subject, revoked_at_ms);
+
+CREATE TABLE IF NOT EXISTS business_role_grant (
+  grant_id      TEXT   PRIMARY KEY,
+  subject       TEXT   NOT NULL REFERENCES business_principal (subject),
+  role          TEXT   NOT NULL,
+  scope_kind    TEXT   NOT NULL,
+  scope_id      TEXT   NOT NULL,
+  granted_by    TEXT   NOT NULL,
+  granted_at_ms INTEGER NOT NULL,
+  revoked_at_ms INTEGER,
+  CONSTRAINT business_role_grant_role CHECK (role IN ('recorder','confirmer','approver','reader')),
+  CONSTRAINT business_role_grant_scope CHECK (scope_kind IN ('EQUIPMENT','LINE','PLANT'))
+);
+CREATE INDEX IF NOT EXISTS idx_business_role_grant_subject ON business_role_grant (subject, role, scope_id);
+CREATE INDEX IF NOT EXISTS idx_business_role_grant_scope ON business_role_grant (scope_kind, scope_id, revoked_at_ms);
+
+CREATE TABLE IF NOT EXISTS metric_evaluation (
+  evaluation_key      TEXT   NOT NULL,
+  revision            INTEGER NOT NULL,
+  evaluation_id       TEXT   NOT NULL,
+  metric_key          TEXT   NOT NULL,
+  equipment_id        TEXT   NOT NULL,
+  window_from_ms      INTEGER NOT NULL,
+  window_to_ms        INTEGER NOT NULL,
+  context_ref         TEXT,
+  definition_version  TEXT   NOT NULL,
+  statistical_basis   TEXT   NOT NULL,
+  value               REAL,
+  readiness           TEXT   NOT NULL,
+  reason_codes        TEXT   NOT NULL DEFAULT '[]',
+  missing_inputs      TEXT   NOT NULL DEFAULT '[]',
+  input_facts_digest  TEXT   NOT NULL,
+  input_digest        TEXT   NOT NULL,
+  identity_digest     TEXT   NOT NULL,
+  fact_set_digest     TEXT   NOT NULL,
+  result_digest       TEXT   NOT NULL,
+  snapshot_json       TEXT   NOT NULL,
+  snapshot_digest     TEXT   NOT NULL,
+  replay_input_json   TEXT   NOT NULL,
+  replay_input_digest TEXT   NOT NULL,
+  replayability       TEXT   NOT NULL DEFAULT 'COMPLETE',
+  basis_mode          TEXT   NOT NULL DEFAULT 'ORIGINAL',
+  evaluation_at_ms    INTEGER NOT NULL,
+  created_at_ms       INTEGER NOT NULL,
+  recorded_by         TEXT   NOT NULL,
+  PRIMARY KEY (evaluation_key, revision),
+  CONSTRAINT metric_evaluation_revision_order CHECK (revision >= 1),
+  CONSTRAINT metric_evaluation_window_order CHECK (window_to_ms > window_from_ms),
+  CONSTRAINT metric_evaluation_readiness CHECK (
+    readiness IN ('READY','ESTIMATED','INSUFFICIENT_DATA','INVALID')
+  ),
+  CONSTRAINT metric_evaluation_statistical_basis CHECK (statistical_basis IN ('PLANNED_PRODUCTION','WINDOW')),
+  CONSTRAINT metric_evaluation_replayability CHECK (replayability IN ('COMPLETE','PARTIAL','IRRECOVERABLE')),
+  CONSTRAINT metric_evaluation_basis_mode CHECK (basis_mode IN ('ORIGINAL','CURRENT'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_metric_evaluation_id ON metric_evaluation (evaluation_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_metric_evaluation_identity ON metric_evaluation (evaluation_key, identity_digest);
+CREATE INDEX IF NOT EXISTS idx_metric_evaluation_scope ON metric_evaluation (equipment_id, metric_key, window_from_ms DESC);
+
+CREATE TABLE IF NOT EXISTS metric_evaluation_evidence (
+  evaluation_key TEXT    NOT NULL,
+  revision       INTEGER NOT NULL,
+  fact_id        TEXT    NOT NULL,
+  fact_revision  INTEGER NOT NULL,
+  content_digest TEXT    NOT NULL,
+  roles          TEXT    NOT NULL DEFAULT '[]',
+  used_by        TEXT    NOT NULL DEFAULT '[]',
+  PRIMARY KEY (evaluation_key, revision, fact_id, fact_revision),
+  CONSTRAINT metric_evaluation_evidence_revision_order CHECK (revision >= 1),
+  CONSTRAINT metric_evaluation_evidence_fact_revision CHECK (fact_revision >= 1)
+);
+CREATE INDEX IF NOT EXISTS idx_metric_evaluation_evidence_fact ON metric_evaluation_evidence (fact_id, fact_revision);

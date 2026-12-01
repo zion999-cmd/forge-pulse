@@ -31,7 +31,8 @@
     "verify:p007": "tsx server/src/verify/p007/run.ts",
     "verify:p008": "tsx server/src/verify/p008/run.ts",
     "verify:p009": "tsx server/src/verify/p009/run.ts",
-    "verify:p010": "tsx server/src/verify/p010/run.ts"
+    "verify:p010": "tsx server/src/verify/p010/run.ts",
+    "verify:p010.db": "tsx server/src/verify/p010/db.ts"
   },
   "dependencies": {
     "echarts": "^6.1.0",

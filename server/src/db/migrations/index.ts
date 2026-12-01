@@ -36,14 +36,41 @@ function schemaDdlFor(dialect: 'sqlite' | 'postgres', names: readonly string[]):
     const match = /CREATE (?:TABLE|INDEX) IF NOT EXISTS ([a-z0-9_]+)/i.exec(statement)
     if (!match) return false
     const name = match[1]
-    if (/^idx_/i.test(name)) {
-      // 索引按其所属表名（idx_<table>_...）归属
-      const table = /^idx_([a-z0-9_]+)_/.exec(name)?.[1] ?? ''
+    if (/^(?:idx|ux)_/i.test(name)) {
+      // 索引按其**定义里的 ON <table>** 归属（精确匹配，避免
+      // `idx_business_fact_supersession_*` 被误归到 `business_fact` 这类前缀歧义）
+      const onMatch = /ON\s+([a-z0-9_]+)\s*\(/i.exec(statement)
+      if (onMatch) return wanted.has(onMatch[1])
+      // 兜底：按名称前缀 idx_<table>_ 归属
+      const table = /^(?:idx|ux)_([a-z0-9_]+)_/.exec(name)?.[1] ?? ''
       return [...wanted].some((w) => table === w || table.startsWith(`${w}_`))
     }
     return wanted.has(name)
   })
 }
+
+/**
+ * P010 W5-A 冻结设计（docs/architecture/p010-business-service.md §2–§3）：
+ * 业务事实账本 / 被取代元数据 / 两类策略 / 主体·凭据·角色 / 指标评价与证据。
+ * DDL 只写在 schema 文件里，迁移体通过 schemaDdlFor() 提取（与 P009 同源策略，避免手写漂移）。
+ */
+const P010_W5A_LEDGER_TABLES = [
+  'business_fact',
+  'business_fact_supersession',
+  'business_policy',
+  'business_approval_policy',
+] as const
+
+const P010_W5A_IDENTITY_TABLES = [
+  'business_principal',
+  'business_credential',
+  'business_role_grant',
+  'metric_evaluation',
+  'metric_evaluation_evidence',
+] as const
+
+/** 被迁移创建的全部 P010 表（供迁移结构验证复用） */
+export const P010_W5A_TABLES = [...P010_W5A_LEDGER_TABLES, ...P010_W5A_IDENTITY_TABLES] as const
 
 const P009_TABLES = [
   'process_snapshot',
@@ -181,6 +208,26 @@ export async function runMigrations(
         up: async (d) => {
           const sql = options.schemaSql ?? schemaSqlFor(d.dialect)
           await d.exec(sql)
+        },
+      },
+      {
+        version: '013_business_identity_and_metric_evaluation',
+        name: 'P010 W5-A：主体/凭据/角色 + 指标评价与证据表 + config_audit scope 列（幂等）',
+        up: async (d) => {
+          for (const table of P010_W5A_IDENTITY_TABLES) {
+            await createTableIfMissing(d, table)
+          }
+          // 既有库的 config_audit 由 003 创建（不含 scope 列）→ 前向补列；新库由 schema 直接带上
+          await addColumnIfMissing(d, 'config_audit', 'scope_equipment_id', 'TEXT')
+        },
+      },
+      {
+        version: '012_business_fact_ledger',
+        name: 'P010 W5-A：业务事实账本 + 被取代元数据 + 冲突/批准策略表（幂等）',
+        up: async (d) => {
+          for (const table of P010_W5A_LEDGER_TABLES) {
+            await createTableIfMissing(d, table)
+          }
         },
       },
       {

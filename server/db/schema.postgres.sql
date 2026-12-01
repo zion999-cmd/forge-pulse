@@ -609,7 +609,8 @@ CREATE TABLE IF NOT EXISTS config_audit (
   error_code   TEXT,
   detail       JSONB NOT NULL DEFAULT '{}'::jsonb,
   request_id   TEXT,
-  trace_id     TEXT
+  trace_id     TEXT,
+  scope_equipment_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_config_audit_target ON config_audit (target_kind, target_id, at_ms DESC);
@@ -779,3 +780,205 @@ CREATE TABLE IF NOT EXISTS process_shadow_job (
   updated_at_ms    BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_shadow_job_status ON process_shadow_job (status, updated_at_ms);
+
+-- =============================================================================
+-- P010 W5-A 冻结设计：业务事实账本 / 策略 / 授权 / 指标评价（迁移 012 + 013）
+-- 设计依据：docs/architecture/p010-business-service.md §2.2–§2.6、§3
+-- 约定：business_fact 为**追加式**账本（只 INSERT），被取代关系写独立表，旧行永不 UPDATE。
+-- =============================================================================
+
+-- 012_business_fact_ledger · 事实账本（PK 即 expectedRevision CAS；可空唯一阻止分叉）
+CREATE TABLE IF NOT EXISTS business_fact (
+  root_fact_id      TEXT   NOT NULL,
+  revision          INTEGER NOT NULL,
+  fact_id           TEXT   NOT NULL,
+  kind              TEXT   NOT NULL,
+  equipment_id      TEXT   NOT NULL,
+  effective_from_ms BIGINT NOT NULL,
+  effective_to_ms   BIGINT,
+  payload_json      JSONB  NOT NULL,
+  source            TEXT   NOT NULL,
+  source_ref        TEXT   NOT NULL,
+  recorded_at_ms    BIGINT NOT NULL,
+  recorded_by       TEXT   NOT NULL,
+  confirmed_at_ms   BIGINT,
+  confirmed_by      TEXT,
+  status            TEXT   NOT NULL,
+  replaces_fact_id  TEXT,
+  reason            TEXT   NOT NULL DEFAULT '',
+  evidence_refs     TEXT   NOT NULL DEFAULT '[]',
+  idempotency_key   TEXT   NOT NULL,
+  content_digest    TEXT   NOT NULL,
+  applied_at_ms     BIGINT NOT NULL,
+  PRIMARY KEY (root_fact_id, revision),
+  CONSTRAINT business_fact_revision_order CHECK (revision >= 1),
+  CONSTRAINT business_fact_interval_order CHECK (effective_to_ms IS NULL OR effective_to_ms > effective_from_ms),
+  CONSTRAINT business_fact_replacement CHECK (
+    (revision = 1 AND replaces_fact_id IS NULL) OR (revision > 1 AND replaces_fact_id IS NOT NULL)
+  ),
+  CONSTRAINT business_fact_no_self_replace CHECK (replaces_fact_id IS NULL OR replaces_fact_id <> fact_id),
+  CONSTRAINT business_fact_confirmation CHECK (
+    status <> 'CONFIRMED' OR (confirmed_by IS NOT NULL AND confirmed_at_ms IS NOT NULL)
+  ),
+  CONSTRAINT business_fact_status CHECK (status IN ('DRAFT','CONFIRMED','SUPERSEDED','REJECTED')),
+  CONSTRAINT business_fact_source CHECK (
+    source IN ('MANUAL','PLC','SENSOR','RULE_DERIVED','MES','QMS','OTHER_SYSTEM')
+  ),
+  CONSTRAINT business_fact_kind CHECK (
+    kind IN ('shift.template','shift.occurrence','planned.stop','production.context','ideal.cycle',
+             'production.count','quality.count','operating.state','downtime.event','downtime.reason')
+  )
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_business_fact_id ON business_fact (fact_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_business_fact_idem ON business_fact (idempotency_key);
+-- 可空唯一：一条事实最多被一个后继取代（多 NULL 互不冲突）→ 阻止并发分叉
+CREATE UNIQUE INDEX IF NOT EXISTS idx_business_fact_replace ON business_fact (replaces_fact_id);
+CREATE INDEX IF NOT EXISTS idx_business_fact_scope_time ON business_fact (equipment_id, kind, effective_from_ms, effective_to_ms);
+CREATE INDEX IF NOT EXISTS idx_business_fact_status ON business_fact (equipment_id, status, effective_from_ms);
+
+-- 012 · 被取代关系（元数据，与事实内容分离；对应 W3 supersededByRevision）
+CREATE TABLE IF NOT EXISTS business_fact_supersession (
+  fact_id                TEXT PRIMARY KEY,
+  superseded_by_revision INTEGER NOT NULL,
+  superseded_by_fact_id  TEXT NOT NULL,
+  superseded_at_ms       BIGINT NOT NULL,
+  CONSTRAINT business_fact_supersession_revision CHECK (superseded_by_revision >= 2)
+);
+CREATE INDEX IF NOT EXISTS idx_business_fact_supersession_successor ON business_fact_supersession (superseded_by_fact_id);
+
+-- 012 · 冲突策略（W1 R01 / D-01）；content_digest 防止同 policyId@version 换内容
+CREATE TABLE IF NOT EXISTS business_policy (
+  policy_id            TEXT   NOT NULL,
+  version              TEXT   NOT NULL,
+  kind                 TEXT   NOT NULL,
+  status               TEXT   NOT NULL,
+  approved_by          TEXT,
+  approved_at_ms       BIGINT,
+  scope_kinds          TEXT   NOT NULL DEFAULT '[]',
+  scope_equipment_ids  TEXT   NOT NULL DEFAULT '[]',
+  precedence_json      TEXT   NOT NULL DEFAULT '[]',
+  content_digest       TEXT   NOT NULL,
+  created_at_ms        BIGINT NOT NULL,
+  PRIMARY KEY (policy_id, version),
+  CONSTRAINT business_policy_status CHECK (status IN ('APPROVED','DRAFT')),
+  CONSTRAINT business_policy_approval CHECK (
+    status <> 'APPROVED' OR (approved_by IS NOT NULL AND approved_at_ms IS NOT NULL)
+  )
+);
+
+-- 012 · 标准节拍批准策略（决策 2 / 来源绑定 + 业务批准）
+CREATE TABLE IF NOT EXISTS business_approval_policy (
+  policy_id      TEXT   NOT NULL,
+  version        TEXT   NOT NULL,
+  status         TEXT   NOT NULL,
+  approved_by    TEXT,
+  approved_at_ms BIGINT,
+  bindings_json  TEXT   NOT NULL DEFAULT '[]',
+  content_digest TEXT   NOT NULL,
+  created_at_ms  BIGINT NOT NULL,
+  PRIMARY KEY (policy_id, version),
+  CONSTRAINT business_approval_policy_status CHECK (status IN ('APPROVED','DRAFT')),
+  CONSTRAINT business_approval_policy_approval CHECK (
+    status <> 'APPROVED' OR (approved_by IS NOT NULL AND approved_at_ms IS NOT NULL)
+  )
+);
+
+-- 013 · 主体 / 凭据 / 角色（D-06；凭据只存摘要，熵 >= 128 位）
+CREATE TABLE IF NOT EXISTS business_principal (
+  subject        TEXT   PRIMARY KEY,
+  display_name   TEXT   NOT NULL DEFAULT '',
+  kind           TEXT   NOT NULL,
+  status         TEXT   NOT NULL,
+  created_at_ms  BIGINT NOT NULL,
+  disabled_at_ms BIGINT,
+  CONSTRAINT business_principal_kind CHECK (kind IN ('USER','SERVICE')),
+  CONSTRAINT business_principal_status CHECK (status IN ('ACTIVE','DISABLED'))
+);
+
+CREATE TABLE IF NOT EXISTS business_credential (
+  credential_id TEXT   PRIMARY KEY,
+  subject       TEXT   NOT NULL REFERENCES business_principal (subject),
+  token_digest  TEXT   NOT NULL,
+  token_bits    INTEGER NOT NULL DEFAULT 256,
+  created_at_ms BIGINT NOT NULL,
+  revoked_at_ms BIGINT,
+  expires_at_ms BIGINT,
+  CONSTRAINT business_credential_token_bits CHECK (token_bits >= 128)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_business_credential_digest ON business_credential (token_digest);
+CREATE INDEX IF NOT EXISTS idx_business_credential_subject ON business_credential (subject, revoked_at_ms);
+
+CREATE TABLE IF NOT EXISTS business_role_grant (
+  grant_id      TEXT   PRIMARY KEY,
+  subject       TEXT   NOT NULL REFERENCES business_principal (subject),
+  role          TEXT   NOT NULL,
+  scope_kind    TEXT   NOT NULL,
+  scope_id      TEXT   NOT NULL,
+  granted_by    TEXT   NOT NULL,
+  granted_at_ms BIGINT NOT NULL,
+  revoked_at_ms BIGINT,
+  CONSTRAINT business_role_grant_role CHECK (role IN ('recorder','confirmer','approver','reader')),
+  CONSTRAINT business_role_grant_scope CHECK (scope_kind IN ('EQUIPMENT','LINE','PLANT'))
+);
+CREATE INDEX IF NOT EXISTS idx_business_role_grant_subject ON business_role_grant (subject, role, scope_id);
+CREATE INDEX IF NOT EXISTS idx_business_role_grant_scope ON business_role_grant (scope_kind, scope_id, revoked_at_ms);
+
+-- 013 · 指标评价（追加式 revision；D-09/D-11 身份；F03 完整重放输入）
+CREATE TABLE IF NOT EXISTS metric_evaluation (
+  evaluation_key      TEXT   NOT NULL,
+  revision            INTEGER NOT NULL,
+  evaluation_id       TEXT   NOT NULL,
+  metric_key          TEXT   NOT NULL,
+  equipment_id        TEXT   NOT NULL,
+  window_from_ms      BIGINT NOT NULL,
+  window_to_ms        BIGINT NOT NULL,
+  context_ref         TEXT,
+  definition_version  TEXT   NOT NULL,
+  statistical_basis   TEXT   NOT NULL,
+  value               DOUBLE PRECISION,
+  readiness           TEXT   NOT NULL,
+  reason_codes        TEXT   NOT NULL DEFAULT '[]',
+  missing_inputs      TEXT   NOT NULL DEFAULT '[]',
+  input_facts_digest  TEXT   NOT NULL,
+  input_digest        TEXT   NOT NULL,
+  identity_digest     TEXT   NOT NULL,
+  fact_set_digest     TEXT   NOT NULL,
+  result_digest       TEXT   NOT NULL,
+  snapshot_json       JSONB  NOT NULL,
+  snapshot_digest     TEXT   NOT NULL,
+  replay_input_json   JSONB  NOT NULL,
+  replay_input_digest TEXT   NOT NULL,
+  replayability       TEXT   NOT NULL DEFAULT 'COMPLETE',
+  basis_mode          TEXT   NOT NULL DEFAULT 'ORIGINAL',
+  evaluation_at_ms    BIGINT NOT NULL,
+  created_at_ms       BIGINT NOT NULL,
+  recorded_by         TEXT   NOT NULL,
+  PRIMARY KEY (evaluation_key, revision),
+  CONSTRAINT metric_evaluation_revision_order CHECK (revision >= 1),
+  CONSTRAINT metric_evaluation_window_order CHECK (window_to_ms > window_from_ms),
+  CONSTRAINT metric_evaluation_readiness CHECK (
+    readiness IN ('READY','ESTIMATED','INSUFFICIENT_DATA','INVALID')
+  ),
+  CONSTRAINT metric_evaluation_statistical_basis CHECK (statistical_basis IN ('PLANNED_PRODUCTION','WINDOW')),
+  CONSTRAINT metric_evaluation_replayability CHECK (replayability IN ('COMPLETE','PARTIAL','IRRECOVERABLE')),
+  CONSTRAINT metric_evaluation_basis_mode CHECK (basis_mode IN ('ORIGINAL','CURRENT'))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_metric_evaluation_id ON metric_evaluation (evaluation_id);
+-- F02：唯一性落在 W5 完整评价身份（非 W4 input_digest）
+CREATE UNIQUE INDEX IF NOT EXISTS idx_metric_evaluation_identity ON metric_evaluation (evaluation_key, identity_digest);
+CREATE INDEX IF NOT EXISTS idx_metric_evaluation_scope ON metric_evaluation (equipment_id, metric_key, window_from_ms DESC);
+
+-- 013 · 评价证据（F05：覆盖整个受检集合；roles 区分用途）
+CREATE TABLE IF NOT EXISTS metric_evaluation_evidence (
+  evaluation_key TEXT    NOT NULL,
+  revision       INTEGER NOT NULL,
+  fact_id        TEXT    NOT NULL,
+  fact_revision  INTEGER NOT NULL,
+  content_digest TEXT    NOT NULL,
+  roles          TEXT    NOT NULL DEFAULT '[]',
+  used_by        TEXT    NOT NULL DEFAULT '[]',
+  PRIMARY KEY (evaluation_key, revision, fact_id, fact_revision),
+  CONSTRAINT metric_evaluation_evidence_revision_order CHECK (revision >= 1),
+  CONSTRAINT metric_evaluation_evidence_fact_revision CHECK (fact_revision >= 1)
+);
+CREATE INDEX IF NOT EXISTS idx_metric_evaluation_evidence_fact ON metric_evaluation_evidence (fact_id, fact_revision);

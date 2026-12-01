@@ -1323,7 +1323,7 @@ await scenario('W3', 'W3-19', 'F02 同产品多模具同时有效 → null（不
   return '同产品多模具互斥 → null + 双方证据；单模具正常'
 })
 
-await scenario('W3', 'W3-20', '决策 4：W3 纯 TS，不新增迁移、不触达数据库', () => {
+await scenario('W3', 'W3-20', '决策 4：W1–W4 纯 TS 不触达数据库；P010 迁移严格由 W5-B 落地 012/013', () => {
   const opsDir = resolve(ROOT, 'src/models/operations')
   const files = readdirSync(opsDir).filter((file) => file.endsWith('.ts'))
   assert(files.length > 0, '未找到 operations 模块')
@@ -1331,9 +1331,26 @@ await scenario('W3', 'W3-20', '决策 4：W3 纯 TS，不新增迁移、不触�
     const source = readFileSync(resolve(opsDir, file), 'utf8')
     assert(!/from ['"]pg['"]|SqlDatabase|INSERT INTO|CREATE TABLE/i.test(source), `${file} 不得触达数据库`)
   }
+  // 决策 4 的执行语义（W5-B1 后收紧）：
+  //  - W1–W4 纯 TS 层永不建表（上面已断言）；
+  //  - P010 的表**只能**来自 W5-B 设计的两条迁移（012 账本 / 013 身份与评价），
+  //    且版本号必须 >= 012（不得被塞进更早的迁移里）。
   const migrations = readFileSync(resolve(ROOT, 'server/src/db/migrations/index.ts'), 'utf8')
-  assert(!/012_|business_fact|p010/i.test(migrations), 'W3 不得新增迁移（迁移按消费路径在 W5 设计）')
-  return `${files.length} 个纯 TS 模块无 DB 依赖；迁移停在 011`
+  const blocks = [...migrations.matchAll(/version:\s*'([0-9]{3})_([a-z0-9_]+)'/g)].map((m) => ({ version: m[1], name: m[2] }))
+  for (const marker of ['business_fact', 'business_policy', 'business_principal', 'metric_evaluation']) {
+    const firstUse = migrations.indexOf(marker)
+    assert(firstUse >= 0, `迁移中缺少 ${marker}（W5-B1 未落地）`)
+    const beforeMarker = migrations.slice(0, firstUse)
+    const versionsBefore = [...beforeMarker.matchAll(/version:\s*'([0-9]{3})_/g)].map((m) => m[1])
+    assert(
+      versionsBefore.every((version) => version >= '012'),
+      `${marker} 出现在 012 之前的迁移块（版本 ${versionsBefore.join(',')}）`,
+    )
+    assert(/'012_business_fact_ledger'|'013_business_identity_and_metric_evaluation'/.test(blocks.map((b) => `'${b.version}_${b.name}'`).join('|')), '缺少 012/013 版本号')
+  }
+  const p010Tables = [...migrations.matchAll(/P010_W5A_[A-Z_]+/g)].map((m) => m[0])
+  assert(p010Tables.length > 0, 'W5-B1 表清单常量缺失')
+  return `${files.length} 个纯 TS 模块无 DB 依赖；P010 表仅由 012/013 迁移引入`
 })
 
 /* ================================================================== */
