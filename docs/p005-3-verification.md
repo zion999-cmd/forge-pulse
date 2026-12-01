@@ -1,6 +1,6 @@
 # P005.3 验证记录（Observability / Replay / Recovery）
 
-- 执行时间：2026-11-29T18:52:25.459Z
+- 执行时间：2026-12-01T07:26:05.730Z
 - 结果：**26/26 项通过**
 - 复现命令：`npm run verify:p005.3`
 - 环境：真实 PostgreSQL 16（forgepulse_test）+ 真实子进程 API + 真实 Collector/Queue
@@ -12,7 +12,7 @@
 | O3 | Collector 指标：轮询失败、队列积压与恢复可观测 | 通过 | 投递失败 → 队列保留 1 条、retry=1、unacked=1；轮询失败 2/2 |
 | O4 | 数据库异常：只读越权被拒绝且可分类定位 | 通过 | 写操作被拒绝（cannot execute CREATE TABLE in a read-on…），分类 DB_TX_FAILED，指标 dbQueryFailed=1 |
 | O5 | 无采集健康记录 → unknown（不伪造 online/good），采集后转 known | 通过 | 无记录 → unknown/unknown（acquisition.ok=false）；摄入后 known；断线后 offline/unhealthy |
-| R1 | 相同输入重复 Replay：报告摘要与结果指纹完全一致 | 通过 | 两次 Replay digest=4cfe96c75c07dfb7，周期指纹一致（2 个周期） |
+| R1 | 相同输入重复 Replay：报告摘要与结果指纹完全一致 | 通过 | 两次 Replay digest=85115c765f57a757，周期指纹一致（2 个周期） |
 | R2 | Replay 使用历史规则版本，不漂移到当前版本 | 通过 | 规则版本 PRESS-RULE-v1 / PRESS-RULE-v2；与线上周期完全匹配（2） |
 | R3 | 规则 A/B 对照：差异明确且原始事实不变 | 通过 | v1/v2 差异 1 项（status: anomaly → ok）；事实未变 |
 | R4 | 跨通信缺口的 Replay：不虚构完整周期 | 通过 | 缺口周期 1 个 → incomplete/bad（未虚构 ok 周期） |
@@ -29,7 +29,7 @@
 | R12 | Compare 重跑：参数从 Manifest 恢复；旧记录缺参数时报不可复现 | 通过 | 参数持久化 v1/v2 → 重跑结果一致；缺参数的旧记录 → REPLAY_NOT_REPRODUCIBLE（不猜测） |
 | R13 | 受控并发补录：replayFromManifest 全路径复用同一事件快照 | 通过 | replayFromManifest 全路径：补录后库中 9 条，仍按快照 8 条计算且摘要一致 |
 | R14 | Verify 只校验请求设备：快照含其它设备也不得参与 | 通过 | 快照含 press01（1 个周期）但仅校验 press03：replayCycles=2，verification=consistent |
-| R15-1 | 计算器内部失败仍保存输入快照：重跑不误判漂移并能完成 | 通过 | 失败记录保留 8 条/摘要；重跑 drift=false 且 completed；原失败记录未被覆盖 |
+| R15-1 | 计算调用点故障仍保存输入快照（边界：非计算器内部异常）：重跑不误判漂移并能完成 | 通过 | 失败记录保留 8 条/摘要；重跑 drift=false 且 completed；原失败记录未被覆盖 |
 | R15-2 | 快照建立前的失败 → REPLAY_SNAPSHOT_UNAVAILABLE（不误报漂移） | 通过 | 无快照失败 → 重跑 REPLAY_SNAPSHOT_UNAVAILABLE；未误报 INPUT_DRIFT |
 | R16-calc | calculatorVersion 不一致：拒绝复现、不读事件、原 Manifest 不变 | 通过 | calculator 版本不一致 → REPLAY_NOT_REPRODUCIBLE，未读事件（0 次读取），原 Manifest/reportDigest 未变 |
 | R16-order | orderingVersion 不一致：拒绝复现、不读事件、原 Manifest 不变 | 通过 | ordering 版本不一致 → REPLAY_NOT_REPRODUCIBLE，未读事件（0 次读取），原 Manifest/reportDigest 未变 |
