@@ -579,6 +579,86 @@ export class BusinessFactRepository {
     return { ok: true, fact: envelope, contentDigest: recomputed, rootFactId: row.root_fact_id, issues: [] }
   }
 
+  /* ---------------- 确认目标解析（F03/F04，供 B3 确认/拒绝使用） ---------------- */
+
+  /**
+   * 由**任意有效 factId** 解析修订链并返回**当前链尾**（F04）：
+   *  - `chainFactId` 语义 = 任意 `fact_id`（历史 revision 亦可）；
+   *  - 内部先按 `fact_id` 定位 `root_fact_id`，再读取该 root 的链尾，
+   *    **绝不**把任意 factId 直接当作 rootFactId；
+   *  - 请求指向历史 revision 时仍返回当前链尾（`isChainHead=false`），
+   *    调用方不得对旧 revision 独立确认；
+   *  - 锚点与链尾都要通过 Envelope + 内容摘要校验（fail-closed）。
+   */
+  async resolveChainHead(
+    db: SqlDatabase,
+    anyFactId: string,
+  ): Promise<{
+    ok: boolean
+    requestedFactId: string
+    /** 请求的 factId 是否就是当前链尾 */
+    isChainHead: boolean
+    head: {
+      factId: string
+      rootFactId: string
+      revision: number
+      equipmentId: string
+      kind: FactKind
+      status: FactStatus
+      recordedBy: string
+      confirmedBy: string | null
+      contentDigest: string
+    } | null
+    issues: readonly FactStoreIssue[]
+  }> {
+    const anchor = await this.selectByFactId(db, anyFactId)
+    if (!anchor) {
+      return {
+        ok: false,
+        requestedFactId: anyFactId,
+        isChainHead: false,
+        head: null,
+        issues: [{ code: 'FACT_NOT_FOUND', path: 'chainFactId', message: `事实 ${anyFactId} 不存在` }],
+      }
+    }
+    const headRow = await this.selectChainHead(db, anchor.root_fact_id)
+    if (!headRow) {
+      return {
+        ok: false,
+        requestedFactId: anyFactId,
+        isChainHead: false,
+        head: null,
+        issues: [{ code: 'FACT_NOT_FOUND', path: 'chainFactId', message: `链 ${anchor.root_fact_id} 没有可读版本` }],
+      }
+    }
+    // 锚点与链尾都必须通过完整性校验（防止历史被改写后仍被确认）
+    const anchorCheck = await this.verifyRow(db, anchor)
+    if (!anchorCheck.ok) {
+      return { ok: false, requestedFactId: anyFactId, isChainHead: false, head: null, issues: anchorCheck.issues }
+    }
+    const headCheck = headRow.fact_id === anchor.fact_id ? anchorCheck : await this.verifyRow(db, headRow)
+    if (!headCheck.ok || headCheck.fact === null) {
+      return { ok: false, requestedFactId: anyFactId, isChainHead: false, head: null, issues: headCheck.issues }
+    }
+    return {
+      ok: true,
+      requestedFactId: anyFactId,
+      isChainHead: headRow.fact_id === anchor.fact_id,
+      head: {
+        factId: headRow.fact_id,
+        rootFactId: headRow.root_fact_id,
+        revision: Number(headRow.revision),
+        equipmentId: headRow.equipment_id,
+        kind: headRow.kind as FactKind,
+        status: headRow.status as FactStatus,
+        recordedBy: headRow.recorded_by,
+        confirmedBy: headRow.confirmed_by,
+        contentDigest: headCheck.contentDigest as string,
+      },
+      issues: [],
+    }
+  }
+
   /* ---------------- 读取接口 ---------------- */
 
   /** 按事实 ID 读取**该 revision**（精确，不解析到链尾） */

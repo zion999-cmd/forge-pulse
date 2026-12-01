@@ -1,10 +1,10 @@
 # P010 W5-B3 验证记录（主体 / 凭据 / 角色 / 作用域 / 职责分离）
 
-- 执行时间：2026-12-01T14:10:55.918Z
+- 执行时间：2026-12-01T14:22:05.536Z
 - 命令：`npm run verify:p010.b3`
-- 结果：**23/23 通过，0 失败**
+- 结果：**27/27 通过，0 失败**
 - 范围：`server/src/business/identity.ts`（IdentityRepository、认证、授权、作用域展开、职责分离、test:* 双闸门）
-- 数据库：PG `forgepulse_test`（隔离 schema `b3_iso_f23c9e`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享 public**
+- 数据库：PG `forgepulse_test`（隔离 schema `b3_iso_56575d`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享 public**
 
 ## 入口护栏（沿用 B1-F02 / B2 契约）
 
@@ -23,7 +23,21 @@
 | **F01** | `authorizeWrite(fact.submit)` 只校验 `recordedBy`，recorder 自填他人 `confirmedBy` 即可直送 CONFIRMED；`revise` 也能升级 | submit/revise **只允许 DRAFT**（`confirmedBy` 必为 null），CONFIRMED → `AUTH_CONFIRMATION_REQUIRED` 且零写入；CONFIRMED 仅经 confirm/reject，`confirmedBy` 必须等于认证主体，链上 `recordedBy` 从 `business_fact` 链尾读取（客户端声明忽略），`recordedBy===confirmedBy` → `AUTH_DUTY_SEPARATION` |
 | **F02** | `authenticate({gate:{databaseName}})` 库名由调用方填写 → 可伪造骗取 `test:*`；`authorize()` 接受任意构造 actor | `describeDatabaseIdentity(db)` 从**当前连接**只读派生（PG `current_database()`；SQLite `PRAGMA database_list` + 符号链接解析判临时目录），身份带模块私有 brand（伪造 → `AUTH_TEST_GATE_INVALID`）；运行开关只来自受控环境；actor 由 `authenticate()` 签发并带 brand（伪造 → `AUTH_ACTOR_UNTRUSTED`）；`authenticatedAt !== at` → `AUTH_STALE_ACTOR`；SQLite 许可边界＝临时库 |
 
-### 反例证据（本轮新增）
+### 复审收口（F03 / F04）
+
+| 项 | 修正 |
+| --- | --- |
+| **F03** 确认目标绑定 | confirm/reject 用 `resolveChainHead()` 从**数据库**解析真实目标链（factId/rootFactId/revision/equipmentId/kind/status/recordedBy），授权按**库内 `equipmentId`**；客户端声明不一致 → `AUTH_TARGET_MISMATCH`；链尾非 `DRAFT` → `AUTH_TARGET_STATE_INVALID`；目标缺失/不可读 → `AUTH_CHAIN_FACT_NOT_FOUND`/`AUTH_CHAIN_FACT_UNREADABLE`；职责分离以库内 `recordedBy` 为准 |
+| **F04** 修订链解析 | `chainFactId` = 任意有效 `fact_id`（含历史 revision）：先 `fact_id → root_fact_id`，再取**当前链尾**（`isChainHead` 标识）；授权与确认始终落在链尾，不得对旧 revision 独立确认；非受控事务时读取与判定在同一事务视图完成（`inTransaction` 复用调用方事务） |
+
+| 编号 | 反例 | 断言 |
+| --- | --- | --- |
+| B3-24 | 仅设备 A confirmer 权限，声明设备 A、目标链在设备 B（并伪造 `recordedBy`） | `AUTH_TARGET_MISMATCH` 且零新行；伪造不改结论；声明一致但无权限 → `AUTH_SCOPE_FORBIDDEN`；同设备放行 |
+| B3-25 | `CONFIRMED` 重复确认 / `REJECTED` 链尾（confirm+reject） / 目标不存在 | `AUTH_TARGET_STATE_INVALID` / `AUTH_CHAIN_FACT_NOT_FOUND` |
+| B3-26 | v1→v2→v3：分别用 v1/v2/v3 作为 `chainFactId` | 均解析到链尾 v3（root=v1, r3）；历史 revision 不误判不存在、也不独立确认；不存在 → `FACT_NOT_FOUND` |
+| B3-27 | 链尾摘要被篡改；锚点（历史 revision）被篡改而链尾完好 | 两路径均 `AUTH_CHAIN_FACT_UNREADABLE`，零写入 |
+
+### 反例证据（F01/F02 轮次）
 
 | 编号 | 反例 | 断言 |
 | --- | --- | --- |
@@ -72,3 +86,7 @@
 | I | B3-21 | F01 confirm 的 recordedBy 只信任持久化事实（客户端声明无效） | PASS | 双方言：confirm 的 recordedBy 取自库内链尾（客户端声明被忽略，谎报无法绕过职责分离） |
 | I | B3-22 | F02 pg 非测试库/未知环境：伪造数据库名无法获得 test:* 授权 | PASS | 非临时 SQLite 库：isTestTarget=false；开闸+伪造名称仍拒绝；test:* 主体认证失败 |
 | I | B3-23 | F02 授权时间一致性：过期 actor 不得继续执行写操作（AUTH_STALE_ACTOR） | PASS | 双方言：认证时刻与判定时刻不一致 → AUTH_STALE_ACTOR；重新认证才可写；吊销后无法再认证 |
+| J | B3-24 | F03 跨设备确认：仅有设备 A 权限却指向设备 B 的事实链 → 拒绝 | PASS | 双方言：声明 A/目标 B → AUTH_TARGET_MISMATCH；声明一致但无权限 → AUTH_SCOPE_FORBIDDEN；伪造 recordedBy 不改结论；同设备放行 |
+| J | B3-25 | F03 非法状态确认：已确认/已拒绝/已取代的链尾不得再次确认 | PASS | 双方言：CONFIRMED 重复确认、REJECTED 链尾（confirm/reject）、目标不存在 全部拒绝 |
+| K | B3-26 | F04 chainFactId 可为任意 factId：v1/v2/v3 均解析到链尾（不得误判不存在） | PASS | 双方言：v1/v2/v3 均解析到链尾 v3（root=v1, r3）；历史 revision 不独立确认；不存在则 NOT_FOUND；事务内复用正常 |
+| K | B3-27 | F03/F04 链尾摘要被篡改 → 确认 fail-closed（AUTH_CHAIN_FACT_UNREADABLE） | PASS | 双方言：链尾摘要不符 / 锚点(历史 revision)摘要不符 → AUTH_CHAIN_FACT_UNREADABLE，零写入 |

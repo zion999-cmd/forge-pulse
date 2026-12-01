@@ -1166,6 +1166,316 @@ await scenario('I', 'B3-23', 'F02 授权时间一致性：过期 actor 不得继
 })
 
 /* ================================================================== */
+/* J · F03：确认目标必须与已授权设备一致                                */
+/* ================================================================== */
+
+/** 写入一条 DRAFT 事实链（返回 factId） */
+async function seedDraftChain(db: SqlDatabase, input: { factId: string; equipmentId: string; recordedBy: string }): Promise<void> {
+  await withFactTransaction(db, async (tx) => {
+    const write = await facts.submit(tx, {
+      fact: factEnvelope({
+        factId: input.factId,
+        idempotencyKey: `${input.factId}-key`,
+        equipmentId: input.equipmentId,
+        recordedBy: input.recordedBy,
+        status: 'DRAFT',
+        confirmedBy: null,
+        confirmedAt: null,
+      }),
+    })
+    assert(write.ok, `写入 DRAFT 链失败：${write.issues.map((i) => i.code).join(',')}`)
+  })
+}
+
+async function factCount(db: SqlDatabase): Promise<number> {
+  return Number((await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact'))?.c ?? 0)
+}
+
+await scenario('J', 'B3-24', 'F03 跨设备确认：仅有设备 A 权限却指向设备 B 的事实链 → 拒绝', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await resetAll()
+    await seedHierarchy(db)
+    const confirmer = await seedPrincipal(db, 'b3-f03-conf')
+    // 只有设备 A 的 confirmer 权限
+    await grant(db, { grantId: 'g-f03-a', subject: 'b3-f03-conf', role: 'confirmer', scopeKind: 'EQUIPMENT', scopeId: 'b3-eq-a1' })
+    await seedPrincipal(db, 'b3-f03-rec-b')
+    // 设备 B 上的 DRAFT 链（录入人是另一主体）
+    await seedDraftChain(db, { factId: 'b3-f03-chain-b', equipmentId: 'b3-eq-b1', recordedBy: 'b3-f03-rec-b' })
+    const before = await factCount(db)
+
+    // 客户端：声明设备 A（有权限）+ 目标链在设备 B → 必须拒绝
+    const crossDevice = await identity.authorizeWrite({
+      db,
+      token: confirmer.token,
+      at: T + 1000,
+      action: 'fact.confirm',
+      equipmentId: 'b3-eq-a1',
+      fact: { status: 'CONFIRMED', recordedBy: 'b3-f03-rec-b', confirmedBy: 'b3-f03-conf' },
+      chainFactId: 'b3-f03-chain-b',
+    })
+    assert(!crossDevice.ok, '跨设备确认必须拒绝（不得返回 ok=true）')
+    assert(
+      crossDevice.issues.some((i) => i.code === 'AUTH_TARGET_MISMATCH'),
+      `应明确标记 AUTH_TARGET_MISMATCH（声明设备≠链内真值），实际 ${crossDevice.issues.map((i) => i.code).join(',')}`,
+    )
+    // 反向对照：声明设备与链内一致但**没有该设备权限** → AUTH_SCOPE_FORBIDDEN（证明两层判定独立）
+    const noScope = await identity.authorizeWrite({
+      db,
+      token: confirmer.token,
+      at: T + 1500,
+      action: 'fact.confirm',
+      equipmentId: 'b3-eq-b1',
+      fact: { status: 'CONFIRMED', recordedBy: 'b3-f03-rec-b', confirmedBy: 'b3-f03-conf' },
+      chainFactId: 'b3-f03-chain-b',
+    })
+    assert(!noScope.ok, '无该设备权限的确认必须拒绝')
+    assert(
+      noScope.issues.some((i) => i.code === 'AUTH_SCOPE_FORBIDDEN'),
+      `声明一致但无权限应 AUTH_SCOPE_FORBIDDEN，实际 ${noScope.issues.map((i) => i.code).join(',')}`,
+    )
+    assertEq(await factCount(db), before, `${db.dialect}: 拒绝后不得新增 revision`)
+
+    // 即使客户端伪造 recordedBy（谎称录入人就是自己，试图自证无冲突），结论不变
+    const forgedRecorder = await identity.authorizeWrite({
+      db,
+      token: confirmer.token,
+      at: T + 2000,
+      action: 'fact.confirm',
+      equipmentId: 'b3-eq-a1',
+      fact: { status: 'CONFIRMED', recordedBy: 'b3-f03-conf', confirmedBy: 'b3-f03-conf' },
+      chainFactId: 'b3-f03-chain-b',
+    })
+    assert(!forgedRecorder.ok, '伪造 recordedBy 不得改变跨设备拒绝结论')
+    assertEq(await factCount(db), before, `${db.dialect}: 伪造后仍不得新增 revision`)
+
+    // 正例：同一主体对**设备 A** 上的 DRAFT 链（他人录入）确认 → 允许
+    await seedPrincipal(db, 'b3-f03-rec-a')
+    await seedDraftChain(db, { factId: 'b3-f03-chain-a', equipmentId: 'b3-eq-a1', recordedBy: 'b3-f03-rec-a' })
+    const okCase = await identity.authorizeWrite({
+      db,
+      token: confirmer.token,
+      at: T + 3000,
+      action: 'fact.confirm',
+      equipmentId: 'b3-eq-a1',
+      fact: { status: 'CONFIRMED', recordedBy: 'b3-f03-rec-a', confirmedBy: 'b3-f03-conf' },
+      chainFactId: 'b3-f03-chain-a',
+    })
+    assert(okCase.ok, `同设备确认应允许：${okCase.issues.map((i) => i.code).join(',')}`)
+    assertEq(okCase.via?.scopeId, 'b3-eq-a1', '授权证据应指向设备 A')
+  }
+  return '双方言：声明 A/目标 B → AUTH_TARGET_MISMATCH；声明一致但无权限 → AUTH_SCOPE_FORBIDDEN；伪造 recordedBy 不改结论；同设备放行'
+})
+
+await scenario('J', 'B3-25', 'F03 非法状态确认：已确认/已拒绝/已取代的链尾不得再次确认', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await resetAll()
+    await seedHierarchy(db)
+    const confirmer = await seedPrincipal(db, 'b3-f03b-conf')
+    await grant(db, { grantId: 'g-f03b', subject: 'b3-f03b-conf', role: 'confirmer', scopeKind: 'EQUIPMENT', scopeId: 'b3-eq-a1' })
+    await seedPrincipal(db, 'b3-f03b-rec')
+
+    // (a) CONFIRMED 链尾 → 再次确认必须拒绝
+    await withFactTransaction(db, async (tx) => {
+      const write = await facts.submit(tx, {
+        fact: factEnvelope({
+          factId: 'b3-f03b-confirmed',
+          idempotencyKey: 'b3-f03b-confirmed',
+          recordedBy: 'b3-f03b-rec',
+          status: 'CONFIRMED',
+          confirmedBy: 'b3-f03b-conf',
+          confirmedAt: T + 100,
+        }),
+      })
+      assert(write.ok, `写入 CONFIRMED 链失败：${write.issues.map((i) => i.code).join(',')}`)
+    })
+    const twice = await identity.authorizeWrite({
+      db,
+      token: confirmer.token,
+      at: T + 1000,
+      action: 'fact.confirm',
+      equipmentId: 'b3-eq-a1',
+      fact: { status: 'CONFIRMED', recordedBy: 'b3-f03b-rec', confirmedBy: 'b3-f03b-conf' },
+      chainFactId: 'b3-f03b-confirmed',
+    })
+    assert(!twice.ok, '已确认链尾不得重复确认')
+    assert(twice.issues.some((i) => i.code === 'AUTH_TARGET_STATE_INVALID'), `应标记 AUTH_TARGET_STATE_INVALID，实际 ${twice.issues.map((i) => i.code).join(',')}`)
+
+    // (b) REJECTED 链尾 → 确认/拒绝均拒绝
+    await withFactTransaction(db, async (tx) => {
+      const write = await facts.submit(tx, {
+        fact: factEnvelope({
+          factId: 'b3-f03b-rejected',
+          idempotencyKey: 'b3-f03b-rejected',
+          recordedBy: 'b3-f03b-rec',
+          status: 'REJECTED',
+          confirmedBy: null,
+          confirmedAt: null,
+        }),
+      })
+      assert(write.ok, `写入 REJECTED 链失败：${write.issues.map((i) => i.code).join(',')}`)
+    })
+    for (const action of ['fact.confirm', 'fact.reject'] as const) {
+      const res = await identity.authorizeWrite({
+        db,
+        token: confirmer.token,
+        at: T + 2000,
+        action,
+        equipmentId: 'b3-eq-a1',
+        fact: { status: 'CONFIRMED', recordedBy: 'b3-f03b-rec', confirmedBy: 'b3-f03b-conf' },
+        chainFactId: 'b3-f03b-rejected',
+      })
+      assert(!res.ok && res.issues.some((i) => i.code === 'AUTH_TARGET_STATE_INVALID'), `${db.dialect}/${action}: REJECTED 链尾应拒绝，实际 ${res.issues.map((i) => i.code).join(',')}`)
+    }
+
+    // (c) 目标不存在 → fail-closed
+    const missing = await identity.authorizeWrite({
+      db,
+      token: confirmer.token,
+      at: T + 3000,
+      action: 'fact.confirm',
+      equipmentId: 'b3-eq-a1',
+      fact: { status: 'CONFIRMED', recordedBy: 'b3-f03b-rec', confirmedBy: 'b3-f03b-conf' },
+      chainFactId: 'b3-no-such-chain',
+    })
+    assert(!missing.ok && missing.issues.some((i) => i.code === 'AUTH_CHAIN_FACT_NOT_FOUND'), `目标不存在应 fail-closed：${missing.issues.map((i) => i.code).join(',')}`)
+  }
+  return '双方言：CONFIRMED 重复确认、REJECTED 链尾（confirm/reject）、目标不存在 全部拒绝'
+})
+
+/* ================================================================== */
+/* K · F04：chainFactId 修订链解析                                     */
+/* ================================================================== */
+
+await scenario('K', 'B3-26', 'F04 chainFactId 可为任意 factId：v1/v2/v3 均解析到链尾（不得误判不存在）', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await resetAll()
+    await seedHierarchy(db)
+    const confirmer = await seedPrincipal(db, 'b3-f04-conf')
+    await grant(db, { grantId: 'g-f04', subject: 'b3-f04-conf', role: 'confirmer', scopeKind: 'EQUIPMENT', scopeId: 'b3-eq-a1' })
+    await seedPrincipal(db, 'b3-f04-rec')
+    // v1 → v2 → v3（链尾 v3，DRAFT）
+    await withFactTransaction(db, async (tx) => {
+      const v1 = await facts.submit(tx, { fact: factEnvelope({ factId: 'b3-f04-v1', idempotencyKey: 'b3-f04-v1', recordedBy: 'b3-f04-rec', status: 'DRAFT', confirmedBy: null, confirmedAt: null }) })
+      assert(v1.ok, `v1 失败：${v1.issues.map((i) => i.code).join(',')}`)
+      const v2 = await facts.submit(tx, {
+        fact: factEnvelope({ factId: 'b3-f04-v2', idempotencyKey: 'b3-f04-v2', revision: 2, replacesFactId: 'b3-f04-v1', recordedBy: 'b3-f04-rec', status: 'DRAFT', confirmedBy: null, confirmedAt: null, payload: { quantity: 11, unit: 'pcs', countSlotId: 'S1' } }),
+        expectedRevision: 1,
+      })
+      assert(v2.ok, `v2 失败：${v2.issues.map((i) => i.code).join(',')}`)
+      const v3 = await facts.submit(tx, {
+        fact: factEnvelope({ factId: 'b3-f04-v3', idempotencyKey: 'b3-f04-v3', revision: 3, replacesFactId: 'b3-f04-v2', recordedBy: 'b3-f04-rec', status: 'DRAFT', confirmedBy: null, confirmedAt: null, payload: { quantity: 12, unit: 'pcs', countSlotId: 'S1' } }),
+        expectedRevision: 2,
+      })
+      assert(v3.ok, `v3 失败：${v3.issues.map((i) => i.code).join(',')}`)
+    })
+
+    // 解析语义：任意 revision → 链尾 v3；历史 revision 不"不存在"，但也不被独立确认
+    for (const requested of ['b3-f04-v1', 'b3-f04-v2', 'b3-f04-v3']) {
+      const resolved = await facts.resolveChainHead(db, requested)
+      assert(resolved.ok && resolved.head !== null, `${db.dialect}: ${requested} 应可解析：${resolved.issues.map((i) => i.code).join(',')}`)
+      assertEq(resolved.head?.factId, 'b3-f04-v3', `${db.dialect}: ${requested} 应解析到链尾 v3`)
+      assertEq(resolved.head?.rootFactId, 'b3-f04-v1', `${db.dialect}: root 应为 v1`)
+      assertEq(resolved.head?.revision, 3, `${db.dialect}: revision 应为 3`)
+      assertEq(resolved.isChainHead, requested === 'b3-f04-v3', `${db.dialect}: isChainHead 语义（${requested}）`)
+    }
+    // 用历史 factId (v2) 发起确认：授权针对链尾 v3（不是 v2），且职责分离用链尾 recordedBy
+    const viaV2 = await identity.authorizeWrite({
+      db,
+      token: confirmer.token,
+      at: T + 1000,
+      action: 'fact.confirm',
+      equipmentId: 'b3-eq-a1',
+      fact: { status: 'CONFIRMED', recordedBy: 'b3-f04-rec', confirmedBy: 'b3-f04-conf' },
+      chainFactId: 'b3-f04-v2',
+    })
+    assert(viaV2.ok, `以历史 revision 发起确认应允许（针对链尾）：${viaV2.issues.map((i) => i.code).join(',')}`)
+    // 不存在的 factId → NOT_FOUND（区别于"历史 revision 误判"）
+    const missing = await facts.resolveChainHead(db, 'b3-f04-ghost')
+    assert(!missing.ok && missing.issues.some((i) => i.code === 'FACT_NOT_FOUND'), '不存在的 factId 应 FACT_NOT_FOUND')
+    // 同事务视图：inTransaction=true 时不嵌套事务，仍可正确解析
+    const inTxDecision = await withFactTransaction(db, (tx) =>
+      identity.authorizeWrite({
+        db: tx.db,
+        token: confirmer.token,
+        at: T + 2000,
+        action: 'fact.confirm',
+        equipmentId: 'b3-eq-a1',
+        fact: { status: 'CONFIRMED', recordedBy: 'b3-f04-rec', confirmedBy: 'b3-f04-conf' },
+        chainFactId: 'b3-f04-v1',
+        inTransaction: true,
+      }),
+    )
+    assert(inTxDecision.ok, `受控事务内（inTransaction=true）应可正常判定：${inTxDecision.issues.map((i) => i.code).join(',')}`)
+  }
+  return '双方言：v1/v2/v3 均解析到链尾 v3（root=v1, r3）；历史 revision 不独立确认；不存在则 NOT_FOUND；事务内复用正常'
+})
+
+await scenario('K', 'B3-27', 'F03/F04 链尾摘要被篡改 → 确认 fail-closed（AUTH_CHAIN_FACT_UNREADABLE）', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await resetAll()
+    await seedHierarchy(db)
+    const confirmer = await seedPrincipal(db, 'b3-f04b-conf')
+    await grant(db, { grantId: 'g-f04b', subject: 'b3-f04b-conf', role: 'confirmer', scopeKind: 'EQUIPMENT', scopeId: 'b3-eq-a1' })
+    await seedPrincipal(db, 'b3-f04b-rec')
+    await seedDraftChain(db, { factId: 'b3-f04b-chain', equipmentId: 'b3-eq-a1', recordedBy: 'b3-f04b-rec' })
+    const before = await factCount(db)
+    // 直接改库内 payload（模拟历史被改写）
+    await db.run("UPDATE business_fact SET payload_json = ? WHERE fact_id = 'b3-f04b-chain'", ['{"quantity":999,"unit":"pcs","countSlotId":"S1"}'])
+    const tampered = await identity.authorizeWrite({
+      db,
+      token: confirmer.token,
+      at: T + 1000,
+      action: 'fact.confirm',
+      equipmentId: 'b3-eq-a1',
+      fact: { status: 'CONFIRMED', recordedBy: 'b3-f04b-rec', confirmedBy: 'b3-f04b-conf' },
+      chainFactId: 'b3-f04b-chain',
+    })
+    assert(!tampered.ok, '链尾摘要不符必须 fail-closed')
+    assert(tampered.issues.some((i) => i.code === 'AUTH_CHAIN_FACT_UNREADABLE'), `应标记 AUTH_CHAIN_FACT_UNREADABLE，实际 ${tampered.issues.map((i) => i.code).join(',')}`)
+    assertEq(await factCount(db), before, `${db.dialect}: 不可读时不得新增 revision`)
+
+    // 另一路径：锚点（历史 revision v1）被篡改、链尾 v2 完好 —— 用 v1 发起确认也必须 fail-closed
+    await db.run("UPDATE business_fact SET payload_json = ? WHERE fact_id = 'b3-f04b-chain'", ['{"quantity":10,"unit":"pcs","countSlotId":"S1"}'])
+    await withFactTransaction(db, async (tx) => {
+      const v2 = await facts.submit(tx, {
+        fact: factEnvelope({
+          factId: 'b3-f04b-chain-r2',
+          idempotencyKey: 'b3-f04b-chain-r2',
+          revision: 2,
+          replacesFactId: 'b3-f04b-chain',
+          recordedBy: 'b3-f04b-rec',
+          status: 'DRAFT',
+          confirmedBy: null,
+          confirmedAt: null,
+          payload: { quantity: 11, unit: 'pcs', countSlotId: 'S1' },
+        }),
+        expectedRevision: 1,
+      })
+      assert(v2.ok, `v2 失败：${v2.issues.map((i) => i.code).join(',')}`)
+    })
+    // 先篡改历史 v1（链尾 v2 仍完好）
+    await db.run("UPDATE business_fact SET payload_json = ? WHERE fact_id = 'b3-f04b-chain'", ['{"quantity":777,"unit":"pcs","countSlotId":"S1"}'])
+    const beforeAnchor = await factCount(db)
+    const anchorTampered = await identity.authorizeWrite({
+      db,
+      token: confirmer.token,
+      at: T + 2000,
+      action: 'fact.confirm',
+      equipmentId: 'b3-eq-a1',
+      fact: { status: 'CONFIRMED', recordedBy: 'b3-f04b-rec', confirmedBy: 'b3-f04b-conf' },
+      chainFactId: 'b3-f04b-chain', // 锚点 = 被篡改的 v1（历史 revision）
+    })
+    assert(!anchorTampered.ok, '锚点摘要不符必须 fail-closed（不得因链尾完好而放行）')
+    assert(
+      anchorTampered.issues.some((i) => i.code === 'AUTH_CHAIN_FACT_UNREADABLE'),
+      `应标记 AUTH_CHAIN_FACT_UNREADABLE，实际 ${anchorTampered.issues.map((i) => i.code).join(',')}`,
+    )
+    assertEq(await factCount(db), beforeAnchor, `${db.dialect}: 锚点不可读时不得新增 revision`)
+  }
+  return '双方言：链尾摘要不符 / 锚点(历史 revision)摘要不符 → AUTH_CHAIN_FACT_UNREADABLE，零写入'
+})
+
+/* ================================================================== */
 /* 报告                                                               */
 /* ================================================================== */
 
@@ -1209,7 +1519,21 @@ writeFileSync(
 | **F01** | \`authorizeWrite(fact.submit)\` 只校验 \`recordedBy\`，recorder 自填他人 \`confirmedBy\` 即可直送 CONFIRMED；\`revise\` 也能升级 | submit/revise **只允许 DRAFT**（\`confirmedBy\` 必为 null），CONFIRMED → \`AUTH_CONFIRMATION_REQUIRED\` 且零写入；CONFIRMED 仅经 confirm/reject，\`confirmedBy\` 必须等于认证主体，链上 \`recordedBy\` 从 \`business_fact\` 链尾读取（客户端声明忽略），\`recordedBy===confirmedBy\` → \`AUTH_DUTY_SEPARATION\` |
 | **F02** | \`authenticate({gate:{databaseName}})\` 库名由调用方填写 → 可伪造骗取 \`test:*\`；\`authorize()\` 接受任意构造 actor | \`describeDatabaseIdentity(db)\` 从**当前连接**只读派生（PG \`current_database()\`；SQLite \`PRAGMA database_list\` + 符号链接解析判临时目录），身份带模块私有 brand（伪造 → \`AUTH_TEST_GATE_INVALID\`）；运行开关只来自受控环境；actor 由 \`authenticate()\` 签发并带 brand（伪造 → \`AUTH_ACTOR_UNTRUSTED\`）；\`authenticatedAt !== at\` → \`AUTH_STALE_ACTOR\`；SQLite 许可边界＝临时库 |
 
-### 反例证据（本轮新增）
+### 复审收口（F03 / F04）
+
+| 项 | 修正 |
+| --- | --- |
+| **F03** 确认目标绑定 | confirm/reject 用 \`resolveChainHead()\` 从**数据库**解析真实目标链（factId/rootFactId/revision/equipmentId/kind/status/recordedBy），授权按**库内 \`equipmentId\`**；客户端声明不一致 → \`AUTH_TARGET_MISMATCH\`；链尾非 \`DRAFT\` → \`AUTH_TARGET_STATE_INVALID\`；目标缺失/不可读 → \`AUTH_CHAIN_FACT_NOT_FOUND\`/\`AUTH_CHAIN_FACT_UNREADABLE\`；职责分离以库内 \`recordedBy\` 为准 |
+| **F04** 修订链解析 | \`chainFactId\` = 任意有效 \`fact_id\`（含历史 revision）：先 \`fact_id → root_fact_id\`，再取**当前链尾**（\`isChainHead\` 标识）；授权与确认始终落在链尾，不得对旧 revision 独立确认；非受控事务时读取与判定在同一事务视图完成（\`inTransaction\` 复用调用方事务） |
+
+| 编号 | 反例 | 断言 |
+| --- | --- | --- |
+| B3-24 | 仅设备 A confirmer 权限，声明设备 A、目标链在设备 B（并伪造 \`recordedBy\`） | \`AUTH_TARGET_MISMATCH\` 且零新行；伪造不改结论；声明一致但无权限 → \`AUTH_SCOPE_FORBIDDEN\`；同设备放行 |
+| B3-25 | \`CONFIRMED\` 重复确认 / \`REJECTED\` 链尾（confirm+reject） / 目标不存在 | \`AUTH_TARGET_STATE_INVALID\` / \`AUTH_CHAIN_FACT_NOT_FOUND\` |
+| B3-26 | v1→v2→v3：分别用 v1/v2/v3 作为 \`chainFactId\` | 均解析到链尾 v3（root=v1, r3）；历史 revision 不误判不存在、也不独立确认；不存在 → \`FACT_NOT_FOUND\` |
+| B3-27 | 链尾摘要被篡改；锚点（历史 revision）被篡改而链尾完好 | 两路径均 \`AUTH_CHAIN_FACT_UNREADABLE\`，零写入 |
+
+### 反例证据（F01/F02 轮次）
 
 | 编号 | 反例 | 断言 |
 | --- | --- | --- |

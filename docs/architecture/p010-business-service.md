@@ -615,6 +615,18 @@ interface BusinessService {
 | 记录角色 | 同主体持多角色不豁免：判定基于主体身份，不基于当前使用的角色 |
 | 与 W5-A 原文的关系 | W5-A §4.2 的 `POST /business/facts` 允许 `status` DRAFT/CONFIRMED —— **本契约收紧为仅 DRAFT**；直接提交 CONFIRMED 的路径在可验证的独立确认流程落地前**不开放** |
 
+**确认目标解析（F03/F04 冻结语义）**
+
+| 项 | 规则 |
+| --- | --- |
+| `chainFactId` 语义 | **任意有效 `fact_id`**（含历史 revision）。服务端先按 `fact_id` 定位 `root_fact_id`，再读取该 root 的**当前链尾**；**不得**把任意 factId 直接当作 `rootFactId` |
+| 目标视图 | 由库内解析得到 `factId / rootFactId / revision / equipmentId / kind / status / recordedBy`；客户端不得自带这些真值 |
+| 授权范围 | 一律按**库内 `equipmentId`** 判定；客户端声明的 `equipmentId` 仅用于一致性核对，不一致 → `AUTH_TARGET_MISMATCH` |
+| 状态门禁 | 目标链尾必须为 `DRAFT`；已 `CONFIRMED` / `REJECTED` / `SUPERSEDED` → `AUTH_TARGET_STATE_INVALID`（禁止重复确认/拒绝） |
+| 历史 revision | 允许传入历史 `fact_id` 作为"定位锚点"，但**授权与确认始终作用于当前链尾**；不得对旧 revision 独立确认 |
+| 不可读 | 目标不存在 → `AUTH_CHAIN_FACT_NOT_FOUND`；锚点或链尾 Envelope/摘要校验失败 → `AUTH_CHAIN_FACT_UNREADABLE` |
+| 一致性 | 非受控事务调用时，链解析 + 授权读 + 职责分离在**同一事务视图**内完成（`inTransaction=true` 时复用调用方事务） |
+
 ### 4.4 权限矩阵
 
 | 角色 | 事实提交 | 确认/拒绝 | 修订 | 策略发布 | 评价落库 | 只读查询 | 周期确认 |

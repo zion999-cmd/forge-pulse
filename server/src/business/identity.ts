@@ -18,6 +18,10 @@
  */
 
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import {
+  BusinessFactRepository,
+  createNodeDigestProvider,
+} from './factRepository'
 import { realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { resolve } from 'node:path'
@@ -73,6 +77,9 @@ export type AuthzErrorCode =
   | 'AUTH_DUTY_SEPARATION'
   | 'AUTH_CONFIRMATION_REQUIRED'
   | 'AUTH_CHAIN_FACT_NOT_FOUND'
+  | 'AUTH_CHAIN_FACT_UNREADABLE'
+  | 'AUTH_TARGET_MISMATCH'
+  | 'AUTH_TARGET_STATE_INVALID'
   | 'AUTH_TEST_GATE_INVALID'
 
 export interface AuthzIssue {
@@ -287,6 +294,13 @@ interface GrantRow {
 /* ------------------------------------------------------------------ */
 
 export class IdentityRepository {
+  private readonly facts: BusinessFactRepository
+
+  constructor(deps: { facts?: BusinessFactRepository } = {}) {
+    // F03/F04：确认目标解析复用 B2 仓储的链尾解析与完整性校验（不写平行查询）
+    this.facts = deps.facts ?? new BusinessFactRepository(createNodeDigestProvider())
+  }
+
   /* ---------------- 主体 ---------------- */
 
   async createPrincipal(
@@ -639,49 +653,136 @@ export class IdentityRepository {
   }
 
   /**
-   * **组合入口**（供 B4/B6/B7 复用）：认证 → 授权 → 状态/身份/职责分离校验，一次完成。
+   * **组合入口**（供 B4/B6/B7 复用）：认证 → 目标解析 → 授权 → 状态/身份/职责分离校验。
    *
-   * **F01：CONFIRMED 事实不得由提交/修订路径产生**
-   *  - `fact.submit` / `fact.revise` **只允许 DRAFT**（`confirmedBy=null`）；
-   *    任何 CONFIRMED → `AUTH_CONFIRMATION_REQUIRED`（必须走独立确认流程）。
-   *  - `fact.confirm` / `fact.reject` 才允许 CONFIRMED：`confirmedBy` 必须等于**本次认证主体**，
-   *    且链上 `recordedBy` 必须**从数据库读**（`chainFactId` 指向链尾；忽略任何客户端声明的 recordedBy）。
-   *  - 因此 recorder 无法通过"填写他人 confirmedBy"直送 CONFIRMED；同主体多角色也因职责分离被拒。
+   * **F01**：`fact.submit` / `fact.revise` **只允许 DRAFT**；CONFIRMED 只能经 confirm/reject 产生。
+   * **F03**：confirm/reject 的目标**必须从数据库解析真实事实链**——
+   *   - 用 `resolveChainHead()` 按 factId 定位 root 再取链尾（F04），取得
+   *     `factId/rootFactId/revision/equipmentId/kind/status/recordedBy`；
+   *   - **授权范围以库内 `equipmentId` 判定**（客户端 `equipmentId` 只用于一致性核对）；
+   *   - 客户端声明设备与库内不一致 → `AUTH_TARGET_MISMATCH`（不返回 ok）；
+   *   - 链尾必须是可确认状态（`DRAFT`），否则 `AUTH_TARGET_STATE_INVALID`（禁止重复确认/拒绝）；
+   *   - 目标缺失/不可读/摘要校验失败 → `AUTH_CHAIN_FACT_NOT_FOUND` / `AUTH_CHAIN_FACT_UNREADABLE`（fail-closed）；
+   *   - 职责分离以**库内 `recordedBy`** 为准。
+   * **F04**：`chainFactId` 可为**任意有效 factId**（含历史 revision）；内部解析到当前链尾，
+   *   不得对旧 revision 独立确认；`inTransaction` 为 false 时，解析/授权/职责分离在**同一事务视图**内完成。
    */
   async authorizeWrite(input: {
     db: SqlDatabase
     token: string
     at: number
     action: Extract<BusinessAction, 'fact.submit' | 'fact.revise' | 'fact.confirm' | 'fact.reject' | 'policy.publish' | 'metric.persist' | 'cycle.confirm'>
+    /** 提交/修订的目标设备；confirm/reject 时仅用于与库内真值核对 */
     equipmentId: string
     fact: {
       status: 'DRAFT' | 'CONFIRMED' | 'SUPERSEDED' | 'REJECTED'
       recordedBy: string
       confirmedBy: string | null
     }
-    /** confirm / reject 必填：链上当前事实 ID（recordedBy 由服务端从库读取） */
+    /** confirm / reject 必填：任意有效 factId（历史 revision 亦可，内部解析到链尾） */
     chainFactId?: string
     runtime?: TestGateRuntimeConfig
+    /** 调用方已在受控事务内时置 true，避免嵌套事务（复用同一事务视图） */
+    inTransaction?: boolean
   }): Promise<AuthzDecision> {
-    const auth = await this.authenticate(input.db, { token: input.token, at: input.at, runtime: input.runtime })
-    if (!auth.actor) return { ok: false, actor: null, via: null, issues: auth.issues }
-    const decision = await this.authorize(input.db, {
-      actor: auth.actor,
-      action: input.action,
-      equipmentId: input.equipmentId,
-      at: input.at,
-    })
-    if (!decision.ok) return decision
+    const run = async (db: SqlDatabase): Promise<AuthzDecision> => {
+      const auth = await this.authenticate(db, { token: input.token, at: input.at, runtime: input.runtime })
+      if (!auth.actor) return { ok: false, actor: null, via: null, issues: auth.issues }
+      const actor = auth.actor
 
-    const denyWith = (issue: AuthzIssue): AuthzDecision => ({ ok: false, actor: auth.actor, via: decision.via, issues: [issue] })
+      // ---------- confirm / reject：目标以数据库真值为准（F03/F04） ----------
+      if (input.action === 'fact.confirm' || input.action === 'fact.reject') {
+        const denyWith = (issue: AuthzIssue, via: AuthzDecision['via'] = null): AuthzDecision => ({
+          ok: false,
+          actor,
+          via,
+          issues: [issue],
+        })
+        if (input.fact.confirmedBy !== actor.subject) {
+          return denyWith({
+            code: 'AUTH_ACTOR_MISMATCH',
+            path: 'confirmedBy',
+            message: `确认人 ${String(input.fact.confirmedBy)} 与认证主体 ${actor.subject} 不一致（禁止冒充他人确认）`,
+          })
+        }
+        if (!input.chainFactId) {
+          return denyWith({ code: 'AUTH_CHAIN_FACT_NOT_FOUND', path: 'chainFactId', message: '确认/拒绝必须指定目标事实 ID' })
+        }
+        const resolved = await this.facts.resolveChainHead(db, input.chainFactId)
+        if (!resolved.ok || resolved.head === null) {
+          // 只有"内容不可信/不可读"才归为 UNREADABLE；其余（不存在）归 NOT_FOUND
+          const unreadable = resolved.issues.some(
+            (issue) => (issue.code as string) === 'FACT_CONTENT_TAMPERED' || (issue.code as string) === 'FACT_WRITE_INTEGRITY_FAILED',
+          )
+          return denyWith({
+            code: unreadable ? 'AUTH_CHAIN_FACT_UNREADABLE' : 'AUTH_CHAIN_FACT_NOT_FOUND',
+            path: 'chainFactId',
+            message: `目标事实链不可用：${resolved.issues.map((issue) => issue.code).join(',') || '未知原因'}`,
+          })
+        }
+        const head = resolved.head
+        // 客户端声明设备必须与库内真值一致（不一致即拒绝）
+        if (input.equipmentId !== head.equipmentId) {
+          return denyWith({
+            code: 'AUTH_TARGET_MISMATCH',
+            path: 'equipmentId',
+            message: `声明设备 ${input.equipmentId} 与目标事实链设备 ${head.equipmentId} 不一致（授权以库内真值为准）`,
+          })
+        }
+        // 授权以库内 equipmentId 判定（不用客户端声明值）
+        const decision = await this.authorize(db, {
+          actor,
+          action: input.action,
+          equipmentId: head.equipmentId,
+          at: input.at,
+        })
+        if (!decision.ok) return decision
+        // 状态必须允许确认/拒绝（DRAFT）；已确认/已拒绝/已取代不得重复操作
+        if (head.status !== 'DRAFT') {
+          return {
+            ok: false,
+            actor,
+            via: decision.via,
+            issues: [
+              {
+                code: 'AUTH_TARGET_STATE_INVALID',
+                path: 'status',
+                message: `目标链尾 ${head.factId}@r${head.revision} 状态为 ${head.status}，只有 DRAFT 允许确认/拒绝`,
+              },
+            ],
+          }
+        }
+        // 职责分离以库内 recordedBy 为准
+        if (head.recordedBy === actor.subject) {
+          return {
+            ok: false,
+            actor,
+            via: decision.via,
+            issues: [
+              {
+                code: 'AUTH_DUTY_SEPARATION',
+                path: 'confirmedBy',
+                message: '录入人不得确认自己录入的事实（职责分离；多角色不构成豁免）',
+              },
+            ],
+          }
+        }
+        return { ...decision, actor }
+      }
 
-    // 非事实写入动作：只校验认证与授权（不涉及事实状态/身份字段）
-    if (input.action === 'policy.publish' || input.action === 'metric.persist' || input.action === 'cycle.confirm') {
-      return { ...decision, actor: auth.actor }
-    }
-
-    // F01-1/2：提交与修订只允许 DRAFT；CONFIRMED 必须走独立确认流程
-    if (input.action === 'fact.submit' || input.action === 'fact.revise') {
+      // ---------- 其余动作：按声明设备授权 ----------
+      const decision = await this.authorize(db, {
+        actor,
+        action: input.action,
+        equipmentId: input.equipmentId,
+        at: input.at,
+      })
+      if (!decision.ok) return decision
+      if (input.action === 'policy.publish' || input.action === 'metric.persist' || input.action === 'cycle.confirm') {
+        return { ...decision, actor }
+      }
+      const denyWith = (issue: AuthzIssue): AuthzDecision => ({ ok: false, actor, via: decision.via, issues: [issue] })
+      // F01：提交/修订只允许 DRAFT，CONFIRMED 必须走独立确认流程
       if (input.fact.status === 'CONFIRMED') {
         return denyWith({
           code: 'AUTH_CONFIRMATION_REQUIRED',
@@ -690,11 +791,7 @@ export class IdentityRepository {
         })
       }
       if (input.fact.status !== 'DRAFT') {
-        return denyWith({
-          code: 'AUTH_FORBIDDEN',
-          path: 'status',
-          message: `提交/修订只允许 DRAFT，收到 ${input.fact.status}`,
-        })
+        return denyWith({ code: 'AUTH_FORBIDDEN', path: 'status', message: `提交/修订只允许 DRAFT，收到 ${input.fact.status}` })
       }
       if (input.fact.confirmedBy !== null) {
         return denyWith({
@@ -703,43 +800,21 @@ export class IdentityRepository {
           message: 'DRAFT 事实不得携带 confirmedBy（确认必须由独立确认流程写入）',
         })
       }
-      // 录入人必须是认证主体（禁止冒充）
-      if (input.fact.recordedBy !== auth.actor.subject) {
+      if (input.fact.recordedBy !== actor.subject) {
         return denyWith({
           code: 'AUTH_ACTOR_MISMATCH',
           path: 'recordedBy',
-          message: `事实录入人 ${input.fact.recordedBy} 与认证主体 ${auth.actor.subject} 不一致`,
+          message: `事实录入人 ${input.fact.recordedBy} 与认证主体 ${actor.subject} 不一致`,
         })
       }
-      return { ...decision, actor: auth.actor }
+      return { ...decision, actor }
     }
 
-    // confirm / reject：① 确认人必须等于认证主体（禁止冒充）② 链上 recordedBy 必须从库读取（F01-5）
-    if (input.fact.confirmedBy !== auth.actor.subject) {
-      return denyWith({
-        code: 'AUTH_ACTOR_MISMATCH',
-        path: 'confirmedBy',
-        message: `确认人 ${String(input.fact.confirmedBy)} 与认证主体 ${auth.actor.subject} 不一致（禁止冒充他人确认）`,
-      })
+    // F04-5：未在受控事务内时，把"链解析 + 授权读 + 职责分离"放进同一事务视图
+    if (input.inTransaction || (input.action !== 'fact.confirm' && input.action !== 'fact.reject')) {
+      return run(input.db)
     }
-    if (!input.chainFactId) {
-      return denyWith({ code: 'AUTH_CHAIN_FACT_NOT_FOUND', path: 'chainFactId', message: '确认/拒绝必须指定链上事实 ID（不得依赖客户端声明的录入人）' })
-    }
-    const chainRow = await input.db.get<{ fact_id: string; root_fact_id: string; recorded_by: string; confirmed_by: string | null }>(
-      'SELECT fact_id, root_fact_id, recorded_by, confirmed_by FROM business_fact WHERE root_fact_id = ? ORDER BY revision DESC LIMIT 1',
-      [input.chainFactId],
-    )
-    if (!chainRow) {
-      return denyWith({ code: 'AUTH_CHAIN_FACT_NOT_FOUND', path: 'chainFactId', message: `链 ${input.chainFactId} 不存在` })
-    }
-    if (chainRow.recorded_by === auth.actor.subject) {
-      return denyWith({
-        code: 'AUTH_DUTY_SEPARATION',
-        path: 'confirmedBy',
-        message: '录入人不得确认自己录入的事实（职责分离；多角色不构成豁免）',
-      })
-    }
-    return { ...decision, actor: auth.actor }
+    return input.db.transaction((tx) => run(tx))
   }
 
   /**

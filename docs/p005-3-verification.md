@@ -1,6 +1,6 @@
 # P005.3 验证记录（Observability / Replay / Recovery）
 
-- 执行时间：2026-12-01T14:10:15.733Z
+- 执行时间：2026-12-01T14:21:34.513Z
 - 结果：**26/26 项通过**
 - 复现命令：`npm run verify:p005.3`
 - 环境：真实 PostgreSQL 16（forgepulse_test）+ 真实子进程 API + 真实 Collector/Queue
@@ -12,7 +12,7 @@
 | O3 | Collector 指标：轮询失败、队列积压与恢复可观测 | 通过 | 投递失败 → 队列保留 1 条、retry=1、unacked=1；轮询失败 2/2 |
 | O4 | 数据库异常：只读越权被拒绝且可分类定位 | 通过 | 写操作被拒绝（cannot execute CREATE TABLE in a read-on…），分类 DB_TX_FAILED，指标 dbQueryFailed=1 |
 | O5 | 无采集健康记录 → unknown（不伪造 online/good），采集后转 known | 通过 | 无记录 → unknown/unknown（acquisition.ok=false）；摄入后 known；断线后 offline/unhealthy |
-| R1 | 相同输入重复 Replay：报告摘要与结果指纹完全一致 | 通过 | 两次 Replay digest=8171d51d631f8042，周期指纹一致（2 个周期） |
+| R1 | 相同输入重复 Replay：报告摘要与结果指纹完全一致 | 通过 | 两次 Replay digest=5588c802f43344e0，周期指纹一致（2 个周期） |
 | R2 | Replay 使用历史规则版本，不漂移到当前版本 | 通过 | 规则版本 PRESS-RULE-v1 / PRESS-RULE-v2；与线上周期完全匹配（2） |
 | R3 | 规则 A/B 对照：差异明确且原始事实不变 | 通过 | v1/v2 差异 1 项（status: anomaly → ok）；事实未变 |
 | R4 | 跨通信缺口的 Replay：不虚构完整周期 | 通过 | 缺口周期 1 个 → incomplete/bad（未虚构 ok 周期） |
