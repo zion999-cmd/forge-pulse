@@ -213,6 +213,17 @@ interface Authorization {
   policyRef: { policyId: string; version: string } | null
 }
 
+/**
+ * 决策 2 的公开判定：某条标准节拍事实是否获得「可验证来源绑定 + 业务批准」。
+ * W4 用它计算节拍版本边界（与 `resolveIdealCycle()` 内部完全同一套判定）。
+ */
+export function isIdealCycleAuthorized(
+  fact: BusinessFactEnvelope,
+  policy: IdealCycleApprovalPolicy | null | undefined,
+): boolean {
+  return authorizeIdealCycle(fact, policy).ok
+}
+
 /** 判定某条标准节拍事实是否获得「可验证来源绑定 + 业务批准」（决策 2） */
 function authorizeIdealCycle(
   fact: BusinessFactEnvelope,

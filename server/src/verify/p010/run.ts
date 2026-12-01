@@ -9,13 +9,21 @@ import { resolve } from 'node:path'
 import { createHash } from 'node:crypto'
 import {
   FactLedger,
+  OEE_FORMULA,
+  OEE_REASON,
   aggregateProduction,
   aggregateQuality,
+  buildProductionCountConfirmation,
   candidatesToProduction,
+  evaluateOee,
   resolveIdealCycle,
   resolveProductionContext,
   type CycleCandidate,
+  type CycleConfirmationMapping,
+  type EvaluateOeeInput,
   type IdealCycleApprovalPolicy,
+  type OeeEstimationPolicy,
+  type ShiftOccurrence,
   deriveDowntimeCandidates,
   deriveOperatingState,
   detectOccurrenceOverlaps,
@@ -1475,6 +1483,683 @@ await scenario('W3', 'W3-24', 'F04 保留既有规则：槽相加/幂等/DRAFT�
   return '同键同内容=7；同键异内容冲突；DRAFT 不覆盖 v1；冲突不出部分和；跨槽仍相加'
 })
 
+/* ================================================================== */
+/* W4 · OEE readiness / 指标计算 / 输入快照与可复算性                 */
+/* ================================================================== */
+
+const W4_T = 4_000_000
+const W4_HOUR = 3_600_000
+const W4_WINDOW = { from: W4_T, to: W4_T + W4_HOUR }
+
+const w4Occurrence = (from = W4_T, to = W4_T + W4_HOUR, occurrenceId = 'w4-occ-1'): ShiftOccurrence => ({
+  occurrenceId,
+  templateId: 'w4-tpl-1',
+  scopeId: 'eq-1',
+  startAt: from,
+  endAt: to,
+  breaks: [],
+  invalidBreaks: [],
+  crossesMidnight: false,
+})
+
+/** 决策 2：标准节拍来源绑定 + 业务批准 */
+const w4ApprovalPolicy = (): IdealCycleApprovalPolicy => ({
+  policyId: 'w4-std-approval',
+  version: 'v1',
+  status: 'APPROVED',
+  approvedBy: 'plant-owner',
+  approvedAt: W4_T,
+  bindings: [{ source: 'MANUAL', sourceRef: 'std-sheet-1', approvalRef: 'APR-STD-1' }],
+})
+
+const w4Context = (factId: string, productRef: string, workOrderRef: string, from: number, to: number) =>
+  fact({
+    factId,
+    idempotencyKey: `${factId}-key`,
+    kind: 'production.context',
+    payload: { productRef, workOrderRef },
+    source: 'MANUAL',
+    sourceRef: 'wo-sheet-1',
+    effectiveFrom: from,
+    effectiveTo: to,
+  })
+
+const w4Standard = (factId: string, productRef: string, idealCycleMs: number, from: number, to: number) =>
+  fact({
+    factId,
+    idempotencyKey: `${factId}-key`,
+    kind: 'ideal.cycle',
+    payload: { productRef, idealCycleMs, unit: 'ms', approvedBy: 'process-owner' },
+    source: 'MANUAL',
+    sourceRef: 'std-sheet-1',
+    effectiveFrom: from,
+    effectiveTo: to,
+  })
+
+const w4State = (factId: string, state: string, from: number, to: number) =>
+  fact({
+    factId,
+    idempotencyKey: `${factId}-key`,
+    kind: 'operating.state',
+    payload: { state },
+    source: 'PLC',
+    sourceRef: 'plc-1',
+    effectiveFrom: from,
+    effectiveTo: to,
+    confirmedBy: 'test:supervisor',
+  })
+
+const w4Count = (
+  factId: string,
+  quantity: number,
+  from: number,
+  to: number,
+  slotId = 'w4-slot-1',
+  extra: Partial<BusinessFactEnvelope> = {},
+) =>
+  fact({
+    factId,
+    idempotencyKey: `${factId}-key`,
+    kind: 'production.count',
+    payload: { quantity, unit: 'pcs', countSlotId: slotId },
+    effectiveFrom: from,
+    effectiveTo: to,
+    ...extra,
+  })
+
+const w4Quality = (factId: string, good: number, scrap: number, rework: number, total: number, from: number, to: number) =>
+  fact({
+    factId,
+    idempotencyKey: `${factId}-key`,
+    kind: 'quality.count',
+    payload: { good, scrap, rework, total, countSlotId: 'w4-q-slot-1' },
+    effectiveFrom: from,
+    effectiveTo: to,
+  })
+
+/** 基线：1h 班次（无休息）、RUNNING 3000s + STOPPED 600s、节拍 1000ms/pcs、产量 2700、良品 2600 */
+const w4Baseline = (): BusinessFactEnvelope[] => [
+  w4Context('w4-ctx-1', 'P-1', 'WO-1', W4_T, W4_T + W4_HOUR),
+  w4Standard('w4-std-1', 'P-1', 1000, W4_T, W4_T + W4_HOUR),
+  w4State('w4-state-run', 'RUNNING', W4_T, W4_T + 3_000_000),
+  w4State('w4-state-stop', 'STOPPED', W4_T + 3_000_000, W4_T + W4_HOUR),
+  w4Count('w4-count-1', 2700, W4_T, W4_T + W4_HOUR),
+  w4Quality('w4-q-1', 2600, 100, 0, 2700, W4_T, W4_T + W4_HOUR),
+]
+
+const w4Evaluate = (facts: readonly BusinessFactEnvelope[], overrides: Partial<EvaluateOeeInput> = {}) =>
+  evaluateOee({
+    equipmentId: 'eq-1',
+    window: W4_WINDOW,
+    evaluationAt: W4_T + W4_HOUR,
+    facts,
+    occurrences: [w4Occurrence()],
+    policies: { approval: w4ApprovalPolicy() },
+    digest: digestProvider,
+    ...overrides,
+  })
+
+const assertApprox = (actual: number | null, expected: number, label: string, eps = 1e-9): void => {
+  assert(actual !== null && Math.abs(actual - expected) <= eps, `${label}：期望 ${expected}，实际 ${String(actual)}`)
+}
+
+await scenario('W4', 'W4-1', '四态 readiness：完整输入 → A/P/Q/OEE 均 READY', () => {
+  const evaluation = w4Evaluate(w4Baseline())
+  for (const key of ['availability', 'performance', 'quality', 'oee'] as const) {
+    const metric = evaluation.metrics[key]
+    assert(metric.readiness === 'READY', `${key} 应 READY，实际 ${metric.readiness}：${metric.reasonCodes.join(',')}`)
+    assert(metric.value !== null, `${key} 应有数值`)
+    assert(metric.definitionVersion === OEE_FORMULA.definitionVersion, `${key} 公式版本应为 ${OEE_FORMULA.definitionVersion}`)
+    assert(metric.reasonCodes.length === 0, `${key} 不应有 reason code：${metric.reasonCodes.join(',')}`)
+    assert(metric.requiredInputs.length > 0, `${key} 必须声明 requiredInputs`)
+    assert(metric.missingInputs.length === 0, `${key} 不应有 missingInputs`)
+    assert(/^[0-9a-f]{64}$/.test(metric.inputDigest), `${key} inputDigest 应为 SHA-256`)
+    assert(/^[0-9a-f]{64}$/.test(metric.resultDigest), `${key} resultDigest 应为 SHA-256`)
+    assert(metric.evaluationAt === W4_T + W4_HOUR, `${key} 必须使用显式 evaluationAt`)
+  }
+  return 'A/P/Q/OEE 四态均 READY，公式版本与摘要齐备'
+})
+
+await scenario('W4', 'W4-2', 'A/P/Q/OEE 正常值（含 measures 与分段证据）', () => {
+  const evaluation = w4Evaluate(w4Baseline())
+  assertApprox(evaluation.metrics.availability.value, 3_000_000 / 3_600_000, 'Availability')
+  assertApprox(evaluation.metrics.performance.value, 2_700_000 / 3_000_000, 'Performance')
+  assertApprox(evaluation.metrics.quality.value, 2600 / 2700, 'Quality')
+  assertApprox(
+    evaluation.metrics.oee.value,
+    (3_000_000 / 3_600_000) * (2_700_000 / 3_000_000) * (2600 / 2700),
+    'OEE',
+  )
+  const measures = evaluation.metrics.oee.measures
+  assert(measures.plannedProductionMs === 3_600_000, `planned=${String(measures.plannedProductionMs)}`)
+  assert(measures.runTimeMs === 3_000_000, `runTime=${String(measures.runTimeMs)}`)
+  assert(measures.unverifiedMs === 0, `unverified=${String(measures.unverifiedMs)}`)
+  assert(measures.idealProductionMs === 2_700_000, `ideal=${String(measures.idealProductionMs)}`)
+  assert(measures.productionTotalCount === 2700, `productionTotal=${String(measures.productionTotalCount)}`)
+  assert(measures.qualityGoodCount === 2600 && measures.qualityTotalCount === 2700, 'quality 计数')
+  assert(measures.estimated === false && measures.uncertainty === null, 'READY 不得标记估算')
+  assert(evaluation.segments.length === 1, `分段数 ${evaluation.segments.length}`)
+  const segment = evaluation.segments[0]
+  assert(segment.productRef === 'P-1' && segment.workOrderRef === 'WO-1', '分段必须带产品/工单上下文')
+  assert(segment.idealCycleMs === 1000 && segment.productionTotal === 2700, '分段节拍/产量')
+  assert(segment.standardApprovalRef === 'APR-STD-1', '分段必须带标准节拍批准引用')
+  assert(evaluation.basis.statisticalBasis === 'PLANNED_PRODUCTION', '统计基应为计划生产区间')
+  return 'A=0.8333 P=0.9 Q=0.9630 OEE=0.7222；分段带产品/工单/节拍批准'
+})
+
+await scenario('W4', 'W4-3', '缺班次 → Availability/Performance INSUFFICIENT_DATA，Quality 独立可用', () => {
+  const evaluation = w4Evaluate(w4Baseline(), { occurrences: [] })
+  const availability = evaluation.metrics.availability
+  assert(availability.readiness === 'INSUFFICIENT_DATA' && availability.value === null, '缺班次不得产出 Availability')
+  assert(availability.reasonCodes.includes(OEE_REASON.SHIFT_MISSING), `应标记 SHIFT_MISSING：${availability.reasonCodes.join(',')}`)
+  assert(availability.missingInputs.includes('plannedProduction'), 'missingInputs 应含 plannedProduction')
+  assert(evaluation.metrics.performance.readiness === 'INSUFFICIENT_DATA', 'Performance 也应不可用')
+  assert(evaluation.metrics.quality.readiness === 'READY', 'Quality 不依赖班次，应仍 READY')
+  assert(evaluation.metrics.oee.readiness === 'INSUFFICIENT_DATA' && evaluation.metrics.oee.value === null, 'OEE 不得生成数值')
+  return '缺班次 → A/P/OEE 不可用；Q 独立 READY（因子 readiness 分离）'
+})
+
+await scenario('W4', 'W4-4', '缺标准节拍 → Performance INSUFFICIENT_DATA（不默认节拍）', () => {
+  const facts = w4Baseline().filter((entry) => entry.kind !== 'ideal.cycle')
+  const evaluation = w4Evaluate(facts)
+  const performance = evaluation.metrics.performance
+  assert(performance.readiness === 'INSUFFICIENT_DATA' && performance.value === null, '缺节拍不得产出 Performance')
+  assert(performance.reasonCodes.includes(OEE_REASON.IDEAL_CYCLE_MISSING), `应标记 IDEAL_CYCLE_MISSING：${performance.reasonCodes.join(',')}`)
+  assert(performance.missingInputs.includes('idealCycle'), 'missingInputs 应含 idealCycle')
+  assert(evaluation.metrics.availability.readiness === 'READY', 'Availability 不受节拍影响')
+  assert(evaluation.metrics.oee.value === null, 'OEE 不得生成数值')
+  return '缺节拍 → Performance 不可用（无默认节拍）；A 保持 READY'
+})
+
+await scenario('W4', 'W4-5', '缺正式产量 → Performance INSUFFICIENT_DATA（不用周期数补）', () => {
+  const facts = w4Baseline().filter((entry) => entry.kind !== 'production.count')
+  const evaluation = w4Evaluate(facts)
+  const performance = evaluation.metrics.performance
+  assert(performance.readiness === 'INSUFFICIENT_DATA', `缺产量不得产出 Performance：${performance.reasonCodes.join(',')}`)
+  assert(performance.reasonCodes.includes(OEE_REASON.PRODUCTION_COUNT_MISSING), 'should PRODUCTION_COUNT_MISSING')
+  assert(performance.missingInputs.includes('productionCount'), 'missingInputs 应含 productionCount')
+  assert(evaluation.metrics.quality.readiness === 'READY', 'Quality 不受产量事实影响')
+  return '缺产量 → Performance 不可用（周期候选不能顶替正式产量）'
+})
+
+await scenario('W4', 'W4-6', '缺质量 → Quality INSUFFICIENT_DATA，A 仍 READY，OEE 不可用', () => {
+  const facts = w4Baseline().filter((entry) => entry.kind !== 'quality.count')
+  const evaluation = w4Evaluate(facts)
+  const quality = evaluation.metrics.quality
+  assert(quality.readiness === 'INSUFFICIENT_DATA' && quality.value === null, '缺质量不得产出 Quality')
+  assert(quality.reasonCodes.includes(OEE_REASON.QUALITY_COUNT_MISSING), `应标记 QUALITY_COUNT_MISSING：${quality.reasonCodes.join(',')}`)
+  assert(quality.missingInputs.includes('qualityCount'), 'missingInputs 应含 qualityCount')
+  assert(evaluation.metrics.availability.readiness === 'READY', 'Availability 应仍 READY（可单独发布）')
+  assert(evaluation.metrics.oee.readiness === 'INSUFFICIENT_DATA' && evaluation.metrics.oee.value === null, 'OEE 不得生成数值')
+  assert(evaluation.metrics.oee.reasonCodes.includes(OEE_REASON.OEE_FACTOR_UNAVAILABLE), 'OEE 应说明因子不可用')
+  return '缺质量 → Q/OEE 不可用，A 单独 READY（V05）'
+})
+
+await scenario('W4', 'W4-7', 'UNKNOWN 运行状态 → Run Time 不可验证（不假定正常运行）', () => {
+  // 后 600s 没有任何状态事实 → UNKNOWN
+  const facts = w4Baseline().filter((entry) => entry.factId !== 'w4-state-stop')
+  const evaluation = w4Evaluate(facts)
+  const availability = evaluation.metrics.availability
+  assert(availability.readiness === 'INSUFFICIENT_DATA' && availability.value === null, '不可验证区间不得产出 Availability')
+  assert(availability.reasonCodes.includes(OEE_REASON.RUN_TIME_UNVERIFIED), `应标记 RUN_TIME_UNVERIFIED：${availability.reasonCodes.join(',')}`)
+  assert(availability.measures.unverifiedMs === 600_000, `unverified=${String(availability.measures.unverifiedMs)}`)
+  assert(evaluation.snapshot.unverifiedIntervals.length === 1, '快照应记录不可验证区间')
+  assert(evaluation.snapshot.unverifiedIntervals[0].to - evaluation.snapshot.unverifiedIntervals[0].from === 600_000, '不可验证区间长度应为 600s')
+  return 'UNKNOWN 区间 → Run Time 不可验证（600s），不假定运行'
+})
+
+await scenario('W4', 'W4-8', '采集缺口 → 不可验证 + DATA_GAP_PRESENT', () => {
+  const gaps = [{ fromAt: W4_T + 1_000_000, toAt: W4_T + 1_300_000 }]
+  const evaluation = w4Evaluate(w4Baseline(), { gaps })
+  const availability = evaluation.metrics.availability
+  assert(availability.readiness === 'INSUFFICIENT_DATA' && availability.value === null, '缺口不得产出 Availability')
+  assert(availability.reasonCodes.includes(OEE_REASON.RUN_TIME_UNVERIFIED), '应标记 RUN_TIME_UNVERIFIED')
+  assert(availability.reasonCodes.includes(OEE_REASON.DATA_GAP_PRESENT), `应标记 DATA_GAP_PRESENT：${availability.reasonCodes.join(',')}`)
+  assert(availability.measures.unverifiedMs === 300_000, `unverified=${String(availability.measures.unverifiedMs)}`)
+  return '缺口 300s → 不可验证 + 显式缺口原因'
+})
+
+await scenario('W4', 'W4-9', '停机冲突 → Run Time 不得自行择一（保留双方证据）', () => {
+  const downtime = fact({
+    factId: 'w4-downtime-1',
+    idempotencyKey: 'w4-downtime-1-key',
+    kind: 'downtime.event',
+    payload: { reasonRef: 'reason-1', lossCategory: 'UNPLANNED' },
+    source: 'MANUAL',
+    sourceRef: 'downtime-sheet-1',
+    effectiveFrom: W4_T + 1_000_000,
+    effectiveTo: W4_T + 1_200_000,
+  })
+  const evaluation = w4Evaluate([...w4Baseline(), downtime])
+  const availability = evaluation.metrics.availability
+  assert(availability.readiness === 'INSUFFICIENT_DATA' && availability.value === null, '停机冲突不得产出 Availability')
+  assert(
+    availability.reasonCodes.includes(OEE_REASON.DOWNTIME_STATE_CONFLICT),
+    `应标记 DOWNTIME_STATE_CONFLICT：${availability.reasonCodes.join(',')}`,
+  )
+  assert(availability.evidenceRefs.includes('w4-downtime-1'), '证据必须包含停机事实')
+  assert(availability.evidenceRefs.includes('w4-state-run'), '证据必须包含相关 RUNNING 状态事实')
+  return '已确认停机 ∩ RUNNING → 冲突留证，Run Time 不可用'
+})
+
+await scenario('W4', 'W4-10', '班次重叠 → computable=false 不得当 0ms 分母', () => {
+  const evaluation = w4Evaluate(w4Baseline(), {
+    occurrences: [w4Occurrence(), w4Occurrence(W4_T, W4_T + W4_HOUR, 'w4-occ-overlap')],
+  })
+  const availability = evaluation.metrics.availability
+  assert(availability.readiness === 'INSUFFICIENT_DATA' && availability.value === null, '班次重叠不得产出 Availability')
+  assert(
+    availability.reasonCodes.includes(OEE_REASON.PLANNED_PRODUCTION_NOT_COMPUTABLE),
+    `应标记 PLANNED_PRODUCTION_NOT_COMPUTABLE：${availability.reasonCodes.join(',')}`,
+  )
+  assert(availability.measures.plannedProductionMs === null, '不可计算时 plannedProductionMs 必须为 null（不得是 0）')
+  assert(evaluation.snapshot.plannedProduction.computable === false, '快照应记录 computable=false')
+  assert(evaluation.diagnostics.some((entry) => entry.code === 'SHIFT_OVERLAP'), '应带 SHIFT_OVERLAP 诊断')
+  return '班次重叠 → computable=false，分母不可用（非 0ms）'
+})
+
+await scenario('W4', 'W4-11', '零分母（班次被计划停机完全占用）→ INVALID', () => {
+  const plannedStop = fact({
+    factId: 'w4-planned-stop-1',
+    idempotencyKey: 'w4-planned-stop-1-key',
+    kind: 'planned.stop',
+    payload: { reasonRef: 'maintenance' },
+    source: 'MANUAL',
+    sourceRef: 'plan-1',
+    effectiveFrom: W4_T,
+    effectiveTo: W4_T + W4_HOUR,
+  })
+  const evaluation = w4Evaluate([...w4Baseline(), plannedStop])
+  const availability = evaluation.metrics.availability
+  assert(availability.readiness === 'INVALID' && availability.value === null, `计划时间为 0 应 INVALID，实际 ${availability.readiness}`)
+  assert(availability.reasonCodes.includes(OEE_REASON.ZERO_DENOMINATOR), '应标记 ZERO_DENOMINATOR')
+  assert(availability.reasonCodes.includes(OEE_REASON.PLANNED_PRODUCTION_ZERO), '应标记 PLANNED_PRODUCTION_ZERO')
+  assert(evaluation.metrics.oee.readiness === 'INVALID' && evaluation.metrics.oee.value === null, 'OEE 应 INVALID')
+  return '零计划生产时间 → INVALID（不补 0/100%，无 NaN/Infinity）'
+})
+
+await scenario('W4', 'W4-12', '多产品分段：按产品分别取节拍，跨上下文事实不得混算', () => {
+  const facts: BusinessFactEnvelope[] = [
+    w4Context('w4-ctx-p1', 'P-1', 'WO-1', W4_T, W4_T + 1_800_000),
+    w4Context('w4-ctx-p2', 'P-2', 'WO-2', W4_T + 1_800_000, W4_T + W4_HOUR),
+    w4Standard('w4-std-p1', 'P-1', 1000, W4_T, W4_T + W4_HOUR),
+    w4Standard('w4-std-p2', 'P-2', 2000, W4_T, W4_T + W4_HOUR),
+    w4State('w4-state-run', 'RUNNING', W4_T, W4_T + W4_HOUR),
+    w4Count('w4-count-p1', 1000, W4_T, W4_T + 1_800_000, 'w4-slot-p1'),
+    w4Count('w4-count-p2', 500, W4_T + 1_800_000, W4_T + W4_HOUR, 'w4-slot-p2'),
+    w4Quality('w4-q-p', 1400, 100, 0, 1500, W4_T, W4_T + W4_HOUR),
+  ]
+  const evaluation = w4Evaluate(facts)
+  assert(evaluation.segments.length === 2, `应按产品分 2 段，实际 ${evaluation.segments.length}`)
+  assert(evaluation.segments[0].productRef === 'P-1' && evaluation.segments[0].idealCycleMs === 1000, '分段 1 = P-1/1000ms')
+  assert(evaluation.segments[1].productRef === 'P-2' && evaluation.segments[1].idealCycleMs === 2000, '分段 2 = P-2/2000ms')
+  assert(evaluation.metrics.performance.readiness === 'READY', `多产品分段应可算：${evaluation.metrics.performance.reasonCodes.join(',')}`)
+  assertApprox(evaluation.metrics.performance.value, (1000 * 1000 + 500 * 2000) / 3_600_000, 'Performance（分段加权）')
+  assert(evaluation.metrics.oee.contextRef === null, '多上下文时 contextRef 必须为 null')
+
+  // 同一条产量事实跨越两个产品上下文 → 不可归段，不得混算
+  const spanning = facts.filter((entry) => entry.kind !== 'production.count')
+  spanning.push(w4Count('w4-count-span', 1500, W4_T, W4_T + W4_HOUR, 'w4-slot-span'))
+  const spanned = w4Evaluate(spanning)
+  assert(spanned.metrics.performance.readiness === 'INSUFFICIENT_DATA', '跨上下文事实不得产出 Performance')
+  assert(
+    spanned.metrics.performance.reasonCodes.includes(OEE_REASON.COUNT_SPANS_MULTIPLE_CONTEXTS),
+    `应标记 COUNT_SPANS_MULTIPLE_CONTEXTS：${spanned.metrics.performance.reasonCodes.join(',')}`,
+  )
+  return '多产品分段加权 0.5556；单事实跨两产品 → 不可归段'
+})
+
+await scenario('W4', 'W4-13', '多工单分段：同产品不同工单分段，不混算', () => {
+  const facts: BusinessFactEnvelope[] = [
+    w4Context('w4-ctx-wo1', 'P-1', 'WO-1', W4_T, W4_T + 1_800_000),
+    w4Context('w4-ctx-wo2', 'P-1', 'WO-2', W4_T + 1_800_000, W4_T + W4_HOUR),
+    w4Standard('w4-std-1', 'P-1', 1000, W4_T, W4_T + W4_HOUR),
+    w4State('w4-state-run', 'RUNNING', W4_T, W4_T + W4_HOUR),
+    w4Count('w4-count-wo1', 900, W4_T, W4_T + 1_800_000, 'w4-slot-wo1'),
+    w4Count('w4-count-wo2', 300, W4_T + 1_800_000, W4_T + W4_HOUR, 'w4-slot-wo2'),
+    w4Quality('w4-q-wo', 1100, 100, 0, 1200, W4_T, W4_T + W4_HOUR),
+  ]
+  const evaluation = w4Evaluate(facts)
+  assert(evaluation.segments.length === 2, `应按工单分 2 段，实际 ${evaluation.segments.length}`)
+  assert(evaluation.segments[0].workOrderRef === 'WO-1' && evaluation.segments[1].workOrderRef === 'WO-2', '分段工单')
+  assert(evaluation.segments[0].contextFactId !== evaluation.segments[1].contextFactId, '分段应引用不同上下文事实')
+  assertApprox(evaluation.metrics.performance.value, (900 + 300) * 1000 / 3_600_000, 'Performance（两工单加权）')
+  return '同产品两工单 → 2 段，性能按段加权 0.3333'
+})
+
+await scenario('W4', 'W4-14', '标准节拍版本切换：分段使用当期版本，未授权节拍不可用', () => {
+  const facts: BusinessFactEnvelope[] = [
+    w4Context('w4-ctx-1', 'P-1', 'WO-1', W4_T, W4_T + W4_HOUR),
+    w4Standard('w4-std-v1', 'P-1', 1000, W4_T, W4_T + 1_800_000),
+    w4Standard('w4-std-v2', 'P-1', 1500, W4_T + 1_800_000, W4_T + W4_HOUR),
+    w4State('w4-state-run', 'RUNNING', W4_T, W4_T + W4_HOUR),
+    w4Count('w4-count-a', 1000, W4_T, W4_T + 1_800_000, 'w4-slot-a'),
+    w4Count('w4-count-b', 1000, W4_T + 1_800_000, W4_T + W4_HOUR, 'w4-slot-b'),
+    w4Quality('w4-q-v', 1900, 100, 0, 2000, W4_T, W4_T + W4_HOUR),
+  ]
+  const evaluation = w4Evaluate(facts)
+  assert(evaluation.segments.length === 2, `节拍版本切换应分 2 段，实际 ${evaluation.segments.length}`)
+  assert(evaluation.segments[0].idealCycleMs === 1000 && evaluation.segments[1].idealCycleMs === 1500, '分段节拍版本')
+  assertApprox(evaluation.metrics.performance.value, (1000 * 1000 + 1000 * 1500) / 3_600_000, 'Performance（版本加权）')
+
+  // 移除批准策略 → 来源声明不授权 → 节拍不可用
+  const unauthorized = w4Evaluate(facts, { policies: {} })
+  assert(unauthorized.metrics.performance.readiness === 'INSUFFICIENT_DATA', '未授权节拍不得产出 Performance')
+  assert(
+    unauthorized.metrics.performance.reasonCodes.includes(OEE_REASON.IDEAL_CYCLE_UNAUTHORIZED),
+    `应标记 IDEAL_CYCLE_UNAUTHORIZED：${unauthorized.metrics.performance.reasonCodes.join(',')}`,
+  )
+  return '节拍 v1→v2 分段加权 0.6944；未批准绑定 → 不可用'
+})
+
+await scenario('W4', 'W4-15', '部分窗口数据不得冒充完整统计（产量/质量覆盖校验）', () => {
+  const partialCount = [
+    ...w4Baseline().filter((entry) => entry.kind !== 'production.count' && entry.kind !== 'quality.count'),
+    w4Count('w4-count-half', 1000, W4_T, W4_T + 1_800_000),
+    w4Quality('w4-q-half', 900, 100, 0, 1000, W4_T, W4_T + 1_800_000),
+  ]
+  const evaluation = w4Evaluate(partialCount)
+  assert(
+    evaluation.metrics.performance.reasonCodes.includes(OEE_REASON.PRODUCTION_COVERAGE_INCOMPLETE),
+    `产量未覆盖整段应标记 PRODUCTION_COVERAGE_INCOMPLETE：${evaluation.metrics.performance.reasonCodes.join(',')}`,
+  )
+  assert(evaluation.metrics.performance.readiness === 'INSUFFICIENT_DATA', '部分产量不得产出 Performance')
+  assert(
+    evaluation.metrics.quality.reasonCodes.includes(OEE_REASON.QUALITY_COVERAGE_INCOMPLETE),
+    `质量未覆盖整段应标记 QUALITY_COVERAGE_INCOMPLETE：${evaluation.metrics.quality.reasonCodes.join(',')}`,
+  )
+  assert(evaluation.metrics.quality.readiness === 'INSUFFICIENT_DATA', '部分质量不得产出 Quality')
+  assert(evaluation.metrics.quality.reasonCodes.includes(OEE_REASON.PARTIAL_WINDOW_DATA), '应标记 PARTIAL_WINDOW_DATA')
+  return '半窗产量/质量 → A 保持不变，P/Q 不可用（局部不得代表整段）'
+})
+
+await scenario('W4', 'W4-16', '历史修订后确定性重算（产量 v1→v2 只计有效版本）', () => {
+  const baseline = w4Baseline()
+  const revised = baseline.map((entry) =>
+    entry.factId === 'w4-count-1'
+      ? w4Count('w4-count-1', 2700, W4_T, W4_T + W4_HOUR, 'w4-slot-1')
+      : entry,
+  )
+  const v2 = w4Count('w4-count-2', 2400, W4_T, W4_T + W4_HOUR, 'w4-slot-1', {
+    revision: 2,
+    replacesFactId: 'w4-count-1',
+    idempotencyKey: 'w4-count-1-key#r2',
+  })
+  const before = w4Evaluate(revised)
+  const after = w4Evaluate([...revised, v2])
+  assertApprox(before.metrics.performance.value, 2_700_000 / 3_000_000, '修订前 Performance')
+  assertApprox(after.metrics.performance.value, 2_400_000 / 3_000_000, '修订后 Performance（只计 v2）')
+  assert(after.metrics.performance.inputDigest !== before.metrics.performance.inputDigest, '输入集合变化必须改变摘要')
+  assert(after.metrics.performance.resultDigest !== before.metrics.performance.resultDigest, '结果变化必须改变结果摘要')
+  assert(
+    after.snapshot.excludedFacts.some((entry) => entry.factId === 'w4-count-1' && /取代/.test(entry.reason)),
+    'v1 应作为被取代事实进入 excluded',
+  )
+  // 重复评价同一集合 → 完全一致（可复算）
+  const again = w4Evaluate([...revised, v2].reverse())
+  assert(again.snapshotDigest === after.snapshotDigest, '同一事实集合（顺序不同）快照摘要必须一致')
+  assert(again.metrics.oee.resultDigest === after.metrics.oee.resultDigest, '同一事实集合 OEE 结果摘要必须一致')
+  return 'v1→v2 后 Performance 0.9→0.8，摘要随输入变化且重算一致'
+})
+
+await scenario('W4', 'W4-17', '相同事实集合顺序无关（摘要与结果稳定）', () => {
+  const facts = w4Baseline()
+  const forward = w4Evaluate(facts)
+  const reversed = w4Evaluate([...facts].reverse())
+  const rotated = w4Evaluate([...facts.slice(3), ...facts.slice(0, 3)])
+  for (const key of ['availability', 'performance', 'quality', 'oee'] as const) {
+    assert(forward.metrics[key].inputDigest === reversed.metrics[key].inputDigest, `${key} 输入摘要应顺序无关`)
+    assert(forward.metrics[key].resultDigest === reversed.metrics[key].resultDigest, `${key} 结果摘要应顺序无关`)
+    assert(forward.metrics[key].inputDigest === rotated.metrics[key].inputDigest, `${key} 轮转顺序输入摘要应一致`)
+    assert(forward.metrics[key].value === rotated.metrics[key].value, `${key} 数值应一致`)
+  }
+  assert(forward.snapshotDigest === reversed.snapshotDigest && forward.snapshotDigest === rotated.snapshotDigest, '快照摘要应顺序无关')
+  return '正序/逆序/轮转 → 四个指标摘要与快照摘要完全一致'
+})
+
+await scenario('W4', 'W4-18', '输入事实变化 / 指标口径变化 → 摘要相应变化', () => {
+  const base = w4Evaluate(w4Baseline())
+  const changed = w4Evaluate(
+    w4Baseline().map((entry) =>
+      entry.factId === 'w4-count-1' ? w4Count('w4-count-1', 2701, W4_T, W4_T + W4_HOUR) : entry,
+    ),
+  )
+  assert(changed.metrics.performance.inputDigest !== base.metrics.performance.inputDigest, '产量变化必须改变 Performance 输入摘要')
+  assert(changed.metrics.performance.resultDigest !== base.metrics.performance.resultDigest, '产量变化必须改变结果摘要')
+  assert(changed.metrics.availability.inputDigest === base.metrics.availability.inputDigest, '产量不在 Availability 输入集合内，摘要不得变化')
+  assert(changed.snapshotDigest !== base.snapshotDigest, '快照摘要应随采纳事实变化')
+
+  const v2Formula = { ...OEE_FORMULA, definitionVersion: 'oee-formula@2' }
+  const redefined = w4Evaluate(w4Baseline(), { formula: v2Formula })
+  assert(redefined.metrics.oee.definitionVersion === 'oee-formula@2', '口径版本应随公式定义改变')
+  assert(redefined.metrics.oee.inputDigest !== base.metrics.oee.inputDigest, '口径变化必须改变输入摘要')
+  assert(redefined.metrics.oee.resultDigest !== base.metrics.oee.resultDigest, '口径变化必须改变结果摘要')
+  assert(redefined.snapshotDigest !== base.snapshotDigest, '快照应记录口径版本')
+  return '事实变化只影响相关指标；口径版本变化 → 输入/结果/快照摘要全变'
+})
+
+await scenario('W4', 'W4-19', '输入摘要对应实际采纳事实集合（DRAFT 不入摘要）', () => {
+  const draft = w4Count('w4-count-draft', 999, W4_T, W4_T + W4_HOUR, 'w4-slot-1', {
+    status: 'DRAFT',
+    confirmedBy: null,
+    confirmedAt: null,
+  })
+  const evaluation = w4Evaluate([...w4Baseline(), draft])
+  const adoptedIds = evaluation.snapshot.adoptedFacts.map((entry) => entry.factId)
+  assert(!adoptedIds.includes('w4-count-draft'), 'DRAFT 事实不得进入采纳集合')
+  assert(
+    evaluation.snapshot.excludedFacts.some((entry) => entry.factId === 'w4-count-draft' && /DRAFT/.test(entry.reason)),
+    'DRAFT 事实必须进入 excluded 并说明原因',
+  )
+  assertApprox(evaluation.metrics.performance.value, 0.9, 'DRAFT 不得影响 Performance')
+
+  const factsById = new Map([...w4Baseline(), draft].map((entry) => [`${entry.factId}#${entry.revision}`, entry]))
+  const recompute = (metricKey: 'availability' | 'performance' | 'quality') => {
+    const adopted = evaluation.snapshot.adoptedFacts
+      .filter((entry) => entry.usedBy.includes(metricKey))
+      .map((entry) => ({ fact: factsById.get(`${entry.factId}#${entry.revision}`) as BusinessFactEnvelope, contentDigest: entry.contentDigest }))
+    return metricInputSetDigest(
+      {
+        metricKey,
+        definitionVersion: OEE_FORMULA.definitionVersion,
+        equipmentId: 'eq-1',
+        window: W4_WINDOW,
+        contextRef: evaluation.metrics[metricKey].contextRef,
+        facts: adopted,
+      },
+      digestProvider,
+    )
+  }
+  assert(recompute('availability') === evaluation.metrics.availability.inputDigest, 'Availability 摘要必须能由采纳快照复算')
+  assert(recompute('performance') === evaluation.metrics.performance.inputDigest, 'Performance 摘要必须能由采纳快照复算')
+  assert(recompute('quality') === evaluation.metrics.quality.inputDigest, 'Quality 摘要必须能由采纳快照复算')
+  return 'excluded 记录 DRAFT；三个指标摘要均可由采纳快照独立复算一致'
+})
+
+await scenario('W4', 'W4-20', 'ESTIMATED：必须显式已批准策略，且不假定缺口正常运行', () => {
+  // 已验证 3000s（RUNNING 2400s + STOPPED 600s），后续 600s 无状态事实
+  const facts = [
+    w4Context('w4-ctx-1', 'P-1', 'WO-1', W4_T, W4_T + W4_HOUR),
+    w4Standard('w4-std-1', 'P-1', 1000, W4_T, W4_T + W4_HOUR),
+    w4State('w4-state-run', 'RUNNING', W4_T, W4_T + 2_400_000),
+    w4State('w4-state-stop', 'STOPPED', W4_T + 2_400_000, W4_T + 3_000_000),
+    w4Count('w4-count-1', 2700, W4_T, W4_T + W4_HOUR),
+    w4Quality('w4-q-1', 2600, 100, 0, 2700, W4_T, W4_T + W4_HOUR),
+  ]
+  const policy = (overrides: Partial<OeeEstimationPolicy> = {}): OeeEstimationPolicy => ({
+    policyId: 'w4-estimation',
+    version: 'v1',
+    status: 'APPROVED',
+    approvedBy: 'plant-owner',
+    approvedAt: W4_T,
+    method: 'VERIFIED_RATIO_PRORATE',
+    maxUnverifiedRatio: 0.25,
+    ...overrides,
+  })
+
+  const noPolicy = w4Evaluate(facts)
+  assert(noPolicy.metrics.availability.readiness === 'INSUFFICIENT_DATA', '无策略不得自动估算')
+  assert(
+    noPolicy.metrics.availability.reasonCodes.includes(OEE_REASON.ESTIMATION_POLICY_MISSING_OR_UNAPPROVED),
+    '应标记 ESTIMATION_POLICY_MISSING_OR_UNAPPROVED',
+  )
+  const draftPolicy = w4Evaluate(facts, { estimationPolicy: policy({ status: 'DRAFT', approvedBy: null, approvedAt: null }) })
+  assert(draftPolicy.metrics.availability.readiness === 'INSUFFICIENT_DATA', 'DRAFT 策略不得用于估算')
+  const tooStrict = w4Evaluate(facts, { estimationPolicy: policy({ maxUnverifiedRatio: 0.1 }) })
+  assert(tooStrict.metrics.availability.readiness === 'INSUFFICIENT_DATA', '超上限不得估算')
+  assert(tooStrict.metrics.availability.reasonCodes.includes(OEE_REASON.ESTIMATION_RATIO_EXCEEDED), '应标记 ESTIMATION_RATIO_EXCEEDED')
+
+  const estimated = w4Evaluate(facts, { estimationPolicy: policy() })
+  const availability = estimated.metrics.availability
+  assert(availability.readiness === 'ESTIMATED', `应 ESTIMATED，实际 ${availability.readiness}`)
+  assert(availability.reasonCodes.includes(OEE_REASON.RUN_TIME_ESTIMATED), '应标记 RUN_TIME_ESTIMATED')
+  assert(availability.measures.estimated === true, 'measures 必须标记估算')
+  assertApprox(availability.measures.uncertainty, 600_000 / 3_600_000, '不确定度=不可验证占比')
+  assertApprox(availability.measures.runTimeMs, (2_400_000 * 3_600_000) / 3_000_000, '等比放大后的 Run Time')
+  assertApprox(availability.value, 0.8, 'Availability（估算）')
+  assert(estimated.metrics.performance.readiness === 'ESTIMATED', 'Performance 也应 ESTIMATED')
+  assert(estimated.metrics.quality.readiness === 'READY', 'Quality 不因 Run Time 估算降级')
+  assert(estimated.metrics.oee.readiness === 'ESTIMATED', 'OEE 应 ESTIMATED')
+  assert(estimated.snapshot.estimationPolicyRef?.policyId === 'w4-estimation', '快照应记录估算策略版本')
+  return '无/DRAFT/超上限 → INSUFFICIENT；批准后 A/P/OEE=ESTIMATED（不确定度 1/6）'
+})
+
+await scenario('W4', 'W4-21', 'OEE 组合规则：任一因子不可用不得生成正式数值', () => {
+  const ready = w4Evaluate(w4Baseline())
+  assert(ready.metrics.oee.readiness === 'READY' && ready.metrics.oee.value !== null, '全因子可用 → OEE READY')
+
+  const missingQuality = w4Evaluate(w4Baseline().filter((entry) => entry.kind !== 'quality.count'))
+  assert(missingQuality.metrics.oee.readiness === 'INSUFFICIENT_DATA', '因子缺数据 → OEE INSUFFICIENT_DATA')
+  assert(missingQuality.metrics.oee.value === null, '因子缺数据 → OEE value 必须 null')
+  assert(missingQuality.metrics.oee.reasonCodes.includes(OEE_REASON.OEE_FACTOR_UNAVAILABLE), '应说明因子不可用')
+
+  const zeroDenominator = w4Evaluate(w4Baseline(), {
+    occurrences: [w4Occurrence()],
+  })
+  assert(zeroDenominator.metrics.oee.readiness === 'READY', '对照：正常分母应 READY')
+
+  const invalidQuality = w4Evaluate(
+    w4Baseline().map((entry) =>
+      entry.kind === 'quality.count' ? w4Quality('w4-q-1', 2800, 0, 0, 2700, W4_T, W4_T + W4_HOUR) : entry,
+    ),
+  )
+  assert(invalidQuality.metrics.quality.readiness === 'INVALID', '良品>总量应 INVALID')
+  assert(invalidQuality.metrics.quality.reasonCodes.includes(OEE_REASON.QUALITY_ABOVE_TOTAL), '应标记 QUALITY_ABOVE_TOTAL')
+  assert(invalidQuality.metrics.oee.readiness === 'INVALID' && invalidQuality.metrics.oee.value === null, '有 INVALID 因子 → OEE INVALID')
+  return 'READY / INSUFFICIENT_DATA / INVALID 三种组合均按因子聚合，value 随之为 null'
+})
+
+await scenario('W4', 'W4-22', '越界不 clamp：Performance>1 与 OEE>1 只标记不修正', () => {
+  const facts: BusinessFactEnvelope[] = [
+    w4Context('w4-ctx-1', 'P-1', 'WO-1', W4_T, W4_T + W4_HOUR),
+    w4Standard('w4-std-1', 'P-1', 1000, W4_T, W4_T + W4_HOUR),
+    w4State('w4-state-run', 'RUNNING', W4_T, W4_T + W4_HOUR),
+    w4Count('w4-count-1', 4320, W4_T, W4_T + W4_HOUR),
+    w4Quality('w4-q-1', 2700, 300, 0, 3000, W4_T, W4_T + W4_HOUR),
+  ]
+  const evaluation = w4Evaluate(facts)
+  assertApprox(evaluation.metrics.availability.value, 1, 'Availability')
+  assertApprox(evaluation.metrics.performance.value, 1.2, 'Performance 不得被 clamp 到 1')
+  assert(evaluation.metrics.performance.readiness === 'READY', 'Performance 超出标准仍为 READY（显式标记）')
+  assert(
+    evaluation.metrics.performance.reasonCodes.includes(OEE_REASON.PERFORMANCE_ABOVE_STANDARD),
+    `应标记 PERFORMANCE_ABOVE_STANDARD：${evaluation.metrics.performance.reasonCodes.join(',')}`,
+  )
+  assertApprox(evaluation.metrics.oee.value, 1.2 * 0.9, 'OEE 不得被 clamp 到 1')
+  assert(evaluation.metrics.oee.reasonCodes.includes(OEE_REASON.OEE_ABOVE_ONE), '应标记 OEE_ABOVE_ONE')
+
+  const zeroQuality = w4Evaluate(
+    facts.map((entry) => (entry.kind === 'quality.count' ? w4Quality('w4-q-1', 0, 0, 0, 0, W4_T, W4_T + W4_HOUR) : entry)),
+  )
+  assert(zeroQuality.metrics.quality.readiness === 'INVALID', '总产量为 0 → INVALID')
+  assert(zeroQuality.metrics.quality.reasonCodes.includes(OEE_REASON.ZERO_DENOMINATOR), '应标记 ZERO_DENOMINATOR')
+  assert(zeroQuality.metrics.quality.value === null, 'INVALID 必须 value=null（不得 NaN/Infinity）')
+  return 'Performance=1.2 / OEE=1.08 原样输出并标记；零质量分母 → INVALID(null)'
+})
+
+await scenario('W4', 'W4-23', '周期候选与正式产量分离 + 确认契约冻结', () => {
+  const candidates: CycleCandidate[] = [
+    { instanceId: 'w4-cyc-1', equipmentId: 'eq-1', startAt: W4_T, countCandidate: 1 },
+    { instanceId: 'w4-cyc-2', equipmentId: 'eq-1', startAt: W4_T + 1000, countCandidate: 1 },
+    { instanceId: 'w4-cyc-3', equipmentId: 'eq-1', startAt: W4_T + 2000, countCandidate: null },
+  ]
+  const mapping: CycleConfirmationMapping = {
+    mappingId: 'w4-cycle-map',
+    version: 'v1',
+    quantityPerCandidate: 2,
+    unit: 'pcs',
+    countSlotId: 'w4-confirmed-slot',
+    approvedBy: 'plant-owner',
+    approvedAt: W4_T,
+  }
+  const confirmation = { subject: 'test:planner', confirmedBy: 'test:supervisor', confirmedAt: W4_T + W4_HOUR, reason: '班末确认候选产量' }
+
+  // 候选本身永不成为正式产量：没有 production.count 事实施时 Performance 不可确定
+  const candidatesOnly = w4Evaluate(w4Baseline().filter((entry) => entry.kind !== 'production.count'))
+  assert(candidatesOnly.metrics.performance.readiness === 'INSUFFICIENT_DATA', '候选不得顶替正式产量')
+  assert(candidatesToProduction({ candidates }).officialProduction === null, 'officialProduction 恒为 null')
+
+  const noMapping = buildProductionCountConfirmation({ candidates, countWindow: W4_WINDOW, mapping: null, confirmation, digest: digestProvider })
+  assert(!noMapping.ok && noMapping.issues.some((issue) => issue.code === 'MAPPING_NOT_APPROVED'), '无批准映射应拒绝')
+  const unapproved = buildProductionCountConfirmation({
+    candidates,
+    countWindow: W4_WINDOW,
+    mapping: { ...mapping, approvedBy: null, approvedAt: null },
+    confirmation,
+    digest: digestProvider,
+  })
+  assert(!unapproved.ok && unapproved.issues.some((issue) => issue.code === 'MAPPING_NOT_APPROVED'), '未批准映射应拒绝')
+  const selfApprove = buildProductionCountConfirmation({
+    candidates,
+    countWindow: W4_WINDOW,
+    mapping,
+    confirmation: { ...confirmation, confirmedBy: 'plant-owner' },
+    digest: digestProvider,
+  })
+  assert(
+    !selfApprove.ok && selfApprove.issues.some((issue) => issue.code === 'DUTY_SEPARATION_VIOLATION'),
+    '确认人=映射批准人应拒绝',
+  )
+  const systemConfirm = buildProductionCountConfirmation({
+    candidates,
+    countWindow: W4_WINDOW,
+    mapping,
+    confirmation: { ...confirmation, confirmedBy: 'system' },
+    digest: digestProvider,
+  })
+  assert(systemConfirm.issues.some((issue) => issue.code === 'DUTY_SEPARATION_VIOLATION'), 'system 不得冒充确认人')
+
+  const built = buildProductionCountConfirmation({ candidates, countWindow: W4_WINDOW, mapping, confirmation, digest: digestProvider })
+  assert(built.ok && built.fact !== null, `确认应成功：${built.issues.map((issue) => issue.code).join(',')}`)
+  const confirmedFact = built.fact as BusinessFactEnvelope
+  assert(confirmedFact.kind === 'production.count', '确认产物必须是 production.count 事实')
+  assert(confirmedFact.revision === 1 && confirmedFact.replacesFactId === null, '确认产物为 r1 且不取代既有事实')
+  assert(confirmedFact.status === 'CONFIRMED' && confirmedFact.confirmedBy === 'test:supervisor', '确认产物必须为已确认事实')
+  assert(confirmedFact.payload.quantity === 4 && confirmedFact.payload.unit === 'pcs', `数量应为 4 件（2 个有计数候选 × 2），实际 ${String(confirmedFact.payload.quantity)}`)
+  assert(confirmedFact.evidenceRefs.includes('w4-cyc-1') && confirmedFact.evidenceRefs.includes('w4-cyc-2'), '证据应包含候选 instanceId')
+  assert(!confirmedFact.evidenceRefs.includes('w4-cyc-3'), '无计数候选不得计入证据/数量')
+  assert(confirmedFact.payload.fromCycleCandidate === true, '必须标注来自周期候选（W1 payload 契约字段）')
+  assert(validateFactEnvelope(confirmedFact).ok, '确认产物必须通过 W1 契约校验')
+  assert(built.persistence.owner === 'W5' && built.persistence.applied === false, 'W4 只产契约，不持久化')
+
+  const rebuilt = buildProductionCountConfirmation({ candidates, countWindow: W4_WINDOW, mapping, confirmation, digest: digestProvider })
+  assert(rebuilt.idempotencyKey === built.idempotencyKey && rebuilt.fact?.factId === confirmedFact.factId, '同输入重放必须幂等（同键同 factId）')
+  const mutated = buildProductionCountConfirmation({
+    candidates: candidates.map((candidate) => (candidate.instanceId === 'w4-cyc-1' ? { ...candidate, countCandidate: 2 } : candidate)),
+    countWindow: W4_WINDOW,
+    mapping,
+    confirmation,
+    digest: digestProvider,
+  })
+  assert(mutated.idempotencyKey !== built.idempotencyKey, '候选产量变化必须改变幂等键')
+  assert(mutated.fact?.payload.quantity === 6, `变化后数量应为 6，实际 ${String(mutated.fact?.payload.quantity)}`)
+
+  // 确认后的事实进入正式产量汇总（W5 持久化后的读路径）
+  const total = aggregateProduction({ equipmentId: 'eq-1', window: W4_WINDOW, facts: [confirmedFact] })
+  assert(total.total === 4 && total.unit === 'pcs', `确认产量应可汇总为 4，实际 ${String(total.total)}`)
+  return '候选恒不转产量；确认需已批准映射 + 非批准人确认；产物 4 件 r1 CONFIRMED，幂等键稳定'
+})
+
 /* ------------------------------------------------------------------ */
 /* 报告                                                              */
 /* ------------------------------------------------------------------ */
@@ -1483,12 +2168,12 @@ const failed = results.filter((r) => !r.ok)
 const passed = results.length - failed.length
 writeFileSync(
   REPORT,
-  `# P010 验证记录（W1–W3，进行中）
+  `# P010 验证记录（W1–W4，进行中）
 
 - 执行时间：${new Date().toISOString()}
 - 命令：\`npm run verify:p010\`
 - 结果：**${passed}/${results.length} 通过，${failed.length} 失败**
-- 范围：W1 契约 + W2 状态/停机/班次 + W3 上下文/计数/修订链（纯 TS 负例），含 W3 审查定点整改 F01/F02/F03 与已批准决策 1–4 的反例；W4–W6 尚未实施
+- 范围：W1 契约 + W2 状态/停机/班次 + W3 上下文/计数/修订链 + W4 OEE readiness/指标计算/输入快照/周期候选确认契约（纯 TS 负例）；W5–W6 尚未实施
 
 | 分组 | 编号 | 内容 | 结果 | 说明 |
 | --- | --- | --- | --- | --- |
@@ -1497,5 +2182,5 @@ ${results.map((r) => `| ${r.group} | ${r.id} | ${r.name} | ${r.ok ? 'PASS' : 'FA
   'utf8',
 )
 
-console.log(`===== P010 验证 ${passed}/${results.length} 通过，${failed.length} 失败（W1–W3，进行中） =====`)
+console.log(`===== P010 验证 ${passed}/${results.length} 通过，${failed.length} 失败（W1–W4，进行中） =====`)
 if (failed.length > 0) process.exitCode = 1
