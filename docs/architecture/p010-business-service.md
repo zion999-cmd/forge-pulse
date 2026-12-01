@@ -25,7 +25,8 @@
 | 迁移 | 迁移 `012_business_fact_ledger` + `013_business_identity_and_metric_evaluation`（PG/SQLite 同源、幂等、前向、不删审计） |
 | 交付顺序 | W5-B（事实/授权/审计 + 最小查询）→ W5-C（OEE 评价/证据/重算/Replay 对比）；验收矩阵见 §7 |
 
-**决策点 8 项**见 §8，其中 D-03（审计复用 vs 新表）、D-05（历史评价不可变 vs 可覆盖）、D-07（legacy 投影方向）需架构侧确认。
+**决策点 10 项**见 §8：**D-01 / D-03 / D-05 / D-07 已获架构侧批准**；D-02 / D-04 / D-06 / D-08 原则接受；**D-09 / D-10 为本轮复审新增、待确认**。
+**本轮复审整改（F01–F04）**：F01 决策编号引用一致性；F02 评价身份完整性与冲突规则；F03 历史 Replay 两种模式与完整输入恢复；F04 审计事务一致性。对应验收项见 §7.2（W5-23…W5-31）。
 
 ---
 
@@ -101,7 +102,7 @@
 | `OperatingStateDefinition/Interval` | `equipment_operating_state` | **EXTEND（投影）** | `kind='operating.state'` 事实；派生区间**不落库**（可重算） |
 | `DowntimeEvent` / `ReasonVersion` | `downtime_record` / `downtime_reason_definition` | **EXTEND（投影）** | `kind='downtime.event'` / `'downtime.reason'` 事实 |
 | `MetricDefinitionVersion` | `metric_definition` / `metric_rule_version` | **EXTEND** | 公式版本仍以 W4 `OEE_FORMULA.definitionVersion` 为准；`metric_rule_version` 保留给旧指标，**不重复登记 OEE 公式** |
-| `MetricInputSnapshot` / `MetricEvaluation` | **MISSING** | **NEW** | `metric_evaluation`（追加式 revision）+ `metric_evaluation_evidence` |
+| `MetricInputSnapshot` / `MetricEvaluation` | **MISSING** | **NEW** | `metric_evaluation`（追加式 revision + `identity_digest` + `replay_input_json`/`replayability`/`basis_mode`）+ `metric_evaluation_evidence` |
 | `BusinessAudit` | `config_audit` | **复用 + 1 列** | 复用 `config_audit`，补 `scope_equipment_id`；`target_kind` 扩展枚举 |
 | 主体/角色/凭据 | **MISSING** | **NEW** | `business_principal` / `business_credential` / `business_role_grant` |
 | `EvidenceRef` | 内联 `evidence`/`evidenceRefs` JSON | **COMPAT_ONLY** | 沿用 JSON 字符串数组；不建独立证据表（P009 已用同样做法） |
@@ -217,17 +218,23 @@ CREATE TABLE IF NOT EXISTS metric_evaluation (
   reason_codes        TEXT    NOT NULL DEFAULT '[]',
   missing_inputs      TEXT    NOT NULL DEFAULT '[]',
   input_facts_digest  TEXT    NOT NULL,
-  input_digest        TEXT    NOT NULL,
+  input_digest        TEXT    NOT NULL,          -- W4 MetricInputIdentity（冻结，不改）
+  identity_digest     TEXT    NOT NULL,          -- W5 完整评价身份（含 gaps/evaluationAt/formula/班次）
   result_digest       TEXT    NOT NULL,
   snapshot_json       <JSON>  NOT NULL,
   snapshot_digest     TEXT    NOT NULL,
+  replay_input_json   <JSON>  NOT NULL,          -- F03 完整原始输入包（见 §6.4）
+  replay_input_digest TEXT    NOT NULL,
+  replayability       TEXT    NOT NULL DEFAULT 'COMPLETE',  -- COMPLETE / PARTIAL / IRRECOVERABLE
+  basis_mode          TEXT    NOT NULL DEFAULT 'ORIGINAL',  -- ORIGINAL / CURRENT（B 模式新增行）
   evaluation_at_ms    BIGINT  NOT NULL,
   created_at_ms       BIGINT  NOT NULL,
   recorded_by         TEXT    NOT NULL,
   PRIMARY KEY (evaluation_key, revision)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_metric_evaluation_id ON metric_evaluation (evaluation_id);
-CREATE UNIQUE INDEX IF NOT EXISTS ux_metric_evaluation_identity ON metric_evaluation (evaluation_key, input_digest);
+-- F02：唯一性用 **W5 完整评价身份**（非 W4 input_digest，后者不含 gaps/evaluationAt/formula 内容）
+CREATE UNIQUE INDEX IF NOT EXISTS ux_metric_evaluation_identity ON metric_evaluation (evaluation_key, identity_digest);
 
 CREATE TABLE IF NOT EXISTS metric_evaluation_evidence (
   evaluation_key TEXT    NOT NULL,
@@ -242,10 +249,66 @@ CREATE TABLE IF NOT EXISTS metric_evaluation_evidence (
 
 语义：
 
-- `evaluation_key` = 业务身份（设备/指标/窗口/口径/上下文），`revision` 追加式；`ux_metric_evaluation_identity` 保证**同身份同输入不变**时不会重复落两份相同结果（幂等）。
+- `evaluation_key` = 业务身份（设备/指标/窗口/口径/上下文），`revision` 追加式；`ux_metric_evaluation_identity (evaluation_key, identity_digest)` 保证**同一完整评价身份**不会重复落库（幂等）；`identity_digest` 定义见 §2.5a（**不是** W4 `input_digest`）。
 - `ux_metric_evaluation_id` 保证 `evaluation_id` 全局唯一（对外引用）。
 - 证据表归一化，支持"按 factId 反查受影响评价"（审计/V11 追溯必需），避免只靠 `snapshot_json` 扫描。
 - **历史评价不可变**：重算 = 新 `revision`；旧行保留（对应 V11「历史修订不污染已发布旧结果」）。
+
+### 2.5a 评价身份完整性（F02：不得仅凭 `input_digest` 宣称结果幂等）
+
+**W4 实际字段核查（`src/models/operations/metrics.ts`，实测）：**
+
+| 结构 | 实际纳入字段 | **未纳入**（对结果有影响但不在 W4 身份里） |
+| --- | --- | --- |
+| `MetricInputIdentity`（→ `inputDigest`） | `identityVersion, metricKey, definitionVersion, equipmentId, window, contextRef, statisticalBasis, factsDigest, dependencies` | **`evaluationAt`**、**`gaps`**、`formula` 的定义内容（只有 `definitionVersion` 字符串）、`occurrences`（仅当 `statisticalBasis=PLANNED_PRODUCTION` 时经 `basisDigest` 间接进入，`WINDOW` 基下为 `null`） |
+| `MetricInputSnapshot`（→ `snapshotDigest`） | 上述 + `evaluationAt, policyRefs, approvalPolicyRef, estimationPolicyRef, basisDigest, occurrences(id/startAt/endAt), adoptedFacts(factId/revision/kind/status/contentDigest/usedBy), excludedFacts(factId/revision/reason), unverifiedIntervals, segments, plannedProduction, measures` | `occurrences` 的 **breaks / invalidBreaks / templateId / scopeId / crossesMidnight**；`adoptedFacts` 的 **payload**；`gaps` 原始列表（仅有派生的 `unverifiedIntervals`）；策略/审批/估算策略的 **内容**（只有 id+version） |
+
+**已确认的影响关系（必须写进契约，不得含糊）：**
+
+| 输入 | 是否影响计算结果 | 是否在 W4 `inputDigest` | 结论 |
+| --- | --- | --- | --- |
+| `facts`（采纳集合） | 是 | 是（`factsDigest`） | 已覆盖 |
+| 冲突策略 / 批准策略 / 估算策略（**版本**） | 是 | 是（`dependencies`） | 已覆盖；但**内容**只能靠策略行不可变 + `content_digest` 复核 |
+| 班次 `occurrences`（含 breaks） + 已确认计划停机 | 是 | **仅** `statisticalBasis=PLANNED_PRODUCTION` 时（经 `basisDigest`） | `WINDOW` 基下**未覆盖** |
+| `gaps`（采集缺口） | 是（→ `UNKNOWN` 区间 → 不可验证 → Availability 判级） | **否** | **缺口**：同事实不同缺口 → 同 `inputDigest`、不同结果 |
+| `evaluationAt` | 否（W4 **只记录不参与运算**，实测无任何算术/比较使用它） | **否** | 需作为**声明的评价时刻**进入 W5 身份（Replay 要求复现同一时刻），但要显式标注"当前版本不影响数值" |
+| `formula` 定义内容（`formula?: OeeFormulaDefinition` 可覆盖） | 是（`policies` 中的判定阈值/口径） | **否**（只有 `definitionVersion` 字符串） | **缺口**：同 `definitionVersion` 换内容 → 同身份、不同结果 |
+| `occurrences`（`WINDOW` 基） | 否（该基下 A/P 均已不可用） | 否 | 仍需进入 W5 身份（可审计性） |
+
+**结论**：**`UNIQUE(evaluation_key, input_digest)` 不足以声明结果幂等**。`input_digest` 是 W1/W4 冻结的"事实 + 依据版本"身份，粒度正确但**不是完整结果身份**。
+
+**W5 层新增 `evaluationIdentityDigest`（不修改 W1–W4 任何算法）：**
+
+```
+evaluationIdentity = {
+  identityContractVersion: 'w5-evaluation-identity@1',
+  // —— 复用 W4 冻结摘要（不改其定义） ——
+  inputDigest,                       // W4 MetricInputIdentity
+  inputFactsDigest,                  // W1 MetricInputSetDigest
+  // —— W5 补齐 W4 未覆盖的计算输入 ——
+  evaluationAt,                      // 声明的评价时刻（含"当前不影响数值"标注）
+  gapsDigest:        SHA256(sorted [{from,to}])           // 采集缺口（空集也求摘要）
+  occurrencesDigest: SHA256(sorted 完整 ShiftOccurrence)  // 含 breaks/invalidBreaks/templateId/scopeId/crossesMidnight
+  plannedStopsDigest:SHA256(sorted 完整 PlannedStop)      // stopId/from/to/reasonRef/confirmed/(factId,revision,contentDigest)
+  formulaDigest:     SHA256(canonical(OEE_FORMULA 实际使用对象))   // 覆盖可覆盖的 formula 定义内容
+  policyContentDigests: { state?, downtime?, context?, cycle?, approval?, estimation? }  // 策略行 content_digest
+  digestVersions:    { identity:'w5-evaluation-identity@1', snapshot:METRIC_SNAPSHOT_VERSION, formula:definitionVersion }
+}
+```
+
+- 落库新增列 `identity_digest`（唯一约束改为 `UNIQUE(evaluation_key, identity_digest)`）。
+- **`WINDOW` 基下 `occurrencesDigest` 仍参与身份**（可审计性优先；避免"同窗口不同班次输入被当成同一评价"）。
+
+**相同身份但结果不一致的处理规则（F02 核心）：**
+
+| 情形 | 判定 | 处理 |
+| --- | --- | --- |
+| 同 `evaluation_key` + 同 `identity_digest` + 同 `result_digest` + 同 `snapshot_digest` | 完全幂等 | 返回既有 `evaluationId`（`idempotentReplay=true`），`revision` 不推进 |
+| 同 `evaluation_key` + 同 `identity_digest` + **不同** `result_digest` 或 **不同** `snapshot_digest` | **身份碰撞/计算不可复现** | **拒绝落库** → `METRIC_IDENTITY_RESULT_MISMATCH`（409，`needsHuman=true`）；**绝不**静默新增 revision、绝不覆盖 |
+| 同 `evaluation_key` + **不同** `identity_digest` | 新输入（含新增缺口/班次变化/策略版本变化） | 追加新 `revision`（`revision+1`），旧行不变 |
+| 同 `evaluation_key` + 同 `identity_digest` + 同 `result_digest` 但 `snapshot_digest` 不同 | 快照非确定性 | 同上拒绝（说明快照存在非确定字段，属缺陷，需修） |
+
+> 该规则意味着：**"同一输入身份 → 必须得到同一结果"** 从"假设"升级为**可检测的约束**。若检测到不一致，说明 W4 计算或 W5 输入收集存在非确定性，必须人工介入，而不是产生两份互相矛盾的"幂等"记录。
 
 ### 2.6 身份与授权
 
@@ -262,7 +325,8 @@ CREATE TABLE IF NOT EXISTS business_principal (
 CREATE TABLE IF NOT EXISTS business_credential (
   credential_id TEXT PRIMARY KEY,
   subject       TEXT NOT NULL REFERENCES business_principal (subject),
-  token_digest  TEXT NOT NULL,               -- SHA-256(token)，明文不落库
+  token_digest  TEXT NOT NULL,               -- SHA-256(token)；明文不落库、不入日志、不入审计
+  token_bits    INTEGER NOT NULL DEFAULT 256,-- 生成熵（≥128；默认 256）
   created_at_ms BIGINT NOT NULL,
   revoked_at_ms BIGINT,
   expires_at_ms BIGINT
@@ -281,6 +345,19 @@ CREATE TABLE IF NOT EXISTS business_role_grant (
 );
 CREATE INDEX IF NOT EXISTS idx_business_role_grant_subject ON business_role_grant (subject, role, scope_id);
 ```
+
+**凭据生成与保管（附加要求 · 硬规则）**
+
+| 项 | 规则 |
+| --- | --- |
+| 生成源 | 必须使用 **CSPRNG**（Node `crypto.randomBytes(32)` → 256 位熵，base64url 编码）；**禁止** `Math.random`、时间戳、自增 ID、可预测拼接 |
+| 最低熵 | ≥ 128 位（默认 256 位）；`token_bits` 记录实际熵，低于 128 的凭据**拒绝创建**（`AUTH_CREDENTIAL_WEAK`） |
+| 存储 | **只存 `token_digest = SHA-256(token)`**；明文仅在创建响应中返回一次，之后不可再取 |
+| 传输 | 仅 `Authorization: Bearer <token>`；不得放入 URL/查询串 |
+| 比对 | 常数时间比对（`crypto.timingSafeEqual`）；摘要表用 `UNIQUE(token_digest)` |
+| 轮换 | 新建凭据 + 旧凭据 `revoked_at_ms` 置位（保留行，不删）；支持重叠期 |
+| 泄露处置 | 吊销 + 审计 `auth.credential.revoke`；不因吊销删除历史审计 |
+| 日志/审计 | token 与 digest **均不得**出现在 `message`/`detail`；日志脱敏路径已覆盖 Bearer，仍不得主动拼入 |
 
 > `scope_kind=LINE/PLANT` 用于后续多设备聚合；W5-B 只实现 `EQUIPMENT` 与 `LINE` 的展开，`PLANT` 留扩展位但**默认拒绝**（避免"看起来有权限"）。
 
@@ -310,7 +387,7 @@ CREATE INDEX IF NOT EXISTS idx_business_role_grant_subject ON business_role_gran
 | 修订 CAS（`expectedRevision`） | `PK(root_fact_id, revision)` + 事务内 `SELECT max(revision)` | 并发两个 v2 → 一个成功、另一个唯一冲突 → `FACT_REVISION_CONFLICT`；**不依赖先读后写** |
 | 分叉禁止 | `ux_business_fact_replace` | 同上 |
 | 策略内容不可篡改 | `business_policy.content_digest` + 写前比对 | `POLICY_CONTENT_MISMATCH` |
-| 评价幂等 | `ux_metric_evaluation_identity (evaluation_key, input_digest)` | 同输入重算不产生重复行（`revision` 不推进） |
+| 评价幂等 | `ux_metric_evaluation_identity (evaluation_key, identity_digest)` | 同一完整输入（含 gaps/evaluationAt/formula/班次）重算 → 复用既有行（`revision` 不推进） |
 
 ### 3.3 事务边界
 
@@ -320,12 +397,12 @@ CREATE INDEX IF NOT EXISTS idx_business_role_grant_subject ON business_role_gran
 | 修订（含 confirm/reject 的追加式状态变更） | 1 事务：读当前 revision → INSERT 新 revision + `supersession` 行 + 审计 | 全回滚 | 重投；CAS 冲突返 `FACT_REVISION_CONFLICT` |
 | 周期候选确认 → `production.count` | **1 事务**：身份校验 → `buildProductionCountConfirmation()` → `business_fact` INSERT（`UNIQUE(idempotency_key)`）→ 审计 | 全回滚（**事实、幂等、审计不可拆**） | 同键重放幂等；异内容 `FACT_IDEMPOTENCY_CONFLICT` |
 | 策略/批准策略发布 | 1 事务：内容摘要校验 + INSERT + 审计 | 全回滚 | 冲突返 `POLICY_CONTENT_MISMATCH` |
-| OEE 评价（计算 + 落库） | **2 段**：①只读事务 `readOnly()` 内 `evaluateOee()`；②写入事务 INSERT `metric_evaluation` + evidence + 审计 | ①失败 → 不落库；②失败 → 无评价行，可重算 | 重算（幂等由 `ux_metric_evaluation_identity` 保证） |
+| OEE 评价（计算 + 落库） | **2 段**：①只读事务 `readOnly()` 内 `evaluateOee()`（不写审计）；②写入事务 INSERT `metric_evaluation` + `replay_input_json` + evidence + 审计 | ①失败 → 不落库；②失败 → 无评价行 | 重算（幂等由 `identity_digest` 保证；同身份异结果 → `METRIC_IDENTITY_RESULT_MISMATCH`） |
 | 查询（事实/历史/状态/班次/评价） | 只读事务（PG `BEGIN READ ONLY`） | 无写入风险 | — |
 
 **刻意设计（沿用 `docs/architecture/storage-model.md` §4 结论）**：**事实与派生不同事务**。OEE 派生可重算，事实是源头；绑定同事务会放大锁竞争并让"评价失败"阻断事实写入。
 
-### 3.4 legacy 投影方向（决策点 D-07）
+### 3.4 legacy 投影方向（决策点 **D-04**）
 
 **只允许 legacy → 账本**（`count_record`/`shift_*`/`production_context`/`equipment_operating_state`/`downtime_record` → `business_fact`），作为受控 backfill（人工触发、按设备与窗口、幂等、留审计）。
 **禁止账本 → legacy 回写**：P010 事实不得修改 P004 表（避免双写与口径分叉）。
@@ -400,7 +477,10 @@ interface BusinessService {
   getEvaluation(evaluationId: string): Promise<MetricEvaluationView>
   listEvaluationHistory(key: EvaluationKeyInput): Promise<MetricEvaluationView[]>
   getEvaluationEvidence(evaluationId: string): Promise<EvaluationEvidence>
-  compareEvaluation(evaluationId: string, at: number): Promise<EvaluationComparison>
+  /** R-C1：按原始输入/原策略/原评价时刻重放（只读，不写评价行） */
+  replayEvaluation(evaluationId: string): Promise<EvaluationReplay>          // REPRODUCED/DIVERGED/IRRECOVERABLE
+  /** R-C2：按当前可见事实与当前策略重评，追加新 revision（basis_mode=CURRENT） */
+  reEvaluate(evaluationKey: EvaluationKeyInput, at: number, actor: Actor): Promise<MetricEvaluationView>
 }
 ```
 
@@ -429,7 +509,8 @@ interface BusinessService {
 | `GET` | `/business/metrics/evaluations/:id` | reader | 评价 + 快照（按权限过滤证据） |
 | `GET` | `/business/metrics/evaluations/:id/evidence` | reader | 采纳/排除事实 + 摘要链 |
 | `GET` | `/business/metrics/evaluations/history` | reader | `evaluationKey` → 全 revision |
-| `POST` | `/business/metrics/evaluations/:id/compare` | approver | 用同一事实集合+当前口径重算并对比（`Replay` 语义：只读、不覆盖） |
+| `POST` | `/business/metrics/evaluations/:id/replay` | approver | **R-C1 原始重放**：按 `replay_input_json`（原事实/原策略/原 evaluationAt）复现，只读、不覆盖；不可恢复 → `METRIC_REPLAY_INPUT_UNAVAILABLE` |
+| `POST` | `/business/metrics/evaluations/:id/re-evaluate` | approver | **R-C2 当前重评**：按当前事实/策略重算并**追加 revision**（`basis_mode=CURRENT`），不改旧行 |
 | `GET` | `/business/authority/:equipmentId` | reader | **代理** P009 `authorityView()`，只读、不可写 |
 
 响应统一沿用 `src/models/contract.ts` 信封（`data` + `meta{contractVersion,traceId,requestId}`）；错误统一 `{code,message,details,retryable}`。
@@ -466,7 +547,11 @@ interface BusinessService {
 | `BUSINESS_AUDIT_FAILED` | ✓ | ✗ | ✓ | 审计写入失败（**阻止业务写入**） |
 | `METRIC_EVALUATION_NOT_FOUND` | ✗ | ✗ | ✗ | 评价不存在 |
 | `METRIC_NOT_COMPUTABLE` | ✗ | ✗ | ✗ | 评价未 READY/ESTIMATED，禁止落库为正式值 |
-| `METRIC_COMPARE_MISMATCH` | ✗ | ✗ | ✓ | 重算输入/口径与快照不一致（保留原行） |
+| `METRIC_IDENTITY_RESULT_MISMATCH` | ✗ | ✗ | ✓ | **同评价身份但结果/快照不一致**（身份碰撞或非确定性；拒绝落库，不新增 revision） |
+| `METRIC_REPLAY_INPUT_UNAVAILABLE` | ✗ | ✗ | ✓ | R-C1 原始输入不可完整恢复（事实/策略/公式摘要不符或缺行）；**不得用当前配置冒充** |
+| `METRIC_REPLAY_VERSION_INCOMPATIBLE` | ✗ | ✗ | ✓ | 摘要算法/口径版本升级导致历史结果不可等价复现（按 `CURRENT` 标注重算） |
+| `METRIC_COMPARE_MISMATCH` | ✗ | ✗ | ✓ | 重放可复算但 `resultDigest` 不同（保留原行，供排查） |
+| `AUTH_CREDENTIAL_WEAK` | ✗ | ✗ | ✓ | 凭据熵低于 128 位（拒绝创建） |
 
 > 与 `verify:p010` 的 W1 `FactIssueCode`、`LedgerIssueCode`、W4 `OEE_REASON`、`ConfirmationIssueCode` 一一映射为 DTO `details.codes`，避免两套 vocabulary。
 
@@ -485,7 +570,9 @@ interface BusinessService {
 | `business.policy.publish` | `business_policy` | `—` → `version` | `contentDigest`,`status`,`approvedBy` |
 | `business.approval.publish` | `business_approval_policy` | `—` → `version` | `contentDigest`,`bindings` |
 | `business.metric.persist` | `metric_evaluation` | `null` → `rN` | `metricKey`,`readiness`,`resultDigest`,`inputDigest` |
-| `business.metric.compare` | `metric_evaluation` | `rN` → `rN` | `match`,`expectedResultDigest`,`actualResultDigest` |
+| `business.metric.replay` | `metric_evaluation` | `rN` → `rN` | `mode=ORIGINAL`,`reproduced`,`expectedResultDigest`,`actualResultDigest`,`replayability` |
+| `business.metric.replay_integrity_failed` | `metric_evaluation` | `rN` → `rN` | `failure` + `code`（事实/策略/公式摘要不符） |
+| `business.metric.re_evaluate` | `metric_evaluation` | `rN` → `rN+1` | `mode=CURRENT`,`identityDigest`,`newRevision` |
 | `auth.credential.create/revoke` | `business_credential` | | `subject`（**不含 token**） |
 | `auth.grant.add/revoke` | `business_role_grant` | | `role`,`scopeKind`,`scopeId` |
 | `business.fact.rejected_request` | `business_fact` | — | `code`,`path`（拒绝留痕，`result=failure`） |
@@ -508,7 +595,7 @@ interface BusinessService {
 | T-06 | 周期确认映射内容变化 | 换键 | W4 `identity.digest` 含 `mappingDigest` | 200 + 新 `factId` | 自动 |
 | T-07 | 确认人=录入人 | 拒绝 | 服务层 + 审计 | 403 `FACT_DUTY_SEPARATION` | 人工换人 |
 | T-08 | 未授权设备 | 拒绝 | `business_role_grant` scope 展开 | 403 `FACT_SCOPE_FORBIDDEN` | 授权 |
-| T-09 | 审计写失败 | 整体回滚 | 同事务 | 503 `BUSINESS_AUDIT_FAILED` | 重试 |
+| T-09 | **成功写操作**的审计写失败 | 整体回滚（事实/策略/评价不落库） | 审计与写入**同事务** | 503 `BUSINESS_AUDIT_FAILED`（`retryable=true`） | 重试；客户端按幂等键重投（安全） |
 | T-10 | OEE 计算阶段 DB 只读异常 | 不落库 | `readOnly()` | 503 `DB_UNAVAILABLE` | 重试 |
 | T-11 | OEE 落库失败 | 无评价行 | 写入事务 | 500 `DB_TX_FAILED` | 重算（幂等） |
 | T-12 | 同输入重算评价 | 幂等 | `ux_metric_evaluation_identity` | 200 + 既有 `evaluationId` | 自动 |
@@ -517,6 +604,28 @@ interface BusinessService {
 | T-15 | 迁移失败 | 全回滚 | 迁移事务 | 启动 `LIFE_DEPENDENCY_UNHEALTHY` | 修复后重跑 |
 | T-16 | DB 不可用 | 无部分写 | 事务 | `DB_UNAVAILABLE`（retryable） | 重试 |
 | T-17 | 凭据过期/吊销 | 拒绝 | `expires_at_ms`/`revoked_at_ms` | 401 `AUTH_UNAUTHENTICATED` | 重新签发 |
+| T-18 | **失败请求**的审计写失败（拒绝/校验不过/未授权） | **不影响**业务响应（本来就没写入） | 审计用**独立受控写事务**，失败只降级记录 | 响应仍为原错误码；响应头 `x-audit-degraded: 1`；服务端 `METRIC.businessAuditFailed` +1，`WARN` 日志 | 依赖每日对账（见 §5.3）；审计不可用不阻断读、不阻断已拒绝请求的返回 |
+| T-19 | R-C1 原始重放（只读）期间写审计 | 计算保持只读 | 计算在 `readOnly()` 事务内；审计在**另起**独立写事务 | 审计失败：仍返回计算结果，但 `replayAuditWritten=false` + `x-audit-degraded: 1` | 补记审计（事后对账脚本），**不覆盖**旧评价 |
+| T-20 | R-C2 当前重评（写入新 revision + 审计） | 单事务 | 新 revision 与新审计**同事务** | 失败 → 无新 revision | 重试（幂等由身份摘要保证） |
+| T-21 | 同身份不同结果（身份碰撞） | 拒绝 | `ux_metric_evaluation_identity` + 结果摘要比对 | 409 `METRIC_IDENTITY_RESULT_MISMATCH` | 人工排查（禁止自动新增/覆盖） |
+
+### 5.3 审计事务语义（F04）
+
+**两类审计必须分开，不得混为一谈：**
+
+| 类别 | 触发 | 事务 | 失败语义 | 恢复 |
+| --- | --- | --- | --- | --- |
+| **A. 成功写操作审计** | 写成功（事实/策略/评价落库） | 与业务写入**同一事务**（`BEGIN … INSERT 业务行 + INSERT config_audit … COMMIT`） | 任一失败 → **整体回滚**，返回 `BUSINESS_AUDIT_FAILED`（503、`retryable=true`、`affectsData=false`）。**不允许"业务成功但审计缺失"** | 客户端按 `idempotencyKey`/`identity_digest` 重投（安全，幂等） |
+| **B. 失败/拒绝请求审计** | 校验失败、鉴权失败、CAS 冲突、幂等冲突、越权 | **独立受控写事务**（业务事务已回滚或根本未开启），`result='failure'` | 审计失败**不得改写**已确定的 HTTP 语义（401/403/409 照常返回）；响应带 `x-audit-degraded: 1`，计数 `forgepulse_business_audit_failed_total`，`WARN` 日志含 `traceId` | 事后由对账/补记任务重建（`config_audit` 允许后补；业务事实未受影响） |
+| **C. 只读重放（R-C1）的审计** | 重评/对比成功返回 | 计算在 `readOnly()`；审计在**独立写事务**且**只追加**（`target_kind=metric_evaluation`、`operation=business.metric.replay`） | 同上 B：计算结果照常返回，`replayAuditWritten=false` | 补记；**绝不覆盖**旧评价行 |
+| **D. 当前重评（R-C2）落库** | 追加新 revision | 新 revision + 审计**同事务**（同 A） | 同 A：整体回滚 | 重试 |
+
+**硬规则：**
+1. `readOnly()` 事务内**绝不**发起审计写（否则会破坏只读边界，且 P005.3 已证明数据库会拒绝）；
+2. 审计行只追加，`config_audit` 不 UPDATE/DELETE（与 `storage-model.md` §3.1 一致）；
+3. 审计 detail **禁止**出现 token、凭据、完整连接串、设备密码（`logger` 脱敏已覆盖，仍不得主动拼入）；
+4. 审计失败计数必须进入指标注册（`forgepulse_business_audit_failed_total`，W5-B 登记 `METRIC`）；
+5. 对账任务（W5-B 交付）：按 `traceId/requestId` 比对"业务行 ↔ 审计行"缺口，只补审计，不补业务事实（禁止虚构数据）。
 
 ### 5.2 锁策略
 
@@ -555,13 +664,58 @@ POST /business/metrics/evaluate
 | 策略版本 | `snapshot_json.policyRefs` / `approvalPolicyRef` / `estimationPolicyRef`（W4 已冻结） | 同上 |
 | 结果摘要 | `result_digest`（含 `input_digest`） | `GET /evaluations/:id` + 列表按摘要比对 |
 | 证据查询 | `metric_evaluation_evidence`（factId+revision+contentDigest+usedBy） | `GET /evaluations/:id/evidence`；反查 `WHERE fact_id=?` |
-| Replay 对比 | `POST /evaluations/:id/compare`：用**快照中记录的事实集合**重算（不读"当前最新"），比对 `result_digest` | `METRIC_COMPARE_MISMATCH` 时保留原行并记审计 |
+| 完整原始输入 | `metric_evaluation.replay_input_json` + `replay_input_digest` + `replayability` | `GET /evaluations/:id`（按权限） |
+| 原始重放 | `POST /evaluations/:id/replay`（R-C1，只读，见 §6.4） | `REPRODUCED`/`DIVERGED`/`IRRECOVERABLE` |
+| 当前重评 | `POST /evaluations/:id/re-evaluate`（R-C2，新 revision） | 新旧 `revision` 并存，`basisMode` 显式 |
 
-**Compare 语义（关键）**：
+**F03 修正：`adoptedFacts` 只是"被采纳事实引用"，**不能代表完整评价输入**。完整输入见 §6.4 的 `replay_input_json`。
 
-- 必须用 `snapshot.adoptedFacts`（factId+revision）**按 revision 取历史行**，而不是"当前 current"——否则修订会污染对比；
-- `definitionVersion` / 策略版本 / 审批策略版本必须来自快照；若策略行已被删除（禁止），则 `METRIC_COMPARE_MISMATCH`；
-- 只读事务；**不覆盖**原评价行；差异仅记录审计与返回体。
+### 6.4 历史 Replay 的两种模式（F03，必须显式区分）
+
+| 模式 | 语义 | 输入来源 | 输出 | 是否写新行 |
+| --- | --- | --- | --- | --- |
+| **R-C1 `REPLAY_ORIGINAL`** | 按**原始输入、原策略、原评价时刻**重放，用于审计对账 | 只读 `replay_input_json` + 按 `(factId, revision)` 取历史事实行 + 按 `(policyId, version)` 取策略行 | 复现的 `resultDigest` 与原行比对 | **否**（只追加审计） |
+| **R-C2 `RE_EVALUATE_CURRENT`** | 按**当前可见事实与当前策略**重新评价（"如果现在算会怎样"） | 当前可见（current）事实 + 当前 APPROVED 策略 + 新的 `evaluationAt` | 新结果，`basis_mode='CURRENT'` | **是**（新 `revision`，旧行不变，两者可由 `evaluation_id` 区分） |
+
+**R-C1 的完整输入包（`replay_input_json`，逐项必需，缺一即不可复算）：**
+
+| 输入 | 存储内容 | 恢复来源 | 恢复校验 |
+| --- | --- | --- | --- |
+| 事实（采纳 + 排除） | `{adopted:[{factId,revision,contentDigest}], excluded:[{factId,revision,reason}]}` | `business_fact` 按 `(root_fact_id, revision)` 或 `fact_id` 取行 | 重算 `factContentDigest()` **必须等于**记录值；不等 → `IRRECOVERABLE` |
+| 采集缺口 `gaps` | `[{fromAt, toAt\|null}]` **原样列表** | 记录本身 | 直接使用；**不得**用 `unverifiedIntervals` 反推 |
+| 班次 `occurrences` | **完整 `ShiftOccurrence`**（含 `breaks`/`invalidBreaks`/`templateId`/`scopeId`/`crossesMidnight`） | 记录本身（另附产生它的 `shift.*` 事实引用供溯源） | `materializeOccurrence()` 重算需与记录一致；W5-B 提供 `occurrence_digest` 校验 |
+| 计划停机 `plannedStops` | 完整 `PlannedStop`（`stopId/scopeId/fromAt/toAt/reasonRef/confirmed` + `(factId,revision,contentDigest)`） | 记录 + `business_fact` | 同上摘要校验 |
+| 冲突策略（state/downtime/context/cycle） | `policyId@version` + `content_digest` + `scope/precedence` 快照副本 | `business_policy` 行（**不可变**） | 行不存在或 `content_digest` 不符 → `IRRECOVERABLE`（**不得回退到"当前策略"**） |
+| 节拍批准策略 | `policyId@version` + `content_digest` + `bindings` 副本 | `business_approval_policy` 行 | 同上 |
+| 估算策略 | `policyId@version` + `content_digest` + `method/maxUnverifiedRatio` 副本 | 记录（策略行可选依赖） | 若原评价用了估算而策略缺失 → `IRRECOVERABLE` |
+| 公式定义 | `definitionVersion` + **`formulaDigest`（canonical(OEE_FORMULA 实际对象)）** + 完整 `OEE_FORMULA` 副本 | 记录本身（避免"同版本号换内容"） | 重算 `formulaDigest` 比对 |
+| 评价时刻 / 窗口 / 设备 / 上下文 / 统计基 | 原值 | 记录 | 直接使用 |
+| 摘要算法版本 | `identityContractVersion` / `snapshotVersion` / `definitionVersion` | 记录 | 用于判定"算法已升级 → 旧结果不可按新算法复现" |
+
+**不可复算的显式结果（禁止用当前配置冒充历史配置）：**
+
+| 情形 | 返回 | 语义 |
+| --- | --- | --- |
+| 事实行缺失（被物理删除/未迁移） | `replayability='IRRECOVERABLE'` + `METRIC_REPLAY_INPUT_UNAVAILABLE`，`reproduced=false` | 明确"无法复算"，**不允许**改用 current 事实并声称是 C1 |
+| 事实 `contentDigest` 不符（历史被改写） | 同上 | 触发审计 `business.metric.replay_integrity_failed`（`needsHuman=true`） |
+| 策略行缺失或 `content_digest` 不符 | 同上 | **不得**回退到"最新策略" |
+| `formulaDigest` 不符（同版本号换内容） | 同上 | 口径被篡改 |
+| 摘要算法版本升级导致不可比 | `replayability='PARTIAL'` + `METRIC_REPLAY_VERSION_INCOMPATIBLE` | 可按新算法算，但**不得**声称等价于历史结果；标注 `basis_mode='CURRENT'` |
+
+**R-C1 执行规则**：
+1. 全程 `readOnly()`；不写评价行；
+2. 计算**必须**用记录中的 `evaluationAt`/`gaps`/`occurrences`/`plannedStops`/策略副本/公式副本，**逐项来自记录**，任一来自"当前"即判为 `B` 模式并标注；
+3. 比对 `resultDigest` 与 `snapshotDigest`；
+4. 结果分三类：`REPRODUCED`（两者一致）/ `DIVERGED`（可复算但摘要不同 → 说明非确定性，`needsHuman`）/ `IRRECOVERABLE`（输入不全）。
+
+**R-C2 执行规则**：写事务追加 `revision`，`basis_mode='CURRENT'`，`replay_input_json` 记录**本次**完整输入；旧行不变；查询接口必须显式返回 `basisMode`，禁止把 C2 结果当作历史复核结论。
+
+**接口拆分（取代原单一 compare）**：
+
+| 方法 | 路径 | 语义 |
+| --- | --- | --- |
+| `POST` | `/business/metrics/evaluations/:id/replay` | **R-C1**（`mode=ORIGINAL` 默认）；只读 + 独立审计 |
+| `POST` | `/business/metrics/evaluations/:id/re-evaluate` | **R-C2**（`mode=CURRENT`）；写新 revision + 同事务审计 |
 
 ### 6.3 权威边界（P009 `AuthorityService`）
 
@@ -593,7 +747,7 @@ POST /business/metrics/evaluate
 | C1 | `POST /metrics/evaluate`（只算不落） | B5 |
 | C2 | 评价落库 + 证据表 + 审计 | B1/B4/C1 |
 | C3 | 历史/证据/反查查询 | C2 |
-| C4 | Replay 对比（按快照 revision 重算） | C2 |
+| C4 | Replay：R-C1 原始重放（完整输入包 + 可恢复性判定）与 R-C2 当前重评（新 revision），**两条独立路径** | C2 |
 | C5 | 权限过滤（证据按 scope 裁剪） | B3/C3 |
 
 ### 7.2 验收矩阵（W5-B/C 必须新增，保留 W1–W4 共 89 项）
@@ -615,7 +769,7 @@ POST /business/metrics/evaluate
 | W5-13 | 评价落库含四要素 | 快照/策略版本/`input_digest`/`result_digest` 齐备；缺一 → 拒绝落库 |
 | W5-14 | 评价幂等 | 同身份同输入重算 → 复用既有 `evaluationId`，`revision` 不推进 |
 | W5-15 | 历史修订后重算 | v2 后重算 → 新 revision；旧行 `result_digest` 不变（V11） |
-| W5-16 | Compare 用历史 revision | 修订后 compare 仍按快照 revision → 一致；用"当前"则不一致并报 `METRIC_COMPARE_MISMATCH` |
+| W5-16 | Replay 用历史 revision | 修订后 R-C1 仍按 `(factId, revision)` → 一致；若误用 current 则报 `METRIC_COMPARE_MISMATCH`/`DIVERGED` |
 | W5-17 | 证据反查 | 按 `factId` 能查到受影响评价（`metric_evaluation_evidence`） |
 | W5-18 | 无 MES 闭环（真实 PG） | 人工录入班次/产品/节拍/产量/质量 → OEE `READY`，证据完整（V04） |
 | W5-19 | 缺输入 → null（真实 PG） | 缺节拍/产量/质量 → 对应因子 `INSUFFICIENT_DATA`，OEE `value=null`（V05） |
@@ -623,22 +777,34 @@ POST /business/metrics/evaluate
 | W5-21 | 旧功能安全 | P009 110/110、P008 106、P007 60、P005.3 26、P005.1 13 保持（V14） |
 | W5-22 | 只读边界 | `readOnly()` 内任何写 → 数据库拒绝（沿用 P005.3 手法） |
 
-> 首版 PR 至少实现 W5-B 的 W5-1…W5-11、W5-21；W5-C 的 W5-12…W5-20、W5-22 在 C 阶段完成。真实 PG 样例（V04/V05）用 `forgepulse_test`，串行闸门沿用 P005.3.1。
+| W5-23 | **F01** 决策编号与交叉引用一致 | 全文检索：`D-0x` 引用与 §8 表格一致；legacy 投影 = **D-04**、`PLANT` = **D-07**（**本轮为人工全文核查**；脚本化断言在 W5-B 加入 `verify:p010` 文档组） |
+| W5-24 | **F02** 评价身份覆盖 gaps/evaluationAt/formula/班次 | 仅改 `gaps`（同事实）→ `identity_digest` 变化 + 结果变化；仅改 `evaluationAt` → 身份变化（并断言 W4 数值不变）；仅换 `formula` 内容但同 `definitionVersion` → `formulaDigest` 变化 + 身份变化 |
+| W5-25 | **F02** 同身份不同结果被拒绝 | 构造同 `identity_digest` 但不同 `result_digest`/`snapshot_digest` → 409 `METRIC_IDENTITY_RESULT_MISMATCH`，**不新增 revision、不覆盖** |
+| W5-26 | **F02** 同身份同结果幂等 | 重复落库 → 同 `evaluationId`、`revision` 不推进、`idempotentReplay=true` |
+| W5-27 | **F03** R-C1 完整输入恢复 | 只给 `adoptedFacts` 而缺 `gaps`/展开后的 `occurrences.breaks` → 必须判 `IRRECOVERABLE`（证明 `adoptedFacts` 不能代表完整输入） |
+| W5-28 | **F03** R-C1 复现原结果 | 修订事实后 R-C1 仍按 `(factId,revision)` 得到原 `resultDigest`；R-C2 得到新结果且 `basis_mode=CURRENT`，两行并存不互相污染 |
+| W5-29 | **F03** 不可恢复时不得冒充 | 删/改策略行、篡改事实 `content_digest`、同 `definitionVersion` 换 `formula` → `METRIC_REPLAY_INPUT_UNAVAILABLE` + `reproduced=false`；**不得**返回"当前配置"结果并标记为 ORIGINAL |
+| W5-30 | **F04** 审计事务分离 | 成功写入审计失败 → 整体回滚（`BUSINESS_AUDIT_FAILED`）；失败请求审计失败 → 原错误码照常返回 + `x-audit-degraded:1`；R-C1 期间 `readOnly()` 内无审计写（数据库拒绝注入验证） |
+| W5-31 | **附加** 凭据强度 | 低于 128 位熵拒绝创建（`AUTH_CREDENTIAL_WEAK`）；库中仅存 SHA-256 摘要；日志/审计不含 token 与摘要 |
+
+> 首版 PR 至少实现 W5-B 的 W5-1…W5-11、W5-21、W5-23、W5-30(b)、W5-31；W5-C 的 W5-12…W5-20、W5-22、W5-24…W5-30(a,c) 在 C 阶段完成。真实 PG 样例（V04/V05）用 `forgepulse_test`，串行闸门沿用 P005.3.1。
 
 ---
 
-## 8. 决策点（需架构侧确认）
+## 8. 决策点（架构侧已确认：D-01/D-03/D-05/D-07 批准；D-02/D-04/D-06/D-08 原则接受）
 
 | ID | 决策 | 备选 | 建议 | 影响 |
 | --- | --- | --- | --- | --- |
-| **D-01** | 事实账本形态：单表 `business_fact`（JSON payload） | 每 kind 一表 | **单表** | 10 类事实共享修订/幂等/审计语义；避免 10 套约束漂移；查询按 `equipment+kind+窗口` 索引 |
-| **D-02** | 被取代关系存独立表而非行内列 | 复用 process_derived_revision 风格（行内 `superseded_by` 列，但会 UPDATE 旧行） | **独立表** | 满足"历史内容不可变"（决策 3）；W3 `supersededByRevision` 语义等价 |
-| **D-03** | 审计复用 `config_audit` + 1 列 | 新建 `business_audit` | **复用** | 符合"优先扩展已有能力"；单一审计账本便于 Replay/取证；代价是 `target_kind` 语义扩展需文档化 |
-| **D-04** | legacy 投影方向 | 双向同步 | **单向 legacy→账本** | 避免双写与口径分叉；P004 表保持原状 |
-| **D-05** | 评价历史：追加 revision（不可变） | 覆盖更新 | **追加** | V11 要求旧结果可查；Replay 对账需要稳定旧行 |
-| **D-06** | 认证形式：Bearer + SHA-256 token 摘要 | OIDC/JWT | **Bearer + 摘要**（W5） | 无 IdP 依赖、可离线；JWT/OIDC 留 W6+ 适配位 |
-| **D-07** | `PLANT` scope | 立即实现 | **默认拒绝** | 跨设备聚合口径未定，避免"看起来有权限" |
-| **D-08** | 评价落库入口 | 客户端 POST 数值 / 服务端重算 | **服务端重算后落库** | 防止伪造指标；值与快照一致可验证 |
+| **D-01** ✅ **已批准** | 事实账本形态：单表 `business_fact`（JSON payload） | 每 kind 一表 | **单表** | 10 类事实共享修订/幂等/审计语义；避免 10 套约束漂移；查询按 `equipment+kind+窗口` 索引 |
+| **D-02** ✓ 原则接受 | 被取代关系存独立表而非行内列 | 复用 process_derived_revision 风格（行内 `superseded_by` 列，但会 UPDATE 旧行） | **独立表** | 满足"历史内容不可变"（决策 3）；W3 `supersededByRevision` 语义等价 |
+| **D-03** ✅ **已批准** | 审计复用 `config_audit` + 1 列 | 新建 `business_audit` | **复用** | 符合"优先扩展已有能力"；单一审计账本便于 Replay/取证；代价是 `target_kind` 语义扩展需文档化 |
+| **D-04** ✓ 原则接受 | legacy 投影方向（**单向 legacy→账本**） | 双向同步 | **单向 legacy→账本** | 避免双写与口径分叉；P004 表保持原状 |
+| **D-05** ✅ **已批准** | 评价历史：追加 revision（不可变） | 覆盖更新 | **追加** | V11 要求旧结果可查；Replay 对账需要稳定旧行 |
+| **D-06** ✓ 原则接受 | 认证形式：Bearer + SHA-256 token 摘要（+ CSPRNG ≥128 位熵） | OIDC/JWT | **Bearer + 摘要**（W5） | 无 IdP 依赖、可离线；JWT/OIDC 留 W6+ 适配位 |
+| **D-07** ✅ **已批准** | `PLANT` scope | 立即实现 | **默认拒绝** | 跨设备聚合口径未定，避免"看起来有权限" |
+| **D-08** ✓ 原则接受 | 评价落库入口 | 客户端 POST 数值 / 服务端重算 | **服务端重算后落库** | 防止伪造指标；值与快照一致可验证 |
+| **D-09** 🆕 需确认 | 评价唯一性改用 **W5 `identity_digest`**（含 gaps/evaluationAt/formula/班次），不改 W4 `input_digest` 定义 | 直接用 W4 `input_digest` 作唯一键 | **W5 身份** | W4 身份不含 gaps/formula 内容，直接用作唯一键会把"不同输入"误判为幂等（F02） |
+| **D-10** 🆕 需确认 | Replay 拆为 R-C1（原始重放，只读）/ R-C2（当前重评，新 revision）两条接口 | 单一 `compare` 接口 | **拆两条** | 单一接口无法同时表达"复现历史"与"按当前重算"，易用当前配置冒充历史（F03） |
 
 ---
 
