@@ -582,6 +582,64 @@ export class BusinessFactRepository {
   /* ---------------- 确认目标解析（F03/F04，供 B3 确认/拒绝使用） ---------------- */
 
   /**
+   * **只读窗口加载（B5）**：单条 SELECT 取回与窗口相交的全部事实（含历史 revision），
+   * 逐条做 Envelope + 内容摘要校验，并附带 supersession 元数据。
+   *
+   * 关键点：
+   *  - **不分页**（B5 需要完整集合才能保证视图确定性），因此不使用 `query()` 的 LIMIT；
+   *  - 单语句读取 → 同一语句快照内的一致集合，避免"多查询混用不同 revision"；
+   *  - 不写库（调用方可再套 `readOnly()`）；
+   *  - 排序固定为 `(effective_from_ms, fact_id, revision)`，不依赖数据库返回顺序。
+   */
+  async loadWindow(
+    db: SqlDatabase,
+    input: { equipmentId: string; window: { from: number; to: number }; kinds?: readonly FactKind[] },
+  ): Promise<{ ok: boolean; entries: FactHistoryEntry[]; issues: readonly FactStoreIssue[] }> {
+    const conditions: string[] = [
+      'equipment_id = ?',
+      'effective_from_ms < ?',
+      '(effective_to_ms IS NULL OR effective_to_ms > ?)',
+    ]
+    const params: unknown[] = [input.equipmentId, input.window.to, input.window.from]
+    if (input.kinds && input.kinds.length > 0) {
+      conditions.push(`kind IN (${input.kinds.map(() => '?').join(',')})`)
+      params.push(...input.kinds)
+    }
+    const rows = await db.all<FactRow>(
+      `${FACT_SELECT} WHERE ${conditions.join(' AND ')}
+       ORDER BY effective_from_ms ASC, fact_id ASC, revision ASC`,
+      params,
+    )
+    const factIds = rows.map((row) => row.fact_id)
+    const supersessions = factIds.length
+      ? await db.all<{ fact_id: string; superseded_by_revision: number; superseded_by_fact_id: string }>(
+          `SELECT fact_id, superseded_by_revision, superseded_by_fact_id FROM business_fact_supersession
+            WHERE fact_id IN (${factIds.map(() => '?').join(',')})`,
+          factIds,
+        )
+      : []
+    const supersededBy = new Map(supersessions.map((row) => [row.fact_id, row]))
+    const entries: FactHistoryEntry[] = []
+    const issues: FactStoreIssue[] = []
+    for (const row of rows) {
+      const verified = await this.verifyRow(db, row)
+      if (!verified.ok || verified.fact === null) {
+        issues.push(...verified.issues)
+        continue
+      }
+      const supersession = supersededBy.get(row.fact_id)
+      entries.push({
+        fact: verified.fact,
+        contentDigest: verified.contentDigest as string,
+        supersededByRevision: supersession ? Number(supersession.superseded_by_revision) : null,
+        supersededByFactId: supersession ? supersession.superseded_by_fact_id : null,
+        appliedAt: Number(row.applied_at_ms),
+      })
+    }
+    return { ok: issues.length === 0, entries, issues }
+  }
+
+  /**
    * 由**任意有效 factId** 解析修订链并返回**当前链尾**（F04）：
    *  - `chainFactId` 语义 = 任意 `fact_id`（历史 revision 亦可）；
    *  - 内部先按 `fact_id` 定位 `root_fact_id`，再读取该 root 的链尾，
