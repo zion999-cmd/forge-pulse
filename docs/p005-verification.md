@@ -1,6 +1,6 @@
 # P005 PostgreSQL 验收记录
 
-- 执行时间：2026-12-01T15:56:50.042Z
+- 执行时间：2026-12-01T16:28:11.673Z
 - 目标库：forgepulse_test @ localhost:5433（角色 forgepulse）
 - 版本：PostgreSQL 16.16 on x86_64-pc-linux-musl
 - 结果：**10/10 项通过**
@@ -17,6 +17,6 @@
 | P7 | 同源事件集在 SQLite 与 PG 上派生结果一致 | 通过 | SQLite 与 PG 周期/阶段一致（2 个周期，4 个阶段） |
 | P8 | 真实 Modbus TCP 模拟链路 → 采集端 → PG：事件与周期落库 | 通过 | 真 TCP → 采集端 → PG：事件 6 条，周期 801ms（ok） |
 | P9 | PG 不可用时明确失败，不静默回退 SQLite | 通过 | 错误密码 → 抛出异常且未回退：password authentication failed for user "forgepulse"… |
-| P10 | 固定数据集性能基线（写入/查询/重算） | 通过 | PG 写入 1200 条事件 1824ms；重算 300 个周期 2174ms；分页查询 100 条 10ms |
+| P10 | 固定数据集性能基线（写入/查询/重算） | 通过 | PG 写入 1200 条事件 2485ms；重算 300 个周期 4825ms；分页查询 100 条 23ms |
 
 > 本记录来自真实 PostgreSQL 16 运行，而非 DDL 静态比对。

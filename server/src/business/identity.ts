@@ -44,6 +44,7 @@ export type BusinessAction =
   | 'policy.publish'
   | 'metric.persist'
   | 'cycle.confirm'
+  | 'audit.backfill'
 
 /** 允许的角色/作用域类型（与 012/013 CHECK 一致；参数绑定，不拼进 SQL） */
 const KNOWN_ROLES: ReadonlySet<string> = new Set(['reader', 'recorder', 'confirmer', 'approver'])
@@ -59,6 +60,8 @@ const ACTION_ROLES: Record<BusinessAction, readonly BusinessRole[]> = {
   'policy.publish': ['approver'],
   'metric.persist': ['confirmer', 'approver'],
   'cycle.confirm': ['confirmer'],
+  // 审计补记是高风险更正动作：只允许 approver，且需证据核验（见 B4 backfillAudit）
+  'audit.backfill': ['approver'],
 }
 
 export type AuthzErrorCode =

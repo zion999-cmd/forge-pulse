@@ -17,12 +17,12 @@
  *  - 审计失败计数 `forgepulse_business_audit_failed_total`，WARN 日志关联 traceId。
  */
 
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import type { SqlDatabase } from '../db/database'
 import { log, currentContext } from '../observability/logger'
 import { inc, METRIC } from '../observability/metrics'
 import { assertControlledTransaction, type FactTransaction } from './factRepository'
-import { actorSnapshotOf, type AuthenticatedActor } from './identity'
+import { actorSnapshotOf, IdentityRepository, type AuthenticatedActor } from './identity'
 
 /* ------------------------------------------------------------------ */
 /* 类型                                                                */
@@ -113,6 +113,18 @@ export function sanitizeAuditDetail(value: unknown, depth = 0): unknown {
   return '[unsupported]'
 }
 
+/**
+ * 日志文本脱敏（B4-R01 第 3 条）：WARN 的 cause/operation/targetId 等字段
+ * 统一经过敏感值形态替换，避免审计失败日志泄漏秘密。
+ */
+export function redactAuditText(text: unknown): string {
+  const raw = String(text ?? '')
+  let out = raw.length > 200 ? `${raw.slice(0, 200)}…` : raw
+  for (const pattern of SECRET_VALUE_PATTERNS) out = out.replace(pattern, '[redacted]')
+  if (SECRET_KEY.test(out)) return '[redacted]'
+  return out
+}
+
 /* ------------------------------------------------------------------ */
 /* 服务                                                                */
 /* ------------------------------------------------------------------ */
@@ -120,6 +132,32 @@ export function sanitizeAuditDetail(value: unknown, depth = 0): unknown {
 export interface AuditContext {
   requestId?: string | null
   traceId?: string | null
+}
+
+/**
+ * **测试专用写入能力（B4-R01 第 3 条）**。
+ *
+ * 生产模块**不得**用它绕过受控事务：能力对象带模块私有 brand，工厂函数要求
+ * `FORGEPULSE_AUDIT_TEST_MODE=1`（仅验证套件设置），否则直接抛错。
+ * 唯一用途：证明"只读事务内写审计会被数据库拒绝"（B4-8）。
+ */
+const AUDIT_TEST_CAPABILITY: unique symbol = Symbol('forgepulse.business.audit-test-write')
+
+export interface AuditTestWriteCapability {
+  readonly [AUDIT_TEST_CAPABILITY]: true
+}
+
+const auditTestCapabilities = new WeakSet<object>()
+
+export function createAuditTestWriteCapability(
+  env: Record<string, string | undefined> = process.env,
+): AuditTestWriteCapability {
+  if (env.FORGEPULSE_AUDIT_TEST_MODE !== '1') {
+    throw new Error('审计测试写入能力仅在 FORGEPULSE_AUDIT_TEST_MODE=1 时可用（生产禁用）')
+  }
+  const capability = Object.freeze({ [AUDIT_TEST_CAPABILITY]: true as const })
+  auditTestCapabilities.add(capability)
+  return capability
 }
 
 export class BusinessAuditService {
@@ -188,12 +226,12 @@ export class BusinessAuditService {
         component: 'business.audit',
         event: 'business.audit.failed',
         errorCode: BUSINESS_AUDIT_FAILED,
-        operation: input.operation,
+        operation: redactAuditText(input.operation),
         targetKind: input.targetKind,
-        targetId: input.targetId,
+        targetId: redactAuditText(input.targetId),
         kind: 'SUCCESS_WRITE',
         traceId: input.traceId ?? currentContext().traceId ?? undefined,
-        cause: String((err as Error)?.message ?? err).slice(0, 200),
+        cause: redactAuditText((err as Error)?.message ?? err),
       })
       throw new BusinessAuditError(`审计写入失败（${input.operation}）：事务必须整体回滚`)
     }
@@ -211,10 +249,12 @@ export class BusinessAuditService {
         component: 'business.audit',
         event: 'business.audit.failed',
         errorCode: BUSINESS_AUDIT_FAILED,
-        operation: input.operation,
+        operation: redactAuditText(input.operation),
+        targetKind: input.targetKind,
+        targetId: redactAuditText(input.targetId),
         kind: 'RE_EVALUATE',
         traceId: input.traceId ?? currentContext().traceId ?? undefined,
-        cause: String((err as Error)?.message ?? err).slice(0, 200),
+        cause: redactAuditText((err as Error)?.message ?? err),
       })
       throw new BusinessAuditError(`重评审计写入失败（${input.operation}）：事务必须整体回滚`)
     }
@@ -239,12 +279,12 @@ export class BusinessAuditService {
         component: 'business.audit',
         event: 'business.audit.degraded',
         errorCode: input.errorCode ?? null,
-        operation: input.operation,
+        operation: redactAuditText(input.operation),
         targetKind: input.targetKind,
-        targetId: input.targetId,
+        targetId: redactAuditText(input.targetId),
         kind: 'FAILURE_REQUEST',
         traceId: input.traceId ?? currentContext().traceId ?? undefined,
-        cause: String((err as Error)?.message ?? err).slice(0, 200),
+        cause: redactAuditText((err as Error)?.message ?? err),
       })
       return { ok: false, auditId: null, auditDegraded: true }
     }
@@ -269,20 +309,35 @@ export class BusinessAuditService {
         component: 'business.audit',
         event: 'business.audit.degraded',
         errorCode: input.errorCode ?? null,
-        operation: input.operation,
+        operation: redactAuditText(input.operation),
+        targetKind: input.targetKind,
+        targetId: redactAuditText(input.targetId),
         kind: 'REPLAY_READONLY',
         traceId: input.traceId ?? currentContext().traceId ?? undefined,
-        cause: String((err as Error)?.message ?? err).slice(0, 200),
+        cause: redactAuditText((err as Error)?.message ?? err),
       })
       return { ok: false, auditId: null, auditDegraded: true }
     }
   }
 
   /**
-   * **仅用于安全验证**：在给定执行器上直接追加一条审计（不开启/不校验事务）。
-   * 用于证明"只读事务内写审计会被数据库拒绝"（B4-8）。生产路径不得调用。
+   * **仅测试套件可用**：在给定执行器上直接追加审计（不开启/不校验事务边界）。
+   * 必须传入 `createAuditTestWriteCapability()` 产出的能力对象；
+   * 生产代码没有该能力 → 无法绕过受控事务（静态与运行期双重约束）。
    */
-  async insertForTest(exec: SqlDatabase, kind: AuditKind, input: AuditEntryInput): Promise<string> {
+  async insertRawWithTestCapability(
+    capability: AuditTestWriteCapability,
+    exec: SqlDatabase,
+    kind: AuditKind,
+    input: AuditEntryInput,
+  ): Promise<string> {
+    if (
+      typeof capability !== 'object' ||
+      capability === null ||
+      !auditTestCapabilities.has(capability as object)
+    ) {
+      throw new BusinessAuditError('缺少测试专用写入能力：生产路径禁止绕过受控事务写审计')
+    }
     return this.insert(exec, kind, input, this.clock())
   }
 
@@ -310,26 +365,37 @@ export class BusinessAuditService {
     return rows.map((row) => ({ ...row, detail: typeof row.detail === 'string' ? JSON.parse(row.detail) : row.detail }))
   }
 
-  /* ---------------- 对账（第 20–23 条） ---------------- */
+  /* ---------------- 对账（B4-R01 第 1 条：精确版本对账） ---------------- */
 
   /**
-   * 对账：比对"业务记录"与"成功审计记录"，输出可复核证据。
+   * 对账：按 **targetKind + targetId + revision** 精确匹配业务记录与审计记录。
    *
-   * 覆盖对象：`business_fact`（每条 revision 一行，期望按 `(factId, revision)` 对应一条成功审计）
-   * 与 `metric_evaluation`（每条 revision 一行）。
-   * **只读**；不写审计、不补造业务数据。
+   * 审计侧分类（依据 `detail.auditKind` / `result` / `to_version`）：
+   *  - 真实成功写入：`result='success'` 且 `auditKind ∈ {SUCCESS_WRITE, RE_EVALUATE}`；
+   *  - 幂等重放：`operation` 以 `.idempotent_replay` 结尾或 `detail.idempotentReplay===true` → **不计入**版本成功；
+   *  - R-C1 只读重放：`auditKind='REPLAY_READONLY'` → **不计入**；
+   *  - 失败审计：`result='failure'` → **不计入**成功；
+   *  - 补记：`detail.backfilled===true` → 按其 **真实目标版本**（`to_version`）计入。
+   *
+   * `to_version` 必须是 `r<revision>`：缺失或不匹配 → `VERSION_MISMATCH`（不得当作命中）。
+   * 孤儿检测只针对"本应存在业务目标"的类别（`business_fact` / `metric_evaluation`）。
+   *
+   * **完整性**：`limit` 施加于两侧扫描；任一被截断 → `complete=false`、`hasMore=true`，
+   * 且 `ok=false`（禁止把截断结果宣称为完整对账）。
    */
   async reconcile(
     db: SqlDatabase,
     input: { window: { from: number; to: number }; targetKind?: string; limit?: number },
   ): Promise<{
     ok: boolean
-    checked: number
+    complete: boolean
+    hasMore: boolean
+    scanned: { business: number; audit: number; truncated: boolean }
     gaps: {
       targetKind: string
       targetId: string
       version: string | null
-      issue: 'MISSING_AUDIT' | 'ORPHAN_AUDIT' | 'DUPLICATE_AUDIT'
+      issue: 'MISSING_AUDIT' | 'ORPHAN_AUDIT' | 'DUPLICATE_AUDIT' | 'VERSION_MISMATCH'
       evidence: Record<string, unknown>
     }[]
   }> {
@@ -338,166 +404,368 @@ export class BusinessAuditService {
       targetKind: string
       targetId: string
       version: string | null
-      issue: 'MISSING_AUDIT' | 'ORPHAN_AUDIT' | 'DUPLICATE_AUDIT'
+      issue: 'MISSING_AUDIT' | 'ORPHAN_AUDIT' | 'DUPLICATE_AUDIT' | 'VERSION_MISMATCH'
       evidence: Record<string, unknown>
     }[] = []
-    let checked = 0
-
-    const auditIndex = new Map<string, { auditId: string; operation: string; result: string; at: number }[]>()
-    const auditRows = await db.all<{ audit_id: string; operation: string; result: string; at_ms: number; target_kind: string; target_id: string; from_version: string | null; to_version: string | null }>(
-      `SELECT audit_id, operation, result, at_ms, target_kind, target_id, from_version, to_version
-         FROM config_audit
-        WHERE at_ms >= ? AND at_ms <= ? AND target_kind IN ('business_fact','metric_evaluation')
-        ORDER BY at_ms ASC, audit_id ASC LIMIT ?`,
-      [input.window.from, input.window.to, limit],
-    )
-    for (const row of auditRows) {
-      const key = `${row.target_kind}\u0000${row.target_id}`
-      auditIndex.set(key, [...(auditIndex.get(key) ?? []), { auditId: row.audit_id, operation: row.operation, result: row.result, at: Number(row.at_ms) }])
-    }
+    let truncated = false
 
     const involvesFact = input.targetKind === undefined || input.targetKind === AUDIT_TARGET_KIND.businessFact
     const involvesEval = input.targetKind === undefined || input.targetKind === AUDIT_TARGET_KIND.metricEvaluation
 
+    // ---- 1) 业务记录（每条 revision 一条期望审计） ----
+    interface BusinessTarget {
+      targetKind: string
+      targetId: string
+      revision: number
+      appliedAt: number
+      digestPrefix: string
+      extra: Record<string, unknown>
+    }
+    const targets: BusinessTarget[] = []
+    const targetIds = new Set<string>()
     if (involvesFact) {
-      const facts = await db.all<{ fact_id: string; root_fact_id: string; revision: number; applied_at_ms: number; content_digest: string }>(
+      const rows = await db.all<{ fact_id: string; root_fact_id: string; revision: number; applied_at_ms: number; content_digest: string }>(
         `SELECT fact_id, root_fact_id, revision, applied_at_ms, content_digest FROM business_fact
-          WHERE applied_at_ms >= ? AND applied_at_ms <= ? ORDER BY applied_at_ms ASC LIMIT ?`,
-        [input.window.from, input.window.to, limit],
+          WHERE applied_at_ms >= ? AND applied_at_ms <= ? ORDER BY applied_at_ms ASC, fact_id ASC LIMIT ?`,
+        [input.window.from, input.window.to, limit + 1],
       )
-      for (const fact of facts) {
-        checked += 1
-        const key = `${AUDIT_TARGET_KIND.businessFact}\u0000${fact.fact_id}`
-        const hits = (auditIndex.get(key) ?? []).filter((entry) => entry.result === 'success')
-        if (hits.length === 0) {
-          gaps.push({
-            targetKind: AUDIT_TARGET_KIND.businessFact,
-            targetId: fact.fact_id,
-            version: `r${Number(fact.revision)}`,
-            issue: 'MISSING_AUDIT',
-            evidence: {
-              factId: fact.fact_id,
-              rootFactId: fact.root_fact_id,
-              revision: Number(fact.revision),
-              appliedAt: Number(fact.applied_at_ms),
-              contentDigestPrefix: String(fact.content_digest).slice(0, 12),
-            },
-          })
-        } else if (hits.length > 1) {
-          gaps.push({
-            targetKind: AUDIT_TARGET_KIND.businessFact,
-            targetId: fact.fact_id,
-            version: `r${Number(fact.revision)}`,
-            issue: 'DUPLICATE_AUDIT',
-            evidence: { factId: fact.fact_id, revision: Number(fact.revision), auditIds: hits.map((entry) => entry.auditId) },
-          })
-        }
+      if (rows.length > limit) truncated = true
+      for (const row of rows.slice(0, limit)) {
+        targets.push({
+          targetKind: AUDIT_TARGET_KIND.businessFact,
+          targetId: row.fact_id,
+          revision: Number(row.revision),
+          appliedAt: Number(row.applied_at_ms),
+          digestPrefix: String(row.content_digest).slice(0, 12),
+          extra: { rootFactId: row.root_fact_id },
+        })
+        targetIds.add(`${AUDIT_TARGET_KIND.businessFact}\u0000${row.fact_id}`)
       }
     }
-
     if (involvesEval) {
-      const evals = await db.all<{ evaluation_id: string; evaluation_key: string; revision: number; created_at_ms: number; result_digest: string }>(
+      const rows = await db.all<{ evaluation_id: string; evaluation_key: string; revision: number; created_at_ms: number; result_digest: string }>(
         `SELECT evaluation_id, evaluation_key, revision, created_at_ms, result_digest FROM metric_evaluation
-          WHERE created_at_ms >= ? AND created_at_ms <= ? ORDER BY created_at_ms ASC LIMIT ?`,
-        [input.window.from, input.window.to, limit],
+          WHERE created_at_ms >= ? AND created_at_ms <= ? ORDER BY created_at_ms ASC, evaluation_id ASC LIMIT ?`,
+        [input.window.from, input.window.to, limit + 1],
       )
-      for (const evaluation of evals) {
-        checked += 1
-        const key = `${AUDIT_TARGET_KIND.metricEvaluation}\u0000${evaluation.evaluation_id}`
-        const hits = (auditIndex.get(key) ?? []).filter((entry) => entry.result === 'success')
-        if (hits.length === 0) {
-          gaps.push({
-            targetKind: AUDIT_TARGET_KIND.metricEvaluation,
-            targetId: evaluation.evaluation_id,
-            version: `r${Number(evaluation.revision)}`,
-            issue: 'MISSING_AUDIT',
-            evidence: {
-              evaluationId: evaluation.evaluation_id,
-              evaluationKey: evaluation.evaluation_key,
-              revision: Number(evaluation.revision),
-              createdAt: Number(evaluation.created_at_ms),
-              resultDigestPrefix: String(evaluation.result_digest).slice(0, 12),
-            },
-          })
-        } else if (hits.length > 1) {
-          gaps.push({
-            targetKind: AUDIT_TARGET_KIND.metricEvaluation,
-            targetId: evaluation.evaluation_id,
-            version: `r${Number(evaluation.revision)}`,
-            issue: 'DUPLICATE_AUDIT',
-            evidence: { evaluationId: evaluation.evaluation_id, revision: Number(evaluation.revision), auditIds: hits.map((entry) => entry.auditId) },
-          })
-        }
+      if (rows.length > limit) truncated = true
+      for (const row of rows.slice(0, limit)) {
+        targets.push({
+          targetKind: AUDIT_TARGET_KIND.metricEvaluation,
+          targetId: row.evaluation_id,
+          revision: Number(row.revision),
+          appliedAt: Number(row.created_at_ms),
+          digestPrefix: String(row.result_digest).slice(0, 12),
+          extra: { evaluationKey: row.evaluation_key },
+        })
+        targetIds.add(`${AUDIT_TARGET_KIND.metricEvaluation}\u0000${row.evaluation_id}`)
       }
     }
 
-    // 孤儿审计：审计指向的业务对象不存在（保留证据，不自动删除）
-    for (const [key, entries] of auditIndex) {
-      const [targetKind, targetId] = key.split('\u0000')
-      if (targetKind === AUDIT_TARGET_KIND.businessFact) {
-        const exists = await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact WHERE fact_id = ?', [targetId])
-        if (Number(exists?.c ?? 0) === 0) {
-          gaps.push({
-            targetKind,
-            targetId,
-            version: null,
-            issue: 'ORPHAN_AUDIT',
-            evidence: { targetId, auditIds: entries.map((entry) => entry.auditId) },
-          })
-        }
-      } else if (targetKind === AUDIT_TARGET_KIND.metricEvaluation) {
-        const exists = await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM metric_evaluation WHERE evaluation_id = ?', [targetId])
-        if (Number(exists?.c ?? 0) === 0) {
-          gaps.push({
-            targetKind,
-            targetId,
-            version: null,
-            issue: 'ORPHAN_AUDIT',
-            evidence: { targetId, auditIds: entries.map((entry) => entry.auditId) },
-          })
-        }
+    // ---- 2) 审计记录（仅两个业务类别；按 detail 分类） ----
+    const auditRows = await db.all<{
+      audit_id: string
+      operation: string
+      result: string
+      at_ms: number
+      target_kind: string
+      target_id: string
+      from_version: string | null
+      to_version: string | null
+      detail: unknown
+    }>(
+      `SELECT audit_id, operation, result, at_ms, target_kind, target_id, from_version, to_version, detail
+         FROM config_audit
+        WHERE at_ms >= ? AND at_ms <= ? AND target_kind IN ('business_fact','metric_evaluation')
+        ORDER BY at_ms ASC, audit_id ASC LIMIT ?`,
+      [input.window.from, input.window.to, limit + 1],
+    )
+    if (auditRows.length > limit) truncated = true
+    const audits = auditRows.slice(0, limit).map((row) => {
+      const detail = (typeof row.detail === 'string' ? JSON.parse(row.detail) : row.detail) as Record<string, unknown> | null
+      const auditKind = String(detail?.auditKind ?? 'SUCCESS_WRITE')
+      const idempotentReplay = detail?.idempotentReplay === true || /\.idempotent_replay$/.test(row.operation)
+      const backfilled = detail?.backfilled === true
+      const isReplay = auditKind === 'REPLAY_READONLY' || idempotentReplay
+      const isFailure = row.result === 'failure'
+      return {
+        auditId: row.audit_id,
+        operation: row.operation,
+        targetKind: row.target_kind,
+        targetId: row.target_id,
+        toVersion: row.to_version,
+        fromVersion: row.from_version,
+        auditKind,
+        backfilled,
+        isReplay,
+        isFailure,
+        at: Number(row.at_ms),
+      }
+    })
+
+    // 只有"真实成功写入 / 补记"才计入版本命中
+    const successByKey = new Map<string, { auditId: string; backfilled: boolean; at: number }[]>()
+    /** 成功审计缺少 to_version 的目标（已单独报 VERSION_MISMATCH，避免重复报 MISSING） */
+    const versionIncompleteTargets = new Set<string>()
+    const auditsByTarget = new Map<string, typeof audits>()
+    for (const entry of audits) {
+      const targetKey = `${entry.targetKind}\u0000${entry.targetId}`
+      auditsByTarget.set(targetKey, [...(auditsByTarget.get(targetKey) ?? []), entry])
+      if (entry.isFailure || entry.isReplay) continue
+      if (entry.auditKind !== 'SUCCESS_WRITE' && entry.auditKind !== 'RE_EVALUATE') continue
+      if (!entry.toVersion) {
+        versionIncompleteTargets.add(`${entry.targetKind}\u0000${entry.targetId}`)
+        gaps.push({
+          targetKind: entry.targetKind,
+          targetId: entry.targetId,
+          version: null,
+          issue: 'VERSION_MISMATCH',
+          evidence: { auditId: entry.auditId, reason: '成功审计缺少 to_version，无法按版本对账' },
+        })
+        continue
+      }
+      const key = `${targetKey}\u0000${entry.toVersion}`
+      successByKey.set(key, [...(successByKey.get(key) ?? []), { auditId: entry.auditId, backfilled: entry.backfilled, at: entry.at }])
+    }
+
+    // ---- 3) 缺失/重复 ----
+    for (const target of targets) {
+      const version = `r${target.revision}`
+      const key = `${target.targetKind}\u0000${target.targetId}\u0000${version}`
+      const hits = successByKey.get(key) ?? []
+      if (hits.length === 0 && versionIncompleteTargets.has(`${target.targetKind}\u0000${target.targetId}`)) continue
+      if (hits.length === 0) {
+        gaps.push({
+          targetKind: target.targetKind,
+          targetId: target.targetId,
+          version,
+          issue: 'MISSING_AUDIT',
+          evidence: {
+            factId: target.targetKind === AUDIT_TARGET_KIND.businessFact ? target.targetId : undefined,
+            evaluationId: target.targetKind === AUDIT_TARGET_KIND.metricEvaluation ? target.targetId : undefined,
+            targetId: target.targetId,
+            revision: target.revision,
+            appliedAt: target.appliedAt,
+            contentDigestPrefix: target.digestPrefix,
+            ...target.extra,
+          },
+        })
+      } else if (hits.length > 1) {
+        gaps.push({
+          targetKind: target.targetKind,
+          targetId: target.targetId,
+          version,
+          issue: 'DUPLICATE_AUDIT',
+          evidence: { targetId: target.targetId, revision: target.revision, auditIds: hits.map((hit) => hit.auditId) },
+        })
       }
     }
 
-    return { ok: gaps.length === 0, checked, gaps }
+    // ---- 3b) 版本错配：审计声明的 to_version 不存在对应业务 revision ----
+    const validKeys = new Set(targets.map((target) => `${target.targetKind}\u0000${target.targetId}\u0000r${target.revision}`))
+    for (const [key, hits] of successByKey) {
+      if (validKeys.has(key)) continue
+      const [targetKind, targetId, version] = key.split('\u0000')
+      gaps.push({
+        targetKind,
+        targetId,
+        version,
+        issue: 'VERSION_MISMATCH',
+        evidence: {
+          targetId,
+          declaredVersion: version,
+          existingVersions: targets
+            .filter((target) => target.targetKind === targetKind && target.targetId === targetId)
+            .map((target) => `r${target.revision}`),
+          auditIds: hits.map((hit) => hit.auditId),
+          reason: '审计声明的版本在业务记录中不存在（版本错配）',
+        },
+      })
+    }
+
+    // ---- 4) 孤儿审计（只检查应存在业务目标的类别；重放/失败不计） ----
+    for (const [targetKey, entries] of auditsByTarget) {
+      const [targetKind, targetId] = targetKey.split('\u0000')
+      if (targetKind !== AUDIT_TARGET_KIND.businessFact && targetKind !== AUDIT_TARGET_KIND.metricEvaluation) continue
+      const countable = entries.filter(
+        (entry) => !entry.isFailure && !entry.isReplay && (entry.auditKind === 'SUCCESS_WRITE' || entry.auditKind === 'RE_EVALUATE'),
+      )
+      if (countable.length === 0) continue
+      const exists = targetKind === AUDIT_TARGET_KIND.businessFact
+        ? await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact WHERE fact_id = ?', [targetId])
+        : await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM metric_evaluation WHERE evaluation_id = ?', [targetId])
+      if (Number(exists?.c ?? 0) === 0) {
+        gaps.push({
+          targetKind,
+          targetId,
+          version: null,
+          issue: 'ORPHAN_AUDIT',
+          evidence: { targetId, auditIds: countable.map((entry) => entry.auditId) },
+        })
+      }
+    }
+
+    const complete = !truncated
+    return {
+      ok: gaps.length === 0 && complete,
+      complete,
+      hasMore: truncated,
+      scanned: { business: targets.length, audit: audits.length, truncated },
+      gaps,
+    }
   }
 
   /**
-   * 审计补记（第 22–23 条）：**仅当调用方提供可靠原始证据时**允许补记。
+   * 审计补记（B4-R01 第 2 条：可信证据核验）。
    *
-   * 要求：
-   *  - `evidence.sourceRef` 必填（原始凭据引用，如备份/日志片段 ID）；
-   *  - `evidence.actorSubject` 必须存在（从证据还原的真实主体，不得虚构）；
-   *  - `evidence.occurredAt` 必须落在业务记录时间窗内（不得虚构操作时间）；
-   *  - 补记行 `detail.backfilled = true` + `evidenceRef`，便于与实时审计区分；
-   *  - 不创建/修改任何业务数据。
-   * 证据不足 → `status='NEEDS_MANUAL'`，不写任何行。
+   * **形式齐备 ≠ 证据已验证**。补记前必须在服务端核验：
+   *  1. 目标业务对象**真实存在**（`business_fact` / `metric_evaluation`），且能读出真实
+   *     `revision / equipmentId / 时间 / 主体字段`；
+   *  2. `expectedVersion` 必须等于目标真实版本（`r<revision>`），否则 `VERSION_MISMATCH`；
+   *  3. `operation` 必须符合审计契约（与目标类型/版本/状态一致）；
+   *  4. `occurredAt` 必须是有限整数，且与业务记录时间一致（|Δt| ≤ `maxClockSkewMs`）；
+   *  5. 历史主体必须由业务记录**推导**（`recordedBy`/`confirmedBy`），调用方不得自报
+   *     历史 actor；调用方自身必须是**已授权的 approver**（`audit.backfill`），且授权按
+   *     目标设备判定；
+   *  6. 幂等：`auditId` 由（目标, 版本, 证据引用）确定性派生，重复调用返回
+   *     `ALREADY_BACKFILLED` 且不产生第二行；
+   *  7. 补记行恒带 `detail.backfilled=true`，**绝不**伪装成实时成功审计。
+   *
+   * 任一核验失败 → `NEEDS_MANUAL` 且 **零写入**；本方法**从不**创建/修改业务事实或评价。
    */
   async backfillAudit(
     db: SqlDatabase,
     input: {
       targetKind: string
       targetId: string
+      expectedVersion: string
       operation: string
-      evidence: { sourceRef: string | null; actorSubject: string | null; occurredAt: number | null; note?: string }
+      /** 发起补记的已认证主体（必须是目标设备上的 approver） */
+      actor: AuthenticatedActor
+      evidence: {
+        sourceRef: string | null
+        occurredAt: number | null
+        sourceKind?: 'BACKUP_EXPORT' | 'LOG_EXCERPT' | 'MANUAL_ATTESTATION'
+        note?: string
+      }
+      /** 证据时间与业务记录时间的最大允许偏差（默认 5 分钟） */
+      maxClockSkewMs?: number
       requestId?: string | null
       traceId?: string | null
+      /** 依赖注入（测试用；生产由组合根提供真实 identity 服务） */
+      identity?: IdentityRepository
     },
-  ): Promise<{ status: 'BACKFILLED' | 'NEEDS_MANUAL'; auditId: string | null; reason: string | null }> {
-    const { evidence } = input
-    if (!evidence.sourceRef || !evidence.actorSubject || evidence.occurredAt === null) {
-      return {
-        status: 'NEEDS_MANUAL',
-        auditId: null,
-        reason: '证据不足（需要 sourceRef / actorSubject / occurredAt）：保留异常状态，不虚构 actor 或时间',
+  ): Promise<{
+    status: 'BACKFILLED' | 'ALREADY_BACKFILLED' | 'NEEDS_MANUAL'
+    auditId: string | null
+    reason: string | null
+  }> {
+    const needsManual = (reason: string) => ({ status: 'NEEDS_MANUAL' as const, auditId: null, reason })
+    const snapshot = actorSnapshotOf(input.actor)
+    if (!snapshot) return needsManual('调用方 actor 未由 authenticate() 签发（禁止伪造）')
+
+    const { sourceRef, occurredAt } = input.evidence
+    if (!sourceRef || sourceRef.trim().length === 0) return needsManual('缺少证据引用 sourceRef')
+    if (occurredAt === null || !Number.isFinite(occurredAt) || !Number.isInteger(occurredAt) || occurredAt <= 0) {
+      return needsManual('occurredAt 非法（必须是有限正整数毫秒时间戳）')
+    }
+
+    // ---- 1) 目标业务对象必须真实存在 ----
+    interface TargetView {
+      targetKind: string
+      targetId: string
+      revision: number
+      equipmentId: string
+      occurredBusinessAt: number
+      allowedOperations: string[]
+      historicalSubjects: string[]
+    }
+    let target: TargetView | null = null
+    if (input.targetKind === AUDIT_TARGET_KIND.businessFact) {
+      const row = await db.get<{
+        fact_id: string
+        revision: number
+        equipment_id: string
+        applied_at_ms: number
+        recorded_by: string
+        confirmed_by: string | null
+        status: string
+      }>(
+        'SELECT fact_id, revision, equipment_id, applied_at_ms, recorded_by, confirmed_by, status FROM business_fact WHERE fact_id = ?',
+        [input.targetId],
+      )
+      if (!row) return needsManual(`目标事实 ${input.targetId} 不存在（禁止对不存在对象补记）`)
+      const revision = Number(row.revision)
+      const allowed = ['business.fact.submit']
+      if (revision > 1) allowed.push('business.fact.revise')
+      if (row.status === 'CONFIRMED' && row.confirmed_by) allowed.push('business.fact.confirm')
+      target = {
+        targetKind: input.targetKind,
+        targetId: row.fact_id,
+        revision,
+        equipmentId: row.equipment_id,
+        occurredBusinessAt: Number(row.applied_at_ms),
+        allowedOperations: allowed,
+        historicalSubjects: [row.recorded_by, ...(row.confirmed_by ? [row.confirmed_by] : [])],
       }
+    } else if (input.targetKind === AUDIT_TARGET_KIND.metricEvaluation) {
+      const row = await db.get<{ evaluation_id: string; revision: number; equipment_id: string; created_at_ms: number; recorded_by: string }>(
+        'SELECT evaluation_id, revision, equipment_id, created_at_ms, recorded_by FROM metric_evaluation WHERE evaluation_id = ?',
+        [input.targetId],
+      )
+      if (!row) return needsManual(`目标评价 ${input.targetId} 不存在（禁止对不存在对象补记）`)
+      target = {
+        targetKind: input.targetKind,
+        targetId: row.evaluation_id,
+        revision: Number(row.revision),
+        equipmentId: row.equipment_id,
+        occurredBusinessAt: Number(row.created_at_ms),
+        allowedOperations: ['business.metric.re_evaluate', 'business.metric.persist'],
+        historicalSubjects: [row.recorded_by],
+      }
+    } else {
+      return needsManual(`targetKind ${input.targetKind} 不在可补记范围（仅业务事实/评价）`)
     }
-    // 证据中的主体必须是真实存在的主体（不得凭空造 actor）
-    const principal = await db.get<{ subject: string }>('SELECT subject FROM business_principal WHERE subject = ?', [evidence.actorSubject])
-    if (!principal) {
-      return { status: 'NEEDS_MANUAL', auditId: null, reason: `证据中的主体 ${evidence.actorSubject} 不存在于主体表` }
+
+    // ---- 2) 版本必须与真实版本一致 ----
+    const expectedVersion = `r${target.revision}`
+    if (input.expectedVersion !== expectedVersion) {
+      return needsManual(`版本错配：目标真实版本为 ${expectedVersion}，声明 ${input.expectedVersion}（VERSION_MISMATCH）`)
     }
-    const auditId = this.idFactory()
+    // ---- 3) 操作必须符合审计契约 ----
+    if (!target.allowedOperations.includes(input.operation)) {
+      return needsManual(`操作 ${input.operation} 与目标（${target.targetKind}@${expectedVersion}）不匹配（允许：${target.allowedOperations.join('/')}）`)
+    }
+    // ---- 4) 时间必须与业务记录一致 ----
+    const skew = input.maxClockSkewMs ?? 300_000
+    if (Math.abs(occurredAt - target.occurredBusinessAt) > skew) {
+      return needsManual(
+        `occurredAt 与业务记录时间偏差 ${Math.abs(occurredAt - target.occurredBusinessAt)}ms 超过允许 ${skew}ms（拒绝虚构操作时间）`,
+      )
+    }
+    // ---- 5) 调用方必须是目标设备上已授权的 approver ----
+    const identityService = input.identity ?? new IdentityRepository()
+    const decision = await identityService.authorize(db, {
+      actor: input.actor,
+      action: 'audit.backfill',
+      equipmentId: target.equipmentId,
+      at: snapshot.authenticatedAt,
+    })
+    if (!decision.ok) {
+      return needsManual(`调用方无补记授权（${decision.issues.map((issue) => issue.code).join(',')}）`)
+    }
+    // 历史主体只能来自业务记录（不虚构历史认证主体）
+    const historicalSubject = target.historicalSubjects.filter((subject) => subject.length > 0)[0] ?? null
+    if (!historicalSubject) return needsManual('无法从业务记录推导历史主体（禁止虚构）')
+
+    // ---- 6) 幂等：确定性 auditId ----
+    const evidenceFingerprint = createHash('sha256')
+      .update(`${target.targetKind}\u0000${target.targetId}\u0000${expectedVersion}\u0000${input.operation}\u0000${sourceRef}`)
+      .digest('hex')
+    const auditId = `aud-backfill-${evidenceFingerprint.slice(0, 32)}`
+    const existing = await db.get<{ audit_id: string }>('SELECT audit_id FROM config_audit WHERE audit_id = ?', [auditId])
+    if (existing) return { status: 'ALREADY_BACKFILLED', auditId, reason: '同一目标/版本/证据已补记（幂等，未新增行）' }
+
     try {
       await db.transaction((tx) =>
         tx.run(
@@ -507,33 +775,44 @@ export class BusinessAuditService {
            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
           [
             auditId,
-            evidence.occurredAt,
+            occurredAt,
             input.operation,
-            input.targetKind,
-            input.targetId,
+            target.targetKind,
+            target.targetId,
             null,
-            null,
-            evidence.actorSubject,
+            expectedVersion,
+            historicalSubject,
             'success',
             null,
             JSON.stringify(
               sanitizeAuditDetail({
                 backfilled: true,
-                evidenceRef: evidence.sourceRef,
-                note: evidence.note ?? null,
+                evidenceRef: sourceRef,
+                evidenceSourceKind: input.evidence.sourceKind ?? null,
+                backfilledBy: snapshot.subject,
+                note: input.evidence.note ?? null,
                 auditKind: 'SUCCESS_WRITE',
               }),
             ),
             input.requestId ?? null,
             input.traceId ?? null,
-            null,
+            target.equipmentId,
           ],
         ),
       )
       return { status: 'BACKFILLED', auditId, reason: null }
     } catch (err) {
       inc(METRIC.businessAuditFailed, 1, { kind: 'backfill' })
-      return { status: 'NEEDS_MANUAL', auditId: null, reason: `补记写入失败：${String((err as Error)?.message ?? err).slice(0, 120)}` }
+      log().warn('business.audit.backfill_failed', `补记写入失败：${redactAuditText(input.operation)}`, {
+        component: 'business.audit',
+        event: 'business.audit.backfill_failed',
+        operation: redactAuditText(input.operation),
+        targetKind: input.targetKind,
+        targetId: redactAuditText(input.targetId),
+        traceId: input.traceId ?? currentContext().traceId ?? undefined,
+        cause: redactAuditText((err as Error)?.message ?? err),
+      })
+      return needsManual(`补记写入失败：${redactAuditText((err as Error)?.message ?? err)}`)
     }
   }
 }

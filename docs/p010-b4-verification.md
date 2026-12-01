@@ -1,10 +1,10 @@
 # P010 W5-B4 验证记录（业务审计服务 / 受控审计事务 / 对账）
 
-- 执行时间：2026-12-01T15:57:50.342Z
+- 执行时间：2026-12-01T16:29:21.437Z
 - 命令：`npm run verify:p010.b4`
-- 结果：**13/13 通过，0 失败**
+- 结果：**18/18 通过，0 失败**
 - 范围：`server/src/business/audit.ts`（复用 config_audit；四类审计语义；脱敏；对账；补记）
-- 数据库：PG `forgepulse_test`（隔离 schema `b4_iso_7745fa`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享 public**
+- 数据库：PG `forgepulse_test`（隔离 schema `b4_iso_4e15c2`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享 public**
 - 入口护栏：只读探测 current_database() → 严格 `forgepulse_test` → 才建 schema/迁移（探测 1、建 schema 1、迁移 2）
 
 ## 审计分类与事务拓扑
@@ -15,6 +15,24 @@
 | `FAILURE_REQUEST` | 认证失败/授权拒绝/校验失败/CAS 冲突/幂等冲突 | **独立受控写事务** | 不抛错，返回 `auditDegraded=true`，保留原错误码（B4-5） |
 | `REPLAY_READONLY` | R-C1 原始重放 | 计算在只读事务；审计在**计算之后**的独立写事务 | `auditDegraded=true`，不改变计算结果（B4-8） |
 | `RE_EVALUATE` | R-C2 当前重评 | 新 revision 与审计**同事务** | `BUSINESS_AUDIT_FAILED` → 两者同时回滚（B4-9） |
+
+## B4-R01 整改（对账精确性 / 补记可信性 / 写入边界）
+
+| 项 | 修正 |
+| --- | --- |
+| reconcile 精确对账 | 按 `targetKind+targetId+revision` 匹配（`r<revision>` ↔ `to_version`）；仅 `SUCCESS_WRITE`/`RE_EVALUATE` 且 `result=success` 计入；幂等重放/`REPLAY_READONLY`/失败审计**不计**；补记按真实版本计入；`VERSION_MISMATCH` 检出缺版本或不存在版本；孤儿仅对 `business_fact`/`metric_evaluation` 的成功写入检测；`complete`/`hasMore`/`scanned` 显式，截断即 `ok=false` |
+| backfill 可信性 | 五重核验：目标存在、`expectedVersion` 等于真实版本、`operation` 契约匹配、`occurredAt` 有限整数且与业务时间偏差 ≤5min、调用方为目标设备 **approver**；历史主体只能由业务记录推导；`auditId` 确定性派生 → 重复 `ALREADY_BACKFILLED`；行恒带 `backfilled/evidenceRef/backfilledBy`；任一失败 `NEEDS_MANUAL` 零写入 |
+| 写入边界 | 移除生产 `insertForTest`；测试写入改为 `FORGEPULSE_AUDIT_TEST_MODE=1` 门控能力（伪造拒绝）；`redactAuditText()` 统一脱敏 WARN 的 cause/operation/targetId |
+
+### R01 反例证据
+
+| 编号 | 反例 | 断言 |
+| --- | --- | --- |
+| B4-14 | v2 审计错写 `r1` + v2 仅有重放/失败审计 | v2 判 `MISSING_AUDIT(r2)`；错版本判 `VERSION_MISMATCH`；`ok=false` |
+| B4-15 | 5 条事实仅 2 条有审计，`limit=2` / `limit=100` | 截断 → `complete=false`/`hasMore=true`/`ok=false`；完整 → 检出 3 条缺失；零写入 |
+| B4-16 | 孤儿成功审计 + 同目标失败审计 | 仅成功写入计入孤儿（证据 auditIds 不含失败审计） |
+| B4-17 | 缺环境闸门 / 伪造能力 / 生产模块引用 | 全部拒绝；生产 API 无 `insertForTest` |
+| B4-18 | Token/连接串/摘要进入 cause、targetId | `redactAuditText` 脱敏；落库态无泄漏 |
 
 ## 幂等与对账边界
 
@@ -48,4 +66,9 @@
 | E | B4-10 | Token/摘要/连接串不进入审计 detail（脱敏 + 落库态验证） | PASS | 脱敏：Token/摘要/连接串/Authorization 全部替换；库内实存无泄漏；actor 保留主体标识 |
 | E | B4-11 | 审计只追加：不提供 UPDATE/DELETE 接口（源码级）且历史行不被改写 | PASS | 审计服务源码无 UPDATE/DELETE；历史审计行内容在后续写入后保持不变 |
 | F | B4-12 | 对账发现审计缺口（不补造业务数据），证据可复核 | PASS | 双方言：检出 1 条缺失审计 + 可复核证据；对账零写入（不补造业务数据） |
-| F | B4-13 | 审计补记：证据不足 → NEEDS_MANUAL 且零写入；证据充分才补记 | PASS | 双方言：证据不足/主体不存在 → NEEDS_MANUAL 零写入；证据充分 → BACKFILLED（标记 backfilled + evidenceRef） |
+| F | B4-13 | 审计补记：证据/目标/版本/时间/授权核验（形式齐备 ≠ 已验证） | PASS | 双方言：缺引用/目标不存在/版本错配/操作不符/时间非法/越权/伪造 actor → NEEDS_MANUAL 零写入；可核验证据 → BACKFILLED（backfilled+evidenceRef+backfilledBy，历史主体来自库）且重复调用幂等 |
+| G | B4-14 | 对账按版本精确匹配：版本错配/幂等重放/失败记录均不计为成功 | PASS | 双方言：按 targetKind+targetId+revision 精确匹配；版本错配 → VERSION_MISMATCH；重放/失败审计不计入成功 → v2 判缺失 |
+| G | B4-15 | 对账分页截断：hasMore/complete 显式，禁止宣称完整 | PASS | 双方言：limit 截断 → complete=false/hasMore=true/ok=false（不宣称完整）；完整扫描检出 3 条缺失；对账零写入 |
+| G | B4-16 | 孤儿审计：只检出"应存在业务目标"类别的成功写入审计 | PASS | 双方言：仅成功写入审计计入孤儿检测（失败/重放不计）；证据含 auditIds；零写入 |
+| H | B4-17 | 测试写入能力隔离：无环境闸门/伪造能力/生产模块均不可绕过受控事务 | PASS | 缺闸门拒绝 / 伪造能力拒绝 / 生产模块与生产 API 零引用 / 合法能力可用 |
+| H | B4-18 | 审计失败 WARN 字段脱敏：operation/targetId/cause 不含秘密 | PASS | redactAuditText 覆盖 Token/连接串/摘要；普通 operation 保留；落库态无泄漏 |
