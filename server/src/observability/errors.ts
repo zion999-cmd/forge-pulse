@@ -106,6 +106,7 @@ export const ERROR_CATALOG = {
   AUTH_DUTY_SEPARATION: { domain: 'business', retryable: false, affectsData: false, needsHuman: false, description: '违反职责分离（录入≠确认 / 批准≠确认）' },
   FACT_WRITE_INTEGRITY_FAILED: { domain: 'business', retryable: false, affectsData: true, needsHuman: true, description: '写入已发生但回读缺失/内容不一致（事务整体回滚，禁止半提交）' },
   FACT_CONTENT_TAMPERED: { domain: 'business', retryable: false, affectsData: true, needsHuman: true, description: '历史事实内容与固化摘要不一致（禁止静默信任）' },
+  FACT_SUPERSESSION_MISSING: { domain: 'business', retryable: false, affectsData: true, needsHuman: true, description: '修订链缺少 supersession 元数据（前驱未标记为被取代，禁止静默按当前有效采用）' },
 
   // 生命周期 / API
   LIFE_SHUTDOWN: { domain: 'lifecycle', retryable: false, affectsData: false, needsHuman: false, description: '进程收到退出信号' },

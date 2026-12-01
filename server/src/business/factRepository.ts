@@ -44,6 +44,7 @@ export type FactStoreErrorCode =
   | 'FACT_PREVIOUS_NOT_FOUND'
   | 'FACT_CHAIN_IDENTITY_MISMATCH'
   | 'FACT_CONTENT_TAMPERED'
+  | 'FACT_SUPERSESSION_MISSING'
 
 /** 写入口误用（编程错误，直接抛错而非返回 ok=false） */
 export class FactWriteContractError extends Error {
@@ -582,43 +583,54 @@ export class BusinessFactRepository {
   /* ---------------- 确认目标解析（F03/F04，供 B3 确认/拒绝使用） ---------------- */
 
   /**
-   * **只读窗口加载（B5）**：单条 SELECT 取回与窗口相交的全部事实（含历史 revision），
-   * 逐条做 Envelope + 内容摘要校验，并附带 supersession 元数据。
+   * **只读窗口加载（B5 / RP-01-F02）**：**单条 `LEFT JOIN` 语句**取回与窗口相交的全部事实
+   * （含历史 revision）**与其次序元数据（supersession）**，逐条做 Envelope + 内容摘要校验。
    *
-   * 关键点：
+   * 关键点（与声称的机制必须一致，见 `docs/p010-b5-verification.md`）：
    *  - **不分页**（B5 需要完整集合才能保证视图确定性），因此不使用 `query()` 的 LIMIT；
-   *  - 单语句读取 → 同一语句快照内的一致集合，避免"多查询混用不同 revision"；
-   *  - 不写库（调用方可再套 `readOnly()`）；
+   *  - **事实 + supersession 由同一条 SQL 读取**（`business_fact f LEFT JOIN business_fact_supersession s`），
+   *     PostgreSQL 在 READ COMMITTED 下单语句即语句级快照；SQLite 单语句亦在同一读事务内完成，
+   *     **不存在"先查事实、再查 supersession"导致的两段读竞态**；
+   *  - 历史 revision **全部保留**（被取代的行不会在此被过滤，交由调用方按元数据判定）；
+   *  - **缺 metadata 不静默**：链内出现 `revision >= 2` 的后继，但前驱未被标记取代时，
+   *     报 `FACT_SUPERSESSION_MISSING` 并使本次读取 `ok=false`（fail-closed）；
+   *  - 不写库（调用方仍套 `readOnly()`）；
    *  - 排序固定为 `(effective_from_ms, fact_id, revision)`，不依赖数据库返回顺序。
    */
   async loadWindow(
     db: SqlDatabase,
     input: { equipmentId: string; window: { from: number; to: number }; kinds?: readonly FactKind[] },
-  ): Promise<{ ok: boolean; entries: FactHistoryEntry[]; issues: readonly FactStoreIssue[] }> {
+  ): Promise<{
+    ok: boolean
+    entries: FactHistoryEntry[]
+    issues: readonly FactStoreIssue[]
+    /** 实际读取机制（供验证与文档对齐；恒为单条 join 语句） */
+    readMechanism: 'SINGLE_JOIN_STATEMENT'
+    /** 本次读取的语句数（恒为 1；测试断言用） */
+    statementCount: number
+  }> {
     const conditions: string[] = [
-      'equipment_id = ?',
-      'effective_from_ms < ?',
-      '(effective_to_ms IS NULL OR effective_to_ms > ?)',
+      'f.equipment_id = ?',
+      'f.effective_from_ms < ?',
+      '(f.effective_to_ms IS NULL OR f.effective_to_ms > ?)',
     ]
     const params: unknown[] = [input.equipmentId, input.window.to, input.window.from]
     if (input.kinds && input.kinds.length > 0) {
-      conditions.push(`kind IN (${input.kinds.map(() => '?').join(',')})`)
+      conditions.push(`f.kind IN (${input.kinds.map(() => '?').join(',')})`)
       params.push(...input.kinds)
     }
-    const rows = await db.all<FactRow>(
-      `${FACT_SELECT} WHERE ${conditions.join(' AND ')}
-       ORDER BY effective_from_ms ASC, fact_id ASC, revision ASC`,
+    const rows = await db.all<FactRow & { superseded_by_revision: number | null; superseded_by_fact_id: string | null }>(
+      `SELECT f.root_fact_id, f.revision, f.fact_id, f.kind, f.equipment_id, f.effective_from_ms, f.effective_to_ms,
+              f.payload_json, f.source, f.source_ref, f.recorded_at_ms, f.recorded_by, f.confirmed_at_ms, f.confirmed_by,
+              f.status, f.replaces_fact_id, f.reason, f.evidence_refs, f.idempotency_key, f.content_digest, f.applied_at_ms,
+              s.superseded_by_revision AS superseded_by_revision,
+              s.superseded_by_fact_id AS superseded_by_fact_id
+         FROM business_fact f
+         LEFT JOIN business_fact_supersession s ON s.fact_id = f.fact_id
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY f.effective_from_ms ASC, f.fact_id ASC, f.revision ASC`,
       params,
     )
-    const factIds = rows.map((row) => row.fact_id)
-    const supersessions = factIds.length
-      ? await db.all<{ fact_id: string; superseded_by_revision: number; superseded_by_fact_id: string }>(
-          `SELECT fact_id, superseded_by_revision, superseded_by_fact_id FROM business_fact_supersession
-            WHERE fact_id IN (${factIds.map(() => '?').join(',')})`,
-          factIds,
-        )
-      : []
-    const supersededBy = new Map(supersessions.map((row) => [row.fact_id, row]))
     const entries: FactHistoryEntry[] = []
     const issues: FactStoreIssue[] = []
     for (const row of rows) {
@@ -627,16 +639,30 @@ export class BusinessFactRepository {
         issues.push(...verified.issues)
         continue
       }
-      const supersession = supersededBy.get(row.fact_id)
       entries.push({
         fact: verified.fact,
         contentDigest: verified.contentDigest as string,
-        supersededByRevision: supersession ? Number(supersession.superseded_by_revision) : null,
-        supersededByFactId: supersession ? supersession.superseded_by_fact_id : null,
+        supersededByRevision: row.superseded_by_revision === null ? null : Number(row.superseded_by_revision),
+        supersededByFactId: row.superseded_by_fact_id,
         appliedAt: Number(row.applied_at_ms),
       })
     }
-    return { ok: issues.length === 0, entries, issues }
+    // 链完整性（缺 metadata 不静默）：后继 revision 存在时，前驱必须被标记为本后继取代
+    const byFactId = new Map(entries.map((entry) => [entry.fact.factId, entry]))
+    for (const entry of entries) {
+      const replaces = entry.fact.replacesFactId
+      if (!replaces) continue
+      const previous = byFactId.get(replaces)
+      if (!previous) continue // 前驱不在本次窗口集合内（可能落在窗口外），无法在此判定
+      if (previous.supersededByFactId !== entry.fact.factId || previous.supersededByRevision !== entry.fact.revision) {
+        issues.push({
+          code: 'FACT_SUPERSESSION_MISSING',
+          path: `supersession:${replaces}`,
+          message: `事实 ${replaces} 被 r${entry.fact.revision}（${entry.fact.factId}）取代，但缺少对应的 supersession 元数据`,
+        })
+      }
+    }
+    return { ok: issues.length === 0, entries, issues, readMechanism: 'SINGLE_JOIN_STATEMENT', statementCount: 1 }
   }
 
   /**

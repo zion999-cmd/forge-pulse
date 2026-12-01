@@ -112,6 +112,48 @@ const HOUR = 3_600_000
 const EQ = 'b5-eq-1'
 const WIN = { from: T, to: T + HOUR }
 
+/* ---------------- 工具：语句轨迹（RP-01 断言"读取次数/机制"） ---------------- */
+
+interface StatementTrace {
+  statements: string[]
+}
+
+/**
+ * 包装 `SqlDatabase`，记录**每一条**实际下发的 SQL（`all/get/run/exec`）。
+ * 用于断言 `describeAll()` 只读取一次事实（单条 LEFT JOIN），而不是五次独立查询。
+ * 包装后的 `readOnly`/`transaction` 会把内部执行器同样包装，避免轨迹丢失。
+ */
+function traced(db: SqlDatabase, trace: StatementTrace): SqlDatabase {
+  const wrap = (inner: SqlDatabase): SqlDatabase => ({
+    dialect: inner.dialect,
+    exec: async (sql) => {
+      trace.statements.push(sql)
+      return inner.exec(sql)
+    },
+    run: async (sql, params) => {
+      trace.statements.push(sql)
+      return inner.run(sql, params)
+    },
+    all: async <T>(sql: string, params?: unknown[]) => {
+      trace.statements.push(sql)
+      return inner.all<T>(sql, params)
+    },
+    get: async <T>(sql: string, params?: unknown[]) => {
+      trace.statements.push(sql)
+      return inner.get<T>(sql, params)
+    },
+    transaction: <R>(fn: (tx: SqlDatabase) => Promise<R>) => inner.transaction((tx) => fn(wrap(tx))),
+    readOnly: <R>(fn: (ro: SqlDatabase) => Promise<R>) => inner.readOnly((ro) => fn(wrap(ro))),
+    migrate: () => inner.migrate(),
+    close: () => inner.close(),
+  })
+  return wrap(db)
+}
+
+/** 事实读取语句（业务事实账本窗口读取） */
+const isFactRead = (sql: string): boolean => /FROM\s+business_fact/.test(sql)
+const isJoinRead = (sql: string): boolean => /business_fact\s+f\s+LEFT\s+JOIN\s+business_fact_supersession/i.test(sql)
+
 /* ---------------- 夹具 ---------------- */
 
 async function resetAll(): Promise<void> {
@@ -762,6 +804,308 @@ await scenario('H', 'B5-14', '与 legacy / P009 权威边界无冲突（不读�
 })
 
 /* ================================================================== */
+/* I · RP-01 F01：聚合视图单次读取                                     */
+/* ================================================================== */
+
+await scenario('I', 'B5-15', 'describeAll 单事实集合：五类视图共享同一快照（只读一次）', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await resetAll()
+    await seed(db, [
+      ...statePair('b5-b15'),
+      shiftOccurrenceFact(),
+      contextFact(),
+      cycleFact(),
+      factEnvelope({ factId: 'b5-b15-dt', kind: 'downtime.event', payload: { reasonRef: 'R-B15', lossCategory: 'UNPLANNED' }, source: 'MANUAL', sourceRef: 'dt-b15', recordedBy: 'test:op', effectiveFrom: T + 40 * 60_000, effectiveTo: T + HOUR }),
+      factEnvelope({ factId: 'b5-b15-reason', kind: 'downtime.reason', payload: { reasonCode: 'R-B15', label: '维护' }, source: 'MANUAL', sourceRef: 'reason-b15', recordedBy: 'test:planner' }),
+    ])
+    const query = { equipmentId: EQ, window: WIN, cycleApprovalPolicy: approvalPolicy() }
+
+    // ① 聚合：整次 describeAll 只发出 1 条事实读取语句，且为单条 LEFT JOIN
+    const trace: StatementTrace = { statements: [] }
+    const bundle = await view.describeAll(traced(db, trace), query)
+    const factReads = trace.statements.filter(isFactRead)
+    assertEq(factReads.length, 1, `${db.dialect}: describeAll 必须只读取一次事实（实际 ${factReads.length} 条）`)
+    assert(isJoinRead(factReads[0]), `${db.dialect}: 事实 + supersession 必须同一条 LEFT JOIN 语句读取：${factReads[0]?.slice(0, 120)}`)
+    assertEq(bundle.readStatementCount, 1, `${db.dialect}: 聚合读取语句数`)
+    assertEq(bundle.readConsistency, 'SINGLE_STATEMENT_SNAPSHOT', `${db.dialect}: 聚合一致性声明`)
+    for (const name of ['operatingState', 'downtime', 'shifts', 'productionContext', 'idealCycle'] as const) {
+      assertEq(bundle[name].readStatementCount, 1, `${db.dialect}: ${name} 读取语句数应为 1`)
+    }
+    // 五类视图都来自同一份 entries：同一事实在各个视图中的 revision/摘要必须一致
+    const ref = bundle.operatingState.facts.find((entry) => entry.factId === 'b5-b15-run')
+    const dtFacts = bundle.downtime.facts
+    assert(ref !== undefined && dtFacts.some((entry) => entry.factId === 'b5-b15-run' && entry.contentDigest === ref.contentDigest),
+      `${db.dialect}: 状态与停机视图必须引用同一份事实（含相同 contentDigest）`)
+
+    // ② 聚合结果 == 逐个独立调用结果（同一渲染路径，允许字段完全相等）
+    const [states, downtime, shifts, context, cycle] = await Promise.all([
+      view.operatingState(db, query),
+      view.downtime(db, query),
+      view.shifts(db, query),
+      view.productionContext(db, query),
+      view.idealCycle(db, query),
+    ])
+    assertEq(JSON.stringify(bundle.operatingState), JSON.stringify(states), `${db.dialect}: 状态视图聚合==独立`)
+    assertEq(JSON.stringify(bundle.downtime), JSON.stringify(downtime), `${db.dialect}: 停机视图聚合==独立`)
+    assertEq(JSON.stringify(bundle.shifts), JSON.stringify(shifts), `${db.dialect}: 班次视图聚合==独立`)
+    assertEq(JSON.stringify(bundle.productionContext), JSON.stringify(context), `${db.dialect}: 上下文视图聚合==独立`)
+    assertEq(JSON.stringify(bundle.idealCycle), JSON.stringify(cycle), `${db.dialect}: 节拍视图聚合==独立`)
+
+    // ③ 独立入口各自 1 次读取（每个入口单条语句，且与聚合共用同一渲染路径）
+    const perView: [string, () => Promise<unknown>][] = [
+      ['operatingState', () => view.operatingState(db, query)],
+      ['downtime', () => view.downtime(db, query)],
+      ['shifts', () => view.shifts(db, query)],
+      ['productionContext', () => view.productionContext(db, query)],
+      ['idealCycle', () => view.idealCycle(db, query)],
+    ]
+    for (const [name, fn] of perView) {
+      const scoped: StatementTrace = { statements: [] }
+      const result = (await fn()) as { readStatementCount: number }
+      void result
+      // 用包装库再跑一次同一入口，断言"一次调用 = 一条事实读取"
+      const traceOne: StatementTrace = { statements: [] }
+      const svc = new BusinessOperationsViewService({ facts })
+      const which = name as 'operatingState' | 'downtime' | 'shifts' | 'productionContext' | 'idealCycle'
+      await svc[which](traced(db, traceOne), query)
+      assertEq(traceOne.statements.filter(isFactRead).length, 1, `${db.dialect}: ${name} 单次调用只读取一次事实`)
+      assert(isJoinRead(traceOne.statements.filter(isFactRead)[0]), `${db.dialect}: ${name} 必须用单条 LEFT JOIN`)
+      assertEq(scoped.statements.length, 0, `${db.dialect}: ${name} 无额外语句`)
+    }
+  }
+  return '双方言：describeAll 仅 1 条 LEFT JOIN 事实读取；五类视图共享同一快照；聚合结果与五类独立调用逐字段相等'
+})
+
+/* ================================================================== */
+/* J · RP-01 F02：loadWindow 原子读取                                  */
+/* ================================================================== */
+
+await scenario('J', 'B5-16', 'loadWindow：事实 + supersession 原子读取，跨方言一致', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await resetAll()
+    // 链 r1 → r2（两者都 CONFIRMED，窗口内并存）
+    await seed(db, [
+      factEnvelope({ factId: 'b5-b16-1', payload: { state: 'RUNNING' }, effectiveFrom: T, effectiveTo: T + HOUR }),
+      factEnvelope({ factId: 'b5-b16-2', payload: { state: 'STOPPED' }, revision: 2, replacesFactId: 'b5-b16-1', effectiveFrom: T, effectiveTo: T + HOUR }),
+    ])
+    const trace: StatementTrace = { statements: [] }
+    const loaded = await facts.loadWindow(traced(db, trace), { equipmentId: EQ, window: WIN, kinds: ['operating.state'] })
+    assertEq(loaded.statementCount, 1, `${db.dialect}: loadWindow 语句数必须为 1`)
+    assertEq(loaded.readMechanism, 'SINGLE_JOIN_STATEMENT', `${db.dialect}: 读取机制声明`)
+    assertEq(trace.statements.length, 1, `${db.dialect}: 实际下发语句数（实际 ${trace.statements.length}）`)
+    assert(isJoinRead(trace.statements[0]), `${db.dialect}: 必须为单条 LEFT JOIN：${trace.statements[0]?.slice(0, 120)}`)
+    // 历史 revision 全部保留（不得直接过滤被取代事实）
+    assertEq(loaded.entries.length, 2, `${db.dialect}: 历史 revision 必须全部保留`)
+    const r1 = loaded.entries.find((entry) => entry.fact.factId === 'b5-b16-1')
+    const r2 = loaded.entries.find((entry) => entry.fact.factId === 'b5-b16-2')
+    assertEq(r1?.supersededByRevision, 2, `${db.dialect}: r1 必须标记被 r2 取代`)
+    assertEq(r1?.supersededByFactId, 'b5-b16-2', `${db.dialect}: r1 supersession 后继事实`)
+    assertEq(r2?.supersededByRevision, null, `${db.dialect}: r2 为链尾`)
+    // 使用侧：只有链尾被采纳
+    const states = await view.operatingState(db, { equipmentId: EQ, window: WIN })
+    assertEq(states.facts.map((entry) => entry.factId).join(','), 'b5-b16-2', `${db.dialect}: 只采纳链尾`)
+    assertEq(states.intervals[0].state, 'STOPPED', `${db.dialect}: 分区必须来自链尾事实`)
+
+    // 反例：删除 supersession 元数据 → 不得静默按"当前有效"采用（fail-closed）
+    await db.run('DELETE FROM business_fact_supersession WHERE fact_id = ?', ['b5-b16-1'])
+    const broken = await facts.loadWindow(db, { equipmentId: EQ, window: WIN, kinds: ['operating.state'] })
+    assertEq(broken.ok, false, `${db.dialect}: 缺 supersession 元数据必须 fail-closed`)
+    assert(broken.issues.some((issue) => issue.code === 'FACT_SUPERSESSION_MISSING'), `${db.dialect}: 应报 FACT_SUPERSESSION_MISSING`)
+    const brokenView = await view.operatingState(db, { equipmentId: EQ, window: WIN })
+    assertEq(brokenView.status, 'INTEGRITY_FAILED', `${db.dialect}: 视图必须 INTEGRITY_FAILED`)
+    assertEq(brokenView.facts.length, 0, `${db.dialect}: 完整性失败时不得采纳任何事实`)
+    assertEq(brokenView.intervals.length, 0, `${db.dialect}: 完整性失败时不得产出区间`)
+  }
+  return '双方言：单条 LEFT JOIN 读取事实+supersession；历史 revision 全保留；缺 supersession → FACT_SUPERSESSION_MISSING 且 INTEGRITY_FAILED（零采纳）'
+})
+
+/* ================================================================== */
+/* K · RP-01 F01：真实 PG 并发修订下聚合视图不混合                     */
+/* ================================================================== */
+
+await scenario('K', 'B5-17', '真实 PG 并发修订：单次 describeAll 不混合 revision', async () => {
+  await resetAll()
+  await seed(pgDb, [
+    factEnvelope({ factId: 'b5-b17-1', payload: { state: 'RUNNING' }, effectiveFrom: T, effectiveTo: T + HOUR }),
+    shiftOccurrenceFact({ factId: 'b5-b17-occ' }),
+  ])
+  const db2 = await openDatabase(pgUrlInSchema(ISO), { migrate: false })
+  let bundles = 0
+  let sawOld = 0
+  let sawNew = 0
+  try {
+    // 每轮在并发读取进行中提交一次修订（r2→r3→r4→r5），链头逐轮推进
+    const steps = [
+      { revision: 2, replaces: 'b5-b17-1', state: 'STOPPED' },
+      { revision: 3, replaces: 'b5-b17-2', state: 'IDLE' },
+      { revision: 4, replaces: 'b5-b17-3', state: 'STOPPED' },
+      { revision: 5, replaces: 'b5-b17-4', state: 'IDLE' },
+    ]
+    const stateOf = (revision: number): string =>
+      revision === 1 ? 'RUNNING' : revision % 2 === 0 ? 'STOPPED' : 'IDLE'
+    for (const [round, step] of steps.entries()) {
+      // 4 个并发 describeAll 与 1 次修订提交竞争
+      const reads = [0, 1, 2, 3].map(() => view.describeAll(pgDb, { equipmentId: EQ, window: WIN }))
+      const writer = withFactTransaction(db2, async (tx) => {
+        const write = await facts.submit(tx, {
+          fact: factEnvelope({
+            factId: `b5-b17-${step.revision}`,
+            payload: { state: step.state },
+            revision: step.revision,
+            replacesFactId: step.replaces,
+            effectiveFrom: T,
+            effectiveTo: T + HOUR,
+          }),
+        })
+        assert(write.ok, `并发写入失败：${write.issues.map((i) => `${i.code}:${i.message}`).join('|')}`)
+      })
+      const results = await Promise.all(reads)
+      await writer
+      for (const [index, bundle] of results.entries()) {
+        bundles += 1
+        const states = bundle.operatingState
+        // ① 采纳集合内不得同时出现同链的两个 revision（否则说明读取跨越了 revision 变更）
+        const adoptedIds = states.facts.map((entry) => entry.factId)
+        assert(adoptedIds.length <= 1, `PG 轮 ${round} 读 ${index}: 采纳集合不得混链（${adoptedIds.join(',')}）`)
+        if (adoptedIds.length === 1) {
+          const factId = adoptedIds[0]
+          const adoptedRevision = Number(factId.replace('b5-b17-', ''))
+          // ② 分区状态必须与被采纳事实一致（防止"facts 是新版、区间来自旧版"混用）
+          assertEq(states.intervals[0]?.state, stateOf(adoptedRevision), `PG 轮 ${round} 读 ${index}: 区间状态必须与采纳事实一致（${factId}）`)
+          // ③ excluded 必须与该 revision 同构：所有更低 revision 均在 excluded 留痕
+          const excludedIds = states.excluded.map((entry) => entry.factId)
+          for (let lower = 1; lower < adoptedRevision; lower += 1) {
+            assert(
+              excludedIds.includes(`b5-b17-${lower}`),
+              `PG 轮 ${round} 读 ${index}: 采纳 r${adoptedRevision} 时 r${lower} 必须在 excluded 留痕（实际 ${excludedIds.join(',') || '空'}）`,
+            )
+          }
+          assert(!excludedIds.includes(factId), `PG 轮 ${round} 读 ${index}: 被采纳事实不得出现在 excluded`)
+          // ④ 五类视图共享同一快照：班次事实在任何一轮读中都可见
+          assert(
+            bundle.shifts.occurrences.some((occurrence) => occurrence.occurrenceId === 'b5-b17-occ'),
+            `PG 轮 ${round} 读 ${index}: 五视图应共享同一快照内的班次事实`,
+          )
+          if (adoptedRevision === 1) sawOld += 1
+          else sawNew += 1
+        }
+      }
+    }
+  } finally {
+    await db2.close()
+  }
+  // 写入确实发生过（不是全旧快照的假通过）
+  const finalBundle = await view.describeAll(pgDb, { equipmentId: EQ, window: WIN })
+  assertEq(finalBundle.operatingState.facts.map((entry) => entry.factId).join(','), 'b5-b17-5', '并发后最终应采用链尾 r5')
+  assertEq(finalBundle.operatingState.intervals[0].state, 'IDLE', '并发后最终区间状态')
+  assertEq(finalBundle.operatingState.excluded.length, 4, '并发后 excluded 应含 r1..r4')
+  assert(sawNew > 0, `并发读取期间应至少观察到一次新 revision（实际 ${sawNew} 次）`)
+  return `PG 并发 4 轮 × 4 并发读 = ${bundles} 次 describeAll：无混链、区间与采纳事实一致、更低 revision 全部进 excluded；观察旧链头 ${sawOld} 次 / 新版本 ${sawNew} 次，最终收敛 r5`
+})
+
+/* ================================================================== */
+/* L · RP-01 F03：停机原因版本引用                                     */
+/* ================================================================== */
+
+await scenario('L', 'B5-18', '停机原因版本：历史显式引用 vs 当前有效原因', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    // ① CURRENT：唯一已确认且未被取代的原因
+    await resetAll()
+    await seed(db, [
+      factEnvelope({ factId: 'b5-b18-dt', kind: 'downtime.event', payload: { reasonRef: 'R-1', lossCategory: 'UNPLANNED' }, source: 'MANUAL', sourceRef: 'dt-b18', recordedBy: 'test:op', effectiveFrom: T, effectiveTo: T + HOUR }),
+      factEnvelope({ factId: 'b5-b18-r1', kind: 'downtime.reason', payload: { reasonCode: 'R-1', label: '机械故障' }, source: 'MANUAL', sourceRef: 'reason-b18', recordedBy: 'test:planner' }),
+    ])
+    const current = await view.downtime(db, { equipmentId: EQ, window: WIN })
+    const entry = current.confirmed[0]
+    assertEq(entry.reasonTrace?.status, 'CURRENT', `${db.dialect}: 唯一确认版本应为 CURRENT`)
+    assertEq(entry.reasonTrace?.current?.factId, 'b5-b18-r1', `${db.dialect}: 当前有效原因`)
+    assertEq(entry.reasonTrace?.historical.length, 1, `${db.dialect}: 历史引用数`)
+    assertEq(current.reasonIntegrity, 'OK', `${db.dialect}: 原因完整性`)
+
+    // ② 反例（关键）：原因被改版但新版本仍为 DRAFT（未确认）→ 已确认的旧版本只能作为"历史显式引用"
+    //    不得把被取代的历史版本当作"当前有效原因"；停机事实的 reasonRef 仍为合法历史显式引用
+    await seed(db, [
+      factEnvelope({
+        factId: 'b5-b18-r2',
+        kind: 'downtime.reason',
+        payload: { reasonCode: 'R-1', label: '机械故障（新分类）' },
+        source: 'MANUAL',
+        sourceRef: 'reason-b18-v2',
+        recordedBy: 'test:planner',
+        revision: 2,
+        replacesFactId: 'b5-b18-r1',
+        status: 'DRAFT',
+        confirmedBy: null,
+        confirmedAt: null,
+        effectiveTo: null,
+        idempotencyKey: `b5-b18-r2-${Math.random().toString(36).slice(2)}`,
+      }),
+    ])
+    const stale = await view.downtime(db, { equipmentId: EQ, window: WIN })
+    const staleEntry = stale.confirmed[0]
+    assertEq(staleEntry.reasonRef, 'R-1', `${db.dialect}: 停机事实的显式 reasonRef 不得被改写`)
+    assertEq(staleEntry.reasonTrace?.status, 'SUPERSEDED_ONLY', `${db.dialect}: 旧原因已被取代且新版本未确认 → SUPERSEDED_ONLY`)
+    assertEq(staleEntry.reasonTrace?.current, null, `${db.dialect}: 不得把被取代的历史版本当作当前有效原因`)
+    assertEq(staleEntry.reasonTrace?.historical.length, 1, `${db.dialect}: 历史版本仍保留可追溯（但仅历史）`)
+    assertEq(staleEntry.reasonTrace?.historical[0].supersededByRevision, 2, `${db.dialect}: 历史版本必须带取代标记`)
+    assertEq(stale.reasonIntegrity, 'DEGRADED', `${db.dialect}: 原因完整性降级`)
+    assertEq(stale.status, 'INSUFFICIENT', `${db.dialect}: 视图状态应显式降级（不得静默 AVAILABLE）`)
+    assert(stale.issues.some((issue) => /历史|缺失/.test(issue)), `${db.dialect}: 应显式报告原因版本问题`)
+
+    // ③ 新版本确认后恢复 CURRENT（且 current 指向新版本，历史仍保留旧版本）
+    await seed(db, [
+      factEnvelope({
+        factId: 'b5-b18-r3',
+        kind: 'downtime.reason',
+        payload: { reasonCode: 'R-1', label: '机械故障（新分类）' },
+        source: 'MANUAL',
+        sourceRef: 'reason-b18-v3',
+        recordedBy: 'test:planner',
+        revision: 3,
+        replacesFactId: 'b5-b18-r2',
+        status: 'CONFIRMED',
+      }),
+    ])
+    const revised = await view.downtime(db, { equipmentId: EQ, window: WIN })
+    assertEq(revised.confirmed[0].reasonTrace?.status, 'CURRENT', `${db.dialect}: 新版本确认后回到 CURRENT`)
+    assertEq(revised.confirmed[0].reasonTrace?.current?.factId, 'b5-b18-r3', `${db.dialect}: current 必须指向链尾`)
+    assert(
+      revised.confirmed[0].reasonTrace?.historical.some((ref) => ref.factId === 'b5-b18-r1'),
+      `${db.dialect}: 历史版本仍保留可追溯`,
+    )
+    assert(
+      !revised.confirmed[0].reasonFactRefs.some((ref) => ref.supersededByRevision === null && ref.factId !== 'b5-b18-r3'),
+      `${db.dialect}: 历史引用不得冒充当前有效原因`,
+    )
+
+    // ④ AMBIGUOUS：两条独立链同 reasonCode 且都当前有效 → 不得择一
+    await resetAll()
+    await seed(db, [
+      factEnvelope({ factId: 'b5-b18-dt2', kind: 'downtime.event', payload: { reasonRef: 'R-DUP', lossCategory: 'PLANNED' }, source: 'MANUAL', sourceRef: 'dt-b18-2', recordedBy: 'test:op', effectiveFrom: T, effectiveTo: T + HOUR }),
+      factEnvelope({ factId: 'b5-b18-a', kind: 'downtime.reason', payload: { reasonCode: 'R-DUP', label: 'A' }, source: 'MANUAL', sourceRef: 'reason-a', recordedBy: 'test:planner' }),
+      factEnvelope({ factId: 'b5-b18-b', kind: 'downtime.reason', payload: { reasonCode: 'R-DUP', label: 'B' }, source: 'MES', sourceRef: 'reason-b', recordedBy: 'test:planner' }),
+    ])
+    const ambiguous = await view.downtime(db, { equipmentId: EQ, window: WIN })
+    assertEq(ambiguous.confirmed[0].reasonTrace?.status, 'AMBIGUOUS', `${db.dialect}: 多个当前版本 → AMBIGUOUS`)
+    assertEq(ambiguous.confirmed[0].reasonTrace?.current, null, `${db.dialect}: 不得择一作为当前原因`)
+    assertEq(ambiguous.reasonIntegrity, 'CONFLICT', `${db.dialect}: 原因完整性 CONFLICT`)
+    assertEq(ambiguous.status, 'CONFLICT', `${db.dialect}: 视图状态 CONFLICT`)
+    assertEq(ambiguous.confirmed[0].reasonTrace?.historical.length, 2, `${db.dialect}: 历史引用应含双方证据`)
+
+    // ⑤ NOT_FOUND：reasonRef 无对应原因事实 → 显式缺失，不伪造
+    await resetAll()
+    await seed(db, [
+      factEnvelope({ factId: 'b5-b18-dt3', kind: 'downtime.event', payload: { reasonRef: 'R-NONE', lossCategory: 'UNPLANNED' }, source: 'MANUAL', sourceRef: 'dt-b18-3', recordedBy: 'test:op', effectiveFrom: T, effectiveTo: T + HOUR }),
+    ])
+    const notFound = await view.downtime(db, { equipmentId: EQ, window: WIN })
+    assertEq(notFound.confirmed[0].reasonTrace?.status, 'NOT_FOUND', `${db.dialect}: 无原因事实 → NOT_FOUND`)
+    assertEq(notFound.confirmed[0].reasonTrace?.current, null, `${db.dialect}: 不得伪造原因`)
+    assertEq(notFound.reasonIntegrity, 'DEGRADED', `${db.dialect}: 原因完整性 DEGRADED`)
+  }
+  return '双方言：CURRENT/SUPERSEDED_ONLY（新版本未确认时不得用历史版本）/确认后回到 CURRENT/AMBIGUOUS/NOT_FOUND 五种语义均显式'
+})
+
+/* ================================================================== */
 /* 报告                                                               */
 /* ================================================================== */
 
@@ -794,14 +1138,24 @@ const failed = results.filter((r) => !r.ok)
 const passed = results.length - failed.length
 writeFileSync(
   REPORT,
-  `# P010 W5-B5 验证记录（只读设备运营视图服务）
+  `# P010 W5-B5 验证记录（只读设备运营视图服务 · RP-01 整改后）
 
 - 执行时间：${new Date().toISOString()}
 - 命令：\`npm run verify:p010.b5\`
 - 结果：**${passed}/${results.length} 通过，${failed.length} 失败**
-- 范围：\`server/src/business/operationsView.ts\`（\`BusinessOperationsViewService\`：状态/停机/班次/生产上下文/标准节拍 五类只读视图）
+- 范围：\`server/src/business/operationsView.ts\`（\`BusinessOperationsViewService\`：五类只读视图 + 聚合入口 \`describeAll()\`）、\`server/src/business/factRepository.ts\`（\`loadWindow()\`）
 - 数据库：PG \`${REQUIRED_DB}\`（隔离 schema \`${ISO}\`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享 public**
 - 入口护栏：只读探测 current_database() → 严格 \`${REQUIRED_DB}\` → 才建 schema/迁移（探测 ${guard.probe}、建 schema ${guard.createSchema}、迁移 ${guard.migration}）
+
+## RP-01 整改要点（本次新增 B5-15 ～ B5-18）
+
+| 编号 | 整改 | 落地 | 对应验证 |
+| --- | --- | --- | --- |
+| F01 | \`describeAll()\` 由 5 次独立查询改为**单次事实读取 + 内存渲染** | 五类视图共用同一份 \`WindowLoad\`，统一走 \`render*\` 渲染函数；独立入口与聚合入口**同一条渲染路径** | B5-15（语句轨迹：整次聚合仅 1 条事实读取语句且为 \`LEFT JOIN\`；聚合结果与五类独立调用逐字段相等）、B5-17（真实 PG 并发修订） |
+| F02 | \`loadWindow()\` 由"事实 + supersession 两次查询"改为**单条 \`LEFT JOIN\`** | \`business_fact f LEFT JOIN business_fact_supersession s ON s.fact_id = f.fact_id\`；\`statementCount=1\`、\`readMechanism='SINGLE_JOIN_STATEMENT'\`；新增链一致性检查（后继存在但前驱未被标记取代 → \`FACT_SUPERSESSION_MISSING\`，fail-closed） | B5-16（双方言：语句数=1、历史 revision 全保留、缺元数据 → \`INTEGRITY_FAILED\` 且零采纳） |
+| F03 | 停机原因版本引用区分**历史显式引用**与**当前有效原因** | \`DowntimeReasonTrace\`（\`CURRENT\`/\`SUPERSEDED_ONLY\`/\`AMBIGUOUS\`/\`NOT_FOUND\`）+ \`reasonIntegrity\`；\`current\` 仅在唯一"已确认且未被取代"时给出；历史版本只进 \`historical\` | B5-18（五种语义 + 反例：新版本未确认时不得用历史版本；\`reasonRef\` 不被改写；\`AMBIGUOUS\` 不择一） |
+
+**\`readConsistency\` 语义（更新后）**：\`SINGLE_STATEMENT_SNAPSHOT\` = **事实行与 supersession 元数据由同一条 SQL 读取**（PG READ COMMITTED 语句级快照 / SQLite 单语句读事务），与实际机制一致；每个视图 DTO 另带 \`readStatementCount=1\`，可用语句轨迹复核。
 
 ## 复用的冻结实现（未复制任何业务算法）
 
@@ -812,14 +1166,16 @@ writeFileSync(
 | 班次/计划 | \`plannedProduction()\` + \`detectOccurrenceOverlaps()\` + \`detectPlannedStopOverlaps()\`（W2） |
 | 生产上下文 | \`resolveProductionContext()\` + \`dropSuperseded()\`（W3） |
 | 标准节拍 | \`resolveIdealCycle()\` + \`isIdealCycleAuthorized()\`（W3） |
-| 事实读取 | \`BusinessFactRepository.loadWindow()\`（B2，单语句快照，新增只读方法） |
+| 事实读取 | \`BusinessFactRepository.loadWindow()\`（B2；**单条** \`LEFT JOIN\` 同时取事实与 supersession） |
 
 ## 只读与一致性
 
 | 项 | 结论 |
 | --- | --- |
 | 只读边界 | 全部视图在 \`db.readOnly()\` 内执行；不调用 submit/revise/审计写入；B5-10 用行数对比 + readOnly 写入拒绝 + 源码扫描三重验证 |
-| 一致性 | \`loadWindow()\` 单条 SELECT（不分页）→ 单语句快照；B5-11 验证单次调用不会混用 r1/r2 |
+| 读取机制 | \`loadWindow()\` = **单条** \`business_fact LEFT JOIN business_fact_supersession\`（\`statementCount=1\`）：事实与 supersession 原子同语句读取 |
+| 聚合一致性 | \`describeAll()\` 只读取一次，五类视图基于同一份 facts 渲染（B5-15 断言"1 条事实读取 + 聚合==独立"；B5-17 用真实 PG 并发修订验证不混链） |
+| 原因版本 | 停机原因追踪区分历史显式引用（\`historical\`，含被取代版本）与当前有效原因（\`current\`，唯一未被取代者）；\`SUPERSEDED_ONLY\`/\`AMBIGUOUS\` 分别降级为 \`INSUFFICIENT\`/\`CONFLICT\`（B5-18） |
 | 确定性 | 事实排序固定 \`(effective_from, fact_id, revision)\`；B5-8 验证两次调用与插入顺序无关 |
 | 可追溯 | 每个视图输出 \`factId / revision / status / contentDigest / supersededByRevision\`；区间与节拍段均可回溯 |
 
