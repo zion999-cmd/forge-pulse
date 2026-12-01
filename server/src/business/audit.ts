@@ -23,6 +23,7 @@ import { log, currentContext } from '../observability/logger'
 import { inc, METRIC } from '../observability/metrics'
 import { assertControlledTransaction, type FactTransaction } from './factRepository'
 import { actorSnapshotOf, IdentityRepository, type AuthenticatedActor } from './identity'
+import type { AuditEvidenceVerifier } from './auditEvidence'
 
 /* ------------------------------------------------------------------ */
 /* 类型                                                                */
@@ -160,13 +161,38 @@ export function createAuditTestWriteCapability(
   return capability
 }
 
+/** 状态 → 操作族（用于历史主体推导；CONFIRMED 的确认人即 confirm 主体） */
+function inputOperationFamily(status: string): 'confirm' | 'other' {
+  return status === 'CONFIRMED' ? 'confirm' : 'other'
+}
+
+/** 时间偏差策略：必须是 [0, HARD_CAP] 内的整数（拒绝 NaN/Infinity/负数/超大值） */
+export const MAX_CLOCK_SKEW_HARD_CAP_MS = 3_600_000
+
+export function resolveClockSkewPolicy(
+  value: number | undefined,
+): { ok: true; value: number } | { ok: false; reason: string } {
+  if (value === undefined) return { ok: true, value: 300_000 }
+  if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value)) {
+    return { ok: false, reason: `maxClockSkewMs 必须是有限整数（收到 ${String(value)}）` }
+  }
+  if (value < 0) return { ok: false, reason: `maxClockSkewMs 不得为负（收到 ${value}）` }
+  if (value > MAX_CLOCK_SKEW_HARD_CAP_MS) {
+    return { ok: false, reason: `maxClockSkewMs 超过硬上限 ${MAX_CLOCK_SKEW_HARD_CAP_MS}ms（收到 ${value}）` }
+  }
+  return { ok: true, value }
+}
+
 export class BusinessAuditService {
   private readonly clock: () => number
   private readonly idFactory: () => string
 
-  constructor(options: { now?: () => number; newId?: () => string } = {}) {
+  private readonly evidenceVerifier: AuditEvidenceVerifier | null
+
+  constructor(options: { now?: () => number; newId?: () => string; evidenceVerifier?: AuditEvidenceVerifier | null } = {}) {
     this.clock = options.now ?? (() => Date.now())
     this.idFactory = options.newId ?? (() => `aud-${randomBytes(8).toString('hex')}`)
+    this.evidenceVerifier = options.evidenceVerifier ?? null
   }
 
   /* ---------------- 内部：单条 INSERT（不含事务控制） ---------------- */
@@ -388,14 +414,27 @@ export class BusinessAuditService {
     input: { window: { from: number; to: number }; targetKind?: string; limit?: number },
   ): Promise<{
     ok: boolean
+    /** 两侧扫描是否都完整（true 才可把缺失/错配当作确定结论） */
     complete: boolean
     hasMore: boolean
+    /** 可解释的覆盖状态：窗口、两侧扫描、窗口外目标数量、结论性 */
+    coverage: {
+      window: { from: number; to: number }
+      business: { scanned: number; complete: boolean }
+      audit: { scanned: number; complete: boolean }
+      /** 审计指向"全局存在但不在本次窗口"的目标数量（不作为错配/缺失结论） */
+      outOfWindowTargets: number
+      /** 是否可下确定结论（= 两侧完整扫描） */
+      conclusive: boolean
+    }
     scanned: { business: number; audit: number; truncated: boolean }
     gaps: {
       targetKind: string
       targetId: string
       version: string | null
       issue: 'MISSING_AUDIT' | 'ORPHAN_AUDIT' | 'DUPLICATE_AUDIT' | 'VERSION_MISMATCH'
+      /** 截断状态下缺口只能是"暂定"（不得当作确定结论） */
+      provisional: boolean
       evidence: Record<string, unknown>
     }[]
   }> {
@@ -405,9 +444,11 @@ export class BusinessAuditService {
       targetId: string
       version: string | null
       issue: 'MISSING_AUDIT' | 'ORPHAN_AUDIT' | 'DUPLICATE_AUDIT' | 'VERSION_MISMATCH'
+      provisional: boolean
       evidence: Record<string, unknown>
     }[] = []
     let truncated = false
+    let outOfWindowTargets = 0
 
     const involvesFact = input.targetKind === undefined || input.targetKind === AUDIT_TARGET_KIND.businessFact
     const involvesEval = input.targetKind === undefined || input.targetKind === AUDIT_TARGET_KIND.metricEvaluation
@@ -520,6 +561,7 @@ export class BusinessAuditService {
           targetId: entry.targetId,
           version: null,
           issue: 'VERSION_MISMATCH',
+          provisional: truncated,
           evidence: { auditId: entry.auditId, reason: '成功审计缺少 to_version，无法按版本对账' },
         })
         continue
@@ -540,6 +582,7 @@ export class BusinessAuditService {
           targetId: target.targetId,
           version,
           issue: 'MISSING_AUDIT',
+          provisional: truncated,
           evidence: {
             factId: target.targetKind === AUDIT_TARGET_KIND.businessFact ? target.targetId : undefined,
             evaluationId: target.targetKind === AUDIT_TARGET_KIND.metricEvaluation ? target.targetId : undefined,
@@ -556,29 +599,37 @@ export class BusinessAuditService {
           targetId: target.targetId,
           version,
           issue: 'DUPLICATE_AUDIT',
+          provisional: truncated,
           evidence: { targetId: target.targetId, revision: target.revision, auditIds: hits.map((hit) => hit.auditId) },
         })
       }
     }
 
-    // ---- 3b) 版本错配：审计声明的 to_version 不存在对应业务 revision ----
+    // ---- 3b) 版本错配：以**全局业务真值**判定（不能用窗口内 targets 代替） ----
+    //
+    // 历史业务 + 窗口内补记是合法情形：只要该 (target, revision) 在库中存在，
+    // 就不是错配，只是"目标不在本次窗口"，单独计数（outOfWindowTargets），不出缺口。
     const validKeys = new Set(targets.map((target) => `${target.targetKind}\u0000${target.targetId}\u0000r${target.revision}`))
     for (const [key, hits] of successByKey) {
       if (validKeys.has(key)) continue
       const [targetKind, targetId, version] = key.split('\u0000')
+      const globalRevision = await this.resolveGlobalRevision(db, targetKind, targetId, version)
+      if (globalRevision.exists) {
+        outOfWindowTargets += 1 // 目标真实存在，仅不在窗口内 → 不作为错配结论
+        continue
+      }
       gaps.push({
         targetKind,
         targetId,
         version,
         issue: 'VERSION_MISMATCH',
+        provisional: truncated,
         evidence: {
           targetId,
           declaredVersion: version,
-          existingVersions: targets
-            .filter((target) => target.targetKind === targetKind && target.targetId === targetId)
-            .map((target) => `r${target.revision}`),
+          existingVersions: globalRevision.versions,
           auditIds: hits.map((hit) => hit.auditId),
-          reason: '审计声明的版本在业务记录中不存在（版本错配）',
+          reason: '审计声明的版本在业务记录中不存在（全局核对，非窗口限定）',
         },
       })
     }
@@ -600,6 +651,7 @@ export class BusinessAuditService {
           targetId,
           version: null,
           issue: 'ORPHAN_AUDIT',
+          provisional: truncated,
           evidence: { targetId, auditIds: countable.map((entry) => entry.auditId) },
         })
       }
@@ -607,31 +659,70 @@ export class BusinessAuditService {
 
     const complete = !truncated
     return {
+      // 只有"完整扫描且无缺口"才能宣称对账通过；截断时缺口仅作暂定提示
       ok: gaps.length === 0 && complete,
       complete,
       hasMore: truncated,
+      coverage: {
+        window: { from: input.window.from, to: input.window.to },
+        business: { scanned: targets.length, complete },
+        audit: { scanned: audits.length, complete },
+        outOfWindowTargets,
+        conclusive: complete,
+      },
       scanned: { business: targets.length, audit: audits.length, truncated },
       gaps,
     }
   }
 
+  /** 全局核对某 (target, version) 是否真实存在（与窗口无关） */
+  private async resolveGlobalRevision(
+    db: SqlDatabase,
+    targetKind: string,
+    targetId: string,
+    version: string,
+  ): Promise<{ exists: boolean; versions: string[] }> {
+    const match = /^r(\d+)$/.exec(version ?? '')
+    if (!match) {
+      const anyVersions =
+        targetKind === AUDIT_TARGET_KIND.businessFact
+          ? await db.all<{ revision: number }>('SELECT revision FROM business_fact WHERE fact_id = ? ORDER BY revision', [targetId])
+          : await db.all<{ revision: number }>('SELECT revision FROM metric_evaluation WHERE evaluation_id = ? ORDER BY revision', [targetId])
+      return { exists: false, versions: anyVersions.map((row) => `r${Number(row.revision)}`) }
+    }
+    const revision = Number(match[1])
+    const row =
+      targetKind === AUDIT_TARGET_KIND.businessFact
+        ? await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact WHERE fact_id = ? AND revision = ?', [targetId, revision])
+        : await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM metric_evaluation WHERE evaluation_id = ? AND revision = ?', [targetId, revision])
+    const anyVersions =
+      targetKind === AUDIT_TARGET_KIND.businessFact
+        ? await db.all<{ revision: number }>('SELECT revision FROM business_fact WHERE fact_id = ? ORDER BY revision', [targetId])
+        : await db.all<{ revision: number }>('SELECT revision FROM metric_evaluation WHERE evaluation_id = ? ORDER BY revision', [targetId])
+    return { exists: Number(row?.c ?? 0) > 0, versions: anyVersions.map((item) => `r${Number(item.revision)}`) }
+  }
+
   /**
-   * 审计补记（B4-R01 第 2 条：可信证据核验）。
+   * 审计补记（R02：受控证据核验 / 业务操作唯一性 / 操作版本契约 / 时间策略）。
    *
-   * **形式齐备 ≠ 证据已验证**。补记前必须在服务端核验：
-   *  1. 目标业务对象**真实存在**（`business_fact` / `metric_evaluation`），且能读出真实
-   *     `revision / equipmentId / 时间 / 主体字段`；
-   *  2. `expectedVersion` 必须等于目标真实版本（`r<revision>`），否则 `VERSION_MISMATCH`；
-   *  3. `operation` 必须符合审计契约（与目标类型/版本/状态一致）；
-   *  4. `occurredAt` 必须是有限整数，且与业务记录时间一致（|Δt| ≤ `maxClockSkewMs`）；
-   *  5. 历史主体必须由业务记录**推导**（`recordedBy`/`confirmedBy`），调用方不得自报
-   *     历史 actor；调用方自身必须是**已授权的 approver**（`audit.backfill`），且授权按
-   *     目标设备判定；
-   *  6. 幂等：`auditId` 由（目标, 版本, 证据引用）确定性派生，重复调用返回
-   *     `ALREADY_BACKFILLED` 且不产生第二行；
-   *  7. 补记行恒带 `detail.backfilled=true`，**绝不**伪装成实时成功审计。
+   * 核验顺序（任一失败 → `NEEDS_MANUAL` 且**零写入**）：
+   *  1. 调用方 actor 必须由 B3 `authenticate()` 签发；
+   *  2. **必须有受控证据核验器**（`evidenceVerifier`）；没有可信证据源 → 直接拒绝，不做"形式通过"；
+   *  3. `evidenceRef` 必须在受控登记中可解析，且**重算摘要与登记一致**（防篡改/伪造）；
+   *  4. 证据必须与目标/版本/操作**一一对应**（targetKind/targetId/version/operation 全等）；
+   *  5. `occurredAt` **取自证据**（客户端提供时须与证据一致），且为有限正整数；
+   *  6. `maxClockSkewMs` 必须是 [0, HARD_CAP] 内的整数（NaN/Infinity/负数/超大值一律拒绝）；
+   *  7. 目标业务对象必须真实存在，且 **operation 与实际 revision/前驱状态** 对应
+   *     （`submit` 仅 r1；`revise` 仅 r>1；`confirm`/`reject` 仅当 r>1、状态分别为
+   *     CONFIRMED/REJECTED 且**前驱为 DRAFT**；不得仅凭当前状态推定历史确认）；
+   *  8. 调用方必须是目标设备上的 **approver**（`audit.backfill`）；
+   *  9. 历史主体只能由业务记录推导（`recorded_by`/`confirmed_by`）；
+   * 10. 唯一性按**业务操作身份**（targetKind+targetId+version+operation，**不含 sourceRef**）：
+   *     `auditId` 由其确定性派生；同一事务内 `ON CONFLICT DO NOTHING` + 变更行数判定，
+   *     并发/不同证据来源的重复提交只会有一行成功，其余返回 `ALREADY_BACKFILLED`。
    *
-   * 任一核验失败 → `NEEDS_MANUAL` 且 **零写入**；本方法**从不**创建/修改业务事实或评价。
+   * 补记行恒带 `detail.backfilled=true` + `evidenceRef` + `backfilledBy`；
+   * 本方法**从不**创建/修改业务事实或评价。
    */
   async backfillAudit(
     db: SqlDatabase,
@@ -640,110 +731,84 @@ export class BusinessAuditService {
       targetId: string
       expectedVersion: string
       operation: string
-      /** 发起补记的已认证主体（必须是目标设备上的 approver） */
       actor: AuthenticatedActor
       evidence: {
-        sourceRef: string | null
-        occurredAt: number | null
-        sourceKind?: 'BACKUP_EXPORT' | 'LOG_EXCERPT' | 'MANUAL_ATTESTATION'
-        note?: string
+        /** 受控登记的证据引用（必填） */
+        evidenceRef: string | null
+        /** 可选：必须与证据记载的发生时间一致（不一致即拒绝） */
+        occurredAt?: number | null
       }
-      /** 证据时间与业务记录时间的最大允许偏差（默认 5 分钟） */
+      /** 证据时间与业务记录时间的最大允许偏差（整数毫秒，0 ≤ x ≤ 1h，默认 5min） */
       maxClockSkewMs?: number
       requestId?: string | null
       traceId?: string | null
-      /** 依赖注入（测试用；生产由组合根提供真实 identity 服务） */
       identity?: IdentityRepository
+      /** 受控证据核验器（未提供 → 视为无可信证据源） */
+      evidenceVerifier?: AuditEvidenceVerifier | null
     },
-  ): Promise<{
-    status: 'BACKFILLED' | 'ALREADY_BACKFILLED' | 'NEEDS_MANUAL'
-    auditId: string | null
-    reason: string | null
-  }> {
-    const needsManual = (reason: string) => ({ status: 'NEEDS_MANUAL' as const, auditId: null, reason })
+  ): Promise<{ status: 'BACKFILLED' | 'ALREADY_BACKFILLED' | 'NEEDS_MANUAL'; auditId: string | null; reason: string | null }> {
+    const verifier = input.evidenceVerifier ?? this.evidenceVerifier
+    const needsManual = (reason: string) => {
+      log().warn('business.audit.backfill_rejected', `补记被拒：${redactAuditText(reason)}`, {
+        component: 'business.audit',
+        event: 'business.audit.backfill_rejected',
+        operation: redactAuditText(input.operation),
+        targetKind: input.targetKind,
+        targetId: redactAuditText(input.targetId),
+        traceId: input.traceId ?? currentContext().traceId ?? undefined,
+      })
+      return { status: 'NEEDS_MANUAL' as const, auditId: null, reason }
+    }
+
+    // 1) actor 可信
     const snapshot = actorSnapshotOf(input.actor)
     if (!snapshot) return needsManual('调用方 actor 未由 authenticate() 签发（禁止伪造）')
+    // 2) 必须有受控证据源
+    if (!verifier) return needsManual('缺少受控证据核验器：无可靠证据源时不得补记')
+    // 3) 证据必须可核验（登记 + 摘要一致）
+    const evidenceRef = input.evidence.evidenceRef
+    if (!evidenceRef || evidenceRef.trim().length === 0) return needsManual('缺少受控证据引用 evidenceRef')
+    const trusted = await verifier.resolve(evidenceRef)
+    if (!trusted) return needsManual(`证据 ${redactAuditText(evidenceRef)} 未在受控登记中或摘要校验失败（伪造/篡改）`)
+    // 4) 证据必须与目标/版本/操作对应
+    if (trusted.targetKind !== input.targetKind || trusted.targetId !== input.targetId) {
+      return needsManual(`证据指向 ${trusted.targetKind}/${trusted.targetId}，与请求目标 ${input.targetKind}/${input.targetId} 不一致`)
+    }
+    if (trusted.version !== input.expectedVersion) {
+      return needsManual(`证据记载版本 ${trusted.version} 与请求版本 ${input.expectedVersion} 不一致`)
+    }
+    if (trusted.operation !== input.operation) {
+      return needsManual(`证据记载操作 ${trusted.operation} 与请求操作 ${input.operation} 不一致`)
+    }
+    // 5) occurredAt 取自证据（客户端提供时必须一致）
+    const occurredAt = trusted.occurredAt
+    if (!Number.isFinite(occurredAt) || !Number.isInteger(occurredAt) || occurredAt <= 0) {
+      return needsManual('证据记载的 occurredAt 非法（必须是有限正整数毫秒）')
+    }
+    if (input.evidence.occurredAt !== undefined && input.evidence.occurredAt !== null && input.evidence.occurredAt !== occurredAt) {
+      return needsManual(`客户端 occurredAt ${String(input.evidence.occurredAt)} 与证据记载 ${occurredAt} 不一致（以证据为准）`)
+    }
+    // 6) 时间策略受控
+    const skewPolicy = resolveClockSkewPolicy(input.maxClockSkewMs)
+    if (!skewPolicy.ok) return needsManual(skewPolicy.reason)
 
-    const { sourceRef, occurredAt } = input.evidence
-    if (!sourceRef || sourceRef.trim().length === 0) return needsManual('缺少证据引用 sourceRef')
-    if (occurredAt === null || !Number.isFinite(occurredAt) || !Number.isInteger(occurredAt) || occurredAt <= 0) {
-      return needsManual('occurredAt 非法（必须是有限正整数毫秒时间戳）')
+    // 7) 目标 + 操作版本契约（DB 真值）
+    const target = await this.resolveBackfillTarget(db, input.targetKind, input.targetId)
+    if (!target.ok) return needsManual(target.reason)
+    if (input.expectedVersion !== `r${target.revision}`) {
+      return needsManual(`版本错配：目标真实版本为 r${target.revision}，声明 ${input.expectedVersion}`)
     }
-
-    // ---- 1) 目标业务对象必须真实存在 ----
-    interface TargetView {
-      targetKind: string
-      targetId: string
-      revision: number
-      equipmentId: string
-      occurredBusinessAt: number
-      allowedOperations: string[]
-      historicalSubjects: string[]
-    }
-    let target: TargetView | null = null
-    if (input.targetKind === AUDIT_TARGET_KIND.businessFact) {
-      const row = await db.get<{
-        fact_id: string
-        revision: number
-        equipment_id: string
-        applied_at_ms: number
-        recorded_by: string
-        confirmed_by: string | null
-        status: string
-      }>(
-        'SELECT fact_id, revision, equipment_id, applied_at_ms, recorded_by, confirmed_by, status FROM business_fact WHERE fact_id = ?',
-        [input.targetId],
-      )
-      if (!row) return needsManual(`目标事实 ${input.targetId} 不存在（禁止对不存在对象补记）`)
-      const revision = Number(row.revision)
-      const allowed = ['business.fact.submit']
-      if (revision > 1) allowed.push('business.fact.revise')
-      if (row.status === 'CONFIRMED' && row.confirmed_by) allowed.push('business.fact.confirm')
-      target = {
-        targetKind: input.targetKind,
-        targetId: row.fact_id,
-        revision,
-        equipmentId: row.equipment_id,
-        occurredBusinessAt: Number(row.applied_at_ms),
-        allowedOperations: allowed,
-        historicalSubjects: [row.recorded_by, ...(row.confirmed_by ? [row.confirmed_by] : [])],
-      }
-    } else if (input.targetKind === AUDIT_TARGET_KIND.metricEvaluation) {
-      const row = await db.get<{ evaluation_id: string; revision: number; equipment_id: string; created_at_ms: number; recorded_by: string }>(
-        'SELECT evaluation_id, revision, equipment_id, created_at_ms, recorded_by FROM metric_evaluation WHERE evaluation_id = ?',
-        [input.targetId],
-      )
-      if (!row) return needsManual(`目标评价 ${input.targetId} 不存在（禁止对不存在对象补记）`)
-      target = {
-        targetKind: input.targetKind,
-        targetId: row.evaluation_id,
-        revision: Number(row.revision),
-        equipmentId: row.equipment_id,
-        occurredBusinessAt: Number(row.created_at_ms),
-        allowedOperations: ['business.metric.re_evaluate', 'business.metric.persist'],
-        historicalSubjects: [row.recorded_by],
-      }
-    } else {
-      return needsManual(`targetKind ${input.targetKind} 不在可补记范围（仅业务事实/评价）`)
-    }
-
-    // ---- 2) 版本必须与真实版本一致 ----
-    const expectedVersion = `r${target.revision}`
-    if (input.expectedVersion !== expectedVersion) {
-      return needsManual(`版本错配：目标真实版本为 ${expectedVersion}，声明 ${input.expectedVersion}（VERSION_MISMATCH）`)
-    }
-    // ---- 3) 操作必须符合审计契约 ----
     if (!target.allowedOperations.includes(input.operation)) {
-      return needsManual(`操作 ${input.operation} 与目标（${target.targetKind}@${expectedVersion}）不匹配（允许：${target.allowedOperations.join('/')}）`)
-    }
-    // ---- 4) 时间必须与业务记录一致 ----
-    const skew = input.maxClockSkewMs ?? 300_000
-    if (Math.abs(occurredAt - target.occurredBusinessAt) > skew) {
       return needsManual(
-        `occurredAt 与业务记录时间偏差 ${Math.abs(occurredAt - target.occurredBusinessAt)}ms 超过允许 ${skew}ms（拒绝虚构操作时间）`,
+        `操作 ${input.operation} 与目标（${target.targetKind}@r${target.revision}/status=${target.status}/prev=${target.previousStatus ?? '-'}）不匹配（允许：${target.allowedOperations.join('/')}）`,
       )
     }
-    // ---- 5) 调用方必须是目标设备上已授权的 approver ----
+    if (Math.abs(occurredAt - target.occurredBusinessAt) > skewPolicy.value) {
+      return needsManual(
+        `证据时间与业务记录时间偏差 ${Math.abs(occurredAt - target.occurredBusinessAt)}ms 超过允许 ${skewPolicy.value}ms`,
+      )
+    }
+    // 8) 调用方必须为目标设备 approver
     const identityService = input.identity ?? new IdentityRepository()
     const decision = await identityService.authorize(db, {
       actor: input.actor,
@@ -751,46 +816,46 @@ export class BusinessAuditService {
       equipmentId: target.equipmentId,
       at: snapshot.authenticatedAt,
     })
-    if (!decision.ok) {
-      return needsManual(`调用方无补记授权（${decision.issues.map((issue) => issue.code).join(',')}）`)
-    }
-    // 历史主体只能来自业务记录（不虚构历史认证主体）
-    const historicalSubject = target.historicalSubjects.filter((subject) => subject.length > 0)[0] ?? null
+    if (!decision.ok) return needsManual(`调用方无补记授权（${decision.issues.map((issue) => issue.code).join(',')}）`)
+    // 9) 历史主体只能来自业务记录
+    const historicalSubject = target.historicalSubject
     if (!historicalSubject) return needsManual('无法从业务记录推导历史主体（禁止虚构）')
 
-    // ---- 6) 幂等：确定性 auditId ----
-    const evidenceFingerprint = createHash('sha256')
-      .update(`${target.targetKind}\u0000${target.targetId}\u0000${expectedVersion}\u0000${input.operation}\u0000${sourceRef}`)
+    // 10) 业务操作身份唯一性（不含 sourceRef）
+    const operationIdentity = createHash('sha256')
+      .update(`${target.targetKind}\u0000${target.targetId}\u0000r${target.revision}\u0000${input.operation}`)
       .digest('hex')
-    const auditId = `aud-backfill-${evidenceFingerprint.slice(0, 32)}`
-    const existing = await db.get<{ audit_id: string }>('SELECT audit_id FROM config_audit WHERE audit_id = ?', [auditId])
-    if (existing) return { status: 'ALREADY_BACKFILLED', auditId, reason: '同一目标/版本/证据已补记（幂等，未新增行）' }
+    const auditId = `aud-backfill-${operationIdentity.slice(0, 32)}`
 
     try {
-      await db.transaction((tx) =>
-        tx.run(
+      const outcome = await db.transaction(async (tx) => {
+        // 同事务内复核 + 写入（并发重复提交由审计主键保证只有一行）
+        const existing = await tx.get<{ audit_id: string }>('SELECT audit_id FROM config_audit WHERE audit_id = ?', [auditId])
+        if (existing) return { inserted: false }
+        const result = await tx.run(
           `INSERT INTO config_audit (
              audit_id, at_ms, operation, target_kind, target_id, from_version, to_version,
              actor, result, error_code, detail, request_id, trace_id, scope_equipment_id)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+           ON CONFLICT (audit_id) DO NOTHING`,
           [
             auditId,
             occurredAt,
             input.operation,
             target.targetKind,
             target.targetId,
-            null,
-            expectedVersion,
+            target.revision > 1 ? `r${target.revision - 1}` : null,
+            `r${target.revision}`,
             historicalSubject,
             'success',
             null,
             JSON.stringify(
               sanitizeAuditDetail({
                 backfilled: true,
-                evidenceRef: sourceRef,
-                evidenceSourceKind: input.evidence.sourceKind ?? null,
+                evidenceRef,
+                evidenceSourceKind: trusted.sourceKind,
                 backfilledBy: snapshot.subject,
-                note: input.evidence.note ?? null,
+                operationIdentity: operationIdentity.slice(0, 32),
                 auditKind: 'SUCCESS_WRITE',
               }),
             ),
@@ -798,8 +863,12 @@ export class BusinessAuditService {
             input.traceId ?? null,
             target.equipmentId,
           ],
-        ),
-      )
+        )
+        return { inserted: result.changes > 0 }
+      })
+      if (!outcome.inserted) {
+        return { status: 'ALREADY_BACKFILLED', auditId, reason: '同一业务操作已被补记（按 target/version/operation 唯一，未新增行）' }
+      }
       return { status: 'BACKFILLED', auditId, reason: null }
     } catch (err) {
       inc(METRIC.businessAuditFailed, 1, { kind: 'backfill' })
@@ -814,5 +883,103 @@ export class BusinessAuditService {
       })
       return needsManual(`补记写入失败：${redactAuditText((err as Error)?.message ?? err)}`)
     }
+  }
+
+  /**
+   * 解析补记目标并给出**由数据库真值推导**的允许操作集合（R02-4）。
+   *  - 事实：`submit` 仅 r1；`revise` 仅 r>1；`confirm`/`reject` 仅当 r>1 且
+   *    当前状态分别为 CONFIRMED/REJECTED **且前驱为 DRAFT**（不凭当前状态推定历史确认）。
+   */
+  private async resolveBackfillTarget(
+    db: SqlDatabase,
+    targetKind: string,
+    targetId: string,
+  ): Promise<
+    | {
+        ok: true
+        targetKind: string
+        targetId: string
+        revision: number
+        status: string
+        previousStatus: string | null
+        equipmentId: string
+        occurredBusinessAt: number
+        allowedOperations: string[]
+        historicalSubject: string | null
+      }
+    | { ok: false; reason: string }
+  > {
+    if (targetKind === AUDIT_TARGET_KIND.businessFact) {
+      const row = await db.get<{
+        fact_id: string
+        root_fact_id: string
+        revision: number
+        equipment_id: string
+        applied_at_ms: number
+        recorded_by: string
+        confirmed_by: string | null
+        status: string
+      }>(
+        'SELECT fact_id, root_fact_id, revision, equipment_id, applied_at_ms, recorded_by, confirmed_by, status FROM business_fact WHERE fact_id = ?',
+        [targetId],
+      )
+      if (!row) return { ok: false, reason: `目标事实 ${targetId} 不存在（禁止对不存在对象补记）` }
+      const revision = Number(row.revision)
+      const previous = revision > 1
+        ? await db.get<{ status: string }>(
+            'SELECT status FROM business_fact WHERE root_fact_id = ? AND revision = ?',
+            [row.root_fact_id, revision - 1],
+          )
+        : undefined
+      const previousStatus = previous?.status ?? null
+      const allowed: string[] = []
+      if (revision === 1) {
+        if (row.status === 'DRAFT') allowed.push('business.fact.submit')
+        else allowed.push('business.fact.submit') // 首次写入的审计对应 submit（无论后续状态）
+      } else {
+        allowed.push('business.fact.revise')
+        if (row.status === 'CONFIRMED' && previousStatus === 'DRAFT') allowed.push('business.fact.confirm')
+        if (row.status === 'REJECTED' && previousStatus === 'DRAFT') allowed.push('business.fact.reject')
+      }
+      const historicalSubject =
+        inputOperationFamily(row.status) === 'confirm' || row.status === 'REJECTED'
+          ? (row.confirmed_by ?? row.recorded_by)
+          : row.recorded_by
+      return {
+        ok: true,
+        targetKind,
+        targetId: row.fact_id,
+        revision,
+        status: row.status,
+        previousStatus,
+        equipmentId: row.equipment_id,
+        occurredBusinessAt: Number(row.applied_at_ms),
+        allowedOperations: allowed,
+        historicalSubject: historicalSubject || null,
+      }
+    }
+    if (targetKind === AUDIT_TARGET_KIND.metricEvaluation) {
+      const row = await db.get<{ evaluation_id: string; revision: number; equipment_id: string; created_at_ms: number; recorded_by: string; basis_mode: string }>(
+        'SELECT evaluation_id, revision, equipment_id, created_at_ms, recorded_by, basis_mode FROM metric_evaluation WHERE evaluation_id = ?',
+        [targetId],
+      )
+      if (!row) return { ok: false, reason: `目标评价 ${targetId} 不存在（禁止对不存在对象补记）` }
+      const allowed = row.basis_mode === 'CURRENT'
+        ? ['business.metric.re_evaluate']
+        : ['business.metric.persist']
+      return {
+        ok: true,
+        targetKind,
+        targetId: row.evaluation_id,
+        revision: Number(row.revision),
+        status: row.basis_mode,
+        previousStatus: null,
+        equipmentId: row.equipment_id,
+        occurredBusinessAt: Number(row.created_at_ms),
+        allowedOperations: allowed,
+        historicalSubject: row.recorded_by || null,
+      }
+    }
+    return { ok: false, reason: `targetKind ${targetKind} 不在可补记范围（仅业务事实/评价）` }
   }
 }

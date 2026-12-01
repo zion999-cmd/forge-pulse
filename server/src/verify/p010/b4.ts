@@ -19,9 +19,13 @@ import {
   BusinessAuditService,
   sanitizeAuditDetail,
   createAuditTestWriteCapability,
+  redactAuditText,
+  resolveClockSkewPolicy,
+  MAX_CLOCK_SKEW_HARD_CAP_MS,
   BUSINESS_AUDIT_FAILED,
   type AuditEntryInput,
 } from '../../business/audit'
+import { AuditEvidenceRegistry } from '../../business/auditEvidence'
 import { snapshot as metricsSnapshot } from '../../observability/metrics'
 import type { BusinessFactEnvelope, DigestProvider } from '../../../../src/models/operations'
 
@@ -110,7 +114,8 @@ const digest: DigestProvider = createNodeDigestProvider()
 const facts = new BusinessFactRepository(digest)
 const identity = new IdentityRepository({ facts })
 // 审计时间由显式时钟注入（Replay 纪律：不读系统时间），与对账窗口保持一致
-const audit = new BusinessAuditService({ now: () => T + 1000 })
+const evidenceRegistry = new AuditEvidenceRegistry({ now: () => T + 2000 })
+const audit = new BusinessAuditService({ now: () => T + 1000, evidenceVerifier: evidenceRegistry })
 
 const T = 2_000_000_000_000
 const A = 'b4-eq-a1'
@@ -830,115 +835,184 @@ await scenario('F', 'B4-12', '对账发现审计缺口（不补造业务数据�
   return '双方言：检出 1 条缺失审计 + 可复核证据；对账零写入（不补造业务数据）'
 })
 
-await scenario('F', 'B4-13', '审计补记：证据/目标/版本/时间/授权核验（形式齐备 ≠ 已验证）', async () => {
+await scenario('F', 'B4-13', '审计补记：受控证据登记核验（伪造/篡改/错配/时间/授权）+ 业务操作唯一性', async () => {
   for (const db of [pgDb, liteDb] as const) {
     await resetAll()
     await seedHierarchy(db)
     const recorder = await seedPrincipal(db, 'b4-recorder')
-    // 真实业务目标（v1 DRAFT，appliedAt = recordedAt = T+10）
+    const approver = await seedPrincipal(db, 'b4-approver', [{ role: 'approver' }])
+    const approverActor = await approver.actorAt(T + 1000)
+    const recorderActor = await recorder.actorAt(T + 1000)
+    // 真实目标：v1 DRAFT（appliedAt = recordedAt = T+10）
     await withFactTransaction(db, async (tx) => {
       const write = await facts.submit(tx, { fact: factEnvelope() })
       assert(write.ok, `目标事实写入失败：${write.issues.map((i) => i.code).join(',')}`)
     })
-    // approver 才能补记
-    const approver = await seedPrincipal(db, 'b4-approver', [{ role: 'approver' }])
-    const approverActor = await approver.actorAt(T + 1000)
-    const recorderActor = await recorder.actorAt(T + 1000)
+    const target = { targetKind: 'business_fact', targetId: 'b4-f1', expectedVersion: 'r1', operation: 'business.fact.submit' } as const
+    const base = { ...target, actor: approverActor, identity, requestId: 'req-b4-13' } as const
 
-    const base = {
+    // (a) 无证据核验器 → 视为无可信证据源
+    const noVerifier = await audit.backfillAudit(db, {
+      ...base,
+      evidence: { evidenceRef: 'ev-any' },
+      evidenceVerifier: null,
+    })
+    assertEq(noVerifier.status, 'NEEDS_MANUAL', `${db.dialect}: 无证据源应 NEEDS_MANUAL`)
+    // (b) 证据未登记（伪造 sourceRef）→ NEEDS_MANUAL
+    const unregistered = await audit.backfillAudit(db, { ...base, evidence: { evidenceRef: 'backup://forged/1' } })
+    assertEq(unregistered.status, 'NEEDS_MANUAL', `${db.dialect}: 未登记证据应 NEEDS_MANUAL`)
+    assert(/未在受控登记中|摘要校验失败/.test(unregistered.reason ?? ''), `应说明证据不可核验：${unregistered.reason}`)
+    // (c) 证据被篡改（登记后改字段）→ 摘要校验失败
+    const tamperedEvidence = evidenceRegistry.register({
+      evidenceRef: 'ev-tampered',
       targetKind: 'business_fact',
       targetId: 'b4-f1',
-      expectedVersion: 'r1',
+      version: 'r1',
       operation: 'business.fact.submit',
-      actor: approverActor,
-      identity,
-      requestId: 'req-b4-13',
-    } as const
-
-    // (a) 缺 sourceRef → NEEDS_MANUAL
-    const noRef = await audit.backfillAudit(db, {
-      ...base,
-      evidence: { sourceRef: null, occurredAt: T + 10 },
+      occurredAt: T + 10,
+      sourceKind: 'BACKUP_EXPORT',
     })
-    assertEq(noRef.status, 'NEEDS_MANUAL', `${db.dialect}: 缺证据引用应 NEEDS_MANUAL`)
-    // (b) 目标不存在 → NEEDS_MANUAL（不得对不存在对象补记）
+    evidenceRegistry.corrupt(tamperedEvidence.evidenceRef, { occurredAt: T + 20 })
+    const tampered = await audit.backfillAudit(db, { ...base, evidence: { evidenceRef: 'ev-tampered' } })
+    assertEq(tampered.status, 'NEEDS_MANUAL', `${db.dialect}: 篡改证据应 NEEDS_MANUAL`)
+    // (d) 证据与目标/版本/操作错配
+    evidenceRegistry.register({
+      evidenceRef: 'ev-wrong-target',
+      targetKind: 'business_fact',
+      targetId: 'b4-other',
+      version: 'r1',
+      operation: 'business.fact.submit',
+      occurredAt: T + 10,
+      sourceKind: 'BACKUP_EXPORT',
+    })
+    const wrongTarget = await audit.backfillAudit(db, { ...base, evidence: { evidenceRef: 'ev-wrong-target' } })
+    assertEq(wrongTarget.status, 'NEEDS_MANUAL', `${db.dialect}: 证据目标错配应 NEEDS_MANUAL`)
+    evidenceRegistry.register({
+      evidenceRef: 'ev-wrong-op',
+      targetKind: 'business_fact',
+      targetId: 'b4-f1',
+      version: 'r1',
+      operation: 'business.fact.confirm',
+      occurredAt: T + 10,
+      sourceKind: 'LOG_EXCERPT',
+    })
+    const wrongOp = await audit.backfillAudit(db, { ...base, evidence: { evidenceRef: 'ev-wrong-op' } })
+    assertEq(wrongOp.status, 'NEEDS_MANUAL', `${db.dialect}: 证据操作错配应 NEEDS_MANUAL`)
+    evidenceRegistry.register({
+      evidenceRef: 'ev-wrong-version',
+      targetKind: 'business_fact',
+      targetId: 'b4-f1',
+      version: 'r2',
+      operation: 'business.fact.submit',
+      occurredAt: T + 10,
+      sourceKind: 'LOG_EXCERPT',
+    })
+    const wrongVersion = await audit.backfillAudit(db, { ...base, evidence: { evidenceRef: 'ev-wrong-version' } })
+    assertEq(wrongVersion.status, 'NEEDS_MANUAL', `${db.dialect}: 证据版本错配应 NEEDS_MANUAL`)
+    // (e) 目标不存在（证据登记了不存在目标）
+    evidenceRegistry.register({
+      evidenceRef: 'ev-ghost-target',
+      targetKind: 'business_fact',
+      targetId: 'b4-ghost-fact',
+      version: 'r1',
+      operation: 'business.fact.submit',
+      occurredAt: T + 10,
+      sourceKind: 'LOG_EXCERPT',
+    })
     const ghostTarget = await audit.backfillAudit(db, {
       ...base,
-      targetId: 'b4-no-such-fact',
-      evidence: { sourceRef: 'backup://x', occurredAt: T + 10 },
+      targetId: 'b4-ghost-fact',
+      evidence: { evidenceRef: 'ev-ghost-target' },
     })
     assertEq(ghostTarget.status, 'NEEDS_MANUAL', `${db.dialect}: 目标不存在应 NEEDS_MANUAL`)
-    // (c) 版本错配 → NEEDS_MANUAL
-    const wrongVersion = await audit.backfillAudit(db, {
-      ...base,
-      expectedVersion: 'r2',
-      evidence: { sourceRef: 'backup://x', occurredAt: T + 10 },
-    })
-    assertEq(wrongVersion.status, 'NEEDS_MANUAL', `${db.dialect}: 版本错配应 NEEDS_MANUAL`)
-    assert(/版本错配/.test(wrongVersion.reason ?? ''), `应说明版本错配：${wrongVersion.reason}`)
-    // (d) 操作与目标不匹配（confirm 用于 DRAFT 事实）→ NEEDS_MANUAL
-    const wrongOperation = await audit.backfillAudit(db, {
-      ...base,
-      operation: 'business.fact.confirm',
-      evidence: { sourceRef: 'backup://x', occurredAt: T + 10 },
-    })
-    assertEq(wrongOperation.status, 'NEEDS_MANUAL', `${db.dialect}: 操作不匹配应 NEEDS_MANUAL`)
-    // (e) 时间非法（NaN / 负数 / 与业务时间偏差过大）→ NEEDS_MANUAL
-    for (const occurredAt of [Number.NaN, -1, T + 10 + 3_600_000]) {
-      const badTime = await audit.backfillAudit(db, {
-        ...base,
-        evidence: { sourceRef: 'backup://x', occurredAt },
+    // (f) 操作版本契约：r1 用 revise / confirm 均不允许
+    for (const badOp of ['business.fact.revise', 'business.fact.confirm'] as const) {
+      const ref = `ev-badop-${badOp}`
+      evidenceRegistry.register({
+        evidenceRef: ref,
+        targetKind: 'business_fact',
+        targetId: 'b4-f1',
+        version: 'r1',
+        operation: badOp,
+        occurredAt: T + 10,
+        sourceKind: 'LOG_EXCERPT',
       })
-      assertEq(badTime.status, 'NEEDS_MANUAL', `${db.dialect}: 时间非法（${String(occurredAt)}）应 NEEDS_MANUAL`)
+      const res = await audit.backfillAudit(db, { ...base, operation: badOp, evidence: { evidenceRef: ref } })
+      assertEq(res.status, 'NEEDS_MANUAL', `${db.dialect}: r1 + ${badOp} 应拒绝（操作版本契约）`)
     }
-    // (f) 越权补记（recorder 无 approver 角色）→ NEEDS_MANUAL
-    const unauthorized = await audit.backfillAudit(db, {
-      ...base,
-      actor: recorderActor,
-      evidence: { sourceRef: 'backup://x', occurredAt: T + 10 },
+    // (g) 时间偏差非法（NaN / Infinity / 负数 / 超大 / 非整数 / 0.5）→ 拒绝
+    evidenceRegistry.register({
+      evidenceRef: 'ev-time',
+      targetKind: 'business_fact',
+      targetId: 'b4-f1',
+      version: 'r1',
+      operation: 'business.fact.submit',
+      occurredAt: T + 10,
+      sourceKind: 'LOG_EXCERPT',
     })
+    for (const skew of [Number.NaN, Number.POSITIVE_INFINITY, -1, MAX_CLOCK_SKEW_HARD_CAP_MS + 1, 1.5] as number[]) {
+      const res = await audit.backfillAudit(db, { ...base, evidence: { evidenceRef: 'ev-time' }, maxClockSkewMs: skew })
+      assertEq(res.status, 'NEEDS_MANUAL', `${db.dialect}: maxClockSkewMs=${String(skew)} 应拒绝`)
+    }
+    // 证据时间与业务时间偏差过大（合法 skew 但证据时间不符）
+    evidenceRegistry.register({
+      evidenceRef: 'ev-time-off',
+      targetKind: 'business_fact',
+      targetId: 'b4-f1',
+      version: 'r1',
+      operation: 'business.fact.submit',
+      occurredAt: T + 10 + 3_600_000,
+      sourceKind: 'LOG_EXCERPT',
+    })
+    const drifted = await audit.backfillAudit(db, { ...base, evidence: { evidenceRef: 'ev-time-off' } })
+    assertEq(drifted.status, 'NEEDS_MANUAL', `${db.dialect}: 证据时间偏差过大应拒绝`)
+    // 客户端自报 occurredAt 与证据不一致 → 拒绝
+    const mismatchTime = await audit.backfillAudit(db, { ...base, evidence: { evidenceRef: 'ev-time', occurredAt: T + 999 } })
+    assertEq(mismatchTime.status, 'NEEDS_MANUAL', `${db.dialect}: 客户端 occurredAt 与证据不符应拒绝`)
+    // (h) 越权（recorder 无 approver）/ 伪造 actor
+    const unauthorized = await audit.backfillAudit(db, { ...base, actor: recorderActor, evidence: { evidenceRef: 'ev-time' } })
     assertEq(unauthorized.status, 'NEEDS_MANUAL', `${db.dialect}: 越权补记应 NEEDS_MANUAL`)
-    assert(/无补记授权/.test(unauthorized.reason ?? ''), `应说明未授权：${unauthorized.reason}`)
-    // (g) 伪造 actor（未认证）→ NEEDS_MANUAL
     const forgedActor = { subject: 'b4-approver', kind: 'USER', credentialId: 'x', authenticatedAt: T } as never
-    const forgedBackfill = await audit.backfillAudit(db, {
-      ...base,
-      actor: forgedActor,
-      evidence: { sourceRef: 'backup://x', occurredAt: T + 10 },
-    })
-    assertEq(forgedBackfill.status, 'NEEDS_MANUAL', `${db.dialect}: 伪造 actor 应 NEEDS_MANUAL`)
+    const forged = await audit.backfillAudit(db, { ...base, actor: forgedActor, evidence: { evidenceRef: 'ev-time' } })
+    assertEq(forged.status, 'NEEDS_MANUAL', `${db.dialect}: 伪造 actor 应 NEEDS_MANUAL`)
     // 以上全部零写入
-    assertEq(await countAudit(db), 0, `${db.dialect}: 核验失败必须零写入`)
-    assertEq(await countFacts(db), 1, `${db.dialect}: 补记不得创建/修改业务事实`)
+    assertEq(await countAudit(db), 0, `${db.dialect}: 全部核验失败必须零写入`)
 
-    // (h) 证据齐备且可核验 → BACKFILLED，标记 backfilled + backfilledBy，历史主体来自业务记录
-    const ok = await audit.backfillAudit(db, {
-      ...base,
-      evidence: { sourceRef: 'backup://2026-12-01/gap-1', sourceKind: 'BACKUP_EXPORT', occurredAt: T + 10, note: '从备份片段还原' },
-    })
+    // (i) 合法：证据可核验 → BACKFILLED（标记 backfilled；历史主体来自库）
+    const ok = await audit.backfillAudit(db, { ...base, evidence: { evidenceRef: 'ev-time' } })
     assertEq(ok.status, 'BACKFILLED', `${db.dialect}: 可核验证据应补记：${ok.reason ?? ''}`)
     const row = await auditRow(db, ok.auditId as string)
-    const detail = row?.detail as { backfilled?: boolean; evidenceRef?: string; backfilledBy?: string; auditKind?: string }
-    assertEq(detail.backfilled, true, '补记必须显式标记 backfilled')
-    assertEq(detail.evidenceRef, 'backup://2026-12-01/gap-1', '补记应记录证据引用')
-    assertEq(detail.backfilledBy, 'b4-approver', '补记应记录发起补记的 approver')
-    assertEq(detail.auditKind, 'SUCCESS_WRITE', '补记分类为成功写入（但带 backfilled 标记）')
-    assertEq(row?.actor, 'b4-recorder', '历史主体来自业务记录（recorded_by），不由调用方自报')
+    const detail = row?.detail as { backfilled?: boolean; evidenceRef?: string; backfilledBy?: string; operationIdentity?: string }
+    assertEq(detail.backfilled, true, '必须标记 backfilled')
+    assertEq(detail.evidenceRef, 'ev-time', '记录证据引用')
+    assertEq(detail.backfilledBy, 'b4-approver', '记录发起补记的 approver')
+    assertEq(row?.actor, 'b4-recorder', '历史主体来自业务记录')
 
-    // (i) 重复补记 → ALREADY_BACKFILLED 且不新增行
-    const dup = await audit.backfillAudit(db, {
-      ...base,
-      evidence: { sourceRef: 'backup://2026-12-01/gap-1', sourceKind: 'BACKUP_EXPORT', occurredAt: T + 10 },
+    // (j) 不同 sourceRef 的同一业务操作 → 不得重复创建成功审计
+    evidenceRegistry.register({
+      evidenceRef: 'ev-time-alt',
+      targetKind: 'business_fact',
+      targetId: 'b4-f1',
+      version: 'r1',
+      operation: 'business.fact.submit',
+      occurredAt: T + 10,
+      sourceKind: 'MANUAL_ATTESTATION',
     })
-    assertEq(dup.status, 'ALREADY_BACKFILLED', `${db.dialect}: 重复补记应幂等`)
-    assertEq(await countAudit(db), 1, `${db.dialect}: 重复补记不得新增行`)
+    const altEvidence = await audit.backfillAudit(db, { ...base, evidence: { evidenceRef: 'ev-time-alt' } })
+    assertEq(altEvidence.status, 'ALREADY_BACKFILLED', `${db.dialect}: 同一业务操作的不同证据不得重复补记`)
+    assertEq(altEvidence.auditId, ok.auditId, '业务操作身份相同 → 同一 auditId')
+    assertEq(await countAudit(db), 1, `${db.dialect}: 仍然只有 1 条补记审计`)
+    // 重复调用同一证据 → 幂等
+    const replay = await audit.backfillAudit(db, { ...base, evidence: { evidenceRef: 'ev-time' } })
+    assertEq(replay.status, 'ALREADY_BACKFILLED', `${db.dialect}: 重复补记应幂等`)
+    assertEq(await countAudit(db), 1, `${db.dialect}: 幂等不新增行`)
 
-    // (j) 补记后可被对账按真实版本命中（不再报缺口）
+    // (k) 补记后对账按真实版本命中
     const reconciled = await audit.reconcile(db, { window: { from: T - 1000, to: T + 10_000_000 } })
     assertEq(reconciled.gaps.filter((gap) => gap.issue === 'MISSING_AUDIT').length, 0, `${db.dialect}: 补记后不应再有缺失审计`)
     assertEq(await countFacts(db), 1, `${db.dialect}: 补记全程不得改动业务事实`)
   }
-  return '双方言：缺引用/目标不存在/版本错配/操作不符/时间非法/越权/伪造 actor → NEEDS_MANUAL 零写入；可核验证据 → BACKFILLED（backfilled+evidenceRef+backfilledBy，历史主体来自库）且重复调用幂等'
+  return '双方言：无证据源/未登记/被篡改/目标·版本·操作错配/时间非法/越权/伪造 → NEEDS_MANUAL 零写入；可核验 → BACKFILLED；不同证据同一操作 → ALREADY_BACKFILLED'
 })
 
 /* ================================================================== */
@@ -1092,10 +1166,17 @@ await scenario('H', 'B4-17', '测试写入能力隔离：无环境闸门/伪造�
 })
 
 await scenario('H', 'B4-18', '审计失败 WARN 字段脱敏：operation/targetId/cause 不含秘密', async () => {
-  const { redactAuditText } = await import('../../business/audit')
   const secretTarget = 'fp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
   const secretCause = 'connect postgresql://user:pw@host:5432/db failed'
   assertEq(redactAuditText(secretTarget), '[redacted]', '目标标识中的 Token 必须脱敏')
+  // 时间策略纯函数正反例（R02-5）
+  assertEq(resolveClockSkewPolicy(undefined).ok, true, '默认策略应有效')
+  assertEq((resolveClockSkewPolicy(undefined) as { value: number }).value, 300_000, '默认 5 分钟')
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, -1, MAX_CLOCK_SKEW_HARD_CAP_MS + 1, 1.5]) {
+    assertEq(resolveClockSkewPolicy(bad as number).ok, false, `maxClockSkewMs=${String(bad)} 应被拒绝`)
+  }
+  assertEq(resolveClockSkewPolicy(0).ok, true, '0 允许（仅精确匹配）')
+  assertEq(resolveClockSkewPolicy(MAX_CLOCK_SKEW_HARD_CAP_MS).ok, true, '硬上限值允许')
   const redactedCause = redactAuditText(secretCause)
   assert(!/postgresql:\/\//.test(redactedCause) && !/user:pw/.test(redactedCause), `cause 中的连接串必须脱敏，实际 ${redactedCause}`)
   assertEq(redactAuditText('a'.repeat(64)), '[redacted]', '64 位摘要必须脱敏')
@@ -1122,6 +1203,250 @@ await scenario('H', 'B4-18', '审计失败 WARN 字段脱敏：operation/targetI
     assert(!/fp_AAA/.test(stored), `${db.dialect}: 库内不得出现 Token`)
   }
   return 'redactAuditText 覆盖 Token/连接串/摘要；普通 operation 保留；落库态无泄漏'
+})
+
+/* ================================================================== */
+/* I · R02：并发补记 / 窗口外目标 / 截断结论 / 操作版本契约            */
+/* ================================================================== */
+
+await scenario('I', 'B4-19', 'R02-2 并发补记（PG 双连接）：同一业务操作只有一行成功审计', async () => {
+  const db2 = await openDatabase(pgUrlInSchema(ISO), { migrate: false })
+  try {
+    await resetAll()
+    await seedHierarchy(pgDb)
+    const recorder = await seedPrincipal(pgDb, 'b4-recorder')
+    void recorder
+    const approver = await seedPrincipal(pgDb, 'b4-approver', [{ role: 'approver' }])
+    await withFactTransaction(pgDb, async (tx) => {
+      const write = await facts.submit(tx, { fact: factEnvelope() })
+      assert(write.ok, '目标事实写入失败')
+    })
+    // 两个证据来源指向同一业务操作
+    for (const ref of ['ev-conc-a', 'ev-conc-b']) {
+      evidenceRegistry.register({
+        evidenceRef: ref,
+        targetKind: 'business_fact',
+        targetId: 'b4-f1',
+        version: 'r1',
+        operation: 'business.fact.submit',
+        occurredAt: T + 10,
+        sourceKind: ref.endsWith('a') ? 'BACKUP_EXPORT' : 'LOG_EXCERPT',
+      })
+    }
+    const actorA = await approver.actorAt(T + 1000)
+    const auth = await identity.authenticate(db2, { token: approver.token, at: T + 1000 })
+    const actorB = auth.actor
+    assert(actorB !== null, '连接 B 认证失败')
+    const [ra, rb] = await Promise.all([
+      audit.backfillAudit(pgDb, { targetKind: 'business_fact', targetId: 'b4-f1', expectedVersion: 'r1', operation: 'business.fact.submit', actor: actorA, identity, evidence: { evidenceRef: 'ev-conc-a' } }),
+      audit.backfillAudit(db2, { targetKind: 'business_fact', targetId: 'b4-f1', expectedVersion: 'r1', operation: 'business.fact.submit', actor: actorB, identity, evidence: { evidenceRef: 'ev-conc-b' } }),
+    ])
+    const backfilled = [ra, rb].filter((r) => r.status === 'BACKFILLED').length
+    const already = [ra, rb].filter((r) => r.status === 'ALREADY_BACKFILLED').length
+    assert(backfilled >= 1, `并发补记至少一个成功（${ra.status}/${rb.status}）`)
+    assertEq(backfilled + already, 2, `两个结果都必须是 BACKFILLED/ALREADY_BACKFILLED（实际 ${ra.status}/${rb.status}）`)
+    const rows = await pgDb.all<{ audit_id: string }>(
+      "SELECT audit_id FROM config_audit WHERE target_id = 'b4-f1' AND to_version = 'r1' AND operation = 'business.fact.submit'",
+    )
+    assertEq(rows.length, 1, `并发补记只能产生 1 行（实际 ${rows.length}）`)
+    assertEq(new Set([ra.auditId, rb.auditId]).size, 1, '两个调用应得到同一 auditId（业务操作身份）')
+  } finally {
+    await db2.close()
+  }
+  return 'PG 双连接并发补记：1 行审计，其余 ALREADY_BACKFILLED，auditId 由业务操作身份派生'
+})
+
+await scenario('I', 'B4-20', 'R02-3 窗口外真实目标 + 窗口内补记：不得误报 VERSION_MISMATCH', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await resetAll()
+    await seedHierarchy(db)
+    const approver = await seedPrincipal(db, 'b4-approver', [{ role: 'approver' }])
+    const approverActor = await approver.actorAt(T + 1000)
+    // 历史业务（appliedAt = T+10，窗口外 = 更晚的窗口）
+    await withFactTransaction(db, async (tx) => {
+      const write = await facts.submit(tx, { fact: factEnvelope() })
+      assert(write.ok, '历史事实写入失败')
+    })
+    // 证据与补记发生在"业务时间" => 审计落在历史时间
+    evidenceRegistry.register({
+      evidenceRef: 'ev-window',
+      targetKind: 'business_fact',
+      targetId: 'b4-f1',
+      version: 'r1',
+      operation: 'business.fact.submit',
+      occurredAt: T + 10,
+      sourceKind: 'BACKUP_EXPORT',
+    })
+    const backfilled = await audit.backfillAudit(db, {
+      targetKind: 'business_fact',
+      targetId: 'b4-f1',
+      expectedVersion: 'r1',
+      operation: 'business.fact.submit',
+      actor: approverActor,
+      identity,
+      evidence: { evidenceRef: 'ev-window' },
+    })
+    assertEq(backfilled.status, 'BACKFILLED', `补记应成功：${backfilled.reason ?? ''}`)
+
+    // 用一个**不含该业务目标**的窗口对账（但含审计时间）：目标不在窗口内，
+    // 审计版本在全局存在 → 不得报 VERSION_MISMATCH，只记 outOfWindowTargets
+    const shifted = await audit.reconcile(db, { window: { from: T + 10_000_000, to: T + 20_000_000 } })
+    assertEq(shifted.scanned.business, 0, `${db.dialect}: 窗口内应无业务目标`)
+    assertEq(shifted.gaps.filter((gap) => gap.issue === 'VERSION_MISMATCH').length, 0, `${db.dialect}: 历史业务不得误报版本错配`)
+    // 审计时间也不在窗口 → 审计侧扫描 0；若把审计纳入窗口则 outOfWindowTargets 应为 1
+    const auditOnlyWindow = await audit.reconcile(db, { window: { from: T - 1000, to: T + 10_000_000 } })
+    assertEq(auditOnlyWindow.gaps.filter((gap) => gap.issue === 'VERSION_MISMATCH').length, 0, `${db.dialect}: 含审计窗口也不得误报错配`)
+    assertEq(auditOnlyWindow.coverage.outOfWindowTargets, 0, `${db.dialect}: 目标存在时不计入窗口外`)
+    // **关键子例**：实时审计在窗口内、业务目标在窗口外（at_ms 与 appliedAt 不同）
+    // 期望：outOfWindowTargets=1，且不得报 VERSION_MISMATCH（用全局真值判定）
+    await withFactTransaction(db, async (tx) => {
+      const write = await facts.submit(tx, { fact: factEnvelope({ factId: 'b4-live-fact', idempotencyKey: 'b4-live-key' }) })
+      assert(write.ok, '实时事实写入失败')
+      await audit.recordSuccessWrite(tx, auditEntry(approverActor, { targetId: 'b4-live-fact', toVersion: 'r1' }))
+    })
+    const liveAuditWindow = await audit.reconcile(db, { window: { from: T + 1000, to: T + 2000 } })
+    assertEq(liveAuditWindow.scanned.business, 0, `${db.dialect}: 该窗口内应无业务目标（appliedAt=T+10 在窗外）`)
+    assertEq(liveAuditWindow.scanned.audit, 1, `${db.dialect}: 该窗口内应有 1 条审计（at_ms=T+1000）`)
+    assertEq(
+      liveAuditWindow.gaps.filter((gap) => gap.issue === 'VERSION_MISMATCH').length,
+      0,
+      `${db.dialect}: 目标全局存在时不得因窗口外而误报版本错配`,
+    )
+    assertEq(liveAuditWindow.coverage.outOfWindowTargets, 1, `${db.dialect}: 应计入 1 个窗口外目标`)
+
+    // 覆盖状态可解释
+    assert(typeof auditOnlyWindow.coverage.conclusive === 'boolean', '覆盖状态应包含 conclusive')
+    assertEq(auditOnlyWindow.coverage.window.from, T - 1000, '覆盖状态记录窗口起点')
+    // 对账只读
+    const auditBefore = await countAudit(db)
+    await audit.reconcile(db, { window: { from: T - 1000, to: T + 10_000_000 } })
+    assertEq(await countAudit(db), auditBefore, `${db.dialect}: 对账不得写审计`)
+  }
+  return '双方言：历史业务 + 补记在全局核对下不误报错配；coverage 可解释（window/scanned/conclusive）；对账只读'
+})
+
+await scenario('I', 'B4-21', 'R02-3 截断状态：缺口带 provisional，不得当作确定结论', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await resetAll()
+    await seedHierarchy(db)
+    const recorder = await seedPrincipal(db, 'b4-recorder')
+    const actor = await recorder.actorAt(T + 1000)
+    for (let i = 0; i < 4; i += 1) {
+      await withFactTransaction(db, async (tx) => {
+        const write = await facts.submit(tx, { fact: factEnvelope({ factId: `b4-trunc-${i}`, idempotencyKey: `b4-trunc-key-${i}` }) })
+        assert(write.ok, `写入 trunc-${i} 失败`)
+        if (i === 0) await audit.recordSuccessWrite(tx, auditEntry(actor, { targetId: 'b4-trunc-0', toVersion: 'r1' }))
+      })
+    }
+    const truncated = await audit.reconcile(db, { window: { from: T - 1000, to: T + 10_000_000 }, limit: 2 })
+    assertEq(truncated.complete, false, `${db.dialect}: 截断时 complete=false`)
+    assertEq(truncated.coverage.conclusive, false, `${db.dialect}: 截断时 conclusive=false`)
+    assertEq(truncated.ok, false, `${db.dialect}: 截断时 ok=false`)
+    assert(truncated.gaps.length > 0, `${db.dialect}: 仍可给出暂定缺口`)
+    assert(truncated.gaps.every((gap) => gap.provisional === true), `${db.dialect}: 截断下所有缺口必须 provisional=true`)
+    // 完整扫描后缺口变为确定（provisional=false）
+    const full = await audit.reconcile(db, { window: { from: T - 1000, to: T + 10_000_000 }, limit: 100 })
+    assertEq(full.complete, true, `${db.dialect}: 完整扫描 complete=true`)
+    assert(full.gaps.every((gap) => gap.provisional === false), `${db.dialect}: 完整扫描的缺口应为确定结论`)
+    assertEq(full.gaps.filter((gap) => gap.issue === 'MISSING_AUDIT').length, 3, `${db.dialect}: 应检出 3 条确定缺失`)
+  }
+  return '双方言：截断 → conclusive=false 且缺口 provisional=true；完整扫描 → provisional=false 的确定缺失'
+})
+
+await scenario('I', 'B4-22', 'R02-4 操作版本契约：submit 仅 r1、revise 仅 r>1、confirm 需前驱 DRAFT', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await resetAll()
+    await seedHierarchy(db)
+    const approver = await seedPrincipal(db, 'b4-approver', [{ role: 'approver' }])
+    const approverActor = await approver.actorAt(T + 1000)
+    const recorder = await seedPrincipal(db, 'b4-recorder')
+    void recorder
+    // v1（DRAFT）→ v2（DRAFT，revise）
+    await withFactTransaction(db, async (tx) => {
+      const v1 = await facts.submit(tx, { fact: factEnvelope() })
+      assert(v1.ok, 'v1 失败')
+      const v2 = await facts.submit(tx, {
+        fact: factEnvelope({ factId: 'b4-ops-v2', idempotencyKey: 'b4-ops-v2', revision: 2, replacesFactId: 'b4-f1', payload: { quantity: 11, unit: 'pcs', countSlotId: 'S1' } }),
+        expectedRevision: 1,
+      })
+      assert(v2.ok, 'v2 失败')
+    })
+    // (a) r>1 用 submit → 拒绝
+    const submitOnV2 = await audit.backfillAudit(db, {
+      targetKind: 'business_fact',
+      targetId: 'b4-ops-v2',
+      expectedVersion: 'r2',
+      operation: 'business.fact.submit',
+      actor: approverActor,
+      identity,
+      evidence: { evidenceRef: 'ev-ops-submit-r2' },
+    })
+    assertEq(submitOnV2.status, 'NEEDS_MANUAL', `${db.dialect}: r2 用 submit 必须拒绝`)
+    // 登记证据供上述失败前的解析（证据本身合法，拒绝来自操作契约）
+    evidenceRegistry.register({
+      evidenceRef: 'ev-ops-submit-r2',
+      targetKind: 'business_fact',
+      targetId: 'b4-ops-v2',
+      version: 'r2',
+      operation: 'business.fact.submit',
+      occurredAt: T + 10,
+      sourceKind: 'LOG_EXCERPT',
+    })
+    const submitOnV2b = await audit.backfillAudit(db, {
+      targetKind: 'business_fact',
+      targetId: 'b4-ops-v2',
+      expectedVersion: 'r2',
+      operation: 'business.fact.submit',
+      actor: approverActor,
+      identity,
+      evidence: { evidenceRef: 'ev-ops-submit-r2' },
+    })
+    assertEq(submitOnV2b.status, 'NEEDS_MANUAL', `${db.dialect}: r2 用 submit 仍必须拒绝（操作版本契约）`)
+    assert(/不匹配/.test(submitOnV2b.reason ?? ''), `应说明操作与版本不匹配：${submitOnV2b.reason}`)
+    // (b) r2 用 confirm（状态 DRAFT、非确认产生）→ 拒绝（不得凭状态推定）
+    evidenceRegistry.register({
+      evidenceRef: 'ev-ops-confirm-draft',
+      targetKind: 'business_fact',
+      targetId: 'b4-ops-v2',
+      version: 'r2',
+      operation: 'business.fact.confirm',
+      occurredAt: T + 10,
+      sourceKind: 'LOG_EXCERPT',
+    })
+    const confirmOnDraft = await audit.backfillAudit(db, {
+      targetKind: 'business_fact',
+      targetId: 'b4-ops-v2',
+      expectedVersion: 'r2',
+      operation: 'business.fact.confirm',
+      actor: approverActor,
+      identity,
+      evidence: { evidenceRef: 'ev-ops-confirm-draft' },
+    })
+    assertEq(confirmOnDraft.status, 'NEEDS_MANUAL', `${db.dialect}: DRAFT 链尾的 confirm 必须拒绝`)
+    // (c) 合法：r2 用 revise → 允许
+    evidenceRegistry.register({
+      evidenceRef: 'ev-ops-revise-r2',
+      targetKind: 'business_fact',
+      targetId: 'b4-ops-v2',
+      version: 'r2',
+      operation: 'business.fact.revise',
+      occurredAt: T + 10,
+      sourceKind: 'BACKUP_EXPORT',
+    })
+    const reviseOk = await audit.backfillAudit(db, {
+      targetKind: 'business_fact',
+      targetId: 'b4-ops-v2',
+      expectedVersion: 'r2',
+      operation: 'business.fact.revise',
+      actor: approverActor,
+      identity,
+      evidence: { evidenceRef: 'ev-ops-revise-r2' },
+    })
+    assertEq(reviseOk.status, 'BACKFILLED', `r2 + revise 应允许：${reviseOk.reason ?? ''}`)
+    const row = await auditRow(db, reviseOk.auditId as string)
+    assertEq(row?.actor, 'b4-recorder', '历史主体来自 recorded_by')
+  }
+  return '双方言：r>1 用 submit / DRAFT 链尾用 confirm 均拒绝；r>1 + revise 允许（操作与版本由 DB 真值校验）'
 })
 
 /* ================================================================== */
@@ -1178,6 +1503,26 @@ writeFileSync(
 | B4-16 | 孤儿成功审计 + 同目标失败审计 | 仅成功写入计入孤儿（证据 auditIds 不含失败审计） |
 | B4-17 | 缺环境闸门 / 伪造能力 / 生产模块引用 | 全部拒绝；生产 API 无 \`insertForTest\` |
 | B4-18 | Token/连接串/摘要进入 cause、targetId | \`redactAuditText\` 脱敏；落库态无泄漏 |
+
+## B4-R02 整改（证据真实性 / 唯一性 / 窗口 / 操作契约 / 时间策略）
+
+| 项 | 修正 |
+| --- | --- |
+| 证据真实性 | \`auditEvidence.ts\` 受控登记 + 核验：结构化证据（目标/版本/操作/时间/来源/内容摘要）；登记固化摘要、核验重算比对（篡改即失败）；补记要求 verifier 存在、证据可解析、与目标/版本/操作逐项相等、\`occurredAt\` 取自证据 |
+| 补记唯一性 | 唯一性 = 业务操作身份 \`sha256(targetKind‖targetId‖r<rev>‖operation)\`（不含 \`sourceRef\`）；同事务复核 + \`ON CONFLICT DO NOTHING\` 判变更行数 → 不同证据/并发重复只有 1 行 |
+| 对账窗口 | 版本错配改用全局业务真值（\`resolveGlobalRevision\`）；窗口外但全局存在的目标只计 \`coverage.outOfWindowTargets\`；新增 \`coverage\` 与缺口 \`provisional\`（截断不得当结论） |
+| 操作版本契约 | DB 真值推导允许集合：\`submit\` 仅 r1；\`revise\` 仅 r>1；\`confirm\`/\`reject\` 仅 r>1 且状态分别 CONFIRMED/REJECTED **且前驱 DRAFT** |
+| 时间策略 | \`resolveClockSkewPolicy\`：有限整数、≥0、≤3_600_000ms（默认 300_000）；NaN/Infinity/负数/超大/非整数一律拒绝 |
+
+### R02 反例证据
+
+| 编号 | 反例 | 断言 |
+| --- | --- | --- |
+| B4-13 | 无 verifier / 未登记 / 篡改证据 / 目标·版本·操作错配 / 时间偏差 / 非法 skew / 越权 / 伪造 actor；不同 \`sourceRef\` 同一操作 | 全部 \`NEEDS_MANUAL\` 零写入；可核验 → \`BACKFILLED\`；不同证据 → \`ALREADY_BACKFILLED\` 同一 \`auditId\` |
+| B4-19 | PG 双连接用不同证据并发补记同一操作 | 恰 1 行审计，另一个 \`ALREADY_BACKFILLED\` |
+| B4-20 | 审计在窗口内、业务目标在窗口外 | \`outOfWindowTargets=1\`，零 \`VERSION_MISMATCH\` 缺口；\`coverage\` 可解释 |
+| B4-21 | 4 条业务 \`limit=2\` / \`limit=100\` | 截断 → 缺口 \`provisional=true\`、\`conclusive=false\`；完整 → 3 条确定缺失 |
+| B4-22 | \`r2\`+\`submit\` / \`r2\`(DRAFT)+\`confirm\` / \`r2\`+\`revise\` | 前两者拒绝（操作版本契约），第三者 \`BACKFILLED\` |
 
 ## 幂等与对账边界
 
