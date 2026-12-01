@@ -16,6 +16,8 @@ import {
   buildProductionCountConfirmation,
   candidatesToProduction,
   evaluateOee,
+  metricInputIdentityDigest,
+  METRIC_IDENTITY_VERSION,
   resolveIdealCycle,
   resolveProductionContext,
   type CycleCandidate,
@@ -1970,10 +1972,30 @@ await scenario('W4', 'W4-19', '输入摘要对应实际采纳事实集合（DRAF
       digestProvider,
     )
   }
-  assert(recompute('availability') === evaluation.metrics.availability.inputDigest, 'Availability 摘要必须能由采纳快照复算')
-  assert(recompute('performance') === evaluation.metrics.performance.inputDigest, 'Performance 摘要必须能由采纳快照复算')
-  assert(recompute('quality') === evaluation.metrics.quality.inputDigest, 'Quality 摘要必须能由采纳快照复算')
-  return 'excluded 记录 DRAFT；三个指标摘要均可由采纳快照独立复算一致'
+  // F02：`inputFactsDigest` 是 W1 事实分量；`inputDigest` 还须绑定计算依据版本
+  assert(recompute('availability') === evaluation.metrics.availability.inputFactsDigest, 'Availability 事实分量必须能由采纳快照复算')
+  assert(recompute('performance') === evaluation.metrics.performance.inputFactsDigest, 'Performance 事实分量必须能由采纳快照复算')
+  assert(recompute('quality') === evaluation.metrics.quality.inputFactsDigest, 'Quality 事实分量必须能由采纳快照复算')
+  for (const key of ['availability', 'performance', 'quality'] as const) {
+    const metric = evaluation.metrics[key]
+    const identityDigest = metricInputIdentityDigest(
+      {
+        identityVersion: METRIC_IDENTITY_VERSION,
+        metricKey: key,
+        definitionVersion: metric.definitionVersion,
+        equipmentId: 'eq-1',
+        window: W4_WINDOW,
+        contextRef: metric.contextRef,
+        statisticalBasis: evaluation.snapshot.statisticalBasis,
+        factsDigest: metric.inputFactsDigest,
+        dependencies: metric.dependencies,
+      },
+      digestProvider,
+    )
+    assert(identityDigest === metric.inputDigest, `${key} 有效输入身份必须能由事实分量 + 计算依据独立复算`)
+    assert(metric.inputDigest !== metric.inputFactsDigest, `${key} 输入身份不得等于事实分量（必须绑定计算依据）`)
+  }
+  return 'excluded 记录 DRAFT；事实分量与有效输入身份均可由快照独立复算一致'
 })
 
 await scenario('W4', 'W4-20', 'ESTIMATED：必须显式已批准策略，且不假定缺口正常运行', () => {
@@ -2160,8 +2182,191 @@ await scenario('W4', 'W4-23', '周期候选与正式产量分离 + 确认契约�
   return '候选恒不转产量；确认需已批准映射 + 非批准人确认；产物 4 件 r1 CONFIRMED，幂等键稳定'
 })
 
+/* ================================================================== */
+/* W4 复审定点整改：F01 上下文裁决 / F02 输入身份 / F03 确认幂等       */
+/* ================================================================== */
+
+await scenario('W4', 'W4-24', 'F01 同产品同工单不同内容的上下文：不得按 factId 择一', () => {
+  const ctxA = w4Context('w4-ctx-a', 'P-1', 'WO-1', W4_T, W4_T + W4_HOUR)
+  const ctxB = fact({
+    ...w4Context('w4-ctx-b', 'P-1', 'WO-1', W4_T, W4_T + W4_HOUR),
+    source: 'MES',
+    sourceRef: 'mes-wo-1',
+    payload: { productRef: 'P-1', workOrderRef: 'WO-1', targetQuantity: 200 },
+  })
+  const facts: BusinessFactEnvelope[] = [
+    fact({ ...ctxA, payload: { productRef: 'P-1', workOrderRef: 'WO-1', targetQuantity: 100 } }),
+    ctxB,
+    w4Standard('w4-std-1', 'P-1', 1000, W4_T, W4_T + W4_HOUR),
+    w4State('w4-state-run', 'RUNNING', W4_T, W4_T + W4_HOUR),
+    w4Count('w4-count-1', 2700, W4_T, W4_T + W4_HOUR),
+    w4Quality('w4-q-1', 2600, 100, 0, 2700, W4_T, W4_T + W4_HOUR),
+  ]
+
+  // 无批准上下文策略 → 无法唯一裁决（不得择一）
+  const unresolved = w4Evaluate(facts)
+  assert(unresolved.metrics.performance.readiness === 'INSUFFICIENT_DATA', `未裁决不得产出 Performance：${unresolved.metrics.performance.readiness}`)
+  assert(
+    unresolved.metrics.performance.reasonCodes.includes(OEE_REASON.CONTEXT_CONFLICT),
+    `应标记 CONTEXT_CONFLICT：${unresolved.metrics.performance.reasonCodes.join(',')}`,
+  )
+  assert(unresolved.metrics.performance.evidenceRefs.includes('w4-ctx-a'), '证据必须包含 ctx-a')
+  assert(unresolved.metrics.performance.evidenceRefs.includes('w4-ctx-b'), '证据必须包含 ctx-b')
+  assert(unresolved.segments.length === 0, '未裁决时不得产出分段')
+
+  // 经批准上下文策略（MES 优先）→ 唯一裁决，且记录策略版本
+  const contextPolicy = precedencePolicy(['production.context'], [{ source: 'MES', rank: 10 }, { source: 'MANUAL', rank: 1 }])
+  const resolved = w4Evaluate(facts, { policies: { approval: w4ApprovalPolicy(), context: contextPolicy } })
+  assert(resolved.metrics.performance.readiness === 'READY', `策略裁决后应 READY：${resolved.metrics.performance.reasonCodes.join(',')}`)
+  assert(resolved.segments.length === 1 && resolved.segments[0].contextFactId === 'w4-ctx-b', `应采纳 MES 上下文，实际 ${JSON.stringify(resolved.segments.map((segment) => segment.contextFactId))}`)
+  assert(resolved.snapshot.policyRefs.context?.policyId === 'policy-w3', '快照必须记录上下文策略')
+
+  // 正例：同内容重复记录（不同 factId）不构成冲突，可唯一解析
+  const duplicate = fact({ ...ctxA, factId: 'w4-ctx-a-dup', idempotencyKey: 'w4-ctx-a-dup-key', payload: { productRef: 'P-1', workOrderRef: 'WO-1', targetQuantity: 100 } })
+  const sameContent = w4Evaluate([
+    fact({ ...ctxA, payload: { productRef: 'P-1', workOrderRef: 'WO-1', targetQuantity: 100 } }),
+    duplicate,
+    w4Standard('w4-std-1', 'P-1', 1000, W4_T, W4_T + W4_HOUR),
+    w4State('w4-state-run', 'RUNNING', W4_T, W4_T + W4_HOUR),
+    w4Count('w4-count-1', 2700, W4_T, W4_T + W4_HOUR),
+    w4Quality('w4-q-1', 2600, 100, 0, 2700, W4_T, W4_T + W4_HOUR),
+  ])
+  assert(sameContent.metrics.performance.readiness === 'READY', `同内容重复应可解析：${sameContent.metrics.performance.reasonCodes.join(',')}`)
+  assert(sameContent.segments[0].contextFactId === 'w4-ctx-a', '同内容重复应确定性取同一上下文')
+  return '同身份异内容 → CONTEXT_CONFLICT + 双方证据；批准策略后 MES 生效；同内容重复不误报'
+})
+
+await scenario('W4', 'W4-25', 'F02 仅更换状态/批准策略版本 → 对应指标输入身份变化', () => {
+  const base = w4Evaluate(w4Baseline())
+  const statePolicy = (version: string): PolicyType => ({ ...precedencePolicy(['operating.state'], [{ source: 'PLC', rank: 10 }]), version })
+  const withStateV1 = w4Evaluate(w4Baseline(), { policies: { approval: w4ApprovalPolicy(), state: statePolicy('v1') } })
+  const withStateV2 = w4Evaluate(w4Baseline(), { policies: { approval: w4ApprovalPolicy(), state: statePolicy('v2') } })
+
+  assert(withStateV1.metrics.availability.inputDigest !== withStateV2.metrics.availability.inputDigest, '仅改状态策略版本也必须改变 Availability 输入身份')
+  assert(withStateV1.metrics.performance.inputDigest !== withStateV2.metrics.performance.inputDigest, 'Performance 也依赖状态策略版本')
+  assert(withStateV1.metrics.quality.inputDigest === withStateV2.metrics.quality.inputDigest, 'Quality 不使用状态策略，输入身份不得变化')
+  assert(withStateV1.metrics.availability.value === withStateV2.metrics.availability.value, '策略内容相同 → 数值不变（只有身份变）')
+  assert(withStateV1.snapshot.policyRefs.state?.version === 'v1' && withStateV2.snapshot.policyRefs.state?.version === 'v2', '快照必须记录策略版本')
+
+  const approvalV1 = w4ApprovalPolicy()
+  const approvalV2: IdealCycleApprovalPolicy = { ...approvalV1, version: 'v2' }
+  const withApprovalV2 = w4Evaluate(w4Baseline(), { policies: { approval: approvalV2 } })
+  assert(withApprovalV2.metrics.performance.inputDigest !== base.metrics.performance.inputDigest, '仅改标准节拍批准策略版本也必须改变 Performance 输入身份')
+  assert(withApprovalV2.metrics.availability.inputDigest === base.metrics.availability.inputDigest, 'Availability 不依赖批准策略，身份不得变化')
+  assert(withApprovalV2.metrics.quality.inputDigest === base.metrics.quality.inputDigest, 'Quality 不依赖批准策略，身份不得变化')
+  assert(withApprovalV2.snapshot.approvalPolicyRef?.version === 'v2', '快照必须记录批准策略版本')
+  return '状态策略 v1→v2 只改 A/P 身份；批准策略 v1→v2 只改 P 身份；数值与事实分量不变'
+})
+
+await scenario('W4', 'W4-26', 'F02 仅修改班次依据 → 输入身份变化（事实不变）', () => {
+  const base = w4Evaluate(w4Baseline())
+  const shorter = w4Evaluate(w4Baseline(), { occurrences: [w4Occurrence(W4_T, W4_T + W4_HOUR - 60_000)] })
+  assert(shorter.metrics.availability.inputDigest !== base.metrics.availability.inputDigest, '班次依据变化必须改变 Availability 输入身份')
+  assert(shorter.metrics.performance.inputDigest !== base.metrics.performance.inputDigest, '班次依据变化必须改变 Performance 输入身份')
+  assert(shorter.metrics.quality.inputDigest !== base.metrics.quality.inputDigest, '班次依据决定统计基，Quality 输入身份也必须变化')
+  assert(shorter.metrics.availability.inputFactsDigest === base.metrics.availability.inputFactsDigest, '事实分量不应因班次变化而变')
+  assert(shorter.snapshot.basisDigest !== base.snapshot.basisDigest, '快照必须记录班次依据摘要')
+  assertApprox(shorter.metrics.availability.value, 3_000_000 / 3_540_000, 'Availability 随计划时间变化')
+  return '班次 3600s→3540s：A/P/Q 输入身份与快照依据均变化，事实分量不变'
+})
+
+await scenario('W4', 'W4-27', 'F02 相同输入重算一致；未采纳事实不影响指标输入身份', () => {
+  const facts = w4Baseline()
+  const first = w4Evaluate(facts)
+  const second = w4Evaluate([...facts])
+  for (const key of ['availability', 'performance', 'quality', 'oee'] as const) {
+    assert(first.metrics[key].inputFactsDigest === second.metrics[key].inputFactsDigest, `${key} 事实分量重算必须一致`)
+    assert(first.metrics[key].inputDigest === second.metrics[key].inputDigest, `${key} 有效输入身份重算必须一致`)
+    assert(first.metrics[key].resultDigest === second.metrics[key].resultDigest, `${key} 结果身份重算必须一致`)
+  }
+  assert(first.snapshotDigest === second.snapshotDigest, '相同输入快照摘要必须一致')
+
+  // 追加一条被排除的事实（DRAFT，内容不同）：不得影响任何指标有效输入身份
+  const draft = w4Count('w4-count-draft-2', 123, W4_T, W4_T + W4_HOUR, 'w4-slot-9', {
+    status: 'DRAFT',
+    confirmedBy: null,
+    confirmedAt: null,
+  })
+  const withDraft = w4Evaluate([...facts, draft])
+  for (const key of ['availability', 'performance', 'quality', 'oee'] as const) {
+    assert(withDraft.metrics[key].inputFactsDigest === first.metrics[key].inputFactsDigest, `${key} 未采纳事实不得改变事实分量`)
+    assert(withDraft.metrics[key].inputDigest === first.metrics[key].inputDigest, `${key} 未采纳事实不得改变有效输入身份`)
+    assert(withDraft.metrics[key].resultDigest === first.metrics[key].resultDigest, `${key} 未采纳事实不得改变结果身份`)
+  }
+  assert(withDraft.snapshotDigest !== first.snapshotDigest, '审计快照摘要应反映 excluded 事实（职责不同）')
+  return '重算全一致；DRAFT 只进审计快照，不影响任何指标输入/结果身份'
+})
+
+await scenario('W4', 'W4-28', 'F03 确认幂等：候选集合 + 映射内容 + 确认窗口', () => {
+  const candidates: CycleCandidate[] = [
+    { instanceId: 'w4-cyc-1', equipmentId: 'eq-1', startAt: W4_T, countCandidate: 1 },
+    { instanceId: 'w4-cyc-2', equipmentId: 'eq-1', startAt: W4_T + 1000, countCandidate: 1 },
+  ]
+  const mapping: CycleConfirmationMapping = {
+    mappingId: 'w4-cycle-map',
+    version: 'v1',
+    quantityPerCandidate: 2,
+    unit: 'pcs',
+    countSlotId: 'w4-confirmed-slot',
+    approvedBy: 'plant-owner',
+    approvedAt: W4_T,
+  }
+  const confirmation = { subject: 'test:planner', confirmedBy: 'test:supervisor', confirmedAt: W4_T + W4_HOUR, reason: '班末确认' }
+  const build = (overrides: { candidates?: CycleCandidate[]; mapping?: CycleConfirmationMapping; window?: { from: number; to: number } } = {}) =>
+    buildProductionCountConfirmation({
+      candidates: overrides.candidates ?? candidates,
+      countWindow: overrides.window ?? W4_WINDOW,
+      mapping: overrides.mapping ?? mapping,
+      confirmation,
+      digest: digestProvider,
+    })
+
+  const first = build()
+  const replay = build()
+  assert(first.ok && replay.ok, '基础确认应成功')
+  assert(first.idempotencyKey === replay.idempotencyKey, '同候选/同映射/同窗口重放必须同键')
+  assert(first.fact?.factId === replay.fact?.factId, '同键必须同 factId')
+  assert(first.identity !== null && first.identity.digest.length === 64, '必须暴露身份组成摘要')
+
+  // 映射内容变化（同 mappingId@version）→ 不得复用原键
+  const changedMapping = build({ mapping: { ...mapping, quantityPerCandidate: 3 } })
+  assert(changedMapping.ok, '映射内容变化仍应可确认')
+  assert(changedMapping.idempotencyKey !== first.idempotencyKey, '映射内容变化不得静默复用原键')
+  assert(changedMapping.fact?.factId !== first.fact?.factId, '映射内容变化必须产生新 factId')
+  assert(changedMapping.fact?.payload.quantity === 6, `数量应为 6，实际 ${String(changedMapping.fact?.payload.quantity)}`)
+  assert(changedMapping.identity?.mappingDigest !== first.identity?.mappingDigest, '映射内容摘要必须变化')
+
+  // 确认窗口变化 → 不得复用原键（且生效区间随之变化）
+  const shiftedWindow = build({ window: { from: W4_T + 1, to: W4_T + W4_HOUR } })
+  assert(shiftedWindow.idempotencyKey !== first.idempotencyKey, '确认窗口变化不得静默复用原键')
+  assert(shiftedWindow.fact?.effectiveFrom === W4_T + 1, '窗口变化必须体现在事故事实区间')
+  assert(shiftedWindow.identity?.windowDigest !== first.identity?.windowDigest, '窗口摘要必须变化')
+
+  // 重复 instanceId 同内容 → 只计一次
+  const duplicated = build({
+    candidates: [candidates[0], candidates[0], candidates[1]],
+  })
+  assert(duplicated.ok, '重复 instanceId 同内容应可确认')
+  assert(duplicated.fact?.payload.quantity === 4, `重复 instanceId 不得重复累计（应 4），实际 ${String(duplicated.fact?.payload.quantity)}`)
+  assert(duplicated.candidateIds.length === 2, `候选身份必须去重，实际 ${duplicated.candidateIds.join('/')}`)
+  assert(duplicated.idempotencyKey === first.idempotencyKey, '重复投递不得改变幂等身份')
+
+  // 重复 instanceId 异内容 → 冲突，不静默择一
+  const conflicting = build({
+    candidates: [candidates[0], { ...candidates[0], countCandidate: 5 }, candidates[1]],
+  })
+  assert(!conflicting.ok, '重复 instanceId 异内容必须拒绝')
+  assert(
+    conflicting.issues.some((issue) => issue.code === 'CANDIDATE_DUPLICATE_CONFLICT'),
+    `应标记 CANDIDATE_DUPLICATE_CONFLICT：${conflicting.issues.map((issue) => issue.code).join(',')}`,
+  )
+  assert(conflicting.fact === null && conflicting.idempotencyKey === null, '冲突时不得产生事实/幂等键')
+  return '同输入同键同 factId；映射内容或窗口变化即换键；重复 instanceId 去重/异内容拒绝'
+})
+
 /* ------------------------------------------------------------------ */
 /* 报告                                                              */
+
 /* ------------------------------------------------------------------ */
 
 const failed = results.filter((r) => !r.ok)

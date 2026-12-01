@@ -39,6 +39,7 @@ import {
   dropSuperseded,
   isIdealCycleAuthorized,
   resolveIdealCycle,
+  resolveProductionContext,
   type IdealCycleApprovalPolicy,
 } from './context'
 import {
@@ -229,6 +230,8 @@ export interface OeePolicies {
   state?: ConflictPolicy | null
   /** 停机冲突裁决（W2 resolveDowntime） */
   downtime?: ConflictPolicy | null
+  /** 生产上下文冲突裁决（W3 resolveProductionContext，F01 统一裁决） */
+  context?: ConflictPolicy | null
   /** 标准节拍版本冲突裁决（W3 resolveIdealCycle） */
   cycle?: ConflictPolicy | null
   /** 标准节拍来源绑定 + 业务批准（W3 决策 2） */
@@ -285,10 +288,67 @@ export interface MetricEvaluation {
   requiredInputs: readonly MetricInputKey[]
   missingInputs: readonly MetricInputKey[]
   evidenceRefs: readonly string[]
+  /** F02：W1 `metricInputSetDigest` 的**事实分量**（只含实际采纳事实） */
+  inputFactsDigest: string
+  /**
+   * F02：**指标有效输入身份** = 事实分量 + 计算依据（公式版本/策略版本/批准策略/班次依据/统计基）。
+   * 仅改变计算依据版本时此摘要必须变化；未采纳事实变化不得影响它。
+   */
   inputDigest: string
+  /** F02：本次实际参与计算的依据版本（可审计、可与 inputDigest 独立复算） */
+  dependencies: MetricDependencies
+  /** 结果身份 = 输入身份 + value/readiness/reasonCodes/missingInputs */
   resultDigest: string
   evaluationAt: number
   measures: OeeMeasures
+}
+
+/** 策略版本引用（身份证据，不含策略内容） */
+export interface PolicyRef {
+  policyId: string
+  version: string
+}
+
+/** F02：参与计算的依据版本（只有**实际参与**该指标计算的依据才会出现在这里） */
+export interface MetricDependencies {
+  /** 统计基依据（班次 occurrence + 已确认计划停机）；`statisticalBasis=WINDOW` 时为 null */
+  basisDigest: string | null
+  statePolicy: PolicyRef | null
+  downtimePolicy: PolicyRef | null
+  contextPolicy: PolicyRef | null
+  cyclePolicy: PolicyRef | null
+  approvalPolicy: PolicyRef | null
+  /** 仅当真正使用估算时非 null */
+  estimationPolicy: PolicyRef | null
+}
+
+/** F02：指标有效输入身份（`metric-input-identity@1`） */
+export interface MetricInputIdentity {
+  identityVersion: string
+  metricKey: MetricKey
+  definitionVersion: string
+  equipmentId: string
+  window: Interval
+  contextRef: string | null
+  statisticalBasis: 'PLANNED_PRODUCTION' | 'WINDOW'
+  /** 事实分量（W1 metricInputSetDigest） */
+  factsDigest: string
+  dependencies: MetricDependencies
+}
+
+export const METRIC_IDENTITY_VERSION = 'metric-input-identity@1'
+
+/**
+ * F02：把事实集合身份与**计算依据**组合成指标有效输入身份。
+ *
+ * 三/四个摘要的职责边界（禁止混用）：
+ *  - `metricInputSetDigest`（W1）：**只**回答"哪些事实被采纳"；未采纳事实不影响它；
+ *  - `inputDigest`（本函数）：指标**有效输入身份**= 事实分量 + 计算依据版本；仅更换策略/批准/班次依据也会变化；
+ *  - `resultDigest`：结果身份 = 输入身份 + 数值/readiness/reasonCodes/missingInputs；
+ *  - `snapshotDigest`：**审计级**快照（另含 excluded 事实、不可验证区间、分段、measures），不作为指标输入身份。
+ */
+export function metricInputIdentityDigest(identity: MetricInputIdentity, digest: DigestProvider): string {
+  return digest.sha256Hex(new TextEncoder().encode(canonicalStringify(identity)))
 }
 
 export interface OeeSegment {
@@ -314,9 +374,11 @@ export interface MetricInputSnapshot {
   definitionVersion: string
   /** 统计基：计划生产区间（可计算时）或统计窗口 */
   statisticalBasis: 'PLANNED_PRODUCTION' | 'WINDOW'
-  policyRefs: Record<'state' | 'downtime' | 'cycle', { policyId: string; version: string } | null>
-  approvalPolicyRef: { policyId: string; version: string } | null
-  estimationPolicyRef: { policyId: string; version: string } | null
+  policyRefs: Record<'state' | 'downtime' | 'cycle' | 'context', PolicyRef | null>
+  approvalPolicyRef: PolicyRef | null
+  estimationPolicyRef: PolicyRef | null
+  /** 统计基（班次/计划停机）依据摘要；`statisticalBasis=WINDOW` 时为 null */
+  basisDigest: string | null
   occurrences: readonly { occurrenceId: string; startAt: number; endAt: number }[]
   /** 实际采纳的事实集合（含 revision 与内容摘要） */
   adoptedFacts: readonly { factId: string; revision: number; kind: string; status: string; contentDigest: string; usedBy: readonly MetricKey[] }[]
@@ -399,6 +461,8 @@ interface MetricDraft {
   equipmentId: string
   window: Interval
   contextRef: string | null
+  statisticalBasis: 'PLANNED_PRODUCTION' | 'WINDOW'
+  dependencies: MetricDependencies
   value: number | null
   readiness: Readiness
   reasons: ReasonEntry[]
@@ -424,7 +488,8 @@ function dedupeAdopted(
 function buildMetric(draft: MetricDraft): MetricEvaluation {
   const reasonCodes = [...new Set(draft.reasons.map((entry) => entry.code))]
   const adopted = dedupeAdopted(draft.adopted)
-  const inputDigest = metricInputSetDigest(
+  // 事实分量（W1）：只反映实际采纳事实
+  const inputFactsDigest = metricInputSetDigest(
     {
       metricKey: draft.metricKey,
       definitionVersion: draft.definitionVersion,
@@ -432,6 +497,21 @@ function buildMetric(draft: MetricDraft): MetricEvaluation {
       window: draft.window,
       contextRef: draft.contextRef,
       facts: adopted.map((entry) => ({ fact: entry.fact, contentDigest: entry.contentDigest })),
+    },
+    draft.digest,
+  )
+  // 指标有效输入身份（W4/F02）：事实分量 + 计算依据版本
+  const inputDigest = metricInputIdentityDigest(
+    {
+      identityVersion: METRIC_IDENTITY_VERSION,
+      metricKey: draft.metricKey,
+      definitionVersion: draft.definitionVersion,
+      equipmentId: draft.equipmentId,
+      window: draft.window,
+      contextRef: draft.contextRef,
+      statisticalBasis: draft.statisticalBasis,
+      factsDigest: inputFactsDigest,
+      dependencies: draft.dependencies,
     },
     draft.digest,
   )
@@ -464,7 +544,9 @@ function buildMetric(draft: MetricDraft): MetricEvaluation {
     requiredInputs: draft.requiredInputs,
     missingInputs: [...new Set(draft.missingInputs)].sort() as MetricInputKey[],
     evidenceRefs: [...new Set(draft.evidenceRefs)].sort(),
+    inputFactsDigest,
     inputDigest,
+    dependencies: draft.dependencies,
     resultDigest,
     evaluationAt: draft.evaluationAt,
     measures: draft.measures,
@@ -547,20 +629,35 @@ function buildSegments(input: {
         missingInputs.push(METRIC_INPUT.productionContext)
         continue
       }
-      const identities = new Set(covering.map((fact) => `${textField(fact, 'productRef')}\u0000${textField(fact, 'workOrderRef')}`))
-      if (identities.size > 1) {
+      // F01：统一使用 W3 已冻结的生产上下文裁决语义（互斥分组 / 批准策略 / NOT_COMPARABLE），
+      // 不得在同产品同工单但内容不同的已确认上下文之间仅按 factId 择一。
+      const resolution = resolveProductionContext({
+        equipmentId: input.equipmentId,
+        at: from,
+        facts: input.facts,
+        policy: input.policies.context ?? null,
+      })
+      if (resolution.context === null) {
+        const noFacts = /没有已确认的生产上下文/.test(resolution.reason ?? '')
         reasons.push({
-          code: OEE_REASON.CONTEXT_CONFLICT,
-          message: `[${from}, ${to}) 存在多个互斥生产上下文（${covering.map((fact) => fact.factId).join('/')}），不得混算`,
+          code: noFacts ? OEE_REASON.CONTEXT_MISSING : OEE_REASON.CONTEXT_CONFLICT,
+          message: `[${from}, ${to}) 生产上下文无法唯一确定：${resolution.reason ?? ''}`,
         })
-        evidenceRefs.push(...covering.map((fact) => fact.factId))
+        missingInputs.push(METRIC_INPUT.productionContext)
+        if (!noFacts) evidenceRefs.push(...resolution.conflicts.flatMap((entry) => entry.factIds))
         continue
       }
-      contextPieces.push({
-        from,
-        to,
-        contextFact: covering.reduce((prev, current) => (current.factId < prev.factId ? current : prev)),
-      })
+      const contextFact = input.facts.find((fact) => fact.factId === resolution.context?.contextId)
+      if (!contextFact || contextFact.effectiveFrom > from || toEnd(contextFact) < to) {
+        reasons.push({
+          code: OEE_REASON.CONTEXT_COVERAGE_INCOMPLETE,
+          message: `[${from}, ${to}) 的上下文 ${resolution.context.contextId} 未完整覆盖该段，不得外推`,
+        })
+        missingInputs.push(METRIC_INPUT.productionContext)
+        evidenceRefs.push(...resolution.context.factIds)
+        continue
+      }
+      contextPieces.push({ from, to, contextFact })
     }
 
     // 2) 每个上下文子段再按「已授权标准节拍版本」边界切分（版本切换必须分段，不得用最后配置覆盖历史）
@@ -734,6 +831,34 @@ export function evaluateOee(input: EvaluateOeeInput): OeeEvaluation {
     planned.computable && planned.plannedProductionMs > 0 ? 'PLANNED_PRODUCTION' : 'WINDOW'
   const basisPieces: Interval[] =
     statisticalBasis === 'PLANNED_PRODUCTION' ? planned.segments.map((segment) => ({ ...segment })) : [{ ...window }]
+
+  /* ---------------- 计算依据身份（F02：策略/批准/班次依据进入指标有效输入身份） ---------------- */
+  const refOf = (policy: { policyId: string; version: string } | null | undefined): PolicyRef | null =>
+    policy ? { policyId: policy.policyId, version: policy.version } : null
+  const basisOccurrences = [...input.occurrences]
+    .filter((occurrence) => occurrence.startAt < window.to && occurrence.endAt > window.from)
+    .map((occurrence) => ({
+      occurrenceId: occurrence.occurrenceId,
+      templateId: occurrence.templateId,
+      scopeId: occurrence.scopeId,
+      startAt: occurrence.startAt,
+      endAt: occurrence.endAt,
+      breaks: [...occurrence.breaks].sort((a, b) => a.from - b.from || a.to - b.to),
+      invalidBreaks: [...occurrence.invalidBreaks].sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0)),
+    }))
+    .sort((a, b) => a.startAt - b.startAt || (a.occurrenceId < b.occurrenceId ? -1 : 1))
+  const basisPlannedStops = plannedStopFacts
+    .filter((fact) => fact.status === 'CONFIRMED')
+    .map((fact) => ({ factId: fact.factId, revision: fact.revision, contentDigest: adoptedFact(fact).contentDigest }))
+    .sort((a, b) => (a.factId === b.factId ? a.revision - b.revision : a.factId < b.factId ? -1 : 1))
+  const basisDigest =
+    statisticalBasis === 'PLANNED_PRODUCTION'
+      ? digest.sha256Hex(
+          new TextEncoder().encode(
+            canonicalStringify({ statisticalBasis, occurrences: basisOccurrences, plannedStops: basisPlannedStops }),
+          ),
+        )
+      : null
 
   /* ---------------- 运行状态与停机（W2） ---------------- */
   const derivation = deriveOperatingState({
@@ -1078,7 +1203,13 @@ export function evaluateOee(input: EvaluateOeeInput): OeeEvaluation {
   /* ---------------- Performance ---------------- */
   const performanceReasons: ReasonEntry[] = []
   const performanceMissing: MetricInputKey[] = []
-  const performanceEvidence = new Set<string>([...productionFactIds, ...segmentBuild.cycleFacts.map((fact) => fact.factId)])
+  // 证据 = 分段依据（上下文/节拍/冲突双方）+ 采纳产量事实；F01 要求冲突时暴露双方 factIds
+  const performanceEvidence = new Set<string>([
+    ...productionFactIds,
+    ...segmentBuild.contextFacts.map((fact) => fact.factId),
+    ...segmentBuild.cycleFacts.map((fact) => fact.factId),
+    ...segmentEvidence,
+  ])
   let performanceValue: number | null = null
   let performanceReadiness: Readiness = 'INSUFFICIENT_DATA'
 
@@ -1212,6 +1343,32 @@ export function evaluateOee(input: EvaluateOeeInput): OeeEvaluation {
     segmentCount: segmentBuild.segments.length,
   }
 
+  const estimationPolicyRef: PolicyRef | null = estimated && input.estimationPolicy ? refOf(input.estimationPolicy) : null
+  const availabilityDeps: MetricDependencies = {
+    basisDigest,
+    statePolicy: refOf(policies.state),
+    downtimePolicy: refOf(policies.downtime),
+    contextPolicy: null,
+    cyclePolicy: null,
+    approvalPolicy: null,
+    estimationPolicy: estimationPolicyRef,
+  }
+  const performanceDeps: MetricDependencies = {
+    ...availabilityDeps,
+    contextPolicy: refOf(policies.context),
+    cyclePolicy: refOf(policies.cycle),
+    approvalPolicy: refOf(policies.approval),
+  }
+  const qualityDeps: MetricDependencies = {
+    basisDigest,
+    statePolicy: null,
+    downtimePolicy: null,
+    contextPolicy: null,
+    cyclePolicy: null,
+    approvalPolicy: null,
+    estimationPolicy: null,
+  }
+
   const availability = buildMetric({
     metricKey: 'availability',
     definitionVersion: definition.definitionVersion,
@@ -1219,6 +1376,8 @@ export function evaluateOee(input: EvaluateOeeInput): OeeEvaluation {
     equipmentId,
     window,
     contextRef: input.contextRef ?? null,
+    statisticalBasis,
+    dependencies: availabilityDeps,
     value: availabilityValue,
     readiness: availabilityReadiness,
     reasons: availabilityReasons,
@@ -1236,6 +1395,8 @@ export function evaluateOee(input: EvaluateOeeInput): OeeEvaluation {
     equipmentId,
     window,
     contextRef: input.contextRef ?? (segmentBuild.segments.length === 1 ? segmentBuild.segments[0].contextFactId : null),
+    statisticalBasis,
+    dependencies: performanceDeps,
     value: performanceValue,
     readiness: performanceReadiness,
     reasons: performanceReasons,
@@ -1253,6 +1414,8 @@ export function evaluateOee(input: EvaluateOeeInput): OeeEvaluation {
     equipmentId,
     window,
     contextRef: input.contextRef ?? null,
+    statisticalBasis,
+    dependencies: qualityDeps,
     value: qualityValue,
     readiness: qualityReadiness,
     reasons: qualityReasons,
@@ -1270,6 +1433,8 @@ export function evaluateOee(input: EvaluateOeeInput): OeeEvaluation {
     equipmentId,
     window,
     contextRef: performance.contextRef,
+    statisticalBasis,
+    dependencies: performanceDeps,
     value: oeeValue,
     readiness: oeeReadiness,
     reasons: oeeReasons,
@@ -1330,12 +1495,11 @@ export function evaluateOee(input: EvaluateOeeInput): OeeEvaluation {
       state: policies.state ? { policyId: policies.state.policyId, version: policies.state.version } : null,
       downtime: policies.downtime ? { policyId: policies.downtime.policyId, version: policies.downtime.version } : null,
       cycle: policies.cycle ? { policyId: policies.cycle.policyId, version: policies.cycle.version } : null,
+      context: policies.context ? { policyId: policies.context.policyId, version: policies.context.version } : null,
     },
     approvalPolicyRef: policies.approval ? { policyId: policies.approval.policyId, version: policies.approval.version } : null,
-    estimationPolicyRef:
-      input.estimationPolicy && estimated
-        ? { policyId: input.estimationPolicy.policyId, version: input.estimationPolicy.version }
-        : null,
+    estimationPolicyRef,
+    basisDigest,
     occurrences: [...input.occurrences]
       .filter((occurrence) => occurrence.startAt < window.to && occurrence.endAt > window.from)
       .map((occurrence) => ({ occurrenceId: occurrence.occurrenceId, startAt: occurrence.startAt, endAt: occurrence.endAt }))
@@ -1407,6 +1571,7 @@ export type ConfirmationIssueCode =
   | 'MAPPING_NOT_APPROVED'
   | 'MAPPING_INVALID'
   | 'NO_QUANTIFIED_CANDIDATES'
+  | 'CANDIDATE_DUPLICATE_CONFLICT'
   | 'CANDIDATE_EQUIPMENT_MIXED'
   | 'DUTY_SEPARATION_VIOLATION'
   | 'CONFIRMATION_INCOMPLETE'
@@ -1425,8 +1590,17 @@ export interface ProductionCountConfirmation {
   issues: readonly ConfirmationIssue[]
   candidateIds: readonly string[]
   proposedQuantity: number | null
-  /** 幂等身份（同候选集合 + 同映射 → 同键） */
+  /** 幂等身份（候选集合 + 映射身份与内容 + 确认窗口；见 `identity`） */
   idempotencyKey: string | null
+  /** F03：请求幂等身份的组成证据（可审计、可独立复算） */
+  identity: {
+    version: string
+    candidateSetDigest: string
+    mappingDigest: string | null
+    windowDigest: string
+    /** 组合摘要（幂等键与 factId 由它派生） */
+    digest: string
+  } | null
   /** 语义冻结：W4 只产出事实对象，持久化与唯一约束归 W5 */
   persistence: { owner: 'W5'; applied: false }
 }
@@ -1465,11 +1639,32 @@ export function buildProductionCountConfirmation(input: ProductionCountConfirmat
     push('MAPPING_INVALID', 'mapping', '计数映射的数量/单位/槽位/版本必须有效')
   }
 
-  const quantified = input.candidates.filter((candidate) => candidate.countCandidate !== null)
+  // F03：instanceId 是候选的业务身份——重复 instanceId 不得重复累计；同键异内容必须显式冲突
+  const byInstance = new Map<string, CycleCandidate>()
+  for (const candidate of input.candidates) {
+    const existing = byInstance.get(candidate.instanceId)
+    if (!existing) {
+      byInstance.set(candidate.instanceId, candidate)
+      continue
+    }
+    if (
+      existing.startAt !== candidate.startAt ||
+      existing.countCandidate !== candidate.countCandidate ||
+      existing.equipmentId !== candidate.equipmentId
+    ) {
+      push(
+        'CANDIDATE_DUPLICATE_CONFLICT',
+        'candidates',
+        `instanceId ${candidate.instanceId} 重复且内容不一致（不得静默择一/累计）`,
+      )
+    }
+  }
+  const uniqueCandidates = [...byInstance.values()].sort((a, b) => (a.instanceId < b.instanceId ? -1 : 1))
+  const quantified = uniqueCandidates.filter((candidate) => candidate.countCandidate !== null)
   if (quantified.length === 0) {
     push('NO_QUANTIFIED_CANDIDATES', 'candidates', '没有任何带计数的周期候选：不得生成正式产量')
   }
-  const equipmentIds = new Set(input.candidates.map((candidate) => candidate.equipmentId))
+  const equipmentIds = new Set(uniqueCandidates.map((candidate) => candidate.equipmentId))
   if (equipmentIds.size > 1) {
     push('CANDIDATE_EQUIPMENT_MIXED', 'candidates.equipmentId', '候选来自多个设备：必须按设备分别确认')
   }
@@ -1490,20 +1685,48 @@ export function buildProductionCountConfirmation(input: ProductionCountConfirmat
   }
 
   const mapped = candidatesToProduction({
-    candidates: input.candidates,
+    candidates: uniqueCandidates,
     mapping: mapping ? { quantityPerCandidate: mapping.quantityPerCandidate, approvedBy: mapping.approvedBy, approvedAt: mapping.approvedAt } : null,
   })
 
   const candidateIds = quantified.map((candidate) => candidate.instanceId).sort()
-  const candidateDigestInput = canonicalStringify({
+  const sha = (value: unknown): string => input.digest.sha256Hex(new TextEncoder().encode(canonicalStringify(value)))
+  const candidateSetDigest = sha({
     contract: CYCLE_CONFIRMATION_VERSION,
     equipmentId: [...equipmentIds][0] ?? '',
-    mapping: mapping ? { mappingId: mapping.mappingId, version: mapping.version } : null,
-    candidates: quantified
-      .map((candidate) => ({ instanceId: candidate.instanceId, startAt: candidate.startAt, count: candidate.countCandidate }))
-      .sort((a, b) => (a.instanceId < b.instanceId ? -1 : a.instanceId > b.instanceId ? 1 : 0)),
+    candidates: quantified.map((candidate) => ({
+      instanceId: candidate.instanceId,
+      startAt: candidate.startAt,
+      count: candidate.countCandidate,
+    })),
   })
-  const candidateDigest = input.digest.sha256Hex(new TextEncoder().encode(candidateDigestInput))
+  // F03：映射身份**与内容**、确认窗口共同进入幂等身份（仅改内容/窗口也不得复用原键）
+  const mappingDigest = mapping
+    ? sha({
+        mappingId: mapping.mappingId,
+        version: mapping.version,
+        quantityPerCandidate: mapping.quantityPerCandidate,
+        unit: mapping.unit,
+        countSlotId: mapping.countSlotId,
+        approvedBy: mapping.approvedBy,
+        approvedAt: mapping.approvedAt,
+      })
+    : null
+  const windowDigest = sha({ from: input.countWindow.from, to: input.countWindow.to })
+  const identityDigest = sha({
+    contract: 'cycle-confirmation-identity@1',
+    candidateSetDigest,
+    mappingDigest,
+    windowDigest,
+  })
+  const identity = {
+    version: 'cycle-confirmation-identity@1',
+    candidateSetDigest,
+    mappingDigest,
+    windowDigest,
+    digest: identityDigest,
+  }
+
   if (issues.length > 0 || mapped.proposedQuantity === null || !mapping) {
     return {
       ok: false,
@@ -1512,11 +1735,12 @@ export function buildProductionCountConfirmation(input: ProductionCountConfirmat
       candidateIds,
       proposedQuantity: mapped.proposedQuantity,
       idempotencyKey: null,
+      identity: null,
       persistence,
     }
   }
 
-  const idempotencyKey = `cycle-confirm:${mapping.mappingId}@${mapping.version}:${candidateDigest.slice(0, 32)}`
+  const idempotencyKey = `cycle-confirm:${mapping.mappingId}@${mapping.version}:${identityDigest.slice(0, 32)}`
 
   const fact: BusinessFactEnvelope = {
     factId: `production-count:${idempotencyKey.slice('cycle-confirm:'.length)}`,
@@ -1550,8 +1774,8 @@ export function buildProductionCountConfirmation(input: ProductionCountConfirmat
   const validation = validateFactEnvelope(fact)
   if (!validation.ok) {
     for (const issue of validation.issues) push('FACT_INVALID', issue.path, `${issue.code}: ${issue.message}`)
-    return { ok: false, fact: null, issues, candidateIds, proposedQuantity: mapped.proposedQuantity, idempotencyKey, persistence }
+    return { ok: false, fact: null, issues, candidateIds, proposedQuantity: mapped.proposedQuantity, idempotencyKey, identity, persistence }
   }
 
-  return { ok: true, fact, issues, candidateIds, proposedQuantity: mapped.proposedQuantity, idempotencyKey, persistence }
+  return { ok: true, fact, issues, candidateIds, proposedQuantity: mapped.proposedQuantity, idempotencyKey, identity, persistence }
 }
