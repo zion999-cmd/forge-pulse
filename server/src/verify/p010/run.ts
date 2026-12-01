@@ -8,6 +8,13 @@ import { writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { createHash } from 'node:crypto'
 import {
+  FactLedger,
+  aggregateProduction,
+  aggregateQuality,
+  candidatesToProduction,
+  resolveIdealCycle,
+  resolveProductionContext,
+  type CycleCandidate,
   deriveDowntimeCandidates,
   deriveOperatingState,
   detectOccurrenceOverlaps,
@@ -825,6 +832,245 @@ await scenario('W2', 'W2-18', 'F02 重叠班次不得重复累计（12h 窗口�
   const single = plannedProduction({ window, occurrences: [day], plannedStops: [], scopeId: 'line-1' })
   assert(single.computable && single.plannedProductionMs === 12 * 3_600_000 - 30 * 60_000, `单班次 ${single.plannedProductionMs}`)
   return '完全重叠的两条班次 → computable=false / 0ms；单班次正常'
+})
+
+/* ================================================================== */
+/* W3 · 生产上下文与标准节拍                                          */
+/* ================================================================== */
+
+const ctxFact = (overrides: Partial<BusinessFactEnvelope> = {}) =>
+  fact({
+    factId: 'ctx-1',
+    kind: 'production.context',
+    payload: { workOrderRef: 'WO-1', productRef: 'P-1' },
+    source: 'MANUAL',
+    sourceRef: 'wo-sheet-1',
+    effectiveFrom: T,
+    effectiveTo: T + 3_600_000,
+    ...overrides,
+  })
+
+const cycleStdFact = (overrides: Partial<BusinessFactEnvelope> = {}) =>
+  fact({
+    factId: 'std-1',
+    kind: 'ideal.cycle',
+    payload: { productRef: 'P-1', idealCycleMs: 1200, unit: 'ms', approvedBy: 'process-owner' },
+    source: 'MANUAL',
+    sourceRef: 'std-sheet-1',
+    effectiveFrom: T,
+    effectiveTo: T + 3_600_000,
+    ...overrides,
+  })
+
+await scenario('W3', 'W3-1', '生产上下文：按设备×工单×产品解析，不同工单不混淆', () => {
+  const a = ctxFact({ factId: 'ctx-wo1', payload: { workOrderRef: 'WO-1', productRef: 'P-1' } })
+  const b = ctxFact({ factId: 'ctx-wo2', payload: { workOrderRef: 'WO-2', productRef: 'P-1' }, effectiveFrom: T + 3_600_000, effectiveTo: T + 7_200_000 })
+  const at1 = resolveProductionContext({ equipmentId: 'eq-1', at: T + 1000, facts: [a, b] })
+  assert(at1.context?.workOrderRef === 'WO-1', `应命中 WO-1，实际 ${String(at1.context?.workOrderRef)}`)
+  const at2 = resolveProductionContext({ equipmentId: 'eq-1', at: T + 3_600_000, facts: [a, b] })
+  assert(at2.context?.workOrderRef === 'WO-2', `半开区间边界应命中 WO-2，实际 ${String(at2.context?.workOrderRef)}`)
+  const other = resolveProductionContext({ equipmentId: 'eq-2', at: T, facts: [a] })
+  assert(other.context === null, '其它设备不应命中上下文')
+  return '半开区间切换正确；设备隔离生效'
+})
+
+await scenario('W3', 'W3-2', '上下文缺失/冲突未裁决 → null（不填默认产品）', () => {
+  const missing = resolveProductionContext({ equipmentId: 'eq-1', at: T, facts: [] })
+  assert(missing.context === null && /不得填默认/.test(missing.reason ?? ''), '缺上下文应返回 null + 原因')
+  const a = ctxFact({ factId: 'ctx-a', payload: { workOrderRef: 'WO-1', productRef: 'P-1' }, source: 'MANUAL' })
+  const b = ctxFact({ factId: 'ctx-b', payload: { workOrderRef: 'WO-1', productRef: 'P-2' }, source: 'MES' })
+  const conflict = resolveProductionContext({ equipmentId: 'eq-1', at: T + 1000, facts: [a, b] })
+  assert(conflict.context === null, '冲突未裁决应为 null')
+  assert((conflict.conflicts ?? []).length > 0, '应暴露冲突证据')
+  return '缺上下文 / 冲突 → null + 原因'
+})
+
+await scenario('W3', 'W3-3', '标准节拍独立于上下文，需批准来源，版本冲突显式', () => {
+  const ctx = ctxFact()
+  const std = cycleStdFact()
+  // 只给上下文，没有标准节拍 → 不可用（不得用默认）
+  const noStd = resolveIdealCycle({ equipmentId: 'eq-1', productRef: 'P-1', at: T + 1000, facts: [ctx] })
+  assert(noStd.standard === null && /不得用默认值/.test(noStd.reason ?? ''), '缺标准节拍应 null')
+  // 人工录入但未声明批准人 → 不可用
+  const unapproved = cycleStdFact({ factId: 'std-unapproved', payload: { productRef: 'P-1', idealCycleMs: 900, unit: 'ms' } })
+  const noApproval = resolveIdealCycle({ equipmentId: 'eq-1', productRef: 'P-1', at: T + 1000, facts: [unapproved] })
+  assert(noApproval.standard === null && /批准来源/.test(noApproval.reason ?? ''), '缺批准来源应 null')
+  // 有批准 → 可用
+  const ok = resolveIdealCycle({ equipmentId: 'eq-1', productRef: 'P-1', at: T + 1000, facts: [std] })
+  assert(ok.standard?.idealCycleMs === 1200, `标准节拍 ${String(ok.standard?.idealCycleMs)}`)
+  // 不同产品互不影响
+  const otherProduct = resolveIdealCycle({ equipmentId: 'eq-1', productRef: 'P-2', at: T + 1000, facts: [std] })
+  assert(otherProduct.standard === null, '不同产品不应套用其它产品节拍')
+  return '标准节拍独立、需批准来源、按产品隔离'
+})
+
+await scenario('W3', 'W3-4', '标准节拍版本冲突：未裁决不可用，策略裁决后生效', () => {
+  const v1 = cycleStdFact({ factId: 'std-v1', payload: { productRef: 'P-1', idealCycleMs: 1200, unit: 'ms', approvedBy: 'a' }, source: 'MANUAL' })
+  const v2 = cycleStdFact({ factId: 'std-v2', payload: { productRef: 'P-1', idealCycleMs: 1500, unit: 'ms', approvedBy: 'b' }, source: 'MES' })
+  const unresolved = resolveIdealCycle({ equipmentId: 'eq-1', productRef: 'P-1', at: T + 1000, facts: [v1, v2] })
+  assert(unresolved.standard === null, '冲突未裁决应为 null')
+  const policy: PolicyType = {
+    policyId: 'policy-std',
+    version: 'v1',
+    approvedBy: 'plant-owner',
+    approvedAt: T,
+    status: 'APPROVED',
+    scope: { kinds: ['ideal.cycle'], equipmentIds: ['eq-1'] },
+    precedence: [{ source: 'MES', rank: 10 }],
+  }
+  const resolved = resolveIdealCycle({ equipmentId: 'eq-1', productRef: 'P-1', at: T + 1000, facts: [v1, v2], policy })
+  assert(resolved.standard?.idealCycleMs === 1500, `应按策略采纳 MES 1500，实际 ${String(resolved.standard?.idealCycleMs)}`)
+  return '未裁决 → null；批准策略 → MES 节拍生效'
+})
+
+/* ================================================================== */
+/* W3 · 产量 / 质量 / 周期候选分离                                    */
+/* ================================================================== */
+
+await scenario('W3', 'W3-5', '正式产量：仅确认事实、按 slot 汇总、矛盾显式', () => {
+  const s1 = fact({ factId: 'pc-1', kind: 'production.count', payload: { quantity: 10, unit: 'pcs', countSlotId: 'shift-A' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
+  const s2 = fact({ factId: 'pc-2', kind: 'production.count', payload: { quantity: 12, unit: 'pcs', countSlotId: 'shift-B' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
+  const draft = fact({ factId: 'pc-draft', kind: 'production.count', status: 'DRAFT', payload: { quantity: 99, unit: 'pcs', countSlotId: 'shift-C' }, effectiveFrom: T, effectiveTo: T + 3_600_000, confirmedBy: null, confirmedAt: null })
+  const ok = aggregateProduction({ equipmentId: 'eq-1', window: { from: T, to: T + 3_600_000 }, facts: [s1, s2, draft] })
+  assert(ok.total === 22, `总产量 ${String(ok.total)} ≠ 22`)
+  assert(ok.excluded.length === 1 && ok.excluded[0].factId === 'pc-draft', 'DRAFT 应被排除并说明')
+
+  // 同一 slot 矛盾 → total=null 且暴露冲突
+  const conflictB = fact({ factId: 'pc-3', kind: 'production.count', payload: { quantity: 15, unit: 'pcs', countSlotId: 'shift-A' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
+  const conflict = aggregateProduction({ equipmentId: 'eq-1', window: { from: T, to: T + 3_600_000 }, facts: [s1, conflictB] })
+  assert(conflict.total === null, '槽内矛盾时总产量应为 null')
+  assert(conflict.conflicts.length === 1 && conflict.conflicts[0].slotId === 'shift-A', '冲突应定位到 slot')
+
+  // 单位不一致不得相加
+  const kg = fact({ factId: 'pc-kg', kind: 'production.count', payload: { quantity: 5, unit: 'kg', countSlotId: 'shift-K' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
+  const mixed = aggregateProduction({ equipmentId: 'eq-1', window: { from: T, to: T + 3_600_000 }, facts: [s1, kg] })
+  assert(mixed.total === null && /单位不一致/.test(mixed.reason ?? ''), '混单位不得相加')
+  return '按 slot 汇总 22；槽内矛盾 → null；混单位 → null'
+})
+
+await scenario('W3', 'W3-6', '周期候选永不转为正式产量（含已批准映射也仅待确认）', () => {
+  const candidates: CycleCandidate[] = [
+    { instanceId: 'cyc-1', equipmentId: 'eq-1', startAt: T, countCandidate: 1 },
+    { instanceId: 'cyc-2', equipmentId: 'eq-1', startAt: T + 1000, countCandidate: 1 },
+    { instanceId: 'cyc-3', equipmentId: 'eq-1', startAt: T + 2000, countCandidate: 1 },
+    { instanceId: 'cyc-4', equipmentId: 'eq-1', startAt: T + 3000, countCandidate: null },
+  ]
+  const noMapping = candidatesToProduction({ candidates })
+  assert(noMapping.officialProduction === null, '无映射不得产生正式产量')
+  assert(noMapping.proposedQuantity === null, '无映射不得给出数量')
+  assert(/不得转为正式产量/.test(noMapping.reason), `原因：${noMapping.reason}`)
+  const withMapping = candidatesToProduction({
+    candidates,
+    mapping: { quantityPerCandidate: 2, approvedBy: 'plant-owner', approvedAt: T },
+  })
+  assert(withMapping.officialProduction === null, '即使有映射也不得直接成为正式产量')
+  assert(withMapping.proposedQuantity === 6, `待确认数量 ${String(withMapping.proposedQuantity)} ≠ 6`)
+  assert(withMapping.requiresConfirmation === true, '必须标记需人工确认')
+  return '4 个周期（3 个有候选）→ 正式产量恒 null；批准映射 → 待确认 6 件'
+})
+
+await scenario('W3', 'W3-7', '质量计数：缺字段保持 null、不一致显式报告', () => {
+  const q1 = fact({ factId: 'q-1', kind: 'quality.count', payload: { good: 8, scrap: 1, rework: 1, total: 10 }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
+  const ok = aggregateQuality({ equipmentId: 'eq-1', window: { from: T, to: T + 3_600_000 }, facts: [q1] })
+  assert(ok.consistent && ok.good === 8 && ok.total === 10, `质量汇总 ${JSON.stringify(ok)}`)
+  const missingTotal = fact({ factId: 'q-2', kind: 'quality.count', payload: { good: 8, scrap: 1, rework: 1 }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
+  const missing = aggregateQuality({ equipmentId: 'eq-1', window: { from: T, to: T + 3_600_000 }, facts: [missingTotal] })
+  assert(missing.total === null && !missing.consistent, '缺 total 应 null 且不一致')
+  assert(missing.issues.some((i) => /缺少总产量/.test(i)), '应提示缺总产量')
+  const overCount = fact({ factId: 'q-3', kind: 'quality.count', payload: { good: 9, scrap: 2, rework: 0, total: 10 }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
+  const over = aggregateQuality({ equipmentId: 'eq-1', window: { from: T, to: T + 3_600_000 }, facts: [overCount] })
+  assert(!over.consistent && over.issues.some((i) => /大于 total/.test(i)), 'good+scrap>total 应报告')
+  return '一致通过；缺 total → null；超总量 → 不一致'
+})
+
+/* ================================================================== */
+/* W3 · 修订链（expectedRevision / 幂等 / 职责分离 / 历史）           */
+/* ================================================================== */
+
+const testCtx: PermissionContext = {
+  subject: 'test:operator-a',
+  roles: ['recorder', 'confirmer'],
+  equipmentScopes: ['eq-1'],
+  writableKinds: ['production.count', 'quality.count', 'production.context', 'ideal.cycle'],
+}
+
+await scenario('W3', 'W3-8', '并发修订：expectedRevision 不符 → REVISION_CONFLICT', () => {
+  const ledger = new FactLedger(digestProvider)
+  const first = fact({ factId: 'rev-1', kind: 'production.count', payload: { quantity: 10, unit: 'pcs', countSlotId: 'S1' }, revision: 1, effectiveFrom: T, effectiveTo: T + 1000 })
+  assert(ledger.apply({ fact: first, ctx: testCtx, appliedAt: T }).ok, '首次写入失败')
+  const revision = ledger.revise({
+    factId: 'rev-1',
+    ctx: testCtx,
+    expectedRevision: 1,
+    patch: { factId: 'rev-1-r2', payload: { quantity: 12, unit: 'pcs', countSlotId: 'S1' }, recordedAt: T + 10, recordedBy: 'test:operator-b', reason: '更正', status: 'CONFIRMED', confirmedAt: T + 20, confirmedBy: 'test:supervisor' },
+    appliedAt: T + 20,
+  })
+  assert(revision.ok, `修订失败：${revision.issues.map((i) => i.code).join(',')}`)
+  // 并用陈旧 expectedRevision 再次修订 → 冲突
+  const stale = ledger.revise({
+    factId: 'rev-1',
+    ctx: testCtx,
+    expectedRevision: 1,
+    patch: { factId: 'rev-1-r3', payload: { quantity: 13, unit: 'pcs', countSlotId: 'S1' }, recordedAt: T + 30, recordedBy: 'test:operator-c', reason: '并发更正', status: 'DRAFT' },
+    appliedAt: T + 30,
+  })
+  assert(!stale.ok && stale.issues.some((i) => i.code === 'REVISION_CONFLICT'), '陈旧 revision 应冲突')
+  return 'expectedRevision 一致才可修订；陈旧写入被拒绝'
+})
+
+await scenario('W3', 'W3-9', '修订链保留历史且当前版本可确定性取得', () => {
+  const ledger = new FactLedger(digestProvider)
+  const v1 = fact({ factId: 'hist-1', kind: 'production.count', payload: { quantity: 10, unit: 'pcs', countSlotId: 'S1' }, effectiveFrom: T, effectiveTo: T + 1000 })
+  ledger.apply({ fact: v1, ctx: testCtx, appliedAt: T })
+  ledger.revise({ factId: 'hist-1', ctx: testCtx, expectedRevision: 1, patch: { factId: 'hist-2', payload: { quantity: 12, unit: 'pcs', countSlotId: 'S1' }, recordedAt: T + 10, recordedBy: 'test:b', reason: '更正', status: 'CONFIRMED', confirmedAt: T + 20, confirmedBy: 'test:supervisor' }, appliedAt: T + 20 })
+  const history = ledger.history('hist-1')
+  assert(history.length === 2, `历史 revision 数 ${history.length} ≠ 2`)
+  assert(history[0].fact.revision === 1 && history[0].fact.status === 'SUPERSEDED', '旧 revision 应保留并标记 SUPERSEDED')
+  assert(history[1].fact.revision === 2, '新 revision 应为 2')
+  assert(ledger.current('hist-1')?.revision === 2, 'current 应返回最新 revision')
+  return `历史 ${history.length} 条（v1 SUPERSEDED / v2 当前）`
+})
+
+await scenario('W3', 'W3-10', '幂等键：同内容幂等复用、异内容冲突', () => {
+  const ledger = new FactLedger(digestProvider)
+  const base = fact({ factId: 'idem-1', kind: 'production.count', payload: { quantity: 10, unit: 'pcs', countSlotId: 'S1' }, idempotencyKey: 'key-A', effectiveFrom: T, effectiveTo: T + 1000 })
+  assert(ledger.apply({ fact: base, ctx: testCtx, appliedAt: T }).ok, '首次写入失败')
+  const same = ledger.apply({ fact: { ...base, factId: 'idem-1' }, ctx: testCtx, appliedAt: T + 1 })
+  assert(same.ok && same.idempotentReplay, '同内容应幂等复用')
+  const different = ledger.apply({
+    fact: { ...base, payload: { quantity: 11, unit: 'pcs', countSlotId: 'S1' } },
+    ctx: testCtx,
+    appliedAt: T + 2,
+  })
+  assert(!different.ok && different.issues.some((i) => i.code === 'IDEMPOTENCY_CONFLICT'), '同键异内容应冲突')
+  return '同键同内容幂等；同键异内容 → IDEMPOTENCY_CONFLICT'
+})
+
+await scenario('W3', 'W3-11', '职责分离与测试主体限制', () => {
+  const ledger = new FactLedger(digestProvider)
+  // 录入人 = 确认人 → 拒绝
+  const selfConfirm = fact({ factId: 'duty-1', kind: 'production.count', payload: { quantity: 10, unit: 'pcs', countSlotId: 'S1' }, recordedBy: 'test:op', confirmedBy: 'test:op', effectiveFrom: T, effectiveTo: T + 1000 })
+  const duty = ledger.apply({ fact: selfConfirm, ctx: testCtx, appliedAt: T })
+  assert(!duty.ok && duty.issues.some((i) => i.code === 'DUTY_SEPARATION_VIOLATION'), '自我确认应拒绝')
+  // 非测试主体（生产写入未开放）→ 拒绝
+  const prodCtx: PermissionContext = { ...testCtx, subject: 'operator-a' }
+  const prod = ledger.apply({ fact: { ...selfConfirm, confirmedBy: 'test:supervisor' }, ctx: prodCtx, appliedAt: T })
+  assert(!prod.ok && prod.issues.some((i) => i.code === 'PRODUCTION_WRITE_DISABLED'), '生产主体写入应被拒绝')
+  // 越权设备 → 拒绝
+  const outOfScope = ledger.apply({ fact: { ...selfConfirm, equipmentId: 'eq-2', confirmedBy: 'test:supervisor' }, ctx: testCtx, appliedAt: T })
+  assert(!outOfScope.ok && outOfScope.issues.some((i) => i.code === 'SCOPE_FORBIDDEN'), '越权设备应拒绝')
+  return '自我确认 / 生产主体 / 越权设备 三类均拒绝'
+})
+
+await scenario('W3', 'W3-12', '重复投递不双记：同幂等键返回同一事实', () => {
+  const ledger = new FactLedger(digestProvider)
+  const event = fact({ factId: 'dup-1', kind: 'production.count', payload: { quantity: 10, unit: 'pcs', countSlotId: 'S1' }, idempotencyKey: 'dup-key', effectiveFrom: T, effectiveTo: T + 1000 })
+  const first = ledger.apply({ fact: event, ctx: testCtx, appliedAt: T })
+  const second = ledger.apply({ fact: event, ctx: testCtx, appliedAt: T + 5 })
+  assert(first.ok && second.ok && second.idempotentReplay, '重复投递应幂等')
+  const total = aggregateProduction({ equipmentId: 'eq-1', window: { from: T, to: T + 1000 }, facts: [ledger.current('dup-1')!] })
+  assert(total.total === 10, `去重后总产量 ${String(total.total)} ≠ 10`)
+  return '重复投递返回同一事实，产量不双记'
 })
 
 /* ------------------------------------------------------------------ */
