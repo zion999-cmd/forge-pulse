@@ -137,7 +137,7 @@ function issueActor(actor: Omit<AuthenticatedActor, typeof ACTOR_BRAND>): Authen
  *  - 当前字段必须与私有快照逐一相等（即使冻结被绕过、或对象被替换字段，也会被识别）；
  *  - 返回快照而非活对象字段，后续判定一律用快照值。
  */
-function actorSnapshotOf(actor: unknown): Readonly<ActorSnapshot> | null {
+export function actorSnapshotOf(actor: unknown): Readonly<ActorSnapshot> | null {
   if (typeof actor !== 'object' || actor === null) return null
   if (!actorBrands.has(actor as object)) return null
   const snapshot = actorSnapshots.get(actor as object)

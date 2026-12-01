@@ -102,6 +102,7 @@ export const ERROR_CATALOG = {
   AUTH_CHAIN_FACT_UNREADABLE: { domain: 'business', retryable: false, affectsData: true, needsHuman: true, description: '确认目标事实链内容不可读/摘要校验失败（fail-closed）' },
   AUTH_TARGET_MISMATCH: { domain: 'business', retryable: false, affectsData: false, needsHuman: true, description: '声明设备与事实链真实设备不一致（授权以库内真值为准）' },
   AUTH_TARGET_STATE_INVALID: { domain: 'business', retryable: false, affectsData: false, needsHuman: false, description: '目标链尾状态不允许确认/拒绝（如已确认、已拒绝、已取代）' },
+  BUSINESS_AUDIT_FAILED: { domain: 'business', retryable: true, affectsData: true, needsHuman: true, description: '业务审计写入失败（成功写入必须整体回滚）' },
   AUTH_DUTY_SEPARATION: { domain: 'business', retryable: false, affectsData: false, needsHuman: false, description: '违反职责分离（录入≠确认 / 批准≠确认）' },
   FACT_WRITE_INTEGRITY_FAILED: { domain: 'business', retryable: false, affectsData: true, needsHuman: true, description: '写入已发生但回读缺失/内容不一致（事务整体回滚，禁止半提交）' },
   FACT_CONTENT_TAMPERED: { domain: 'business', retryable: false, affectsData: true, needsHuman: true, description: '历史事实内容与固化摘要不一致（禁止静默信任）' },

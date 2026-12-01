@@ -230,7 +230,7 @@ interface FactTxState {
 
 const factTxStates = new WeakMap<FactTransaction, FactTxState>()
 
-function assertControlledTransaction(tx: FactTransaction): void {
+export function assertControlledTransaction(tx: FactTransaction): void {
   if (typeof tx !== 'object' || tx === null || (tx as { [FACT_TX_BRAND]?: unknown })[FACT_TX_BRAND] !== true) {
     throw new FactWriteContractError(
       '事实写入必须在受控事务内执行：请使用 withFactTransaction(db, tx => repo.submit(tx, …))（禁止直接传 SqlDatabase）',

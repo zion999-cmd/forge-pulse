@@ -196,6 +196,9 @@ export const METRIC = {
   dbPoolWaiting: 'forgepulse_db_pool_waiting',
   dbQueryFailed: 'forgepulse_db_query_failed_total',
 
+  /** P010 W5-B4：业务审计不可用次数（按 kind 维度） */
+  businessAuditFailed: 'forgepulse_business_audit_failed_total',
+
   replayRuns: 'forgepulse_replay_runs_total',
   replayDuration: 'forgepulse_replay_duration_ms',
 } as const
