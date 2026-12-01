@@ -27,7 +27,7 @@
 | P007 | 通用工艺配置契约与编译器 | **已完成（架构侧审查 PASS，批准技术结案，审查基线 `cedd5a7`）**：`src/models/process/` + `verify:p007` **60/60**（H1 + V01–V26 + F01–F08 反例 + AC 七项）；F01–F08 全部整改并复审通过；未接入生产派生；旧回归全绿、Gate 1 基线 18/18、Gate 2 仍 5/14/0/1 与 114 条差异、证据哈希不变；**遗留**：配置正式发布需完整时间线 + 事务级冲突保护（后续任务）；**P008 未启动** | `docs/handoffs/P007.md`、`docs/p007-verification.md`、`src/models/process/` |
 | P008 | 通用工艺条件解释器与事件时间状态机 | **已完成（架构侧审查 PASS，批准技术结案，审查基线 `53024bd`）**：`src/models/process/execution/` + `verify:p008` **106/106**、`verify:p007` 60/60；F01–F08 全部整改并复审通过（含三时间字段与证据链闭合）；**未接入生产派生**；旧回归全绿、Gate 1 基线 18/18、Gate 2 仍 5/14/0/1 与 114 条差异、证据哈希不变；**遗留**：运行时跨版本调度与数值采集适配归 P009；**P009 未启动** | `docs/handoffs/P008.md`、`docs/p008-verification.md`、`src/models/process/execution/` |
 | P009 | 通用工艺内核生产接线、统一 Replay 与版本化持久化 | **已完成（F01–F12），待架构侧最终验收**：迁移 007–011、快照仓储、单一 Runner（统一 evidenceDigest）、影子持久化队列（事实集合身份/按设备过滤/背压/启动恢复/诊断/指标）、跨版本 owner、Process Replay v2（请求签名+历史兼容）、权威切换与业务读源 HTTP 端点；`verify:p009` **110/110**；相关回归 P005.3 26/26、P005.1 13/13、P008 106/106；lint/tsc/build 通过 | `docs/handoffs/P009.md`、`docs/p009-verification.md`、`server/src/process/` |
-| P010 | 标准设备运营、业务事实与 OEE；AI-Ready Capability Foundation | **⏳ 进行中（W0/W1 冻结 `102e836`、W2 冻结 `7805891`；W3 交付 `ce314f3`、F01/F02/F03 整改 `c8a4471`（待架构侧复审）；W4–W6 未放行）**：W1 契约 + R01–R05；W2 状态/停机/班次（含 F01/F02）；W3 `context/counts/revision`（生产上下文与独立节拍、**互斥上下文 → null + 分组证据**、产量按 slot 汇总且矛盾/混单位显式、**周期候选永不转正式产量**、质量按槽/修订链/幂等去重且冲突时全 null、修订链 **历史内容不可变** + 幂等重投返回原版本、仅测试主体可写）；已登记决策 1–4（周期候选只给待确认数量 / 来源声明≠批准 / 追加式修订链 / W3 不建表）；`verify:p010` **57/57**；相关回归 P009 110/110（真实 PG）、P008 106/106、P007 60/60、P005.3 26/26、P005.1 13/13 | `docs/handoffs/P010.md`、`docs/p010-verification.md`、`src/models/operations/` |
+| P010 | 标准设备运营、业务事实与 OEE；AI-Ready Capability Foundation | **⏳ 进行中（W0/W1 `102e836`、W2 `7805891`；W3 交付 `ce314f3`，F01/F02/F03 整改 `c8a4471`，F04 产量修订链收敛已收口（待最终确认）；W4–W6 未放行）**：W1 契约 + R01–R05；W2 状态/停机/班次（含 F01/F02）；W3 `context/counts/revision`（生产上下文与独立节拍、**互斥上下文 → null + 分组证据**、产量/质量共用修订链收敛层（**换槽不双计、分叉不择一、冲突时 total=null**）、槽内矛盾/混单位显式、**周期候选永不转正式产量**、修订链 **历史内容不可变** + 幂等重投返回原版本、仅测试主体可写）；已登记决策 1–4（周期候选只给待确认数量 / 来源声明≠批准 / 追加式修订链 / W3 不建表）；`verify:p010` **61/61**；相关回归 P009 110/110（真实 PG）、P008 106/106、P007 60/60、P005.3 26/26、P005.1 13/13 | `docs/handoffs/P010.md`、`docs/p010-verification.md`、`src/models/operations/` |
 
 > P000 的「P001 待独立核验」已于 2026-11-28 在干净克隆完成，结论见 `docs/handoffs/P001.md` §2。
 
@@ -54,7 +54,7 @@
 | P005.3.1 Gate 2 `npm run verify:p005.3.1` | ⚠️ **已执行（允许 FAIL）**：20 案例 · PASS 5 / FAIL 14 / BLOCKED 1；Replay consistent 11 / unknown 9；真实 PG + 真实注入链路 |
 | P005.3.1 Gate 1 基线 `npm run verify:p005.3.1:baseline` | ✅ **18/18**（结构/自洽/语义/覆盖/独立性/矩阵统计重算/电平连续性/抖动分层/冻结证据；不执行生产算法） |
 | 可观测性与 Replay `npm run verify:p005.3` | ✅ **26/26**（日志/指标/关联/Replay 一致性/漂移/失败快照/引擎版本/前置顺序/Compare 复现/隔离/审计/健康未知/生命周期） |
-| 业务事实契约与运营计算 `npm run verify:p010` | ✅ **57/57**（纯 TS：W1 契约 19 + W2 状态/停机/班次 18 + W3 上下文/计数/修订链 20，含 F01/F02/F03 定点反例与决策 1–4） |
+| 业务事实契约与运营计算 `npm run verify:p010` | ✅ **61/61**（纯 TS：W1 契约 19 + W2 状态/停机/班次 18 + W3 上下文/计数/修订链 24，含 F01–F04 定点反例与决策 1–4） |
 | 配置 CLI `npm run config` | ✅ validate / activate / list / rollback 手工验证通过 |
 | 服务端类型检查 `npm run typecheck:server` | ✅ 通过 |
 | 后端服务 `npm run server` | 可用（`http://127.0.0.1:8090`；设置 `INGEST_TOKEN` 后开放写入） |
@@ -193,6 +193,7 @@
 | 2026-11-29 | P005.3 完成：pino 结构化日志（字段/错误分类/脱敏/AsyncLocalStorage 关联）、运行指标与分层健康检查、Replay Manifest/Engine（只读隔离、确定性摘要、verify/compare、有界）、投递与时间质量诊断、配置审计（与生效同事务）、SIGTERM 优雅停机、AGENTS.md 工程规范；14/14 |
 | 2026-11-29 | P005.3 复审修收 F01–F05：验证结果与执行状态分离、Manifest 输入漂移检测、Compare 限定单设备、健康未知语义、回滚独立审计；19/19 |
 | 2026-11-29 | P005.3 复审修收 R12–R14：Compare 参数持久化与不可复现错误、漂移校验与计算共用同一事件快照、Verify 严格限定请求设备；并修复 manifest 未回写 event_count/event_digest 导致重跑误判漂移；22/22 |
+| 2026-12-01 | P010 W3 复审 F04（产量修订链收敛）：抽出 `convergeRevisions()`（同 factId → `replacesFactId` 链 → 幂等身份）在**槽分组之前**执行，生产与质量共用同一实现；链只计最高 revision（**换 `countSlotId` 也收敛，不再双计**）、同 revision 分叉内容不同 → 冲突且零贡献、同键异内容 → 冲突；冲突时 `total`/`unit` 恒 `null`；保留槽内单位校验、同槽同值去重、DRAFT 排除、无修订关系跨槽相加；`verify:p010` 57→**61**（W3-21–24，含质量侧同构断言与变异验证）；多模具歧义返回 `null` 的安全边界不变（关联模具归后续） |
 | 2026-11-30 | P010 W3 审查定点整改（F01/F02/F03）：①`FactLedger` 写入即深拷贝+深冻结，旧 revision 原始内容与 `contentDigest` 不可变，`supersededByRevision` 只作元数据，幂等映射改存写入时 `StoredFact`（v1 重投返回 v1 而非与 v2 比较），新增 `verifyIntegrity()`；②`resolveProductionContext()` 互斥判定先于来源裁决（同产品不同工单/多产品 → `null` + 分组 factIds 证据，批准策略不得替业务择一），已被取代 revision 不参与解析，同产品多模具节拍同类处理；③`aggregateQuality()` 按「槽 → 修订链 → 幂等身份」四层收敛，同 revision 分叉/同槽异值/同键异内容显式冲突且总量一律 `null`，`aggregateProduction()` 槽内单位检查覆盖等值分支；并登记已批准决策 1–4（周期候选只给待确认数量 / 来源声明≠批准且需来源绑定+业务批准 / 追加式修订链 / W3 不建表）；`verify:p010` 49→**57**（含变异验证）；相关回归全绿 |
 | 2026-11-30 | P010 W3：生产上下文（设备×工单×产品，半开解析、缺/冲突→null）、独立标准节拍（需批准来源、版本冲突裁决）、产量按 `countSlotId` 汇总（槽内矛盾→null、混单位拒绝、DRAFT 排除）、质量计数不补齐、周期候选**永不**转正式产量、`FactLedger` 修订链（expectedRevision 并发、幂等键唯一、职责分离、仅 `test:` 主体可写、追加式历史）；`verify:p010` 37→**49**；W3 不建表（迁移随 W5） |
 | 2026-11-30 | P010 W2 整改（F01/F02）：休息改为绝对时间落位（夜班次日凌晨正确归属，班次外休息记 `invalidBreaks` + 诊断）、`plannedProduction()` 对重叠班次返回 `computable=false`/0ms/无 segments 并给 `SHIFT_OVERLAP` 诊断（12h 窗口不得产出 24h 分母）；新增 `PlannedProductionResult.computable`；`verify:p010` 34→**37** |

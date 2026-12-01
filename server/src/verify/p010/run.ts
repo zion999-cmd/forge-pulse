@@ -973,21 +973,22 @@ await scenario('W3', 'W3-4', '标准节拍版本冲突：未裁决不可用，�
 /* ================================================================== */
 
 await scenario('W3', 'W3-5', '正式产量：仅确认事实、按 slot 汇总、矛盾显式', () => {
-  const s1 = fact({ factId: 'pc-1', kind: 'production.count', payload: { quantity: 10, unit: 'pcs', countSlotId: 'shift-A' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
-  const s2 = fact({ factId: 'pc-2', kind: 'production.count', payload: { quantity: 12, unit: 'pcs', countSlotId: 'shift-B' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
-  const draft = fact({ factId: 'pc-draft', kind: 'production.count', status: 'DRAFT', payload: { quantity: 99, unit: 'pcs', countSlotId: 'shift-C' }, effectiveFrom: T, effectiveTo: T + 3_600_000, confirmedBy: null, confirmedAt: null })
+  // 注：每条事实使用独立 idempotencyKey（W1 契约：同键即同一事实；不同事实共用键 ⇒ 幂等冲突）
+  const s1 = fact({ factId: 'pc-1', idempotencyKey: 'pc-key-1', kind: 'production.count', payload: { quantity: 10, unit: 'pcs', countSlotId: 'shift-A' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
+  const s2 = fact({ factId: 'pc-2', idempotencyKey: 'pc-key-2', kind: 'production.count', payload: { quantity: 12, unit: 'pcs', countSlotId: 'shift-B' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
+  const draft = fact({ factId: 'pc-draft', idempotencyKey: 'pc-key-draft', kind: 'production.count', status: 'DRAFT', payload: { quantity: 99, unit: 'pcs', countSlotId: 'shift-C' }, effectiveFrom: T, effectiveTo: T + 3_600_000, confirmedBy: null, confirmedAt: null })
   const ok = aggregateProduction({ equipmentId: 'eq-1', window: { from: T, to: T + 3_600_000 }, facts: [s1, s2, draft] })
   assert(ok.total === 22, `总产量 ${String(ok.total)} ≠ 22`)
   assert(ok.excluded.length === 1 && ok.excluded[0].factId === 'pc-draft', 'DRAFT 应被排除并说明')
 
   // 同一 slot 矛盾 → total=null 且暴露冲突
-  const conflictB = fact({ factId: 'pc-3', kind: 'production.count', payload: { quantity: 15, unit: 'pcs', countSlotId: 'shift-A' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
+  const conflictB = fact({ factId: 'pc-3', idempotencyKey: 'pc-key-3', kind: 'production.count', payload: { quantity: 15, unit: 'pcs', countSlotId: 'shift-A' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
   const conflict = aggregateProduction({ equipmentId: 'eq-1', window: { from: T, to: T + 3_600_000 }, facts: [s1, conflictB] })
   assert(conflict.total === null, '槽内矛盾时总产量应为 null')
   assert(conflict.conflicts.length === 1 && conflict.conflicts[0].slotId === 'shift-A', '冲突应定位到 slot')
 
   // 单位不一致不得相加
-  const kg = fact({ factId: 'pc-kg', kind: 'production.count', payload: { quantity: 5, unit: 'kg', countSlotId: 'shift-K' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
+  const kg = fact({ factId: 'pc-kg', idempotencyKey: 'pc-key-kg', kind: 'production.count', payload: { quantity: 5, unit: 'kg', countSlotId: 'shift-K' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
   const mixed = aggregateProduction({ equipmentId: 'eq-1', window: { from: T, to: T + 3_600_000 }, facts: [s1, kg] })
   assert(mixed.total === null && /单位不一致/.test(mixed.reason ?? ''), '混单位不得相加')
   return '按 slot 汇总 22；槽内矛盾 → null；混单位 → null'
@@ -1236,14 +1237,14 @@ await scenario('W3', 'W3-15', 'F03 质量按槽/修订链/幂等去重，冲突�
 })
 
 await scenario('W3', 'W3-16', 'F03 同槽等值但单位不同 → 产量不可相加', () => {
-  const pcs = fact({ factId: 'f03-p1', kind: 'production.count', payload: { quantity: 10, unit: 'pcs', countSlotId: 'slot-P' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
-  const kg = fact({ factId: 'f03-p2', kind: 'production.count', payload: { quantity: 10, unit: 'kg', countSlotId: 'slot-P' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
+  const pcs = fact({ factId: 'f03-p1', idempotencyKey: 'f03-p1-key', kind: 'production.count', payload: { quantity: 10, unit: 'pcs', countSlotId: 'slot-P' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
+  const kg = fact({ factId: 'f03-p2', idempotencyKey: 'f03-p2-key', kind: 'production.count', payload: { quantity: 10, unit: 'kg', countSlotId: 'slot-P' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
   const res = aggregateProduction({ equipmentId: 'eq-1', window: { from: T, to: T + 3_600_000 }, facts: [pcs, kg] })
   assert(res.total === null, `同槽同值异单位应不可相加，实际 ${String(res.total)}`)
   assert(res.conflicts.some((c) => /单位不一致/.test(c.reason)), '应报告单位不一致冲突')
   assert(res.contributions.length === 0, '混单位槽不得贡献任何数量')
   // 同槽同值同单位（重复记录）：只计一次，单位必须进入汇总
-  const dupPcs = fact({ factId: 'f03-p1-dup', kind: 'production.count', payload: { quantity: 10, unit: 'pcs', countSlotId: 'slot-P' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
+  const dupPcs = fact({ factId: 'f03-p1-dup', idempotencyKey: 'f03-p1-dup-key', kind: 'production.count', payload: { quantity: 10, unit: 'pcs', countSlotId: 'slot-P' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
   const single = aggregateProduction({ equipmentId: 'eq-1', window: { from: T, to: T + 3_600_000 }, facts: [pcs, dupPcs] })
   assert(single.total === 10 && single.contributions.length === 1, `同槽等值同单位应只计一次，实际 ${String(single.total)}/${single.contributions.length}`)
   assert(single.unit === 'pcs', `等值分支也不得丢失单位，实际 ${String(single.unit)}`)
@@ -1323,6 +1324,155 @@ await scenario('W3', 'W3-20', '决策 4：W3 纯 TS，不新增迁移、不触�
   const migrations = readFileSync(resolve(ROOT, 'server/src/db/migrations/index.ts'), 'utf8')
   assert(!/012_|business_fact|p010/i.test(migrations), 'W3 不得新增迁移（迁移按消费路径在 W5 设计）')
   return `${files.length} 个纯 TS 模块无 DB 依赖；迁移停在 011`
+})
+
+/* ================================================================== */
+/* W3 · F04 产量修订链收敛（与质量侧同一语义）                       */
+/* ================================================================== */
+
+await scenario('W3', 'W3-21', 'F04 产量修订链：只计有效 revision（同槽/三版链）', () => {
+  const mk = (factId: string, quantity: number, extra: Partial<BusinessFactEnvelope> = {}) =>
+    fact({
+      factId,
+      idempotencyKey: `${factId}-key`,
+      kind: 'production.count',
+      payload: { quantity, unit: 'pcs', countSlotId: 'slot-R' },
+      effectiveFrom: T,
+      effectiveTo: T + 3_600_000,
+      ...extra,
+    })
+  const v1 = mk('prod-1', 10)
+  const v2 = mk('prod-2', 12, { revision: 2, replacesFactId: 'prod-1' })
+  const res = aggregateProduction({ equipmentId: 'eq-1', window: { from: T, to: T + 3_600_000 }, facts: [v1, v2] })
+  assert(res.total === 12, `只应计 v2=12（不得 22/10），实际 ${String(res.total)}`)
+  assert(res.conflicts.length === 0 && res.reason === null, `链收敛后不应有冲突：${JSON.stringify(res.conflicts)}`)
+  assert(res.contributions.length === 1 && res.contributions[0].factId === 'prod-2' && res.contributions[0].revision === 2, `只应有 1 条贡献且为 v2，实际 ${JSON.stringify(res.contributions)}`)
+  assert(res.excluded.some((e) => e.factId === 'prod-1' && /取代/.test(e.reason)), 'v1 应进 excluded 留痕为被取代')
+  const v3 = mk('prod-3', 11, { revision: 3, replacesFactId: 'prod-2' })
+  const chained = aggregateProduction({ equipmentId: 'eq-1', window: { from: T, to: T + 3_600_000 }, facts: [v1, v2, v3] })
+  assert(chained.total === 11, `三版链只应计 r3=11，实际 ${String(chained.total)}`)
+  assert(chained.excluded.filter((e) => /取代/.test(e.reason)).length === 2, 'v1/v2 均应留痕为被取代')
+  // 与 aggregateQuality() 的修订链语义一致：同样只计最高 revision，低版本均入 excluded
+  const q = (factId: string, good: number, extra: Partial<BusinessFactEnvelope> = {}) =>
+    fact({
+      factId,
+      idempotencyKey: `${factId}-key`,
+      kind: 'quality.count',
+      payload: { good, scrap: 1, rework: 0, total: 10, countSlotId: 'slot-R' },
+      effectiveFrom: T,
+      effectiveTo: T + 3_600_000,
+      ...extra,
+    })
+  const quality = aggregateQuality({
+    equipmentId: 'eq-1',
+    window: { from: T, to: T + 3_600_000 },
+    facts: [q('qual-1', 8), q('qual-2', 9, { revision: 2, replacesFactId: 'qual-1' })],
+  })
+  assert(quality.good === 9 && quality.total === 10, `质量侧只应计 r2（9/10），实际 ${String(quality.good)}/${String(quality.total)}`)
+  assert(quality.excluded.some((e) => e.factId === 'qual-1' && /取代/.test(e.reason)), '质量侧也应把 r1 留痕为被取代')
+  return '10→12 只计 12；10→12→11 只计 11；质量侧同语义（8→9 只计 9）'
+})
+
+await scenario('W3', 'W3-22', 'F04 修订换槽：不得把 v1/v2 双计（顺序无关）', () => {
+  const v1 = fact({ factId: 'slot-shift-1', idempotencyKey: 'slot-shift-1-key', kind: 'production.count', payload: { quantity: 10, unit: 'pcs', countSlotId: 'slot-A' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
+  // v2 更换了 countSlotId（口径修正），仍取代 v1
+  const v2 = fact({ factId: 'slot-shift-2', idempotencyKey: 'slot-shift-2-key', kind: 'production.count', payload: { quantity: 12, unit: 'pcs', countSlotId: 'slot-B' }, effectiveFrom: T, effectiveTo: T + 3_600_000, revision: 2, replacesFactId: 'slot-shift-1' })
+  const forward = aggregateProduction({ equipmentId: 'eq-1', window: { from: T, to: T + 3_600_000 }, facts: [v1, v2] })
+  assert(forward.total === 12, `换槽后只应计 v2=12（不得 22），实际 ${String(forward.total)}`)
+  assert(forward.contributions.length === 1 && forward.contributions[0].slotId === 'slot-B', `只应贡献新槽 slot-B，实际 ${JSON.stringify(forward.contributions)}`)
+  assert(forward.conflicts.length === 0, `换槽不构成槽内冲突：${JSON.stringify(forward.conflicts)}`)
+  const reversed = aggregateProduction({ equipmentId: 'eq-1', window: { from: T, to: T + 3_600_000 }, facts: [v2, v1] })
+  assert(reversed.total === 12 && reversed.contributions[0].factId === 'slot-shift-2', `输入顺序不改变结果（应 12/slot-shift-2），实际 ${String(reversed.total)}`)
+  // 对照：无 replacesFactId 的两条不同槽事实仍按既有规则相加（不得因“槽不同”误吞）
+  const plainA = fact({ factId: 'plain-a', idempotencyKey: 'plain-a-key', kind: 'production.count', payload: { quantity: 10, unit: 'pcs', countSlotId: 'slot-A' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
+  const plainB = fact({ factId: 'plain-b', idempotencyKey: 'plain-b-key', kind: 'production.count', payload: { quantity: 12, unit: 'pcs', countSlotId: 'slot-B' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
+  const additive = aggregateProduction({ equipmentId: 'eq-1', window: { from: T, to: T + 3_600_000 }, facts: [plainA, plainB] })
+  assert(additive.total === 22, `无修订关系的不同槽仍应相加 22，实际 ${String(additive.total)}`)
+  return '换槽只计 v2=12（正/反序一致）；无修订关系的不同槽仍相加 22'
+})
+
+await scenario('W3', 'W3-23', 'F04 修订链并发分叉 → 冲突（不得选更高 revision 或最后一条）', () => {
+  const v1 = fact({ factId: 'fork-1', idempotencyKey: 'fork-1-key', kind: 'production.count', payload: { quantity: 10, unit: 'pcs', countSlotId: 'slot-F' }, effectiveFrom: T, effectiveTo: T + 3_600_000 })
+  const forkA = fact({ factId: 'fork-a', idempotencyKey: 'fork-a-key', kind: 'production.count', payload: { quantity: 12, unit: 'pcs', countSlotId: 'slot-F' }, effectiveFrom: T, effectiveTo: T + 3_600_000, revision: 2, replacesFactId: 'fork-1' })
+  const forkB = fact({ factId: 'fork-b', idempotencyKey: 'fork-b-key', kind: 'production.count', payload: { quantity: 13, unit: 'pcs', countSlotId: 'slot-G' }, effectiveFrom: T, effectiveTo: T + 3_600_000, revision: 2, replacesFactId: 'fork-1' })
+  const forked = aggregateProduction({ equipmentId: 'eq-1', window: { from: T, to: T + 3_600_000 }, facts: [v1, forkA, forkB] })
+  assert(forked.total === null, `分叉应 total=null（不得 12/13/25），实际 ${String(forked.total)}`)
+  assert(forked.unit === null, '分叉时不得输出单位')
+  assert(forked.conflicts.some((c) => /分叉/.test(c.reason)), `应暴露分叉冲突，实际 ${JSON.stringify(forked.conflicts)}`)
+  const forkEvidence = forked.conflicts.flatMap((c) => c.factIds)
+  assert(forkEvidence.includes('fork-a') && forkEvidence.includes('fork-b'), `冲突应包含双方 factIds，实际 ${forkEvidence.join('/')}`)
+  assert(forked.contributions.length === 0, '分叉链不得贡献任何数量（不输出可被误用的部分和）')
+  // 同 revision 分叉但内容一致 → 属重复记录，去重后只计一次
+  const twin = fact({ factId: 'fork-a-twin', idempotencyKey: 'fork-a-twin-key', kind: 'production.count', payload: { quantity: 12, unit: 'pcs', countSlotId: 'slot-F' }, effectiveFrom: T, effectiveTo: T + 3_600_000, revision: 2, replacesFactId: 'fork-1' })
+  const twinned = aggregateProduction({ equipmentId: 'eq-1', window: { from: T, to: T + 3_600_000 }, facts: [v1, forkA, twin] })
+  assert(twinned.total === 12 && twinned.conflicts.length === 0, `同内容分叉应去重后计 12，实际 ${String(twinned.total)}/${JSON.stringify(twinned.conflicts)}`)
+  // 质量侧同构分叉也必须冲突（语义一致）
+  const q = (factId: string, good: number, extra: Partial<BusinessFactEnvelope> = {}) =>
+    fact({ factId, idempotencyKey: `${factId}-key`, kind: 'quality.count', payload: { good, scrap: 1, rework: 0, total: 10, countSlotId: 'slot-Q' }, effectiveFrom: T, effectiveTo: T + 3_600_000, ...extra })
+  const qFork = aggregateQuality({
+    equipmentId: 'eq-1',
+    window: { from: T, to: T + 3_600_000 },
+    facts: [q('qf-1', 8), q('qf-a', 9, { revision: 2, replacesFactId: 'qf-1' }), q('qf-b', 7, { revision: 2, replacesFactId: 'qf-1' })],
+  })
+  assert(qFork.good === null && qFork.conflicts.some((c) => /分叉/.test(c.reason)), '质量侧同构分叉也应冲突且不择一')
+  return '分叉 → total=null + 双方证据 + 零贡献；同内容分叉去重=12；质量侧同语义'
+})
+
+await scenario('W3', 'W3-24', 'F04 保留既有规则：槽相加/幂等/DRAFT，冲突不出部分和', () => {
+  const mk = (factId: string, quantity: number, slot: string, extra: Partial<BusinessFactEnvelope> = {}) =>
+    fact({
+      factId,
+      idempotencyKey: `${factId}-key`,
+      kind: 'production.count',
+      payload: { quantity, unit: 'pcs', countSlotId: slot },
+      effectiveFrom: T,
+      effectiveTo: T + 3_600_000,
+      ...extra,
+    })
+  // (a) 同幂等键同内容（不同 factId）→ 只计一次
+  const replay = aggregateProduction({
+    equipmentId: 'eq-1',
+    window: { from: T, to: T + 3_600_000 },
+    facts: [
+      fact({ factId: 'idem-p1', idempotencyKey: 'prod-shared-key', kind: 'production.count', payload: { quantity: 7, unit: 'pcs', countSlotId: 'slot-I' }, effectiveFrom: T, effectiveTo: T + 3_600_000 }),
+      fact({ factId: 'idem-p2', idempotencyKey: 'prod-shared-key', kind: 'production.count', payload: { quantity: 7, unit: 'pcs', countSlotId: 'slot-I' }, effectiveFrom: T, effectiveTo: T + 3_600_000 }),
+    ],
+  })
+  assert(replay.total === 7, `同幂等键同内容只应计一次（7），实际 ${String(replay.total)}`)
+  assert(replay.excluded.some((e) => e.factId === 'idem-p2' && /幂等键/.test(e.reason)), '重复投递应进 excluded 留痕')
+  // (b) 同幂等键异内容 → 冲突，total=null
+  const idemConflict = aggregateProduction({
+    equipmentId: 'eq-1',
+    window: { from: T, to: T + 3_600_000 },
+    facts: [
+      fact({ factId: 'idem-q1', idempotencyKey: 'prod-shared-key-2', kind: 'production.count', payload: { quantity: 7, unit: 'pcs', countSlotId: 'slot-J' }, effectiveFrom: T, effectiveTo: T + 3_600_000 }),
+      fact({ factId: 'idem-q2', idempotencyKey: 'prod-shared-key-2', kind: 'production.count', payload: { quantity: 8, unit: 'pcs', countSlotId: 'slot-J' }, effectiveFrom: T, effectiveTo: T + 3_600_000 }),
+    ],
+  })
+  assert(idemConflict.total === null && idemConflict.conflicts.some((c) => /幂等键/.test(c.reason)), `同键异内容应冲突且 total=null，实际 ${String(idemConflict.total)}`)
+  // (c) DRAFT 修订不得覆盖已确认 v1，也不得因未被计入而丢失提示
+  const draftRevision = aggregateProduction({
+    equipmentId: 'eq-1',
+    window: { from: T, to: T + 3_600_000 },
+    facts: [
+      mk('draft-1', 10, 'slot-D'),
+      mk('draft-2', 12, 'slot-D', { revision: 2, replacesFactId: 'draft-1', status: 'DRAFT', confirmedBy: null, confirmedAt: null }),
+    ],
+  })
+  assert(draftRevision.total === 10, `DRAFT 修订不得覆盖已确认 v1（应 10），实际 ${String(draftRevision.total)}`)
+  assert(draftRevision.excluded.some((e) => e.factId === 'draft-2' && /DRAFT/.test(e.reason)), 'DRAFT 应被排除并说明')
+  // (d) 冲突未裁决时不得输出可被误用的部分和：干净槽 + 冲突槽 → total/unit 均 null
+  const mixedConflict = aggregateProduction({
+    equipmentId: 'eq-1',
+    window: { from: T, to: T + 3_600_000 },
+    facts: [mk('mixed-clean', 20, 'slot-K'), mk('mixed-a', 5, 'slot-L'), mk('mixed-b', 6, 'slot-L')],
+  })
+  assert(mixedConflict.total === null && mixedConflict.unit === null, `任一槽冲突时不得输出部分和或单位，实际 ${String(mixedConflict.total)}/${String(mixedConflict.unit)}`)
+  assert(mixedConflict.reason !== null && /不可确定/.test(mixedConflict.reason), `应说明不可确定，实际 ${mixedConflict.reason}`)
+  // (e) 跨槽无冲突仍然相加（保留既有规则）
+  const additive = aggregateProduction({ equipmentId: 'eq-1', window: { from: T, to: T + 3_600_000 }, facts: [mk('sum-a', 20, 'slot-M'), mk('sum-b', 5, 'slot-N')] })
+  assert(additive.total === 25 && additive.unit === 'pcs', `不同槽应相加 25，实际 ${String(additive.total)}/${String(additive.unit)}`)
+  return '同键同内容=7；同键异内容冲突；DRAFT 不覆盖 v1；冲突不出部分和；跨槽仍相加'
 })
 
 /* ------------------------------------------------------------------ */
