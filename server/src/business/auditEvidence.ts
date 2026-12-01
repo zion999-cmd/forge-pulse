@@ -1,16 +1,22 @@
 /**
- * P010 W5-B4-R02 · 受控审计证据登记与核验（证据真实性边界）
+ * P010 W5-B4-R03 · 审计证据核验契约（**信任边界**）
  *
- * 设计要点（R02-1）：
- *  - **`sourceRef` 非空 ≠ 证据已核验**。补记只能依据**受控登记的权威证据**；
- *  - 证据登记项是结构化记录（目标/版本/操作/发生时间/来源类别/登记时间/内容摘要），
- *    登记时计算 `contentDigest`；核验时**重算摘要**并与登记值比对（防篡改）；
- *  - 生产环境由备份系统 / 日志归档 / 人工签认单据等**受控数据源**提供适配器实现；
- *    测试使用内存实现，但**内存实现同样走"登记 → 核验"契约**，不接受客户端自报 `verified=true`；
- *  - 没有任何可信证据源 → 补记一律 `NEEDS_MANUAL`（由调用方保证 verifier 存在）。
+ * ## 两个必须分开的概念
+ *
+ * | 概念 | 含义 | 本阶段能做到什么 |
+ * | --- | --- | --- |
+ * | **证据内容完整性** | 登记之后证据字段未被改动 | `contentDigest`（SHA-256）**只能证明"与登记时一致"**；它**不证明**证据来源真实、也不证明该证据确实来自备份系统/日志归档 |
+ * | **证据来源真实性** | 该证据确实来自受控数据源（备份/归档/签认单据） | 由**受控服务端组合根**提供的 `AuditEvidenceVerifier` 适配器负责；本阶段**未接入**任何外部备份系统，因此**不得宣称外部证据已被核验** |
+ *
+ * ## 使用约束
+ *
+ *  - 核验器**只能**由服务端组合根（composition root）在构造 `BusinessAuditService` 时注入；
+ *    **不接受**来自请求的 verifier（`backfillAudit()` 入参中没有该字段）；
+ *  - 没有核验器 → 补记一律 `NEEDS_MANUAL` 且零写入（fail-closed）；
+ *  - 测试用的内存登记实现隔离在 `auditEvidenceTestSupport.ts`，并要求 `FORGEPULSE_AUDIT_TEST_MODE=1`，
+ *    **不是生产实现**，也不代表任何真实来源被核验过。
  */
 
-import { createHash } from 'node:crypto'
 import { canonicalStringify } from '../../../src/models/process/canonical'
 
 export type AuditEvidenceSourceKind = 'BACKUP_EXPORT' | 'LOG_EXCERPT' | 'MANUAL_ATTESTATION'
@@ -30,7 +36,7 @@ export interface TrustedAuditEvidence {
   /** 证据登记时间（受控侧写入时刻） */
   recordedAt: number
   sourceKind: AuditEvidenceSourceKind
-  /** 证据内容摘要（登记时计算，核验时重算比对） */
+  /** 内容摘要：**仅证明与登记时一致**，不证明来源真实性 */
   contentDigest: string
 }
 
@@ -50,7 +56,10 @@ const EVIDENCE_FIELDS = (record: TrustedAuditEvidence): Record<string, unknown> 
   sourceKind: record.sourceKind,
 })
 
-/** 证据内容摘要（确定性） */
+/**
+ * 证据**内容**摘要（确定性）。
+ * 注意：它是完整性校验值，不是真实性证明（见文件头说明）。
+ */
 export function evidenceContentDigest(
   record: Omit<TrustedAuditEvidence, 'contentDigest'>,
   sha256: (bytes: Uint8Array) => string,
@@ -58,53 +67,13 @@ export function evidenceContentDigest(
   return sha256(new TextEncoder().encode(canonicalStringify(EVIDENCE_FIELDS({ ...record, contentDigest: '' }))))
 }
 
-export interface AuditEvidenceRegistryOptions {
-  sha256Hex?: (bytes: Uint8Array) => string
-  now?: () => number
-}
-
 /**
- * 受控证据登记表（生产可替换为备份/日志归档适配器）。
- *
- * 登记时固化摘要；核验时重算并与登记值比对，任何字段被改动都会被识别（返回 null）。
+ * 生产环境**未接入**外部备份/归档系统的显式占位核验器：
+ * 任何证据都返回 `null`（无法核验）→ 补记保持 `NEEDS_MANUAL`，不产生任何写入。
+ * 用于避免"忘记注入 verifier 却被当作已核验"的静默降级。
  */
-export class AuditEvidenceRegistry implements AuditEvidenceVerifier {
-  private readonly records = new Map<string, TrustedAuditEvidence>()
-  private readonly sha256: (bytes: Uint8Array) => string
-  private readonly clock: () => number
-
-  constructor(options: AuditEvidenceRegistryOptions = {}) {
-    this.sha256 =
-      options.sha256Hex ??
-      ((bytes: Uint8Array) => createHash('sha256').update(Buffer.from(bytes)).digest('hex'))
-    this.clock = options.now ?? (() => Date.now())
-  }
-
-  /** 登记一条证据（受控侧调用）：返回固化后的不可变记录 */
-  register(
-    input: Omit<TrustedAuditEvidence, 'contentDigest' | 'recordedAt'> & { recordedAt?: number },
-  ): TrustedAuditEvidence {
-    const base = {
-      ...input,
-      recordedAt: input.recordedAt ?? this.clock(),
-    }
-    const record = Object.freeze({ ...base, contentDigest: evidenceContentDigest(base, this.sha256) })
-    this.records.set(record.evidenceRef, record)
-    return record
-  }
-
-  async resolve(evidenceRef: string): Promise<TrustedAuditEvidence | null> {
-    const record = this.records.get(evidenceRef)
-    if (!record) return null
-    // 核验：重算摘要必须与登记值一致（防篡改）
-    const recomputed = evidenceContentDigest(record, this.sha256)
-    return recomputed === record.contentDigest ? record : null
-  }
-
-  /** 供测试构造"被篡改的证据"：直接替换登记内容（不重算摘要） */
-  corrupt(evidenceRef: string, patch: Partial<TrustedAuditEvidence>): void {
-    const record = this.records.get(evidenceRef)
-    if (!record) return
-    this.records.set(evidenceRef, { ...record, ...patch })
-  }
+export const unavailableEvidenceVerifier: AuditEvidenceVerifier = {
+  async resolve(): Promise<TrustedAuditEvidence | null> {
+    return null
+  },
 }

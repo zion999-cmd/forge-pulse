@@ -1,10 +1,10 @@
 # P010 W5-B4 验证记录（业务审计服务 / 受控审计事务 / 对账）
 
-- 执行时间：2026-12-01T16:57:55.997Z
+- 执行时间：2026-12-01T17:31:25.440Z
 - 命令：`npm run verify:p010.b4`
-- 结果：**22/22 通过，0 失败**
+- 结果：**25/25 通过，0 失败**
 - 范围：`server/src/business/audit.ts`（复用 config_audit；四类审计语义；脱敏；对账；补记）
-- 数据库：PG `forgepulse_test`（隔离 schema `b4_iso_0bacaa`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享 public**
+- 数据库：PG `forgepulse_test`（隔离 schema `b4_iso_969dcb`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享 public**
 - 入口护栏：只读探测 current_database() → 严格 `forgepulse_test` → 才建 schema/迁移（探测 1、建 schema 1、迁移 2）
 
 ## 审计分类与事务拓扑
@@ -54,6 +54,28 @@
 | B4-21 | 4 条业务 `limit=2` / `limit=100` | 截断 → 缺口 `provisional=true`、`conclusive=false`；完整 → 3 条确定缺失 |
 | B4-22 | `r2`+`submit` / `r2`(DRAFT)+`confirm` / `r2`+`revise` | 前两者拒绝（操作版本契约），第三者 `BACKFILLED` |
 
+## B4-R03 整改（历史操作人 / 跨类去重 / 证据信任边界）
+
+| 项 | 修正 |
+| --- | --- |
+| 历史操作人 | 按**实际补记的 operation** 选择：`submit`/`revise` → `recorded_by`；`confirm`/`reject` → `confirmed_by`，缺失即 `NEEDS_MANUAL`（**禁止**用 `recorded_by` 兜底） |
+| 跨类去重 | 业务操作身份 = `targetKind+targetId+r<revision>+operation`；同事务内查该身份的**任意**成功审计（`aud-backfill-` 前缀区分补记/实时）：实时审计已存在 → `ALREADY_RECORDED`，补记已存在 → `ALREADY_BACKFILLED`，否则插入；PG 对目标行 `FOR UPDATE`（SQLite `BEGIN IMMEDIATE`）收窄竞态，`ON CONFLICT (audit_id) DO NOTHING` 兜底 |
+| 证据信任边界 | `contentDigest`（SHA-256）只证明"与登记时一致"，**不**证明来源真实；来源真实性由受控组合根适配器负责（本阶段未接入外部备份系统）；`backfillAudit()` **不接受**请求传入 verifier；占位 `unavailableEvidenceVerifier` 永远 fail-closed；内存登记表移入 `auditEvidenceTestSupport.ts`（需 `FORGEPULSE_AUDIT_TEST_MODE=1`，非生产实现） |
+
+### R03 反例证据
+
+| 编号 | 反例 | 断言 |
+| --- | --- | --- |
+| B4-23 | 四条链（`recordedBy`≠`confirmedBy`）：submit/revise/confirm/reject；缺 `confirmed_by` 的 REJECTED 链 | 操作人归属正确（submit/revise→录入人，confirm/reject→确认人）；缺失确认人 → `NEEDS_MANUAL` 零写入 |
+| B4-24 | 已有实时成功审计；PG 双连接并发补记；注入跨类重复成功审计 | `ALREADY_RECORDED` 零新增；并发恰 1 行（另一 `ALREADY_BACKFILLED`）；对账报 `DUPLICATE_AUDIT` |
+| B4-25 | 无核验器 / 占位核验器 / 未登记证据 / 请求传 verifier | 全部 `NEEDS_MANUAL` 零写入；静态断言入参无 `evidenceVerifier`；测试登记表需环境闸门 |
+
+### 残余风险（本阶段未解决，不宣称已解决）
+
+1. **跨类唯一性无 DDL 约束**（`config_audit` 无 `(target_kind,target_id,to_version,operation)` 唯一索引且 012/013 冻结）：补记之间由确定性 `audit_id` 主键保证；实时写入与补记并发时理论可能出现两条等价成功审计 → 由对账 `DUPLICATE_AUDIT` 检出（B4-24 已注入验证）。
+2. **外部证据源未接入**：仅提供核验契约与占位核验器，补记 fail-closed；**不宣称**任何外部证据已被真实性核验。
+3. 实时成功审计必须携带 `to_version`，否则无法参与跨类去重（会被对账报 `VERSION_MISMATCH`）。
+
 ## 幂等与对账边界
 
 | 项 | 约定 |
@@ -96,3 +118,6 @@
 | I | B4-20 | R02-3 窗口外真实目标 + 窗口内补记：不得误报 VERSION_MISMATCH | PASS | 双方言：历史业务 + 补记在全局核对下不误报错配；coverage 可解释（window/scanned/conclusive）；对账只读 |
 | I | B4-21 | R02-3 截断状态：缺口带 provisional，不得当作确定结论 | PASS | 双方言：截断 → conclusive=false 且缺口 provisional=true；完整扫描 → provisional=false 的确定缺失 |
 | I | B4-22 | R02-4 操作版本契约：submit 仅 r1、revise 仅 r>1、confirm 需前驱 DRAFT | PASS | 双方言：r>1 用 submit / DRAFT 链尾用 confirm 均拒绝；r>1 + revise 允许（操作与版本由 DB 真值校验） |
+| J | B4-23 | R03-1 历史操作人归属：submit/revise→录入人，confirm/reject→确认人（禁止兜底） | PASS | 双方言：submit/revise→recorded_by、confirm/reject→confirmed_by；缺 confirmed_by 的 reject → NEEDS_MANUAL（禁止兜底） |
+| J | B4-24 | R03-2 与实时成功审计去重：已存在正常审计 → ALREADY_RECORDED；并发补记不产生重复成功审计 | PASS | 双方言：已有实时成功审计 → ALREADY_RECORDED 零写入；并发补记恰 1 行（另一 ALREADY_BACKFILLED） |
+| J | B4-25 | R03-3 证据信任边界：无核验器/伪造核验器/未登记证据均不得成功补记 | PASS | 无核验器/占位核验器/未登记证据 → NEEDS_MANUAL；请求不可自带 verifier；测试登记表需环境闸门；零写入 |

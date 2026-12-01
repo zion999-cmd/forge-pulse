@@ -161,11 +161,6 @@ export function createAuditTestWriteCapability(
   return capability
 }
 
-/** 状态 → 操作族（用于历史主体推导；CONFIRMED 的确认人即 confirm 主体） */
-function inputOperationFamily(status: string): 'confirm' | 'other' {
-  return status === 'CONFIRMED' ? 'confirm' : 'other'
-}
-
 /** 时间偏差策略：必须是 [0, HARD_CAP] 内的整数（拒绝 NaN/Infinity/负数/超大值） */
 export const MAX_CLOCK_SKEW_HARD_CAP_MS = 3_600_000
 
@@ -182,6 +177,11 @@ export function resolveClockSkewPolicy(
   }
   return { ok: true, value }
 }
+
+/** 补记审计的 audit_id 前缀（与实时成功审计区分；不依赖 JSON 函数，跨方言一致） */
+export const BACKFILL_AUDIT_PREFIX = 'aud-backfill-'
+
+export type BackfillStatus = 'BACKFILLED' | 'ALREADY_BACKFILLED' | 'ALREADY_RECORDED' | 'NEEDS_MANUAL'
 
 export class BusinessAuditService {
   private readonly clock: () => number
@@ -743,11 +743,9 @@ export class BusinessAuditService {
       requestId?: string | null
       traceId?: string | null
       identity?: IdentityRepository
-      /** 受控证据核验器（未提供 → 视为无可信证据源） */
-      evidenceVerifier?: AuditEvidenceVerifier | null
     },
-  ): Promise<{ status: 'BACKFILLED' | 'ALREADY_BACKFILLED' | 'NEEDS_MANUAL'; auditId: string | null; reason: string | null }> {
-    const verifier = input.evidenceVerifier ?? this.evidenceVerifier
+  ): Promise<{ status: BackfillStatus; auditId: string | null; reason: string | null }> {
+    const verifier = this.evidenceVerifier // R03-3：只允许组合根注入，请求无法传入/替换
     const needsManual = (reason: string) => {
       log().warn('business.audit.backfill_rejected', `补记被拒：${redactAuditText(reason)}`, {
         component: 'business.audit',
@@ -793,7 +791,7 @@ export class BusinessAuditService {
     if (!skewPolicy.ok) return needsManual(skewPolicy.reason)
 
     // 7) 目标 + 操作版本契约（DB 真值）
-    const target = await this.resolveBackfillTarget(db, input.targetKind, input.targetId)
+    const target = await this.resolveBackfillTarget(db, input.targetKind, input.targetId, input.operation)
     if (!target.ok) return needsManual(target.reason)
     if (input.expectedVersion !== `r${target.revision}`) {
       return needsManual(`版本错配：目标真实版本为 r${target.revision}，声明 ${input.expectedVersion}`)
@@ -819,19 +817,51 @@ export class BusinessAuditService {
     if (!decision.ok) return needsManual(`调用方无补记授权（${decision.issues.map((issue) => issue.code).join(',')}）`)
     // 9) 历史主体只能来自业务记录
     const historicalSubject = target.historicalSubject
-    if (!historicalSubject) return needsManual('无法从业务记录推导历史主体（禁止虚构）')
+    if (!historicalSubject) {
+      return needsManual(
+        input.operation === 'business.fact.confirm' || input.operation === 'business.fact.reject'
+          ? `链上缺少${input.operation === 'business.fact.confirm' ? '确认人' : '拒绝操作人'}（confirmed_by 为空），不得用录入人兜底`
+          : '无法从业务记录推导历史主体（禁止虚构）',
+      )
+    }
 
     // 10) 业务操作身份唯一性（不含 sourceRef）
     const operationIdentity = createHash('sha256')
       .update(`${target.targetKind}\u0000${target.targetId}\u0000r${target.revision}\u0000${input.operation}`)
       .digest('hex')
-    const auditId = `aud-backfill-${operationIdentity.slice(0, 32)}`
+    const auditId = `${BACKFILL_AUDIT_PREFIX}${operationIdentity.slice(0, 32)}`
 
     try {
       const outcome = await db.transaction(async (tx) => {
-        // 同事务内复核 + 写入（并发重复提交由审计主键保证只有一行）
+        // R03-2：先锁业务目标行（PG `FOR UPDATE`；SQLite 由 BEGIN IMMEDIATE 串行化写入），
+        // 使"检查是否已有等价成功审计"与"写入补记"在同一串行化区间内完成。
+        if (tx.dialect === 'postgres') {
+          if (target.targetKind === AUDIT_TARGET_KIND.businessFact) {
+            await tx.get('SELECT fact_id FROM business_fact WHERE fact_id = ? FOR UPDATE', [target.targetId])
+          } else {
+            await tx.get('SELECT evaluation_id FROM metric_evaluation WHERE evaluation_id = ? FOR UPDATE', [target.targetId])
+          }
+        }
+        // 同一业务操作身份（targetKind + targetId + revision + operation）已有的**任意**成功审计
+        const version = `r${target.revision}`
+        const existingAudits = await tx.all<{ audit_id: string }>(
+          `SELECT audit_id FROM config_audit
+            WHERE target_kind = ? AND target_id = ? AND to_version = ? AND operation = ? AND result = 'success'
+            ORDER BY audit_id ASC`,
+          [target.targetKind, target.targetId, version, input.operation],
+        )
+        const normalize = (raw: string): string => raw.trim()
+        const normal = existingAudits.find((row) => !normalize(row.audit_id).startsWith(BACKFILL_AUDIT_PREFIX))
+        if (normal) {
+          return { inserted: false, alreadyRecorded: true, existingAuditId: normal.audit_id }
+        }
+        const backfilled = existingAudits.find((row) => normalize(row.audit_id).startsWith(BACKFILL_AUDIT_PREFIX))
+        if (backfilled) {
+          return { inserted: false, alreadyRecorded: false, existingAuditId: backfilled.audit_id }
+        }
+        // 幂等主键兜底（并发同名补记）
         const existing = await tx.get<{ audit_id: string }>('SELECT audit_id FROM config_audit WHERE audit_id = ?', [auditId])
-        if (existing) return { inserted: false }
+        if (existing) return { inserted: false, alreadyRecorded: false, existingAuditId: existing.audit_id }
         const result = await tx.run(
           `INSERT INTO config_audit (
              audit_id, at_ms, operation, target_kind, target_id, from_version, to_version,
@@ -864,10 +894,21 @@ export class BusinessAuditService {
             target.equipmentId,
           ],
         )
-        return { inserted: result.changes > 0 }
+        return { inserted: result.changes > 0, alreadyRecorded: false, existingAuditId: auditId }
       })
       if (!outcome.inserted) {
-        return { status: 'ALREADY_BACKFILLED', auditId, reason: '同一业务操作已被补记（按 target/version/operation 唯一，未新增行）' }
+        if (outcome.alreadyRecorded) {
+          return {
+            status: 'ALREADY_RECORDED',
+            auditId: outcome.existingAuditId ?? null,
+            reason: '同一业务操作已有实时成功审计（无需补记，未新增行）',
+          }
+        }
+        return {
+          status: 'ALREADY_BACKFILLED',
+          auditId: outcome.existingAuditId ?? auditId,
+          reason: '同一业务操作已被补记（按 target/version/operation 唯一，未新增行）',
+        }
       }
       return { status: 'BACKFILLED', auditId, reason: null }
     } catch (err) {
@@ -894,6 +935,7 @@ export class BusinessAuditService {
     db: SqlDatabase,
     targetKind: string,
     targetId: string,
+    inputOperation: string,
   ): Promise<
     | {
         ok: true
@@ -941,9 +983,10 @@ export class BusinessAuditService {
         if (row.status === 'CONFIRMED' && previousStatus === 'DRAFT') allowed.push('business.fact.confirm')
         if (row.status === 'REJECTED' && previousStatus === 'DRAFT') allowed.push('business.fact.reject')
       }
+      // R03-1：历史主体按**实际补记的 operation** 选择，不用 recorded_by 兜底
       const historicalSubject =
-        inputOperationFamily(row.status) === 'confirm' || row.status === 'REJECTED'
-          ? (row.confirmed_by ?? row.recorded_by)
+        inputOperation === 'business.fact.confirm' || inputOperation === 'business.fact.reject'
+          ? row.confirmed_by
           : row.recorded_by
       return {
         ok: true,

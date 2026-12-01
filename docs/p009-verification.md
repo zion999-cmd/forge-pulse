@@ -1,6 +1,6 @@
 # P009 验证记录（进行中，自动生成）
 
-- 执行时间：2026-12-01T16:56:37.594Z
+- 执行时间：2026-12-01T17:30:05.121Z
 - 命令：`npm run verify:p009`
 - 结果：**110/110 通过，0 失败**
 - 分组：F01(4) · F02(4) · F03(3) · F04(3) · W4(6) · W3(7) · W5(8) · A(7) · B(8) · C(10) · D(9) · F(12) · E(4) · F05(2) · F06(4) · F07(3) · F08(3) · F09(7) · F10(3) · F11(1) · F12(2)
@@ -79,7 +79,7 @@
 | F | F-7 | process_run 状态约束拒绝非法值 | PASS | 非法 status 被数据库拒绝 |
 | F | F-8 | 快照唯一键防止同版本同策略重复发布 | PASS | 同设备+版本+策略重复发布被数据库拒绝 |
 | W3 | W3-7 | IngestionService 提交事实后触发影子（失败不影响 ingest） | PASS | 钩子触发 1 次且抛错被隔离；事实写入 2 条不变 |
-| B | B-13 | 影子记录诊断指标（lag/duration/dedupe/未闭合/不可判定） | PASS | metrics: input=4 dedupe=0 dur=68ms unclosed=0 |
+| B | B-13 | 影子记录诊断指标（lag/duration/dedupe/未闭合/不可判定） | PASS | metrics: input=4 dedupe=0 dur=90ms unclosed=0 |
 | B | B-14 | 影子记录批内重复事件数（dedupeCount） | PASS | 重复 4 条被计量（dedupeCount=4） |
 | C | C-11 | Replay 截断窗口：事件数与摘要随窗口变化 | PASS | 截断窗口 events=2，摘要与完整窗口不同 |
 | C | C-12 | 同一 replayId 相同输入幂等（不重复写 manifest） | PASS | 同输入重放 → 复用既有 manifest（幂等） |
