@@ -1,10 +1,10 @@
 # P010 W5-B2 验证记录（BusinessFact Repository 与真实数据库修订链）
 
-- 执行时间：2026-12-01T11:55:42.200Z
+- 执行时间：2026-12-01T12:07:53.866Z
 - 命令：`npm run verify:p010.b2`
-- 结果：**13/13 通过，0 失败**
+- 结果：**16/16 通过，0 失败**
 - 范围：`server/src/business/factRepository.ts`（提交/读取/修订链/幂等/CAS/分叉/完整性/事务边界）
-- 数据库：PG `forgepulse_test`（隔离 schema `b2_iso_c3ffb3` / `b2_conc_c3ffb3`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享测试库**
+- 数据库：PG `forgepulse_test`（隔离 schema `b2_iso_ad99d5` / `b2_conc_ad99d5`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享测试库**
 
 ## 入口护栏（沿用 B1-F02 契约）
 
@@ -15,6 +15,14 @@
 ```
 
 探测计数 1、建 schema 2、迁移 4（均在护栏之后）。
+
+## 复审整改（F01–F03）
+
+| 项 | 整改 |
+| --- | --- |
+| **F01 当前版本下推查询** | `query()` 的 `currentOnly` 用 `NOT EXISTS (SELECT 1 FROM business_fact_supersession s WHERE s.fact_id = f.fact_id)` **下推到 SQL**，`LIMIT` 作用于最终结果集；`history()` 与 `query()` 的 supersession 查询均**带范围谓词**（链内 / 本次返回的 factId 集合），不再全表扫描。B2-14 用 211 个 revision 证明 current-only 仍命中唯一 v211 |
+| **F02 修订链身份** | 修订时必须与前驱同 `equipmentId` 且同 `kind`，否则 `FACT_CHAIN_IDENTITY_MISMATCH`（`path=equipmentId`/`kind`），**不产生新 revision 或 supersession**；他设备的**独立新事实**（`revision=1`）仍可提交。B2-6 已由"跨设备正例"改为拒绝反例 |
+| **F03 事务原子性** | 写入仅接受 `withFactTransaction()` 创建的**受控句柄**（模块私有 brand + 结算状态）：类型层禁止直接传 `SqlDatabase`，运行层直接抛 `FACT_WRITE_REQUIRES_TRANSACTION`；B4 审计可与事实/supersession 同事务加入。B2-15 验证非受控与已结算句柄被拒；B2-16 用执行器包装在**事实已插入后**令 supersession 写入失败 → 异常上抛、两表全回滚、原链仍可继续修订（不吞异常、不返回 ok=false） |
 
 ## 事务边界
 
@@ -31,7 +39,7 @@
 | B | B2-3 | 同幂等键异内容：FACT_IDEMPOTENCY_CONFLICT（不新增行、不覆盖） | PASS | 双方言：同键异内容 → FACT_IDEMPOTENCY_CONFLICT，行数不变 |
 | C | B2-4 | v1→v2→v3 链：历史保留、supersession 独立、旧行内容不变 | PASS | 双方言：3 条 revision、v1 内容不变（10 件）、supersession 2 条且不改写历史行 |
 | C | B2-5 | expectedRevision 错误 / revision 跳号 / 前驱不是链尾 → FACT_REVISION_CONFLICT | PASS | 双方言：expectedRevision 不符、跳号、陈旧前驱均被拒绝（REVISION_CONFLICT/FORK_REJECTED） |
-| C | B2-6 | 跨 root 伪造前驱 FACT_PREVIOUS_NOT_FOUND / 不存在的链 | PASS | 双方言：不存在前驱 → FACT_PREVIOUS_NOT_FOUND；跨链前驱正确归链；非链尾前驱被拒 |
+| C | B2-6 | F02 链身份：不存在前驱拒绝；借 replacesFactId 占有他设备/异类型链被拒绝 | PASS | 双方言：不存在前驱 → PREVIOUS_NOT_FOUND；跨设备/跨类型 → CHAIN_IDENTITY_MISMATCH 且零新行；他设备独立新事实与同链修订仍可用 |
 | D | B2-7 | 双连接真实并发 CAS：同链同 revision 只能成功一个 | PASS | 双连接并发：成功 1/2，失败方 FACT_FORK_REJECTED；链尾唯一 v2，supersession=1 |
 | D | B2-8 | 同前驱并发分叉：只能成功一个（可空 UNIQUE 约束兜底） | PASS | 并发分叉：成功 1/2（FACT_FORK_REJECTED），前驱后继唯一 |
 | E | B2-9 | 事务注入失败：事实与 supersession 均回滚（Repository 不内部 COMMIT） | PASS | 双方言：注入失败后事实+supersession 全部回滚，回滚后链仍可正常推进 |
@@ -39,3 +47,6 @@
 | G | B2-11 | 历史摘要篡改：读回不静默返回可信事实（FACT_CONTENT_TAMPERED） | PASS | 双方言：篡改 payload 后 findByFactId/history/query 全部返回 FACT_CONTENT_TAMPERED 且不返回事实 |
 | H | B2-12 | 同一领域行为在 PG/SQLite 一致（错误码序列与最终状态可比对） | PASS | 错误码序列一致（FACT_IDEMPOTENCY_CONFLICT,FACT_REVISION_CONFLICT）；历史 1,2；supersession 2,null；当前 h-2 |
 | I | B2-13 | 事实行不可变：Repository 无 UPDATE/DELETE；修订不改写历史内容 | PASS | Repository 源码无改删语句；双方言追加 v2 后 v1 内容与摘要均不变 |
+| J | B2-14 | F01 超过 LIMIT 的历史版本不得挤掉当前有效事实（currentOnly 下推 SQL） | PASS | 双方言：211 个 revision 下 current-only 查询仍命中唯一 v211（limit 200/1 均如此）；历史可取回 211 条；supersession 查询均带范围谓词 |
+| K | B2-15 | F03 非受控写入入口被拒绝（不能绕过 withFactTransaction） | PASS | 双方言：直接传 SqlDatabase → 抛 FACT_WRITE_REQUIRES_TRANSACTION 且零写入；结算后句柄不可复用 |
+| K | B2-16 | F03 事实写入成功后 supersession 写入失败 → 事实与 supersession 全回滚、原链可继续修订 | PASS | 双方言：事实已插但 supersession 失败 → 异常上抛、事实+supersession 全回滚、链完好且可继续修订 |

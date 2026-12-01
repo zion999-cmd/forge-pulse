@@ -20,7 +20,11 @@ import { join, resolve } from 'node:path'
 import pg from 'pg'
 import { openDatabase, type SqlDatabase } from '../../db/database'
 import { runMigrations } from '../../db/migrations'
-import { BusinessFactRepository, withFactTransaction, createNodeDigestProvider } from '../../business/factRepository'
+import {
+  BusinessFactRepository,
+  withFactTransaction,
+  createNodeDigestProvider,
+} from '../../business/factRepository'
 import type { BusinessFactEnvelope, DigestProvider } from '../../../../src/models/operations'
 
 const ROOT = resolve(import.meta.dirname, '../../../..')
@@ -120,6 +124,15 @@ await migrateDb(liteDb)
 const digest: DigestProvider = createNodeDigestProvider()
 const repo = new BusinessFactRepository(digest)
 
+/** F03：写入必须在受控事务内；测试统一通过该包装（每次 submit 一个事务） */
+async function submitInTx(
+  db: SqlDatabase,
+  input: { fact: BusinessFactEnvelope; expectedRevision?: number; appliedAt?: number },
+  options?: { wrapExecutor?: (exec: SqlDatabase) => SqlDatabase },
+) {
+  return withFactTransaction(db, (tx) => repo.submit(tx, input), options)
+}
+
 /* ------------------------------------------------------------------ */
 /* 夹具                                                                */
 /* ------------------------------------------------------------------ */
@@ -174,7 +187,7 @@ async function countSupersessions(db: SqlDatabase): Promise<number> {
 await scenario('A', 'B2-1', '正常提交与读取：按 ID / 当前版本 / 完整历史 / 条件查询', async () => {
   await clearAll()
   const db = pgDb
-  const write = await repo.submit(db, { fact: fact() })
+  const write = await submitInTx(db, { fact: fact() })
   assert(write.ok, `提交失败：${write.issues.map((i) => i.code).join(',')}`)
   assert(write.revision === 1 && write.rootFactId === 'b2-f1' && write.idempotentReplay === false, `写入元数据异常`)
 
@@ -196,7 +209,7 @@ await scenario('A', 'B2-1', '正常提交与读取：按 ID / 当前版本 / 完
   assert(outOfWindow.ok && outOfWindow.entries.length === 0, '窗口外事实不应命中')
 
   // SQLite 同输入同行为（独立 factId/幂等键）
-  const liteWrite = await repo.submit(liteDb, { fact: fact({ factId: 'b2-f1-lite', idempotencyKey: 'b2-key-1-lite' }) })
+  const liteWrite = await submitInTx(liteDb, { fact: fact({ factId: 'b2-f1-lite', idempotencyKey: 'b2-key-1-lite' }) })
   assert(liteWrite.ok, `SQLite 提交失败：${liteWrite.issues.map((i) => i.code).join(',')}`)
   const liteRead = await repo.findByFactId(liteDb, 'b2-f1-lite')
   assert(liteRead.ok && /^[0-9a-f]{64}$/.test(liteRead.contentDigest ?? ''), 'SQLite 读回/摘要校验失败')
@@ -212,10 +225,10 @@ await scenario('A', 'B2-1', '正常提交与读取：按 ID / 当前版本 / 完
 await scenario('B', 'B2-2', '同幂等键同内容重投：返回既有事实且不新增行', async () => {
   for (const db of [pgDb, liteDb] as const) {
     await clearAll()
-    const first = await repo.submit(db, { fact: fact() })
+    const first = await submitInTx(db, { fact: fact() })
     assert(first.ok, `首次写入失败：${first.issues.map((i) => i.code).join(',')}`)
     const before = await countFacts(db)
-    const replay = await repo.submit(db, { fact: fact(), appliedAt: T + 60_000 })
+    const replay = await submitInTx(db, { fact: fact(), appliedAt: T + 60_000 })
     assert(replay.ok && replay.idempotentReplay, `重投应幂等：${replay.issues.map((i) => i.code).join(',')}`)
     assert(replay.fact?.factId === 'b2-f1' && replay.revision === 1, `重投应返回 v1，实际 ${String(replay.fact?.factId)}@r${String(replay.revision)}`)
     assert((await countFacts(db)) === before, `${db.dialect}: 幂等重投新增了行`)
@@ -226,9 +239,9 @@ await scenario('B', 'B2-2', '同幂等键同内容重投：返回既有事实且
 await scenario('B', 'B2-3', '同幂等键异内容：FACT_IDEMPOTENCY_CONFLICT（不新增行、不覆盖）', async () => {
   for (const db of [pgDb, liteDb] as const) {
     await clearAll()
-    await repo.submit(db, { fact: fact() })
+    await submitInTx(db, { fact: fact() })
     const before = await countFacts(db)
-    const conflict = await repo.submit(db, { fact: fact({ factId: 'b2-f1-b', payload: { quantity: 11, unit: 'pcs', countSlotId: 'S1' } }) })
+    const conflict = await submitInTx(db, { fact: fact({ factId: 'b2-f1-b', payload: { quantity: 11, unit: 'pcs', countSlotId: 'S1' } }) })
     assert(!conflict.ok, '同键异内容应拒绝')
     assert(conflict.issues.some((i) => i.code === 'FACT_IDEMPOTENCY_CONFLICT'), `错误码应为 FACT_IDEMPOTENCY_CONFLICT，实际 ${conflict.issues.map((i) => i.code).join(',')}`)
     assert((await countFacts(db)) === before, `${db.dialect}: 冲突时不应新增行`)
@@ -243,14 +256,14 @@ await scenario('B', 'B2-3', '同幂等键异内容：FACT_IDEMPOTENCY_CONFLICT�
 await scenario('C', 'B2-4', 'v1→v2→v3 链：历史保留、supersession 独立、旧行内容不变', async () => {
   for (const db of [pgDb, liteDb] as const) {
     await clearAll()
-    const w1 = await repo.submit(db, { fact: fact() })
+    const w1 = await submitInTx(db, { fact: fact() })
     assert(w1.ok, `v1 失败：${w1.issues.map((i) => i.code).join(',')}`)
-    const w2 = await repo.submit(db, {
+    const w2 = await submitInTx(db, {
       fact: fact({ factId: 'b2-f2', revision: 2, replacesFactId: 'b2-f1', payload: { quantity: 12, unit: 'pcs', countSlotId: 'S1' }, idempotencyKey: 'b2-key-2' }),
       expectedRevision: 1,
     })
     assert(w2.ok && w2.supersededFactId === 'b2-f1', `v2 失败：${w2.issues.map((i) => i.code).join(',')}`)
-    const w3 = await repo.submit(db, {
+    const w3 = await submitInTx(db, {
       fact: fact({ factId: 'b2-f3', revision: 3, replacesFactId: 'b2-f2', payload: { quantity: 11, unit: 'pcs', countSlotId: 'S1' }, idempotencyKey: 'b2-key-3' }),
       expectedRevision: 2,
     })
@@ -277,23 +290,23 @@ await scenario('C', 'B2-4', 'v1→v2→v3 链：历史保留、supersession 独�
 await scenario('C', 'B2-5', 'expectedRevision 错误 / revision 跳号 / 前驱不是链尾 → FACT_REVISION_CONFLICT', async () => {
   for (const db of [pgDb, liteDb] as const) {
     await clearAll()
-    await repo.submit(db, { fact: fact() })
+    await submitInTx(db, { fact: fact() })
     // expectedRevision 错误
-    const badExpected = await repo.submit(db, {
+    const badExpected = await submitInTx(db, {
       fact: fact({ factId: 'b2-x1', revision: 2, replacesFactId: 'b2-f1', idempotencyKey: 'b2-x1' }),
       expectedRevision: 5,
     })
     assert(!badExpected.ok && badExpected.issues.some((i) => i.code === 'FACT_REVISION_CONFLICT'), `expectedRevision 不符应冲突：${badExpected.issues.map((i) => i.code).join(',')}`)
     // revision 跳号
-    const jump = await repo.submit(db, {
+    const jump = await submitInTx(db, {
       fact: fact({ factId: 'b2-x2', revision: 3, replacesFactId: 'b2-f1', idempotencyKey: 'b2-x2' }),
       expectedRevision: 1,
     })
     assert(!jump.ok && jump.issues.some((i) => i.code === 'FACT_REVISION_CONFLICT'), `跳号应拒绝：${jump.issues.map((i) => i.code).join(',')}`)
     // 前驱不是链尾（先建 v2，再用 v1 作前驱）
-    const v2 = await repo.submit(db, { fact: fact({ factId: 'b2-x3', revision: 2, replacesFactId: 'b2-f1', idempotencyKey: 'b2-x3' }), expectedRevision: 1 })
+    const v2 = await submitInTx(db, { fact: fact({ factId: 'b2-x3', revision: 2, replacesFactId: 'b2-f1', idempotencyKey: 'b2-x3' }), expectedRevision: 1 })
     assert(v2.ok, 'v2 应成功')
-    const stalePrev = await repo.submit(db, { fact: fact({ factId: 'b2-x4', revision: 2, replacesFactId: 'b2-f1', idempotencyKey: 'b2-x4' }), expectedRevision: 1 })
+    const stalePrev = await submitInTx(db, { fact: fact({ factId: 'b2-x4', revision: 2, replacesFactId: 'b2-f1', idempotencyKey: 'b2-x4' }), expectedRevision: 1 })
     assert(!stalePrev.ok, '以陈旧前驱做 v2 应拒绝')
     assert(
       stalePrev.issues.some((i) => i.code === 'FACT_REVISION_CONFLICT' || i.code === 'FACT_FORK_REJECTED'),
@@ -303,32 +316,52 @@ await scenario('C', 'B2-5', 'expectedRevision 错误 / revision 跳号 / 前驱�
   return '双方言：expectedRevision 不符、跳号、陈旧前驱均被拒绝（REVISION_CONFLICT/FORK_REJECTED）'
 })
 
-await scenario('C', 'B2-6', '跨 root 伪造前驱 FACT_PREVIOUS_NOT_FOUND / 不存在的链', async () => {
+await scenario('C', 'B2-6', 'F02 链身份：不存在前驱拒绝；借 replacesFactId 占有他设备/异类型链被拒绝', async () => {
   for (const db of [pgDb, liteDb] as const) {
     await clearAll()
-    await repo.submit(db, { fact: fact() })
-    await repo.submit(db, { fact: fact({ factId: 'b2-other-1', idempotencyKey: 'b2-other-key', equipmentId: 'b2-eq-2' }) })
-    // 伪造前驱：指向另一条链的事实并要求 revision=2
-    const forged = await repo.submit(db, {
+    await submitInTx(db, { fact: fact() })
+    await submitInTx(db, { fact: fact({ factId: 'b2-other-1', idempotencyKey: 'b2-other-key', equipmentId: 'b2-eq-2' }) })
+    // (a) 不存在的前驱
+    const forged = await submitInTx(db, {
       fact: fact({ factId: 'b2-forged', revision: 2, replacesFactId: 'b2-does-not-exist', idempotencyKey: 'b2-forged' }),
       expectedRevision: 1,
     })
-    assert(!forged.ok && forged.issues.some((i) => i.code === 'FACT_PREVIOUS_NOT_FOUND'), `不存在的前驱应拒绝：${forged.issues.map((i) => i.code).join(',')}`)
-    // 跨 root：用 b2-other-1 作前驱（其 revision=1，故 revision=2 合法但 root 应归属 b2-other-1 链）
-    const crossRoot = await repo.submit(db, {
+    assert(!forged.ok && forged.issues.some((i) => i.code === 'FACT_PREVIOUS_NOT_FOUND'), `不存在前驱应拒绝：${forged.issues.map((i) => i.code).join(',')}`)
+    // (b) 跨设备：以另一设备的链为前驱（试图把他设备链"据为己有"）→ 必须拒绝
+    const factsBefore = await countFacts(db)
+    const supersBefore = await countSupersessions(db)
+    const crossDevice = await submitInTx(db, {
       fact: fact({ factId: 'b2-cross', revision: 2, replacesFactId: 'b2-other-1', idempotencyKey: 'b2-cross', equipmentId: 'b2-eq-1' }),
       expectedRevision: 1,
     })
-    assert(crossRoot.ok, `跨设备以既有事实为前驱应允许（root 归属原链）：${crossRoot.issues.map((i) => i.code).join(',')}`)
-    assert(crossRoot.rootFactId === 'b2-other-1', `root 应归属前驱链，实际 ${String(crossRoot.rootFactId)}`)
-    // 伪造：revision=2 但前驱是另一链的 *非链尾*（已建 v2 后再用 v1 之外）
-    const notHead = await repo.submit(db, {
-      fact: fact({ factId: 'b2-cross2', revision: 3, replacesFactId: 'b2-other-1', idempotencyKey: 'b2-cross2' }),
-      expectedRevision: 2,
+    assert(!crossDevice.ok, '跨设备修订必须拒绝（不得借 replacesFactId 占有他设备链）')
+    assert(
+      crossDevice.issues.some((i) => i.code === 'FACT_CHAIN_IDENTITY_MISMATCH' && i.path === 'equipmentId'),
+      `应标记 FACT_CHAIN_IDENTITY_MISMATCH@equipmentId，实际 ${crossDevice.issues.map((i) => `${i.code}@${i.path}`).join(',')}`,
+    )
+    assert((await countFacts(db)) === factsBefore, `${db.dialect}: 拒绝时不得产生新 revision`)
+    assert((await countSupersessions(db)) === supersBefore, `${db.dialect}: 拒绝时不得产生 supersession`)
+    // 被试图占有的链仍然完好（仍是 eq-2 的 r1）
+    const otherChain = await repo.history(db, 'b2-other-1')
+    assert(otherChain.ok && otherChain.entries.length === 1 && otherChain.entries[0].fact.equipmentId === 'b2-eq-2', '他设备链不应被改动')
+    // (c) 同设备但事实类型改变 → 同样拒绝
+    const crossKind = await submitInTx(db, {
+      fact: fact({ factId: 'b2-cross-kind', revision: 2, replacesFactId: 'b2-other-1', idempotencyKey: 'b2-cross-kind', equipmentId: 'b2-eq-2', kind: 'quality.count', payload: { good: 9, scrap: 1, rework: 0, total: 10, countSlotId: 'Q1' } }),
+      expectedRevision: 1,
     })
-    assert(!notHead.ok, '前驱非链尾应拒绝')
+    assert(!crossKind.ok, '改变事实类型的修订必须拒绝')
+    assert(crossKind.issues.some((i) => i.code === 'FACT_CHAIN_IDENTITY_MISMATCH' && i.path === 'kind'), `应标记 kind 不一致，实际 ${crossKind.issues.map((i) => `${i.code}@${i.path}`).join(',')}`)
+    // (d) 正例：他设备**独立新事实**（revision=1）仍可提交
+    const independent = await submitInTx(db, { fact: fact({ factId: 'b2-eq2-fresh', idempotencyKey: 'b2-eq2-fresh', equipmentId: 'b2-eq-2', effectiveFrom: T + 3_600_000, effectiveTo: T + 7_200_000 }) })
+    assert(independent.ok, `独立新事实应允许：${independent.issues.map((i) => i.code).join(',')}`)
+    // (e) 同链同设备同类型的正常修订仍可推进
+    const valid = await submitInTx(db, {
+      fact: fact({ factId: 'b2-other-2', revision: 2, replacesFactId: 'b2-other-1', idempotencyKey: 'b2-other-key-2', equipmentId: 'b2-eq-2' }),
+      expectedRevision: 1,
+    })
+    assert(valid.ok && valid.rootFactId === 'b2-other-1', `同链同身份修订应成功：${valid.issues.map((i) => i.code).join(',')}`)
   }
-  return '双方言：不存在前驱 → FACT_PREVIOUS_NOT_FOUND；跨链前驱正确归链；非链尾前驱被拒'
+  return '双方言：不存在前驱 → PREVIOUS_NOT_FOUND；跨设备/跨类型 → CHAIN_IDENTITY_MISMATCH 且零新行；他设备独立新事实与同链修订仍可用'
 })
 
 /* ================================================================== */
@@ -347,14 +380,14 @@ await scenario('D', 'B2-7', '双连接真实并发 CAS：同链同 revision 只�
   try {
     for (const db of [a, b]) await db.exec('DELETE FROM business_fact_supersession')
     for (const db of [a, b]) await db.exec('DELETE FROM business_fact')
-    const seed = await repo.submit(a, { fact: fact({ factId: 'b2-cas-1', idempotencyKey: 'b2-cas-key-1' }) })
+    const seed = await submitInTx(a, { fact: fact({ factId: 'b2-cas-1', idempotencyKey: 'b2-cas-key-1' }) })
     assert(seed.ok, '种子 v1 失败')
 
-    const txA = repo.submit(a, {
+    const txA = submitInTx(a, {
       fact: fact({ factId: 'b2-cas-a', revision: 2, replacesFactId: 'b2-cas-1', idempotencyKey: 'b2-cas-key-a' }),
       expectedRevision: 1,
     })
-    const txB = repo.submit(b, {
+    const txB = submitInTx(b, {
       fact: fact({ factId: 'b2-cas-b', revision: 2, replacesFactId: 'b2-cas-1', idempotencyKey: 'b2-cas-key-b' }),
       expectedRevision: 1,
     })
@@ -382,11 +415,11 @@ await scenario('D', 'B2-8', '同前驱并发分叉：只能成功一个（可空
   try {
     for (const db of [a, b]) await db.exec('DELETE FROM business_fact_supersession')
     for (const db of [a, b]) await db.exec('DELETE FROM business_fact')
-    const seed = await repo.submit(a, { fact: fact({ factId: 'b2-fork-1', idempotencyKey: 'b2-fork-key-0' }) })
+    const seed = await submitInTx(a, { fact: fact({ factId: 'b2-fork-1', idempotencyKey: 'b2-fork-key-0' }) })
     assert(seed.ok, '种子失败')
     const [ra, rb] = await Promise.all([
-      repo.submit(a, { fact: fact({ factId: 'b2-fork-a', revision: 2, replacesFactId: 'b2-fork-1', idempotencyKey: 'b2-fork-key-a' }), expectedRevision: 1 }),
-      repo.submit(b, { fact: fact({ factId: 'b2-fork-b', revision: 2, replacesFactId: 'b2-fork-1', idempotencyKey: 'b2-fork-key-b' }), expectedRevision: 1 }),
+      submitInTx(a, { fact: fact({ factId: 'b2-fork-a', revision: 2, replacesFactId: 'b2-fork-1', idempotencyKey: 'b2-fork-key-a' }), expectedRevision: 1 }),
+      submitInTx(b, { fact: fact({ factId: 'b2-fork-b', revision: 2, replacesFactId: 'b2-fork-1', idempotencyKey: 'b2-fork-key-b' }), expectedRevision: 1 }),
     ])
     const okCount = [ra, rb].filter((r) => r.ok).length
     assert(okCount === 1, `分叉并发应只有 1 个成功，实际 ${okCount}`)
@@ -411,7 +444,7 @@ await scenario('D', 'B2-8', '同前驱并发分叉：只能成功一个（可空
 await scenario('E', 'B2-9', '事务注入失败：事实与 supersession 均回滚（Repository 不内部 COMMIT）', async () => {
   for (const db of [pgDb, liteDb] as const) {
     await clearAll()
-    await repo.submit(db, { fact: fact() })
+    await submitInTx(db, { fact: fact() })
     const factsBefore = await countFacts(db)
     const supersBefore = await countSupersessions(db)
     await assertReject(
@@ -429,7 +462,7 @@ await scenario('E', 'B2-9', '事务注入失败：事实与 supersession 均回�
     assert((await countFacts(db)) === factsBefore, `${db.dialect}: 失败后事实应回滚（${await countFacts(db)} ≠ ${factsBefore}）`)
     assert((await countSupersessions(db)) === supersBefore, `${db.dialect}: 失败后 supersession 应回滚`)
     // 回滚后同一前驱仍可被正常取代（说明未残留占位）
-    const retry = await repo.submit(db, { fact: fact({ factId: 'b2-tx-2b', revision: 2, replacesFactId: 'b2-f1', idempotencyKey: 'b2-tx-key-2b' }), expectedRevision: 1 })
+    const retry = await submitInTx(db, { fact: fact({ factId: 'b2-tx-2b', revision: 2, replacesFactId: 'b2-f1', idempotencyKey: 'b2-tx-key-2b' }), expectedRevision: 1 })
     assert(retry.ok, `回滚后重试应成功：${retry.issues.map((i) => i.code).join(',')}`)
   }
   return '双方言：注入失败后事实+supersession 全部回滚，回滚后链仍可正常推进'
@@ -443,24 +476,24 @@ await scenario('F', 'B2-10', '非法 Envelope / 不可序列化 payload 被业�
   for (const db of [pgDb, liteDb] as const) {
     await clearAll()
     // 缺失必填字段
-    const badEnvelope = await repo.submit(db, { fact: fact({ factId: '', idempotencyKey: 'b2-bad-1' }) })
+    const badEnvelope = await submitInTx(db, { fact: fact({ factId: '', idempotencyKey: 'b2-bad-1' }) })
     assert(!badEnvelope.ok && badEnvelope.issues.some((i) => i.code === 'FACT_INVALID'), `缺必填应 FACT_INVALID：${badEnvelope.issues.map((i) => i.code).join(',')}`)
     // 非法 kind
-    const badKind = await repo.submit(db, { fact: fact({ kind: 'unknown.kind' as never, idempotencyKey: 'b2-bad-2' }) })
+    const badKind = await submitInTx(db, { fact: fact({ kind: 'unknown.kind' as never, idempotencyKey: 'b2-bad-2' }) })
     assert(!badKind.ok && badKind.issues.some((i) => i.code === 'FACT_INVALID'), '非法 kind 应 FACT_INVALID')
     // 不可规范化序列化（BigInt 无法 canonicalStringify）
-    const badPayload = await repo.submit(db, { fact: fact({ payload: { quantity: BigInt(5) as never }, idempotencyKey: 'b2-bad-3' }) })
+    const badPayload = await submitInTx(db, { fact: fact({ payload: { quantity: BigInt(5) as never }, idempotencyKey: 'b2-bad-3' }) })
     assert(!badPayload.ok && badPayload.issues.some((i) => i.code === 'FACT_INVALID'), `不可序列化 payload 应 FACT_INVALID：${badPayload.issues.map((i) => i.code).join(',')}`)
     // 负产量（W1 载荷不变量）
-    const negative = await repo.submit(db, { fact: fact({ payload: { quantity: -1, unit: 'pcs' }, idempotencyKey: 'b2-bad-4' }) })
+    const negative = await submitInTx(db, { fact: fact({ payload: { quantity: -1, unit: 'pcs' }, idempotencyKey: 'b2-bad-4' }) })
     assert(!negative.ok && negative.issues.some((i) => i.code === 'FACT_INVALID'), '负产量应 FACT_INVALID')
     // canonicalStringify 与 JSON.stringify 的语义差必须被拦住：
     //  - NaN 在 JSON.stringify 下会静默变成 null（数据被悄悄改写），canonical 必须拒绝
-    const nanPayload = await repo.submit(db, { fact: fact({ payload: { quantity: 10, unit: 'pcs', scrapRate: Number.NaN }, idempotencyKey: 'b2-bad-5' }) })
+    const nanPayload = await submitInTx(db, { fact: fact({ payload: { quantity: 10, unit: 'pcs', scrapRate: Number.NaN }, idempotencyKey: 'b2-bad-5' }) })
     assert(!nanPayload.ok && nanPayload.issues.some((i) => i.code === 'FACT_INVALID'), `NaN 载荷应 FACT_INVALID：${nanPayload.issues.map((i) => i.code).join(',')}`)
     //  - 数组中的 undefined（JSON.stringify 会静默变成 null）必须被 canonical 拒绝
     //    注：对象属性为 undefined 时 canonical 按"省略等价"处理（与 JSON.stringify 一致），不在此断言
-    const undefinedPayload = await repo.submit(db, {
+    const undefinedPayload = await submitInTx(db, {
       fact: fact({ payload: { quantity: 10, unit: 'pcs', tags: [undefined] }, idempotencyKey: 'b2-bad-6' }),
     })
     assert(!undefinedPayload.ok && undefinedPayload.issues.some((i) => i.code === 'FACT_INVALID'), `数组内 undefined 应 FACT_INVALID：${undefinedPayload.issues.map((i) => i.code).join(',')}`)
@@ -476,7 +509,7 @@ await scenario('F', 'B2-10', '非法 Envelope / 不可序列化 payload 被业�
 await scenario('G', 'B2-11', '历史摘要篡改：读回不静默返回可信事实（FACT_CONTENT_TAMPERED）', async () => {
   for (const db of [pgDb, liteDb] as const) {
     await clearAll()
-    await repo.submit(db, { fact: fact() })
+    await submitInTx(db, { fact: fact() })
     // 直接改库内 payload（模拟历史被改写；生产不允许，测试用于验证检测能力）
     await db.run("UPDATE business_fact SET payload_json = ? WHERE fact_id = 'b2-f1'", [
       db.dialect === 'postgres' ? '{"quantity":99,"unit":"pcs","countSlotId":"S1"}' : '{"quantity":99,"unit":"pcs","countSlotId":"S1"}',
@@ -508,15 +541,15 @@ await scenario('H', 'B2-12', '同一领域行为在 PG/SQLite 一致（错误码
   const run = async (db: SqlDatabase) => {
     await clearAll()
     const codes: string[] = []
-    const w1 = await repo.submit(db, { fact: fact() })
+    const w1 = await submitInTx(db, { fact: fact() })
     if (!w1.ok) codes.push(...w1.issues.map((i) => i.code))
-    const replay = await repo.submit(db, { fact: fact() })
+    const replay = await submitInTx(db, { fact: fact() })
     if (!replay.ok || !replay.idempotentReplay) codes.push('IDEMPOTENT_REPLAY_FAILED')
-    const idemConflict = await repo.submit(db, { fact: fact({ factId: 'h-x', payload: { quantity: 11, unit: 'pcs' } }) })
+    const idemConflict = await submitInTx(db, { fact: fact({ factId: 'h-x', payload: { quantity: 11, unit: 'pcs' } }) })
     if (!idemConflict.ok) codes.push(...idemConflict.issues.map((i) => i.code))
-    const v2 = await repo.submit(db, { fact: fact({ factId: 'h-2', revision: 2, replacesFactId: 'b2-f1', idempotencyKey: 'h-2' }), expectedRevision: 1 })
+    const v2 = await submitInTx(db, { fact: fact({ factId: 'h-2', revision: 2, replacesFactId: 'b2-f1', idempotencyKey: 'h-2' }), expectedRevision: 1 })
     if (!v2.ok) codes.push(...v2.issues.map((i) => i.code))
-    const fork = await repo.submit(db, { fact: fact({ factId: 'h-fork', revision: 2, replacesFactId: 'b2-f1', idempotencyKey: 'h-fork' }), expectedRevision: 1 })
+    const fork = await submitInTx(db, { fact: fact({ factId: 'h-fork', revision: 2, replacesFactId: 'b2-f1', idempotencyKey: 'h-fork' }), expectedRevision: 1 })
     if (!fork.ok) codes.push(...fork.issues.map((i) => i.code))
     const history = await repo.history(db, 'b2-f1')
     return {
@@ -545,14 +578,160 @@ await scenario('I', 'B2-13', '事实行不可变：Repository 无 UPDATE/DELETE�
   assert(forbidden.length === 0, `Repository 不得包含改/删事实行语句：${forbidden.join(', ')}`)
   for (const db of [pgDb, liteDb] as const) {
     await clearAll()
-    const w1 = await repo.submit(db, { fact: fact() })
+    const w1 = await submitInTx(db, { fact: fact() })
     const digest1 = w1.fact === null ? '' : (await repo.findByFactId(db, 'b2-f1')).contentDigest ?? ''
-    await repo.submit(db, { fact: fact({ factId: 'b2-i2', revision: 2, replacesFactId: 'b2-f1', idempotencyKey: 'b2-i2' }), expectedRevision: 1 })
+    await submitInTx(db, { fact: fact({ factId: 'b2-i2', revision: 2, replacesFactId: 'b2-f1', idempotencyKey: 'b2-i2' }), expectedRevision: 1 })
     const after = await repo.findByFactId(db, 'b2-f1')
     assert(after.ok && after.contentDigest === digest1, `${db.dialect}: 追加修订后 v1 摘要必须不变`)
     assert((after.fact?.payload as { quantity: number }).quantity === 10, `${db.dialect}: v1 载荷必须不变`)
   }
   return 'Repository 源码无改删语句；双方言追加 v2 后 v1 内容与摘要均不变'
+})
+
+/* ================================================================== */
+/* J · F01 当前版本下推查询（旧 revision 不得挤占分页）                */
+/* ================================================================== */
+
+await scenario('J', 'B2-14', 'F01 超过 LIMIT 的历史版本不得挤掉当前有效事实（currentOnly 下推 SQL）', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await clearAll()
+    // 单个事务内建立 1 条链的 211 个 revision（v1..v211），v211 为唯一当前版本
+    const revisions = 211
+    await withFactTransaction(db, async (tx) => {
+      let previousFactId: string | null = null
+      for (let revision = 1; revision <= revisions; revision += 1) {
+        const factId = revision === 1 ? 'b2-long-1' : `b2-long-${revision}`
+        const write = await repo.submit(tx, {
+          fact: fact({
+            factId,
+            revision,
+            replacesFactId: previousFactId,
+            payload: { quantity: revision, unit: 'pcs', countSlotId: 'LONG' },
+            idempotencyKey: `b2-long-key-${revision}`,
+          }),
+          expectedRevision: revision === 1 ? undefined : revision - 1,
+        })
+        assert(write.ok, `构建 v${revision} 失败：${write.issues.map((i) => i.code).join(',')}`)
+        previousFactId = factId
+      }
+    })
+    assert((await countFacts(db)) === revisions, `${db.dialect}: revision 行数 ${await countFacts(db)} ≠ ${revisions}`)
+    assert((await countSupersessions(db)) === revisions - 1, `${db.dialect}: supersession 行数应为 ${revisions - 1}`)
+
+    // 默认 CURRENT-ONLY 查询（limit 默认 200）：必须命中唯一当前版本 v211（旧版本不得挤占分页）
+    const current = await repo.query(db, { equipmentId: 'b2-eq-1', window: WIN, limit: 200 })
+    assert(current.ok, `查询失败：${current.issues.map((i) => i.code).join(',')}`)
+    assert(current.entries.length === 1, `${db.dialect}: 当前有效事实应为 1 条（旧 revision 被下推过滤），实际 ${current.entries.length}`)
+    assert(current.entries[0].fact.revision === revisions, `${db.dialect}: 应命中 v${revisions}，实际 v${current.entries[0].fact.revision}`)
+    assert(current.entries[0].supersededByRevision === null, '当前版本不应带 supersession')
+
+    // 显式小 LIMIT：同样只作用于当前版本集合
+    const limited = await repo.query(db, { equipmentId: 'b2-eq-1', window: WIN, limit: 1 })
+    assert(limited.ok && limited.entries.length === 1 && limited.entries[0].fact.revision === revisions, 'limit=1 也应命中当前版本')
+
+    // 历史查询仍可取回全部 revision（含 supersession 元数据，且只查本链范围）
+    const history = await repo.history(db, 'b2-long-1')
+    assert(history.ok, `历史查询失败：${history.issues.map((i) => i.code).join(',')}`)
+    assert(history.entries.length === revisions, `${db.dialect}: 历史应含 ${revisions} 条，实际 ${history.entries.length}`)
+    assert(history.entries[0].supersededByRevision === 2, 'v1 应被 v2 取代')
+    assert(history.entries[revisions - 1].supersededByRevision === null, 'v211 不应被取代')
+    // 源码级：supersession 查询必须带范围谓词（不得无界扫描全表）
+    const source = readFileSync(resolve(ROOT, 'server/src/business/factRepository.ts'), 'utf8')
+    const supersessionSelects = [...source.matchAll(/FROM business_fact_supersession([^`]*?)(?:`|,)/g)].map((m) => m[0])
+    const unscoped = supersessionSelects.filter((stmt) => !/WHERE/.test(stmt))
+    assert(unscoped.length === 0, `存在无 WHERE 的 supersession 查询：${unscoped.map((s2) => s2.slice(0, 40)).join(' / ')}`)
+  }
+  return `双方言：211 个 revision 下 current-only 查询仍命中唯一 v211（limit 200/1 均如此）；历史可取回 211 条；supersession 查询均带范围谓词`
+})
+
+/* ================================================================== */
+/* K · F03 受控事务：非受控写入拒绝 + 事实写入后 supersession 失败回滚 */
+/* ================================================================== */
+
+await scenario('K', 'B2-15', 'F03 非受控写入入口被拒绝（不能绕过 withFactTransaction）', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await clearAll()
+    // 直接把 SqlDatabase 当作事务句柄传入（类型层已禁止，这里用 as never 绕过以验证运行层拦截）
+    await assertReject(
+      () => repo.submit(db as never, { fact: fact({ factId: 'b2-uncontrolled', idempotencyKey: 'b2-uncontrolled' }) }),
+      `${db.dialect} 非受控写入`,
+    )
+    assert((await countFacts(db)) === 0, `${db.dialect}: 非受控写入不得产生任何行`)
+    // 结算后的句柄不可复用（提交后再次写入必须被拒）
+    let handle: unknown = null
+    await withFactTransaction(db, async (tx) => {
+      handle = tx
+      const write = await repo.submit(tx, { fact: fact() })
+      assert(write.ok, '受控事务内写入应成功')
+    })
+    let rejected = false
+    try {
+      await repo.submit(handle as never, { fact: fact({ factId: 'b2-after-commit', revision: 2, replacesFactId: 'b2-f1', idempotencyKey: 'b2-after-commit' }) })
+    } catch {
+      rejected = true
+    }
+    assert(rejected, '已结算的事务句柄不得复用')
+  }
+  return '双方言：直接传 SqlDatabase → 抛 FACT_WRITE_REQUIRES_TRANSACTION 且零写入；结算后句柄不可复用'
+})
+
+await scenario('K', 'B2-16', 'F03 事实写入成功后 supersession 写入失败 → 事实与 supersession 全回滚、原链可继续修订', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await clearAll()
+    const w1 = await submitInTx(db, { fact: fact() })
+    assert(w1.ok, `v1 失败：${w1.issues.map((i) => i.code).join(',')}`)
+    const factsBefore = await countFacts(db)
+    const supersBefore = await countSupersessions(db)
+
+    // 包装事务执行器：放行 business_fact INSERT，在 supersession INSERT 时抛错
+    const wrapExecutor = (exec: SqlDatabase): SqlDatabase =>
+      new Proxy(exec, {
+        get(target, prop, receiver) {
+          if (prop === 'run') {
+            return async (sql: string, params?: unknown[]) => {
+              if (/INSERT INTO business_fact_supersession/i.test(sql)) {
+                throw new Error('INJECTED_SUPERSESSION_FAILURE')
+              }
+              return target.run(sql, params)
+            }
+          }
+          const value = Reflect.get(target, prop, receiver)
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      })
+
+    let threw: unknown = null
+    try {
+      await submitInTx(
+        db,
+        {
+          fact: fact({ factId: 'b2-fault-2', revision: 2, replacesFactId: 'b2-f1', payload: { quantity: 12, unit: 'pcs', countSlotId: 'S1' }, idempotencyKey: 'b2-fault-key-2' }),
+          expectedRevision: 1,
+        },
+        { wrapExecutor },
+      )
+    } catch (err) {
+      threw = err
+    }
+    // 必须是抛出（事务回滚），而不是吞掉异常返回 ok=false
+    assert(threw !== null, `${db.dialect}: 注入失败必须向上抛出（不得吞异常返回 ok=false）`)
+    assert(String((threw as Error).message) === 'INJECTED_SUPERSESSION_FAILURE', `异常不应被改写：${String((threw as Error).message)}`)
+
+    assert((await countFacts(db)) === factsBefore, `${db.dialect}: 事实行必须回滚（${await countFacts(db)} ≠ ${factsBefore}）`)
+    assert((await countSupersessions(db)) === supersBefore, `${db.dialect}: supersession 必须回滚`)
+    const history = await repo.history(db, 'b2-f1')
+    assert(history.ok && history.entries.length === 1, `回滚后链应仍为 1 条，实际 ${history.entries.length}`)
+    assert(history.entries[0].supersededByRevision === null, '回滚后被取代标记不得残留')
+
+    // 原链仍可继续修订（无残留占位/无悬挂 UNIQUE）
+    const retry = await submitInTx(db, {
+      fact: fact({ factId: 'b2-recover-2', revision: 2, replacesFactId: 'b2-f1', payload: { quantity: 12, unit: 'pcs', countSlotId: 'S1' }, idempotencyKey: 'b2-recover-key-2' }),
+      expectedRevision: 1,
+    })
+    assert(retry.ok && retry.revision === 2, `回滚后重试应成功：${retry.issues.map((i) => i.code).join(',')}`)
+    assert((await countSupersessions(db)) === supersBefore + 1, '重试后应恰有 1 条新 supersession')
+  }
+  return '双方言：事实已插但 supersession 失败 → 异常上抛、事实+supersession 全回滚、链完好且可继续修订'
 })
 
 /* ================================================================== */
@@ -590,6 +769,14 @@ writeFileSync(
 \`\`\`
 
 探测计数 ${guardCounters.probe}、建 schema ${guardCounters.createSchema}、迁移 ${guardCounters.migration}（均在护栏之后）。
+
+## 复审整改（F01–F03）
+
+| 项 | 整改 |
+| --- | --- |
+| **F01 当前版本下推查询** | \`query()\` 的 \`currentOnly\` 用 \`NOT EXISTS (SELECT 1 FROM business_fact_supersession s WHERE s.fact_id = f.fact_id)\` **下推到 SQL**，\`LIMIT\` 作用于最终结果集；\`history()\` 与 \`query()\` 的 supersession 查询均**带范围谓词**（链内 / 本次返回的 factId 集合），不再全表扫描。B2-14 用 211 个 revision 证明 current-only 仍命中唯一 v211 |
+| **F02 修订链身份** | 修订时必须与前驱同 \`equipmentId\` 且同 \`kind\`，否则 \`FACT_CHAIN_IDENTITY_MISMATCH\`（\`path=equipmentId\`/\`kind\`），**不产生新 revision 或 supersession**；他设备的**独立新事实**（\`revision=1\`）仍可提交。B2-6 已由"跨设备正例"改为拒绝反例 |
+| **F03 事务原子性** | 写入仅接受 \`withFactTransaction()\` 创建的**受控句柄**（模块私有 brand + 结算状态）：类型层禁止直接传 \`SqlDatabase\`，运行层直接抛 \`FACT_WRITE_REQUIRES_TRANSACTION\`；B4 审计可与事实/supersession 同事务加入。B2-15 验证非受控与已结算句柄被拒；B2-16 用执行器包装在**事实已插入后**令 supersession 写入失败 → 异常上抛、两表全回滚、原链仍可继续修订（不吞异常、不返回 ok=false） |
 
 ## 事务边界
 

@@ -83,6 +83,8 @@ export const ERROR_CATALOG = {
   FACT_FORK_REJECTED: { domain: 'business', retryable: false, affectsData: false, needsHuman: true, description: '同一前驱被并发分叉取代（已存在后继）' },
   FACT_ID_REUSED: { domain: 'business', retryable: false, affectsData: false, needsHuman: true, description: '修订复用了既有 factId（必须新 factId）' },
   FACT_PREVIOUS_NOT_FOUND: { domain: 'business', retryable: false, affectsData: false, needsHuman: false, description: '声明的前驱事实不存在' },
+  FACT_CHAIN_IDENTITY_MISMATCH: { domain: 'business', retryable: false, affectsData: false, needsHuman: true, description: '修订链改变了设备或事实类型（禁止借 replacesFactId 占有他设备链）' },
+  FACT_WRITE_REQUIRES_TRANSACTION: { domain: 'business', retryable: false, affectsData: false, needsHuman: false, description: '事实写入未在受控事务内执行（编程错误，禁止绕过 withFactTransaction）' },
   FACT_CONTENT_TAMPERED: { domain: 'business', retryable: false, affectsData: true, needsHuman: true, description: '历史事实内容与固化摘要不一致（禁止静默信任）' },
 
   // 生命周期 / API

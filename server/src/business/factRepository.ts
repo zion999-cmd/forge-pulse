@@ -42,7 +42,18 @@ export type FactStoreErrorCode =
   | 'FACT_FORK_REJECTED'
   | 'FACT_ID_REUSED'
   | 'FACT_PREVIOUS_NOT_FOUND'
+  | 'FACT_CHAIN_IDENTITY_MISMATCH'
   | 'FACT_CONTENT_TAMPERED'
+
+/** 写入口误用（编程错误，直接抛错而非返回 ok=false） */
+export class FactWriteContractError extends Error {
+  readonly code: 'FACT_WRITE_REQUIRES_TRANSACTION'
+  constructor(message: string) {
+    super(message)
+    this.name = 'FactWriteContractError'
+    this.code = 'FACT_WRITE_REQUIRES_TRANSACTION'
+  }
+}
 
 export interface FactStoreIssue {
   code: FactStoreErrorCode
@@ -180,11 +191,65 @@ function rowToEnvelope(row: FactRow): BusinessFactEnvelope {
 /* ------------------------------------------------------------------ */
 
 /**
- * 由**调用方**显式开启的事务边界。Repository 自身绝不 COMMIT：
- * `fn` 内可依次执行事实插入、supersession、后续审计（B4）等，全部同事务提交/回滚。
+ * **受控事务句柄**（F03）。
+ *
+ * 事实写入**只能**通过本函数创建的句柄执行：
+ *  - 类型层：`submit()` 只接受 `FactTransaction`，普通 `SqlDatabase` 传不进去；
+ *  - 运行层：句柄带不可伪造的 brand（Symbol，模块私有）+ 结算状态，跨事务复用/事务结束后使用会被拒绝。
+ *
+ * `fn` 内可依次执行事实插入、supersession、**后续审计（B4）** 等，全部同事务提交/回滚；
+ * Repository 自身绝不 COMMIT，也绝不吞异常。
  */
-export async function withFactTransaction<T>(db: SqlDatabase, fn: (tx: SqlDatabase) => Promise<T>): Promise<T> {
-  return db.transaction(fn)
+const FACT_TX_BRAND: unique symbol = Symbol('forgepulse.business.fact-tx')
+
+export interface FactTransaction {
+  readonly [FACT_TX_BRAND]: true
+  /** 事务执行器（所有 SQL 必须走它，保证同一连接/同一事务） */
+  readonly db: SqlDatabase
+}
+
+interface FactTxState {
+  settled: boolean
+}
+
+const factTxStates = new WeakMap<FactTransaction, FactTxState>()
+
+function assertControlledTransaction(tx: FactTransaction): void {
+  if (typeof tx !== 'object' || tx === null || (tx as { [FACT_TX_BRAND]?: unknown })[FACT_TX_BRAND] !== true) {
+    throw new FactWriteContractError(
+      '事实写入必须在受控事务内执行：请使用 withFactTransaction(db, tx => repo.submit(tx, …))（禁止直接传 SqlDatabase）',
+    )
+  }
+  const state = factTxStates.get(tx)
+  if (!state) throw new FactWriteContractError('事务句柄不属于本模块（禁止伪造/跨模块复用）')
+  if (state.settled) throw new FactWriteContractError('事务句柄已结算（提交或回滚后不可复用）')
+}
+
+/**
+ * 显式事务边界 + 受控句柄。
+ * `wrapExecutor` 仅供**故障注入测试**（在事实写入后、supersession 写入前制造失败），生产调用不得使用。
+ */
+export async function withFactTransaction<T>(
+  db: SqlDatabase,
+  fn: (tx: FactTransaction) => Promise<T>,
+  options: { wrapExecutor?: (exec: SqlDatabase) => SqlDatabase } = {},
+): Promise<T> {
+  return db.transaction(async (exec) => {
+    const handle: FactTransaction = Object.freeze({
+      [FACT_TX_BRAND]: true as const,
+      db: options.wrapExecutor ? options.wrapExecutor(exec) : exec,
+    })
+    const state: FactTxState = { settled: false }
+    factTxStates.set(handle, state)
+    try {
+      const result = await fn(handle)
+      state.settled = true
+      return result
+    } catch (err) {
+      state.settled = true // 事务已回滚；句柄不可复用
+      throw err
+    }
+  })
 }
 
 /* ------------------------------------------------------------------ */
@@ -207,9 +272,12 @@ export class BusinessFactRepository {
    * 并发正确性由 `PK(root_fact_id,revision)` / `UNIQUE(fact_id)` / 可空 `UNIQUE(replaces_fact_id)` 保证。
    */
   async submit(
-    exec: SqlDatabase,
+    tx: FactTransaction,
     input: { fact: BusinessFactEnvelope; expectedRevision?: number; appliedAt?: number },
   ): Promise<FactWriteResult> {
+    // F03：未受控入口直接抛错（不得"看起来成功"或半写）
+    assertControlledTransaction(tx)
+    const exec = tx.db
     const issues: FactStoreIssue[] = []
     const fail = (code: FactStoreErrorCode, path: string, message: string): FactWriteResult => {
       issues.push({ code, path, message })
@@ -287,6 +355,21 @@ export class BusinessFactRepository {
           'FACT_REVISION_CONFLICT',
           'revision',
           `新 revision 必须为 ${Number(previous.revision) + 1}，收到 ${Number(input.fact.revision)}（禁止跳号）`,
+        )
+      }
+      // F02：同一 root 链的 revision 不得改变设备或事实类型（禁止借 replacesFactId 占有他设备链）
+      if (previous.equipment_id !== input.fact.equipmentId) {
+        return fail(
+          'FACT_CHAIN_IDENTITY_MISMATCH',
+          'equipmentId',
+          `修订不得改变设备：链 ${rootFactId} 属于 ${previous.equipment_id}，收到 ${input.fact.equipmentId}（如需他设备事实请新建独立链）`,
+        )
+      }
+      if (previous.kind !== input.fact.kind) {
+        return fail(
+          'FACT_CHAIN_IDENTITY_MISMATCH',
+          'kind',
+          `修订不得改变事实类型：链 ${rootFactId} 为 ${previous.kind}，收到 ${input.fact.kind}`,
         )
       }
       supersededPrevious = previous
@@ -500,9 +583,11 @@ export class BusinessFactRepository {
       return { ok: false, entries: [], issues: [{ code: 'FACT_NOT_FOUND', path: 'factId', message: `事实 ${factId} 不存在` }] }
     }
     const rows = await db.all<FactRow>(`${FACT_SELECT} WHERE root_fact_id = ? ORDER BY revision ASC`, [anchor.root_fact_id])
+    // F01：supersession 只查本链范围（禁止无界扫描全表）
     const supersessions = await db.all<{ fact_id: string; superseded_by_revision: number; superseded_by_fact_id: string }>(
-      'SELECT fact_id, superseded_by_revision, superseded_by_fact_id FROM business_fact_supersession WHERE superseded_by_fact_id IN (SELECT fact_id FROM business_fact WHERE root_fact_id = ?) OR fact_id IN (SELECT fact_id FROM business_fact WHERE root_fact_id = ?)',
-      [anchor.root_fact_id, anchor.root_fact_id],
+      `SELECT fact_id, superseded_by_revision, superseded_by_fact_id FROM business_fact_supersession
+        WHERE fact_id IN (SELECT fact_id FROM business_fact WHERE root_fact_id = ?)`,
+      [anchor.root_fact_id],
     )
     const byFactId = new Map(supersessions.map((row) => [row.fact_id, row]))
     const entries: FactHistoryEntry[] = []
@@ -525,34 +610,55 @@ export class BusinessFactRepository {
     return { ok: issues.length === 0, entries, issues }
   }
 
-  /** 按 设备 / kind / 窗口 / status 查询（窗口为半开区间；默认只返回各链的当前版本） */
+  /**
+   * 按 设备 / kind / 窗口 / status 查询（窗口为半开区间；默认只返回各链的当前版本）。
+   *
+   * F01：`currentOnly` **下推到 SQL**（`NOT EXISTS(supersession)`），`LIMIT` 作用于**最终**结果集，
+   * 因此旧 revision 再多也不会把当前有效事实挤出分页。
+   */
   async query(
     db: SqlDatabase,
     filter: FactFilter & { currentOnly?: boolean },
   ): Promise<{ ok: boolean; entries: FactHistoryEntry[]; issues: FactStoreIssue[] }> {
-    const conditions: string[] = ['equipment_id = ?', 'effective_from_ms < ?', '(effective_to_ms IS NULL OR effective_to_ms > ?)']
+    const conditions: string[] = [
+      'f.equipment_id = ?',
+      'f.effective_from_ms < ?',
+      '(f.effective_to_ms IS NULL OR f.effective_to_ms > ?)',
+    ]
     const params: unknown[] = [filter.equipmentId, filter.window.to, filter.window.from]
     if (filter.kind) {
-      conditions.push('kind = ?')
+      conditions.push('f.kind = ?')
       params.push(filter.kind)
     }
     if (filter.status) {
-      conditions.push('status = ?')
+      conditions.push('f.status = ?')
       params.push(filter.status)
+    }
+    if (filter.currentOnly !== false) {
+      // 只保留尚未被任何后继取代的事实（下推到 SQL，而非取回后过滤）
+      conditions.push(
+        'NOT EXISTS (SELECT 1 FROM business_fact_supersession s WHERE s.fact_id = f.fact_id)',
+      )
     }
     const limit = Math.min(Math.max(filter.limit ?? 200, 1), 1000)
     const rows = await db.all<FactRow>(
-      `${FACT_SELECT} WHERE ${conditions.join(' AND ')} ORDER BY effective_from_ms ASC, revision ASC LIMIT ?`,
+      `${FACT_SELECT.replace('FROM business_fact', 'FROM business_fact f')} WHERE ${conditions.join(' AND ')}
+       ORDER BY f.effective_from_ms ASC, f.revision ASC LIMIT ?`,
       [...params, limit],
     )
-    const supersessions = await db.all<{ fact_id: string; superseded_by_revision: number; superseded_by_fact_id: string }>(
-      'SELECT fact_id, superseded_by_revision, superseded_by_fact_id FROM business_fact_supersession',
-    )
+    // F01：supersession 只按本次返回的事实 ID 查询（有界，不扫全表）
+    const factIds = rows.map((row) => row.fact_id)
+    const supersessions = factIds.length
+      ? await db.all<{ fact_id: string; superseded_by_revision: number; superseded_by_fact_id: string }>(
+          `SELECT fact_id, superseded_by_revision, superseded_by_fact_id FROM business_fact_supersession
+            WHERE fact_id IN (${factIds.map(() => '?').join(',')})`,
+          factIds,
+        )
+      : []
     const byFactId = new Map(supersessions.map((row) => [row.fact_id, row]))
     const entries: FactHistoryEntry[] = []
     const issues: FactStoreIssue[] = []
     for (const row of rows) {
-      if (filter.currentOnly !== false && byFactId.has(row.fact_id)) continue // 已被取代的 revision 不入默认视图
       const verified = await this.verifyRow(db, row)
       if (!verified.ok) {
         issues.push(...verified.issues)
