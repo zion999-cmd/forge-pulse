@@ -18,6 +18,9 @@
  */
 
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { realpathSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { resolve } from 'node:path'
 import type { SqlDatabase } from '../db/database'
 
 /* ------------------------------------------------------------------ */
@@ -65,7 +68,12 @@ export type AuthzErrorCode =
   | 'AUTH_ROLE_AMBIGUOUS'
   | 'AUTH_CREDENTIAL_WEAK'
   | 'AUTH_ACTOR_MISMATCH'
+  | 'AUTH_ACTOR_UNTRUSTED'
+  | 'AUTH_STALE_ACTOR'
   | 'AUTH_DUTY_SEPARATION'
+  | 'AUTH_CONFIRMATION_REQUIRED'
+  | 'AUTH_CHAIN_FACT_NOT_FOUND'
+  | 'AUTH_TEST_GATE_INVALID'
 
 export interface AuthzIssue {
   code: AuthzErrorCode
@@ -73,13 +81,33 @@ export interface AuthzIssue {
   message: string
 }
 
+/**
+ * 已认证主体（**只能**由 `IdentityRepository.authenticate()` 签发）。
+ *
+ * 带模块私有 brand：`authorize()` / `authorizeWrite()` / `checkDutySeparation()` 会校验 brand，
+ * **禁止**生产服务构造/伪造 actor 绕过 `authenticate()`（F02-6）。
+ */
+const ACTOR_BRAND: unique symbol = Symbol('forgepulse.business.authenticated-actor')
+const actorBrands = new WeakSet<object>()
+
 export interface AuthenticatedActor {
+  readonly [ACTOR_BRAND]: true
   subject: string
   kind: PrincipalKind
   /** 凭据 ID（不含摘要，可安全外传/审计） */
   credentialId: string
   /** 认证时刻（显式传入，Replay 纪律：不读系统时间） */
   authenticatedAt: number
+}
+
+function issueActor(actor: Omit<AuthenticatedActor, typeof ACTOR_BRAND>): AuthenticatedActor {
+  const issued = { [ACTOR_BRAND]: true as const, ...actor } as AuthenticatedActor
+  actorBrands.add(issued)
+  return issued
+}
+
+function isTrustedActor(actor: unknown): actor is AuthenticatedActor {
+  return typeof actor === 'object' && actor !== null && actorBrands.has(actor as object)
 }
 
 export interface AuthzDecision {
@@ -131,22 +159,87 @@ function safeEqualHex(a: string, b: string): boolean {
 /* 开发期 test:* 双闸门                                                */
 /* ------------------------------------------------------------------ */
 
-export interface TestSubjectGate {
-  allowTestSubjects: boolean
-  databaseName: string
+/* ---------- F02：test:* 双闸门必须使用**真实数据库身份** ---------- */
+
+const DB_IDENTITY_BRAND: unique symbol = Symbol('forgepulse.business.database-identity')
+const dbIdentities = new WeakSet<object>()
+
+/**
+ * 数据库身份（**只能**由 `describeDatabaseIdentity()` 从真实连接只读查询得到）。
+ * 带模块私有 brand → 调用方无法伪造"databaseName=forgepulse_test"来骗取测试权限（F02-1/5）。
+ */
+export interface DatabaseIdentity {
+  readonly [DB_IDENTITY_BRAND]: true
+  dialect: 'postgres' | 'sqlite'
+  /** PG：`current_database()`；SQLite：`PRAGMA database_list` 的 file 路径 */
+  name: string
+  /** 是否属于"开发/测试目标"（PG：库名严格 forgepulse_test；SQLite：位于系统临时目录） */
+  isTestTarget: boolean
 }
 
 /**
- * 开发期 `test:*` 主体双闸门（W5-A §2.6）：
- * 必须**同时**满足 `FORGEPULSE_ALLOW_TEST_SUBJECTS=1` 且当前库名严格为 `forgepulse_test`；
- * 否则 `test:*` 主体一律拒绝（生产/环境不确定 → fail-closed）。
+ * 从**当前实际连接**只读查询数据库身份（不建表/不建 schema/不迁移）。
+ *  - PG：`SELECT current_database()`（只读）；
+ *  - SQLite：`PRAGMA database_list`（只读），并判定文件是否在系统临时目录内
+ *    （临时库 = 明确的一次性开发/测试许可边界；其余路径视为未知环境 → 非测试目标）。
+ */
+export async function describeDatabaseIdentity(db: SqlDatabase): Promise<DatabaseIdentity> {
+  if (db.dialect === 'postgres') {
+    const row = await db.get<{ database: string }>('SELECT current_database() AS database')
+    const name = String(row?.database ?? '')
+    const identity = { [DB_IDENTITY_BRAND]: true as const, dialect: 'postgres' as const, name, isTestTarget: name === 'forgepulse_test' }
+    dbIdentities.add(identity)
+    return identity
+  }
+  const rows = await db.all<{ name: string; file: string }>('PRAGMA database_list')
+  const main = rows.find((row) => row.name === 'main')
+  const file = String(main?.file ?? '')
+  // 解析符号链接后比较（macOS 的 /var → /private/var 会导致裸 resolve 误判）
+  const canonical = (target: string): string => {
+    try {
+      return realpathSync(target)
+    } catch {
+      return resolve(target)
+    }
+  }
+  const tmpRoot = canonical(tmpdir())
+  const inTemp = file.length > 0 && canonical(file).startsWith(tmpRoot)
+  const identity = { [DB_IDENTITY_BRAND]: true as const, dialect: 'sqlite' as const, name: file || ':memory:', isTestTarget: inTemp }
+  dbIdentities.add(identity)
+  return identity
+}
+
+function isTrustedDatabaseIdentity(identity: unknown): identity is DatabaseIdentity {
+  return typeof identity === 'object' && identity !== null && dbIdentities.has(identity as object)
+}
+
+/** 受控运行配置（来自进程环境，**不来自请求**） */
+export interface TestGateRuntimeConfig {
+  allowTestSubjects: boolean
+}
+
+/** 从进程环境读取受控运行配置（唯一允许的环境入口） */
+export function testGateRuntimeFromEnv(env: Record<string, string | undefined> = process.env): TestGateRuntimeConfig {
+  return { allowTestSubjects: env.FORGEPULSE_ALLOW_TEST_SUBJECTS === '1' }
+}
+
+/**
+ * 开发期 `test:*` 双闸门判定（F02）：
+ *  - `runtime.allowTestSubjects` 必须来自**受控运行配置**（`testGateRuntimeFromEnv()`）；
+ *  - `identity` 必须来自 `describeDatabaseIdentity()`（真实连接查询，带 brand）；
+ *  - PG 要求库名严格 `forgepulse_test`；SQLite 仅允许系统临时目录内的临时库；
+ *    其余（生产库/未知环境/伪造身份）一律拒绝。
  */
 export function testSubjectGate(
-  env: { allowTestSubjects?: boolean; databaseName: string },
+  runtime: TestGateRuntimeConfig,
+  identity: DatabaseIdentity,
 ): { ok: boolean; reason: string | null } {
-  if (!env.allowTestSubjects) return { ok: false, reason: '未开启 FORGEPULSE_ALLOW_TEST_SUBJECTS' }
-  if (env.databaseName !== 'forgepulse_test') {
-    return { ok: false, reason: `当前库 ${env.databaseName || '(未知)'} 不是 forgepulse_test` }
+  if (!isTrustedDatabaseIdentity(identity)) {
+    return { ok: false, reason: 'AUTH_TEST_GATE_INVALID: 数据库身份未由真实连接派生（禁止调用方填写）' }
+  }
+  if (!runtime.allowTestSubjects) return { ok: false, reason: '未开启 FORGEPULSE_ALLOW_TEST_SUBJECTS' }
+  if (!identity.isTestTarget) {
+    return { ok: false, reason: `当前数据库不是测试目标（${identity.dialect}:${identity.name || '(未知)'}）` }
   }
   return { ok: true, reason: null }
 }
@@ -261,7 +354,7 @@ export class IdentityRepository {
    */
   async authenticate(
     db: SqlDatabase,
-    input: { token: string; at: number; gate?: TestSubjectGate },
+    input: { token: string; at: number; runtime?: TestGateRuntimeConfig },
   ): Promise<{ actor: AuthenticatedActor | null; issues: readonly AuthzIssue[] }> {
     if (typeof input.token !== 'string' || input.token.length === 0) {
       return { actor: null, issues: [{ code: 'AUTH_UNAUTHENTICATED', path: 'authorization', message: '缺少 Bearer Token' }] }
@@ -293,23 +386,32 @@ export class IdentityRepository {
     if (principal.status !== 'ACTIVE') {
       return { actor: null, issues: [{ code: 'AUTH_PRINCIPAL_DISABLED', path: 'subject', message: '主体已禁用' }] }
     }
-    // test:* 双闸门
+    // F02：test:* 双闸门 —— 数据库身份由**当前连接**只读派生，运行配置来自受控环境
     if (isTestSubject(row.subject)) {
-      if (!input.gate) {
-        return { actor: null, issues: [{ code: 'AUTH_FORBIDDEN', path: 'subject', message: 'test:* 主体需要显式双闸门配置' }] }
-      }
-      const gate = testSubjectGate({ allowTestSubjects: input.gate.allowTestSubjects, databaseName: input.gate.databaseName })
+      const identity = await describeDatabaseIdentity(db)
+      const runtime = input.runtime ?? testGateRuntimeFromEnv()
+      const gate = testSubjectGate(runtime, identity)
       if (!gate.ok) {
-        return { actor: null, issues: [{ code: 'AUTH_FORBIDDEN', path: 'subject', message: `test:* 主体被拒绝：${gate.reason ?? ''}` }] }
+        const invalid = /AUTH_TEST_GATE_INVALID/.test(gate.reason ?? '')
+        return {
+          actor: null,
+          issues: [
+            {
+              code: invalid ? 'AUTH_TEST_GATE_INVALID' : 'AUTH_FORBIDDEN',
+              path: 'subject',
+              message: `test:* 主体被拒绝：${gate.reason ?? ''}`,
+            },
+          ],
+        }
       }
     }
     return {
-      actor: {
+      actor: issueActor({
         subject: row.subject,
         kind: principal.kind as PrincipalKind,
         credentialId: row.credential_id,
         authenticatedAt: input.at,
-      },
+      }),
       issues: [],
     }
   }
@@ -412,6 +514,30 @@ export class IdentityRepository {
     input: { actor: AuthenticatedActor; action: BusinessAction; equipmentId: string; at: number },
   ): Promise<AuthzDecision> {
     const deny = (issue: AuthzIssue): AuthzDecision => ({ ok: false, actor: input.actor, via: null, issues: [issue] })
+    // F02-6：只接受 authenticate() 签发的 actor（禁止生产服务构造 actor 绕过认证）
+    if (!isTrustedActor(input.actor)) {
+      return {
+        ok: false,
+        actor: null,
+        via: null,
+        issues: [{ code: 'AUTH_ACTOR_UNTRUSTED', path: 'actor', message: 'actor 未由 authenticate() 签发（禁止伪造）' }],
+      }
+    }
+    // F02-7：授权判定必须与认证时刻一致，不得凭过期判断继续写
+    if (input.actor.authenticatedAt !== input.at) {
+      return {
+        ok: false,
+        actor: input.actor,
+        via: null,
+        issues: [
+          {
+            code: 'AUTH_STALE_ACTOR',
+            path: 'at',
+            message: `actor 认证时刻 ${input.actor.authenticatedAt} 与本次判定时刻 ${input.at} 不一致（需重新认证）`,
+          },
+        ],
+      }
+    }
     const allowedRoles = ACTION_ROLES[input.action]
     if (!allowedRoles) {
       return deny({ code: 'AUTH_FORBIDDEN', path: 'action', message: `未知业务操作 ${String(input.action)}` })
@@ -477,6 +603,9 @@ export class IdentityRepository {
     chainRecordedBy?: string | null
   }): { ok: boolean; issues: readonly AuthzIssue[] } {
     const issues: AuthzIssue[] = []
+    if (!isTrustedActor(input.actor)) {
+      return { ok: false, issues: [{ code: 'AUTH_ACTOR_UNTRUSTED', path: 'actor', message: 'actor 未由 authenticate() 签发（禁止伪造）' }] }
+    }
     const recordedBy = input.transition === 'confirm' || input.transition === 'reject'
       ? (input.chainRecordedBy ?? input.fact.recordedBy)
       : input.fact.recordedBy
@@ -510,10 +639,14 @@ export class IdentityRepository {
   }
 
   /**
-   * **组合入口**（供 B4/B6/B7 复用）：认证 → 授权 → 职责分离，一次完成。
+   * **组合入口**（供 B4/B6/B7 复用）：认证 → 授权 → 状态/身份/职责分离校验，一次完成。
    *
-   * B2 的 `BusinessFactRepository` 仍是**内部存储原语**：生产写路径必须先通过本方法，
-   * 才允许调用事实写入（不得把 Repository 直接作为生产写接口暴露）。
+   * **F01：CONFIRMED 事实不得由提交/修订路径产生**
+   *  - `fact.submit` / `fact.revise` **只允许 DRAFT**（`confirmedBy=null`）；
+   *    任何 CONFIRMED → `AUTH_CONFIRMATION_REQUIRED`（必须走独立确认流程）。
+   *  - `fact.confirm` / `fact.reject` 才允许 CONFIRMED：`confirmedBy` 必须等于**本次认证主体**，
+   *    且链上 `recordedBy` 必须**从数据库读**（`chainFactId` 指向链尾；忽略任何客户端声明的 recordedBy）。
+   *  - 因此 recorder 无法通过"填写他人 confirmedBy"直送 CONFIRMED；同主体多角色也因职责分离被拒。
    */
   async authorizeWrite(input: {
     db: SqlDatabase
@@ -521,11 +654,16 @@ export class IdentityRepository {
     at: number
     action: Extract<BusinessAction, 'fact.submit' | 'fact.revise' | 'fact.confirm' | 'fact.reject' | 'policy.publish' | 'metric.persist' | 'cycle.confirm'>
     equipmentId: string
-    fact: { recordedBy: string; confirmedBy: string | null }
-    chainRecordedBy?: string | null
-    gate?: TestSubjectGate
+    fact: {
+      status: 'DRAFT' | 'CONFIRMED' | 'SUPERSEDED' | 'REJECTED'
+      recordedBy: string
+      confirmedBy: string | null
+    }
+    /** confirm / reject 必填：链上当前事实 ID（recordedBy 由服务端从库读取） */
+    chainFactId?: string
+    runtime?: TestGateRuntimeConfig
   }): Promise<AuthzDecision> {
-    const auth = await this.authenticate(input.db, { token: input.token, at: input.at, gate: input.gate })
+    const auth = await this.authenticate(input.db, { token: input.token, at: input.at, runtime: input.runtime })
     if (!auth.actor) return { ok: false, actor: null, via: null, issues: auth.issues }
     const decision = await this.authorize(input.db, {
       actor: auth.actor,
@@ -534,19 +672,73 @@ export class IdentityRepository {
       at: input.at,
     })
     if (!decision.ok) return decision
-    const transition: 'submit' | 'confirm' | 'reject' | 'revise' =
-      input.action === 'fact.submit' ? 'submit' : input.action === 'fact.confirm' ? 'confirm' : input.action === 'fact.reject' ? 'reject' : 'revise'
-    // policy.publish / metric.persist / cycle.confirm 只做身份一致（不涉及事实录入/确认字段）
-    const duty =
-      input.action === 'policy.publish' || input.action === 'metric.persist' || input.action === 'cycle.confirm'
-        ? { ok: true, issues: [] as readonly AuthzIssue[] }
-        : this.checkDutySeparation({
-            actor: auth.actor,
-            transition,
-            fact: input.fact,
-            chainRecordedBy: input.chainRecordedBy ?? null,
-          })
-    if (!duty.ok) return { ok: false, actor: auth.actor, via: decision.via, issues: duty.issues }
+
+    const denyWith = (issue: AuthzIssue): AuthzDecision => ({ ok: false, actor: auth.actor, via: decision.via, issues: [issue] })
+
+    // 非事实写入动作：只校验认证与授权（不涉及事实状态/身份字段）
+    if (input.action === 'policy.publish' || input.action === 'metric.persist' || input.action === 'cycle.confirm') {
+      return { ...decision, actor: auth.actor }
+    }
+
+    // F01-1/2：提交与修订只允许 DRAFT；CONFIRMED 必须走独立确认流程
+    if (input.action === 'fact.submit' || input.action === 'fact.revise') {
+      if (input.fact.status === 'CONFIRMED') {
+        return denyWith({
+          code: 'AUTH_CONFIRMATION_REQUIRED',
+          path: 'status',
+          message: '提交/修订不得直接产生 CONFIRMED 事实：请以 DRAFT 提交，再由具备 confirmer/approver 角色的独立主体确认',
+        })
+      }
+      if (input.fact.status !== 'DRAFT') {
+        return denyWith({
+          code: 'AUTH_FORBIDDEN',
+          path: 'status',
+          message: `提交/修订只允许 DRAFT，收到 ${input.fact.status}`,
+        })
+      }
+      if (input.fact.confirmedBy !== null) {
+        return denyWith({
+          code: 'AUTH_CONFIRMATION_REQUIRED',
+          path: 'confirmedBy',
+          message: 'DRAFT 事实不得携带 confirmedBy（确认必须由独立确认流程写入）',
+        })
+      }
+      // 录入人必须是认证主体（禁止冒充）
+      if (input.fact.recordedBy !== auth.actor.subject) {
+        return denyWith({
+          code: 'AUTH_ACTOR_MISMATCH',
+          path: 'recordedBy',
+          message: `事实录入人 ${input.fact.recordedBy} 与认证主体 ${auth.actor.subject} 不一致`,
+        })
+      }
+      return { ...decision, actor: auth.actor }
+    }
+
+    // confirm / reject：① 确认人必须等于认证主体（禁止冒充）② 链上 recordedBy 必须从库读取（F01-5）
+    if (input.fact.confirmedBy !== auth.actor.subject) {
+      return denyWith({
+        code: 'AUTH_ACTOR_MISMATCH',
+        path: 'confirmedBy',
+        message: `确认人 ${String(input.fact.confirmedBy)} 与认证主体 ${auth.actor.subject} 不一致（禁止冒充他人确认）`,
+      })
+    }
+    if (!input.chainFactId) {
+      return denyWith({ code: 'AUTH_CHAIN_FACT_NOT_FOUND', path: 'chainFactId', message: '确认/拒绝必须指定链上事实 ID（不得依赖客户端声明的录入人）' })
+    }
+    const chainRow = await input.db.get<{ fact_id: string; root_fact_id: string; recorded_by: string; confirmed_by: string | null }>(
+      'SELECT fact_id, root_fact_id, recorded_by, confirmed_by FROM business_fact WHERE root_fact_id = ? ORDER BY revision DESC LIMIT 1',
+      [input.chainFactId],
+    )
+    if (!chainRow) {
+      return denyWith({ code: 'AUTH_CHAIN_FACT_NOT_FOUND', path: 'chainFactId', message: `链 ${input.chainFactId} 不存在` })
+    }
+    if (chainRow.recorded_by === auth.actor.subject) {
+      return denyWith({
+        code: 'AUTH_DUTY_SEPARATION',
+        path: 'confirmedBy',
+        message: '录入人不得确认自己录入的事实（职责分离；多角色不构成豁免）',
+      })
+    }
     return { ...decision, actor: auth.actor }
   }
 

@@ -441,6 +441,14 @@ CREATE INDEX IF NOT EXISTS idx_business_role_grant_subject ON business_role_gran
 
 > `scope_kind=LINE/PLANT` 用于后续多设备聚合；W5-B 只实现 `EQUIPMENT` 与 `LINE` 的展开，`PLANT` 留扩展位但**默认拒绝**（避免"看起来有权限"）。
 
+**`test:*` 双闸门的身份来源（W5-B3 F02 收紧）**：数据库身份必须由**当前实际连接**只读派生
+（PG `SELECT current_database()`；SQLite `PRAGMA database_list` 且文件位于系统临时目录），
+运行开关只能来自受控进程环境（`FORGEPULSE_ALLOW_TEST_SUBJECTS`）。
+**调用方不得传入/伪造 `databaseName` 或 gate 对象**（身份对象带模块私有 brand，伪造即
+`AUTH_TEST_GATE_INVALID`）；未知环境默认拒绝。同理 `AuthenticatedActor` 只能由 `authenticate()`
+签发（带 brand），`authorize()` 拒绝任何构造的 actor（`AUTH_ACTOR_UNTRUSTED`），且要求
+`actor.authenticatedAt === 判定时刻`（`AUTH_STALE_ACTOR`，禁止凭过期判断写入）。
+
 ---
 
 ## 3. 迁移方案（`012` / `013`）
@@ -594,6 +602,18 @@ interface BusinessService {
 | `GET` | `/business/authority/:equipmentId` | reader | **代理** P009 `authorityView()`，只读、不可写 |
 
 响应统一沿用 `src/models/contract.ts` 信封（`data` + `meta{contractVersion,traceId,requestId}`）；错误统一 `{code,message,details,retryable}`。
+
+### 4.3a CONFIRMED 事实的安全契约（W5-B3 F01 收紧）
+
+> 仅收紧"直接提交 CONFIRMED"这一条；W5-A 其余设计不变。
+
+| 规则 | 内容 |
+| --- | --- |
+| 提交/修订只允许 DRAFT | `fact.submit` / `fact.revise` 的 `status` 必须为 `DRAFT` 且 `confirmedBy=null`；任何 CONFIRMED → `AUTH_CONFIRMATION_REQUIRED`（**不写库**） |
+| CONFIRMED 只能由独立确认流程产生 | `fact.confirm` / `fact.reject` 才允许 CONFIRMED；`confirmedBy` 必须等于**本次认证主体**（`AUTH_ACTOR_MISMATCH` 否则） |
+| 链上 `recordedBy` 只信任持久化事实 | confirm/reject 必须提供 `chainFactId`，`recordedBy` 从 `business_fact` 链尾**读取**（客户端声明一律忽略）；`recordedBy === confirmedBy` → `AUTH_DUTY_SEPARATION` |
+| 记录角色 | 同主体持多角色不豁免：判定基于主体身份，不基于当前使用的角色 |
+| 与 W5-A 原文的关系 | W5-A §4.2 的 `POST /business/facts` 允许 `status` DRAFT/CONFIRMED —— **本契约收紧为仅 DRAFT**；直接提交 CONFIRMED 的路径在可验证的独立确认流程落地前**不开放** |
 
 ### 4.4 权限矩阵
 

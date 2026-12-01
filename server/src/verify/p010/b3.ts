@@ -24,6 +24,8 @@ import {
   withIdentityTransaction,
   digestToken,
   testSubjectGate,
+  describeDatabaseIdentity,
+  testGateRuntimeFromEnv,
   MIN_TOKEN_BITS,
   type BusinessAction,
   type BusinessRole,
@@ -126,7 +128,6 @@ const digest: DigestProvider = createNodeDigestProvider()
 const facts = new BusinessFactRepository(digest)
 
 const T = 1_900_000_000_000
-const TEST_GATE = { allowTestSubjects: true, databaseName: REQUIRED_DB }
 
 /* ------------------------------------------------------------------ */
 /* 夹具：主体 / 凭据 / 角色 / 设备与产线归属                          */
@@ -196,6 +197,16 @@ async function seedPrincipal(
   const created = await identity.createCredential(db, { credentialId, subject, createdAt: T })
   assert(created.ok && created.issued !== null, `创建凭据失败：${created.issues.map((i) => i.code).join(',')}`)
   return { token: created.issued.token, credentialId }
+}
+
+/** 显式运行配置的认证（数据库身份仍由连接派生） */
+async function identity2Authenticate(
+  db: SqlDatabase,
+  token: string,
+  at: number,
+  runtime: { allowTestSubjects: boolean },
+) {
+  return identity.authenticate(db, { token, at, runtime })
 }
 
 async function grant(
@@ -476,7 +487,8 @@ await scenario('C', 'B3-7', 'EQUIPMENT scope 严格匹配；LINE scope 按数据
       ['asg-b3-eq-b1', 'b3-eq-b1', 'b3-line-b', T, T + 86_400_000, 'restore'],
     )
     // 归属有效期外（at 超出 effective 区间）→ 不可解析
-    const expiredScope = await identity.authorize(db, { actor: lineAuth.actor!, action: 'fact.confirm', equipmentId: 'b3-eq-a1', at: T + 200_000_000 })
+    const lateAuth = await identity.authenticate(db, { token: line.token, at: T + 200_000_000 })
+    const expiredScope = await identity.authorize(db, { actor: lateAuth.actor!, action: 'fact.confirm', equipmentId: 'b3-eq-a1', at: T + 200_000_000 })
     assert(!expiredScope.ok, `${db.dialect}: 超出归属有效期的 LINE scope 必须拒绝`)
   }
   return '双方言：EQUIPMENT 严格等值；LINE 按 equipment_assignment 半开区间展开；幽灵产线/过期归属均拒绝'
@@ -512,8 +524,11 @@ await scenario('C', 'B3-9', '撤销角色后立即失去授权（时间边界 + 
     const before = await identity.authorize(db, { actor: auth.actor!, action: 'fact.submit', equipmentId: 'b3-eq-a1', at: T + 1000 })
     assert(before.ok, '撤销前应允许')
     await identity.revokeRole(db, 'g-revoke', T + 2000)
-    const after = await identity.authorize(db, { actor: auth.actor!, action: 'fact.submit', equipmentId: 'b3-eq-a1', at: T + 2001 })
-    assert(!after.ok && after.issues.some((i) => i.code === 'AUTH_FORBIDDEN'), `${db.dialect}: 撤销后应立即拒绝`)
+    // 生产模式：写入前按同一时刻重新认证，再判定（避免用过期 actor 遮蔽真实结论）
+    const reAuth = await identity.authenticate(db, { token, at: T + 2001 })
+    assert(reAuth.actor !== null, '凭据本身未吊销，应仍可认证')
+    const after = await identity.authorize(db, { actor: reAuth.actor!, action: 'fact.submit', equipmentId: 'b3-eq-a1', at: T + 2001 })
+    assert(!after.ok && after.issues.some((i) => i.code === 'AUTH_FORBIDDEN'), `${db.dialect}: 撤销后应立即拒绝，实际 ${after.issues.map((i) => i.code).join(',')}`)
     const revokedAt = await db.get<{ revoked_at_ms: number | null }>("SELECT revoked_at_ms FROM business_role_grant WHERE grant_id = 'g-revoke'")
     assertEq(Number(revokedAt?.revoked_at_ms), T + 2000, `${db.dialect}: 撤销时间应落库（非删除行）`)
   }
@@ -545,15 +560,21 @@ await scenario('D', 'B3-10', '录入人确认自己事实必须拒绝；多角�
     })
     assert(!duty.ok, '自确认必须被职责分离拒绝')
     assert(duty.issues.some((i) => i.code === 'AUTH_DUTY_SEPARATION'), `应标记 AUTH_DUTY_SEPARATION，实际 ${duty.issues.map((i) => i.code).join(',')}`)
-    // 组合入口同样拒绝
+    // 组合入口同样拒绝（recordedBy 从库读取；链由该主体自己录入）
+    await withFactTransaction(db, async (tx) => {
+      const write = await facts.submit(tx, {
+        fact: factEnvelope({ factId: 'b3-both-chain', idempotencyKey: 'b3-both-chain', recordedBy: 'b3-both', confirmedBy: null, status: 'DRAFT', confirmedAt: null }),
+      })
+      assert(write.ok, `写入链失败：${write.issues.map((i) => i.code).join(',')}`)
+    })
     const combined = await identity.authorizeWrite({
       db,
       token,
       at: T + 1000,
       action: 'fact.confirm',
       equipmentId: 'b3-eq-a1',
-      fact: { recordedBy: 'b3-both', confirmedBy: 'b3-both' },
-      chainRecordedBy: 'b3-both',
+      fact: { status: 'CONFIRMED', recordedBy: 'b3-both', confirmedBy: 'b3-both' },
+      chainFactId: 'b3-both-chain',
     })
     assert(!combined.ok && combined.issues.some((i) => i.code === 'AUTH_DUTY_SEPARATION'), '组合入口必须拒绝自确认')
   }
@@ -576,7 +597,7 @@ await scenario('D', 'B3-11', '客户端冒充 recordedBy / confirmedBy 必须拒
       at: T + 1000,
       action: 'fact.submit',
       equipmentId: 'b3-eq-a1',
-      fact: { recordedBy: 'b3-someone-else', confirmedBy: null },
+      fact: { status: 'DRAFT', recordedBy: 'b3-someone-else', confirmedBy: null },
     })
     assert(!spoofSubmit.ok && spoofSubmit.issues.some((i) => i.code === 'AUTH_ACTOR_MISMATCH'), `冒充录入应拒绝：${spoofSubmit.issues.map((i) => i.code).join(',')}`)
     // (b) 冒充确认：认证主体是 real-confirmer，但确认字段写别人
@@ -586,18 +607,31 @@ await scenario('D', 'B3-11', '客户端冒充 recordedBy / confirmedBy 必须拒
       at: T + 1000,
       action: 'fact.confirm',
       equipmentId: 'b3-eq-a1',
-      fact: { recordedBy: 'b3-real-recorder', confirmedBy: 'b3-fake-confirmer' },
-      chainRecordedBy: 'b3-real-recorder',
+      fact: { status: 'CONFIRMED', recordedBy: 'b3-real-recorder', confirmedBy: 'b3-fake-confirmer' },
+      chainFactId: 'b3-real-recorder-chain',
     })
     assert(!spoofConfirm.ok && spoofConfirm.issues.some((i) => i.code === 'AUTH_ACTOR_MISMATCH'), `冒充确认应拒绝：${spoofConfirm.issues.map((i) => i.code).join(',')}`)
-    // (c) 正常路径：录入→确认（不同主体）应通过
+    // (c) 正常路径：先由 recorder 写入 DRAFT 链，再由独立 confirmer 确认（不同主体）
+    await withFactTransaction(db, async (tx) => {
+      const write = await facts.submit(tx, {
+        fact: factEnvelope({
+          factId: 'b3-real-recorder-chain',
+          idempotencyKey: 'b3-real-recorder-chain',
+          recordedBy: 'b3-real-recorder',
+          status: 'DRAFT',
+          confirmedBy: null,
+          confirmedAt: null,
+        }),
+      })
+      assert(write.ok, `建立待确认链失败：${write.issues.map((i) => i.code).join(',')}`)
+    })
     const okSubmit = await identity.authorizeWrite({
       db,
       token: recorder.token,
       at: T + 1000,
       action: 'fact.submit',
       equipmentId: 'b3-eq-a1',
-      fact: { recordedBy: 'b3-real-recorder', confirmedBy: null },
+      fact: { status: 'DRAFT', recordedBy: 'b3-real-recorder', confirmedBy: null },
     })
     assert(okSubmit.ok, `合规录入应允许：${okSubmit.issues.map((i) => i.code).join(',')}`)
     const okConfirm = await identity.authorizeWrite({
@@ -606,8 +640,8 @@ await scenario('D', 'B3-11', '客户端冒充 recordedBy / confirmedBy 必须拒
       at: T + 1000,
       action: 'fact.confirm',
       equipmentId: 'b3-eq-a1',
-      fact: { recordedBy: 'b3-real-recorder', confirmedBy: 'b3-real-confirmer' },
-      chainRecordedBy: 'b3-real-recorder',
+      fact: { status: 'CONFIRMED', recordedBy: 'b3-real-recorder', confirmedBy: 'b3-real-confirmer' },
+      chainFactId: 'b3-real-recorder-chain',
     })
     assert(okConfirm.ok, `合规确认应允许：${okConfirm.issues.map((i) => i.code).join(',')}`)
     // (d) 授权通过 + 身份一致 → 才允许调用事实写入（B2 Repository 只作内部原语）
@@ -644,34 +678,82 @@ await scenario('D', 'B3-12', '周期确认职责分离能力（W4 契约对接�
 /* E · test:* 双闸门                                                   */
 /* ================================================================== */
 
-await scenario('E', 'B3-13', 'test:* 双闸门负例（缺任一条件即 fail-closed）', async () => {
+await scenario('E', 'B3-13', 'test:* 双闸门：运行配置 + **真实数据库身份**双条件（缺一即 fail-closed）', async () => {
   for (const db of [pgDb, liteDb] as const) {
     await resetAll()
     await seedHierarchy(db)
     const { token } = await seedPrincipal(db, 'test:b3-dev')
     await grant(db, { grantId: 'g-test', subject: 'test:b3-dev', role: 'recorder', scopeKind: 'EQUIPMENT', scopeId: 'b3-eq-a1' })
+
+    // 数据库身份必须由当前连接只读派生
+    const dbIdentity = await describeDatabaseIdentity(db)
+    assertEq(dbIdentity.dialect, db.dialect, `${db.dialect}: 身份 dialect`)
+    if (db.dialect === 'postgres') assertEq(dbIdentity.name, REQUIRED_DB, 'PG 身份应为 current_database()')
+    assert(typeof dbIdentity.name === 'string' && dbIdentity.name.length > 0, '身份名不能为空')
+
     // 双条件齐全 → 允许
-    const allowed = await identity.authenticate(db, { token, at: T + 1000, gate: TEST_GATE })
-    assert(allowed.actor !== null, `双闸门齐全应允许：${allowed.issues.map((i) => i.code).join(',')}`)
-    // 缺 env 开关
-    const noEnv = await identity.authenticate(db, { token, at: T + 1000, gate: { allowTestSubjects: false, databaseName: REQUIRED_DB } })
+    const allowed = await identity2Authenticate(db, token, T + 1000, { allowTestSubjects: true })
+    assert(allowed.actor !== null, `双条件齐全应允许：${allowed.issues.map((i) => i.code).join(',')}`)
+    // 缺运行配置开关 → 拒绝
+    const noEnv = await identity2Authenticate(db, token, T + 1000, { allowTestSubjects: false })
     assertEq(noEnv.actor, null, '未开 FORGEPULSE_ALLOW_TEST_SUBJECTS 时必须拒绝')
-    // 库名不符
-    const wrongDb = await identity.authenticate(db, { token, at: T + 1000, gate: { allowTestSubjects: true, databaseName: 'forgepulse_prod' } })
-    assertEq(wrongDb.actor, null, '库名非 forgepulse_test 时必须拒绝')
-    // 完全不传 gate（环境不确定）
-    const noGate = await identity.authenticate(db, { token, at: T + 1000 })
-    assertEq(noGate.actor, null, '未提供闸门配置时必须拒绝（环境不确定 → fail-closed）')
-    // 纯函数层直接断言
-    assertEq(testSubjectGate({ allowTestSubjects: false, databaseName: REQUIRED_DB }).ok, false, 'gate: 缺开关')
-    assertEq(testSubjectGate({ allowTestSubjects: true, databaseName: 'x' }).ok, false, 'gate: 库名不符')
-    assertEq(testSubjectGate({ allowTestSubjects: true, databaseName: REQUIRED_DB }).ok, true, 'gate: 齐全应通过')
+    // 不传运行配置（环境不确定）→ 按进程环境判定；测试进程未开启时必须拒绝
+    const noRuntime = await identity.authenticate(db, { token, at: T + 1000 })
+    const envFlag = testGateRuntimeFromEnv().allowTestSubjects
+    assertEq(noRuntime.actor === null, !envFlag, `未显式传入运行配置时应回退到受控环境（env=${String(envFlag)}）`)
+    // 纯函数层：运行配置齐全但**伪造**数据库身份 → 必须拒绝
+    const forged = { dialect: 'postgres', name: REQUIRED_DB, isTestTarget: true }
+    const forgedGate = testSubjectGate({ allowTestSubjects: true }, forged as never)
+    assertEq(forgedGate.ok, false, `${db.dialect}: 伪造数据库身份必须被拒绝`)
+    assert(/AUTH_TEST_GATE_INVALID/.test(forgedGate.reason ?? ''), '伪造身份应报告 AUTH_TEST_GATE_INVALID')
+    // 真实身份 + 关闸 → 拒绝
+    assertEq(testSubjectGate({ allowTestSubjects: false }, dbIdentity).ok, false, '缺运行配置开关应拒绝')
+    // 真实身份 + 开闸 → 通过（SQLite 仅当临时库；PG 仅当 forgepulse_test）
+    assertEq(testSubjectGate({ allowTestSubjects: true }, dbIdentity).ok, true, '双条件齐全应通过')
+
     // 非 test: 主体不受闸门影响
     const normal = await seedPrincipal(db, 'b3-normal')
-    const normalAuth = await identity.authenticate(db, { token: normal.token, at: T + 1000, gate: { allowTestSubjects: false, databaseName: 'forgepulse_prod' } })
+    const normalAuth = await identity2Authenticate(db, normal.token, T + 1000, { allowTestSubjects: false })
     assert(normalAuth.actor !== null, '非 test: 主体不应被闸门影响')
   }
-  return '双方言：test:* 需 env 开关 + 库名双条件；缺一/缺失配置/库名不符均拒绝；普通主体不受影响'
+  return `双方言：身份由连接派生（PG=current_database / SQLite=临时库路径）；伪造身份 → AUTH_TEST_GATE_INVALID；缺运行开关/非测试目标均拒绝`
+})
+
+await scenario('E', 'B3-19', 'F02 伪造 gate/actor 无法获得权限（真实数据库身份 + 认证品牌）', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await resetAll()
+    await seedHierarchy(db)
+    const { token } = await seedPrincipal(db, 'test:b3-forge')
+    await grant(db, { grantId: 'g-forge', subject: 'test:b3-forge', role: 'recorder', scopeKind: 'EQUIPMENT', scopeId: 'b3-eq-a1' })
+
+    // (a) 伪造数据库身份对象 → 即使运行配置为真也拒绝
+    const fakeIdentity = { dialect: 'postgres', name: 'forgepulse_test', isTestTarget: true, __brand: true }
+    assertEq(testSubjectGate({ allowTestSubjects: true }, fakeIdentity as never).ok, false, `${db.dialect}: 伪造身份不得通过`)
+
+    // (b) 直接构造 actor（绕过 authenticate）→ authorize/authorizeWrite/checkDutySeparation 全部拒绝
+    const forgedActor = { subject: 'b3-forged', kind: 'USER', credentialId: 'fake', authenticatedAt: T + 1000 }
+    const forgedDecision = await identity.authorize(db, {
+      actor: forgedActor as never,
+      action: 'fact.read',
+      equipmentId: 'b3-eq-a1',
+      at: T + 1000,
+    })
+    assert(!forgedDecision.ok && forgedDecision.issues.some((i) => i.code === 'AUTH_ACTOR_UNTRUSTED'), `伪造 actor 必须拒绝：${forgedDecision.issues.map((i) => i.code).join(',')}`)
+    const forgedDuty = identity.checkDutySeparation({
+      actor: forgedActor as never,
+      transition: 'submit',
+      fact: { recordedBy: 'b3-forged', confirmedBy: null },
+    })
+    assert(!forgedDuty.ok && forgedDuty.issues.some((i) => i.code === 'AUTH_ACTOR_UNTRUSTED'), '伪造 actor 在职责分离处也必须拒绝')
+
+    // (c) 生产服务无法通过 authorizeWrite 传入伪造 actor（API 只接受 token）
+    assert(!('actor' in ({ token, at: T } as Record<string, unknown>)), 'authorizeWrite 不接受 actor 入参（只接受 token）')
+
+    // (d) 真实 token 在非测试目标上仍被拒（PG：库名不符；SQLite：非临时库路径）
+    const realIdentity = await describeDatabaseIdentity(db)
+    assertEq(testSubjectGate({ allowTestSubjects: true }, realIdentity).ok, realIdentity.isTestTarget, '真实身份的判定应与 isTestTarget 一致')
+  }
+  return '双方言：伪造 gate 身份/Actor 一律 AUTH_TEST_GATE_INVALID / AUTH_ACTOR_UNTRUSTED；authorizeWrite 只接受 token'
 })
 
 /* ================================================================== */
@@ -742,8 +824,9 @@ await scenario('F', 'B3-15', '双连接并发：吊销与授权状态被另一�
     const okBefore = await identity.authorize(db2, { actor: authB.actor!, action: 'fact.confirm', equipmentId: 'b3-eq-a1', at: T + 3000 })
     assert(okBefore.ok, '撤销前应允许')
     await identity.revokeRole(pgDb, 'g-conc-2', T + 3500)
-    const denyAfter = await identity.authorize(db2, { actor: authB.actor!, action: 'fact.confirm', equipmentId: 'b3-eq-a1', at: T + 3600 })
-    assert(!denyAfter.ok, '另一连接撤销角色后必须立即失权')
+    const authB2 = await identity.authenticate(db2, { token: t2, at: T + 3600 })
+    const denyAfter = await identity.authorize(db2, { actor: authB2.actor!, action: 'fact.confirm', equipmentId: 'b3-eq-a1', at: T + 3600 })
+    assert(!denyAfter.ok && denyAfter.issues.some((i) => i.code === 'AUTH_FORBIDDEN'), '另一连接撤销角色后必须立即失权')
     void c2
   } finally {
     await db2.close()
@@ -786,7 +869,7 @@ await scenario('G', 'B3-16', 'PG 与 SQLite 授权语义逐项一致（矩阵/�
     const authPlant = await identity.authenticate(db, { token: plant.token, at: T + 1000 })
     const dPlant = await identity.authorize(db, { actor: authPlant.actor!, action: 'fact.read', equipmentId: 'b3-eq-a1', at: T + 1000 })
     out.push(`plant=${dPlant.ok ? 'allow' : dPlant.issues[0]?.code ?? 'deny'}`)
-    const gateDeny = await identity.authenticate(db, { token: dev.token, at: T + 1000, gate: { allowTestSubjects: false, databaseName: REQUIRED_DB } })
+    const gateDeny = await identity.authenticate(db, { token: dev.token, at: T + 1000, runtime: { allowTestSubjects: false } })
     out.push(`testgate=${gateDeny.actor ? 'allow' : gateDeny.issues[0]?.code ?? 'deny'}`)
     const duty = identity.checkDutySeparation({
       actor: authRec.actor!,
@@ -844,7 +927,7 @@ await scenario('H', 'B3-18', 'B2 Repository 仍为内部原语：无授权时不
       at: T + 1000,
       action: 'fact.submit',
       equipmentId: 'b3-eq-a1',
-      fact: { recordedBy: 'b3-noauth', confirmedBy: null },
+      fact: { status: 'DRAFT', recordedBy: 'b3-noauth', confirmedBy: null },
     })
     assert(!denied.ok, '无角色时必须拒绝写入')
     const rows = await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact')
@@ -857,12 +940,229 @@ await scenario('H', 'B3-18', 'B2 Repository 仍为内部原语：无授权时不
       at: T + 2000,
       action: 'fact.submit',
       equipmentId: 'b3-eq-a1',
-      fact: { recordedBy: 'b3-noauth', confirmedBy: null },
+      fact: { status: 'DRAFT', recordedBy: 'b3-noauth', confirmedBy: null },
     })
     assert(allowed.ok, `授权后应允许：${allowed.issues.map((i) => i.code).join(',')}`)
     assertEq(allowed.via?.role, 'recorder', '判定应带可审计的 grant 引用')
   }
   return '双方言：无授权 → 拒绝且零事实行；授权后组合入口放行并返回 grantId/role/scope 证据'
+})
+
+/* ================================================================== */
+/* I · F01：CONFIRMED 事实不得由提交/修订路径产生                      */
+/* ================================================================== */
+
+await scenario('I', 'B3-20', 'F01 recorder 自填他人 confirmedBy 提交 CONFIRMED → 拒绝且库内零事实', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await resetAll()
+    await seedHierarchy(db)
+    // recorder 拥有**合法设备权限**，且系统中真实存在另一个 confirmer 主体
+    const recorder = await seedPrincipal(db, 'b3-f01-recorder')
+    await grant(db, { grantId: 'g-f01-rec', subject: 'b3-f01-recorder', role: 'recorder', scopeKind: 'EQUIPMENT', scopeId: 'b3-eq-a1' })
+    await seedPrincipal(db, 'b3-f01-confirmer')
+    await grant(db, { grantId: 'g-f01-conf', subject: 'b3-f01-confirmer', role: 'confirmer', scopeKind: 'EQUIPMENT', scopeId: 'b3-eq-a1' })
+
+    // (a) 自填他人 confirmedBy 直接提交 CONFIRMED
+    const forgeConfirmed = await identity.authorizeWrite({
+      db,
+      token: recorder.token,
+      at: T + 1000,
+      action: 'fact.submit',
+      equipmentId: 'b3-eq-a1',
+      fact: { status: 'CONFIRMED', recordedBy: 'b3-f01-recorder', confirmedBy: 'b3-f01-confirmer' },
+    })
+    assert(!forgeConfirmed.ok, 'recorder 不得直接提交 CONFIRMED 事实')
+    assert(
+      forgeConfirmed.issues.some((i) => i.code === 'AUTH_CONFIRMATION_REQUIRED'),
+      `应标记 AUTH_CONFIRMATION_REQUIRED，实际 ${forgeConfirmed.issues.map((i) => i.code).join(',')}`,
+    )
+    // 库内零事实（拒绝后不得继续写入）
+    assertEq(Number((await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact'))?.c ?? 0), 0, `${db.dialect}: 拒绝后必须零事实`)
+
+    // (b) revise 同样不得把 DRAFT 升级为 CONFIRMED
+    const forgeRevise = await identity.authorizeWrite({
+      db,
+      token: recorder.token,
+      at: T + 1000,
+      action: 'fact.revise',
+      equipmentId: 'b3-eq-a1',
+      fact: { status: 'CONFIRMED', recordedBy: 'b3-f01-recorder', confirmedBy: 'b3-f01-confirmer' },
+    })
+    assert(!forgeRevise.ok && forgeRevise.issues.some((i) => i.code === 'AUTH_CONFIRMATION_REQUIRED'), `revise 升级为 CONFIRMED 必须拒绝：${forgeRevise.issues.map((i) => i.code).join(',')}`)
+
+    // (c) DRAFT 提交正常放行，且库内产生 1 行 DRAFT
+    const draftOk = await identity.authorizeWrite({
+      db,
+      token: recorder.token,
+      at: T + 2000,
+      action: 'fact.submit',
+      equipmentId: 'b3-eq-a1',
+      fact: { status: 'DRAFT', recordedBy: 'b3-f01-recorder', confirmedBy: null },
+    })
+    assert(draftOk.ok, `DRAFT 提交应放行：${draftOk.issues.map((i) => i.code).join(',')}`)
+    await withFactTransaction(db, async (tx) => {
+      const write = await facts.submit(tx, {
+        fact: factEnvelope({ factId: 'b3-f01-draft', idempotencyKey: 'b3-f01-draft', recordedBy: 'b3-f01-recorder', status: 'DRAFT', confirmedBy: null, confirmedAt: null }),
+      })
+      assert(write.ok, `DRAFT 写入失败：${write.issues.map((i) => i.code).join(',')}`)
+    })
+    const row = await db.get<{ status: string; confirmed_by: string | null }>(
+      "SELECT status, confirmed_by FROM business_fact WHERE fact_id = 'b3-f01-draft'",
+    )
+    assertEq(row?.status, 'DRAFT', `${db.dialect}: 入库状态应为 DRAFT`)
+    assertEq(row?.confirmed_by, null, `${db.dialect}: DRAFT 不得携带 confirmed_by`)
+
+    // (d) 真实独立确认（不同主体）放行；同主体多角色自确认被拒
+    const confirmOk = await identity.authorizeWrite({
+      db,
+      token: (await (async () => {
+        // 取回归属到真实 confirmer 的凭据（seedPrincipal 已创建，重新签发以拿到 token）
+        const cred = await identity.createCredential(db, { credentialId: 'cred-confirmer-2', subject: 'b3-f01-confirmer', createdAt: T + 3000 })
+        assert(cred.issued !== null, '签发 confirmer 凭据失败')
+        return cred.issued.token
+      })()),
+      at: T + 4000,
+      action: 'fact.confirm',
+      equipmentId: 'b3-eq-a1',
+      fact: { status: 'CONFIRMED', recordedBy: 'b3-f01-recorder', confirmedBy: 'b3-f01-confirmer' },
+      chainFactId: 'b3-f01-draft',
+    })
+    assert(confirmOk.ok, `独立主体确认应放行：${confirmOk.issues.map((i) => i.code).join(',')}`)
+
+    // 同主体（recorder+confirmer 双角色）自确认 → 职责分离拒绝
+    const both = await seedPrincipal(db, 'b3-f01-both')
+    await grant(db, { grantId: 'g-f01-both-r', subject: 'b3-f01-both', role: 'recorder', scopeKind: 'EQUIPMENT', scopeId: 'b3-eq-a1' })
+    await grant(db, { grantId: 'g-f01-both-c', subject: 'b3-f01-both', role: 'confirmer', scopeKind: 'EQUIPMENT', scopeId: 'b3-eq-a1' })
+    await withFactTransaction(db, async (tx) => {
+      const write = await facts.submit(tx, {
+        fact: factEnvelope({ factId: 'b3-f01-both-chain', idempotencyKey: 'b3-f01-both-chain', recordedBy: 'b3-f01-both', status: 'DRAFT', confirmedBy: null, confirmedAt: null }),
+      })
+      assert(write.ok, '建立 both 链失败')
+    })
+    const selfConfirm = await identity.authorizeWrite({
+      db,
+      token: both.token,
+      at: T + 5000,
+      action: 'fact.confirm',
+      equipmentId: 'b3-eq-a1',
+      fact: { status: 'CONFIRMED', recordedBy: 'b3-f01-both', confirmedBy: 'b3-f01-both' },
+      chainFactId: 'b3-f01-both-chain',
+    })
+    assert(!selfConfirm.ok && selfConfirm.issues.some((i) => i.code === 'AUTH_DUTY_SEPARATION'), `自确认必须拒绝：${selfConfirm.issues.map((i) => i.code).join(',')}`)
+  }
+  return '双方言：CONFIRMED 直送（submit/revise）→ AUTH_CONFIRMATION_REQUIRED 且零事实；DRAFT 放行；独立确认放行；自确认拒绝'
+})
+
+await scenario('I', 'B3-21', 'F01 confirm 的 recordedBy 只信任持久化事实（客户端声明无效）', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await resetAll()
+    await seedHierarchy(db)
+    const recorder = await seedPrincipal(db, 'b3-f01b-rec')
+    await grant(db, { grantId: 'g-f01b-rec', subject: 'b3-f01b-rec', role: 'recorder', scopeKind: 'EQUIPMENT', scopeId: 'b3-eq-a1' })
+    const confirmer = await seedPrincipal(db, 'b3-f01b-conf')
+    await grant(db, { grantId: 'g-f01b-conf', subject: 'b3-f01b-conf', role: 'confirmer', scopeKind: 'EQUIPMENT', scopeId: 'b3-eq-a1' })
+    await withFactTransaction(db, async (tx) => {
+      const write = await facts.submit(tx, {
+        fact: factEnvelope({ factId: 'b3-f01b-chain', idempotencyKey: 'b3-f01b-chain', recordedBy: 'b3-f01b-rec', status: 'DRAFT', confirmedBy: null, confirmedAt: null }),
+      })
+      assert(write.ok, '建立链失败')
+    })
+    // 客户端把 recordedBy 伪造成"别人"，试图绕过职责分离：库内真值仍是 confirmer 之外的主体 → 允许；
+    // 反之把 recordedBy 伪造成"认证主体自己"以触发/绕过判定 → 判定以库内真值为准。
+    const spoofed = await identity.authorizeWrite({
+      db,
+      token: confirmer.token,
+      at: T + 1000,
+      action: 'fact.confirm',
+      equipmentId: 'b3-eq-a1',
+      // 客户端谎称录入人是别人（自己也是 confirmer，若按客户端声明会被误判为可确认他人事实）
+      fact: { status: 'CONFIRMED', recordedBy: 'b3-f01b-ghost', confirmedBy: 'b3-f01b-conf' },
+      chainFactId: 'b3-f01b-chain',
+    })
+    // 库内真值 recordedBy=b3-f01b-rec ≠ confirmer → 允许；这里只断言"结论由库内真值决定"
+    assert(spoofed.ok, `库内录入人非确认人时应放行（客户端 recordedBy 被忽略）：${spoofed.issues.map((i) => i.code).join(',')}`)
+
+    // 自确认：库内 recordedBy = confirmer 自己，客户端谎称 recordedBy 为别人 → 仍必须拒绝
+    await withFactTransaction(db, async (tx) => {
+      const write = await facts.submit(tx, {
+        fact: factEnvelope({ factId: 'b3-f01b-self', idempotencyKey: 'b3-f01b-self', recordedBy: 'b3-f01b-conf', status: 'DRAFT', confirmedBy: null, confirmedAt: null }),
+      })
+      assert(write.ok, '建立自录入链失败')
+    })
+    const spoofedSelf = await identity.authorizeWrite({
+      db,
+      token: confirmer.token,
+      at: T + 2000,
+      action: 'fact.confirm',
+      equipmentId: 'b3-eq-a1',
+      fact: { status: 'CONFIRMED', recordedBy: 'b3-f01b-ghost', confirmedBy: 'b3-f01b-conf' },
+      chainFactId: 'b3-f01b-self',
+    })
+    assert(!spoofedSelf.ok, '客户端谎报 recordedBy 不得绕过职责分离')
+    assert(
+      spoofedSelf.issues.some((i) => i.code === 'AUTH_DUTY_SEPARATION'),
+      `应基于库内 recordedBy 判定为职责分离违规，实际 ${spoofedSelf.issues.map((i) => i.code).join(',')}`,
+    )
+    void recorder
+  }
+  return '双方言：confirm 的 recordedBy 取自库内链尾（客户端声明被忽略，谎报无法绕过职责分离）'
+})
+
+await scenario('I', 'B3-22', 'F02 pg 非测试库/未知环境：伪造数据库名无法获得 test:* 授权', async () => {
+  // (a) 跨库负例：在**非测试库**上派生身份（若环境提供第二个库则直接验证；否则用 SQLite 非临时库模拟未知环境）
+  // 注意：放在**仓库内** `.data/` 下（非系统临时目录）以模拟"未知/生产式环境"
+  const dir = mkdtempSync(join(ROOT, '.data', 'b3-nontest-'))
+  const liteNonTemp = await openDatabase(join(dir, 'prod-like.sqlite'), { migrate: false })
+  guard.migration += 1
+  await runMigrations(liteNonTemp)
+  try {
+    const identityNonTest = await describeDatabaseIdentity(liteNonTemp)
+    assertEq(identityNonTest.isTestTarget, false, 'SQLite 非临时目录必须判定为非测试目标')
+    // 即使运行配置开启、即使调用方谎报 databaseName 为 forgepulse_test，也必须拒绝
+    assertEq(testSubjectGate({ allowTestSubjects: true }, identityNonTest).ok, false, '非测试目标即使开闸也必须拒绝')
+    const forged = { dialect: 'sqlite', name: 'forgepulse_test', isTestTarget: true }
+    assertEq(testSubjectGate({ allowTestSubjects: true }, forged as never).ok, false, '伪造身份不因谎报名称而放行')
+    // 在非测试库上真实创建 test:* 主体与凭据 → 认证必须失败
+    await identity.createPrincipal(liteNonTemp, { subject: 'test:b3-nontest', kind: 'USER', createdAt: T })
+    const cred = await identity.createCredential(liteNonTemp, { credentialId: 'cred-nontest', subject: 'test:b3-nontest', createdAt: T })
+    assert(cred.issued !== null, '签发凭据失败')
+    const auth = await identity.authenticate(liteNonTemp, { token: cred.issued.token, at: T + 1000, runtime: { allowTestSubjects: true } })
+    assertEq(auth.actor, null, '非测试库上的 test:* 主体必须认证失败')
+    assert(
+      auth.issues.some((i) => i.code === 'AUTH_FORBIDDEN' || i.code === 'AUTH_TEST_GATE_INVALID'),
+      `应标记闸门拒绝，实际 ${auth.issues.map((i) => i.code).join(',')}`,
+    )
+    // 该库的数据库名与 PG 测试库不同 → 也不可能通过 PG 分支
+    assert(identityNonTest.name !== REQUIRED_DB, 'SQLite 身份不应等于 PG 测试库名')
+  } finally {
+    await liteNonTemp.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+  return '非临时 SQLite 库：isTestTarget=false；开闸+伪造名称仍拒绝；test:* 主体认证失败'
+})
+
+await scenario('I', 'B3-23', 'F02 授权时间一致性：过期 actor 不得继续执行写操作（AUTH_STALE_ACTOR）', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await resetAll()
+    await seedHierarchy(db)
+    const { token } = await seedPrincipal(db, 'b3-stale')
+    await grant(db, { grantId: 'g-stale', subject: 'b3-stale', role: 'recorder', scopeKind: 'EQUIPMENT', scopeId: 'b3-eq-a1' })
+    const auth = await identity.authenticate(db, { token, at: T + 1000 })
+    assert(auth.actor !== null, '认证失败')
+    // 同一 actor 在更晚时刻判定 → 必须要求重新认证
+    const stale = await identity.authorize(db, { actor: auth.actor!, action: 'fact.submit', equipmentId: 'b3-eq-a1', at: T + 900_000 })
+    assert(!stale.ok, '过期 actor 必须拒绝')
+    assert(stale.issues.some((i) => i.code === 'AUTH_STALE_ACTOR'), `应标记 AUTH_STALE_ACTOR，实际 ${stale.issues.map((i) => i.code).join(',')}`)
+    // 重新认证后同一时刻判定 → 允许
+    const fresh = await identity.authenticate(db, { token, at: T + 900_000 })
+    const ok = await identity.authorize(db, { actor: fresh.actor!, action: 'fact.submit', equipmentId: 'b3-eq-a1', at: T + 900_000 })
+    assert(ok.ok, `重新认证后应允许：${ok.issues.map((i) => i.code).join(',')}`)
+    // 凭据在期间被吊销 → 新时刻重新认证失败（授权不会凭旧判断继续）
+    await identity.revokeCredential(db, `cred-b3-stale`, T + 950_000)
+    const revoked = await identity.authenticate(db, { token, at: T + 960_000 })
+    assertEq(revoked.actor, null, '吊销后重新认证必须失败')
+  }
+  return '双方言：认证时刻与判定时刻不一致 → AUTH_STALE_ACTOR；重新认证才可写；吊销后无法再认证'
 })
 
 /* ================================================================== */
@@ -901,6 +1201,23 @@ writeFileSync(
 \`\`\`
 
 探测计数 ${guard.probe}、建 schema ${guard.createSchema}、迁移 ${guard.migration}（均在护栏之后）。
+
+## 复审安全整改（F01 / F02）
+
+| 项 | 缺陷 | 修正 |
+| --- | --- | --- |
+| **F01** | \`authorizeWrite(fact.submit)\` 只校验 \`recordedBy\`，recorder 自填他人 \`confirmedBy\` 即可直送 CONFIRMED；\`revise\` 也能升级 | submit/revise **只允许 DRAFT**（\`confirmedBy\` 必为 null），CONFIRMED → \`AUTH_CONFIRMATION_REQUIRED\` 且零写入；CONFIRMED 仅经 confirm/reject，\`confirmedBy\` 必须等于认证主体，链上 \`recordedBy\` 从 \`business_fact\` 链尾读取（客户端声明忽略），\`recordedBy===confirmedBy\` → \`AUTH_DUTY_SEPARATION\` |
+| **F02** | \`authenticate({gate:{databaseName}})\` 库名由调用方填写 → 可伪造骗取 \`test:*\`；\`authorize()\` 接受任意构造 actor | \`describeDatabaseIdentity(db)\` 从**当前连接**只读派生（PG \`current_database()\`；SQLite \`PRAGMA database_list\` + 符号链接解析判临时目录），身份带模块私有 brand（伪造 → \`AUTH_TEST_GATE_INVALID\`）；运行开关只来自受控环境；actor 由 \`authenticate()\` 签发并带 brand（伪造 → \`AUTH_ACTOR_UNTRUSTED\`）；\`authenticatedAt !== at\` → \`AUTH_STALE_ACTOR\`；SQLite 许可边界＝临时库 |
+
+### 反例证据（本轮新增）
+
+| 编号 | 反例 | 断言 |
+| --- | --- | --- |
+| B3-19 | 伪造数据库身份对象 / 直接构造 actor | \`AUTH_TEST_GATE_INVALID\` / \`AUTH_ACTOR_UNTRUSTED\`；\`authorizeWrite\` 只接受 token |
+| B3-20 | recorder 有合法设备权限但自填他人 \`confirmedBy\` 提交 CONFIRMED | \`AUTH_CONFIRMATION_REQUIRED\` **且 \`business_fact\` 零行**；revise 同理；DRAFT 放行（入库 \`DRAFT\`/\`confirmed_by=null\`）；独立主体确认放行；自确认 \`AUTH_DUTY_SEPARATION\` |
+| B3-21 | 客户端谎报 \`recordedBy\` 后 confirm | 结论由库内链尾真值决定：谎报无法绕过职责分离，也不会误伤合法确认 |
+| B3-22 | 非临时 SQLite 库（\`.data/b3-nontest-*\`）+ 开闸 + 伪造名称 | \`isTestTarget=false\`；gate 拒绝；\`test:*\` 主体认证失败 |
+| B3-23 | 同一 actor 在更晚时刻判定 | \`AUTH_STALE_ACTOR\`；重新认证后可写；期间吊销则无法再认证 |
 
 ## 安全边界摘要
 

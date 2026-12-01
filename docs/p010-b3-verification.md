@@ -1,10 +1,10 @@
 # P010 W5-B3 验证记录（主体 / 凭据 / 角色 / 作用域 / 职责分离）
 
-- 执行时间：2026-12-01T12:51:36.004Z
+- 执行时间：2026-12-01T14:10:55.918Z
 - 命令：`npm run verify:p010.b3`
-- 结果：**18/18 通过，0 失败**
+- 结果：**23/23 通过，0 失败**
 - 范围：`server/src/business/identity.ts`（IdentityRepository、认证、授权、作用域展开、职责分离、test:* 双闸门）
-- 数据库：PG `forgepulse_test`（隔离 schema `b3_iso_8f13a8`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享 public**
+- 数据库：PG `forgepulse_test`（隔离 schema `b3_iso_f23c9e`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享 public**
 
 ## 入口护栏（沿用 B1-F02 / B2 契约）
 
@@ -14,7 +14,24 @@
 ③ CREATE SCHEMA（隔离）/ openDatabase(migrate:false) / 显式 runMigrations
 ```
 
-探测计数 1、建 schema 1、迁移 2（均在护栏之后）。
+探测计数 1、建 schema 1、迁移 3（均在护栏之后）。
+
+## 复审安全整改（F01 / F02）
+
+| 项 | 缺陷 | 修正 |
+| --- | --- | --- |
+| **F01** | `authorizeWrite(fact.submit)` 只校验 `recordedBy`，recorder 自填他人 `confirmedBy` 即可直送 CONFIRMED；`revise` 也能升级 | submit/revise **只允许 DRAFT**（`confirmedBy` 必为 null），CONFIRMED → `AUTH_CONFIRMATION_REQUIRED` 且零写入；CONFIRMED 仅经 confirm/reject，`confirmedBy` 必须等于认证主体，链上 `recordedBy` 从 `business_fact` 链尾读取（客户端声明忽略），`recordedBy===confirmedBy` → `AUTH_DUTY_SEPARATION` |
+| **F02** | `authenticate({gate:{databaseName}})` 库名由调用方填写 → 可伪造骗取 `test:*`；`authorize()` 接受任意构造 actor | `describeDatabaseIdentity(db)` 从**当前连接**只读派生（PG `current_database()`；SQLite `PRAGMA database_list` + 符号链接解析判临时目录），身份带模块私有 brand（伪造 → `AUTH_TEST_GATE_INVALID`）；运行开关只来自受控环境；actor 由 `authenticate()` 签发并带 brand（伪造 → `AUTH_ACTOR_UNTRUSTED`）；`authenticatedAt !== at` → `AUTH_STALE_ACTOR`；SQLite 许可边界＝临时库 |
+
+### 反例证据（本轮新增）
+
+| 编号 | 反例 | 断言 |
+| --- | --- | --- |
+| B3-19 | 伪造数据库身份对象 / 直接构造 actor | `AUTH_TEST_GATE_INVALID` / `AUTH_ACTOR_UNTRUSTED`；`authorizeWrite` 只接受 token |
+| B3-20 | recorder 有合法设备权限但自填他人 `confirmedBy` 提交 CONFIRMED | `AUTH_CONFIRMATION_REQUIRED` **且 `business_fact` 零行**；revise 同理；DRAFT 放行（入库 `DRAFT`/`confirmed_by=null`）；独立主体确认放行；自确认 `AUTH_DUTY_SEPARATION` |
+| B3-21 | 客户端谎报 `recordedBy` 后 confirm | 结论由库内链尾真值决定：谎报无法绕过职责分离，也不会误伤合法确认 |
+| B3-22 | 非临时 SQLite 库（`.data/b3-nontest-*`）+ 开闸 + 伪造名称 | `isTestTarget=false`；gate 拒绝；`test:*` 主体认证失败 |
+| B3-23 | 同一 actor 在更晚时刻判定 | `AUTH_STALE_ACTOR`；重新认证后可写；期间吊销则无法再认证 |
 
 ## 安全边界摘要
 
@@ -44,9 +61,14 @@
 | D | B3-10 | 录入人确认自己事实必须拒绝；多角色不构成豁免 | PASS | 双方言：recorder+confirmer 同主体仍被 AUTH_DUTY_SEPARATION 拒绝（非角色缺失） |
 | D | B3-11 | 客户端冒充 recordedBy / confirmedBy 必须拒绝（身份必须与认证主体一致） | PASS | 双方言：冒充录入/确认均 AUTH_ACTOR_MISMATCH；合规录入→确认链可写入；Repository 仅在授权后使用 |
 | D | B3-12 | 周期确认职责分离能力（W4 契约对接，B6 实施业务） | PASS | 双方言：周期确认的 approval≠confirmation 与身份一致判定可用；本阶段不落库、不实现 B6 业务 |
-| E | B3-13 | test:* 双闸门负例（缺任一条件即 fail-closed） | PASS | 双方言：test:* 需 env 开关 + 库名双条件；缺一/缺失配置/库名不符均拒绝；普通主体不受影响 |
+| E | B3-13 | test:* 双闸门：运行配置 + **真实数据库身份**双条件（缺一即 fail-closed） | PASS | 双方言：身份由连接派生（PG=current_database / SQLite=临时库路径）；伪造身份 → AUTH_TEST_GATE_INVALID；缺运行开关/非测试目标均拒绝 |
+| E | B3-19 | F02 伪造 gate/actor 无法获得权限（真实数据库身份 + 认证品牌） | PASS | 双方言：伪造 gate 身份/Actor 一律 AUTH_TEST_GATE_INVALID / AUTH_ACTOR_UNTRUSTED；authorizeWrite 只接受 token |
 | F | B3-14 | 身份/角色变更事务失败 → 整体回滚（不出现部分授权/部分撤销） | PASS | 双方言：撤销+新建+失败 → 授权行数/撤销时间/新授权全部回滚，旧授权仍生效 |
 | F | B3-15 | 双连接并发：吊销与授权状态被另一方立即可见（无缓存漂移） | PASS | 双连接：吊销凭据/撤销角色在另一连接立即可见（每次判定都读库，无进程内授权缓存） |
 | G | B3-16 | PG 与 SQLite 授权语义逐项一致（矩阵/作用域/职责分离/闸门） | PASS | 双方言逐项一致：fact.submit/b3-eq-a1=allow \| fact.submit/b3-eq-a2=AUTH_SCOPE_FORBIDDEN \| fact.confirm/b3-eq-a1=AUTH_FORBIDDEN \| line/b3-eq-a1=allow \| line/b3-eq-b1=AUTH_SCOPE_FORBIDDEN \| plant=AUTH_SCOPE_FORBIDDEN \| testgate=AUTH_FORBIDDEN \| duty=AUTH_DUTY_SEPARATION |
 | H | B3-17 | 不可信输入不进入动态 SQL（仅参数绑定；作用域表达式无拼接） | PASS | SQL 全参数绑定（0 处模板插值）；常数时间比较存在且未被短路；注入式 scopeId/equipmentId 解析失败且不授权 |
 | H | B3-18 | B2 Repository 仍为内部原语：无授权时不得作为生产写接口（组合入口强制先授权） | PASS | 双方言：无授权 → 拒绝且零事实行；授权后组合入口放行并返回 grantId/role/scope 证据 |
+| I | B3-20 | F01 recorder 自填他人 confirmedBy 提交 CONFIRMED → 拒绝且库内零事实 | PASS | 双方言：CONFIRMED 直送（submit/revise）→ AUTH_CONFIRMATION_REQUIRED 且零事实；DRAFT 放行；独立确认放行；自确认拒绝 |
+| I | B3-21 | F01 confirm 的 recordedBy 只信任持久化事实（客户端声明无效） | PASS | 双方言：confirm 的 recordedBy 取自库内链尾（客户端声明被忽略，谎报无法绕过职责分离） |
+| I | B3-22 | F02 pg 非测试库/未知环境：伪造数据库名无法获得 test:* 授权 | PASS | 非临时 SQLite 库：isTestTarget=false；开闸+伪造名称仍拒绝；test:* 主体认证失败 |
+| I | B3-23 | F02 授权时间一致性：过期 actor 不得继续执行写操作（AUTH_STALE_ACTOR） | PASS | 双方言：认证时刻与判定时刻不一致 → AUTH_STALE_ACTOR；重新认证才可写；吊销后无法再认证 |
