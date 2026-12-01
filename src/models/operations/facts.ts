@@ -491,7 +491,8 @@ export const FACT_BUSINESS_IDENTITY: Partial<Record<FactKind, { fields: readonly
   'shift.occurrence': { fields: ['shiftId', 'lineId'], required: ['shiftId'] },
   'planned.stop': { fields: ['lineId', 'reasonRef'], required: ['lineId'] },
   'downtime.reason': { fields: ['reasonCode'], required: ['reasonCode'] },
-  'downtime.event': { fields: ['reasonRef'], required: [] },
+  // 停机事件按设备级时间轴比较：同一区间出现不同原因即冲突
+  'downtime.event': { fields: [], required: [] },
   'operating.state': { fields: [], required: [] },
   'production.count': { fields: ['countSlotId', 'unit'], required: [] },
   'quality.count': { fields: ['countSlotId'], required: [] },
@@ -595,8 +596,11 @@ export function classifyOverlaps(
       if (CONFIG_KINDS.has(a.kind)) {
         const identityA = businessIdentityOf(a)
         const identityB = businessIdentityOf(b)
-        // 身份不完整 → 不得比较（禁止凭巧合字段决定权威）
-        if (identityA.key === null || identityB.key === null) {
+        const equipmentWide = identityA.fields.length === 0 && identityB.fields.length === 0
+        if (equipmentWide) {
+          // 设备级事实（如停机事件）：直接按时间重叠比较，进入冲突/裁决流程
+        } else if (identityA.key === null || identityB.key === null) {
+          // 身份不完整 → 不得比较（禁止凭巧合字段决定权威）
           const missing = [...new Set([...identityA.missing, ...identityB.missing])]
           entries.push({
             ...base,
@@ -605,9 +609,8 @@ export function classifyOverlaps(
             basis: { rule: 'NOT_COMPARABLE', businessKey: null },
           })
           continue
-        }
-        // 不同业务对象（如不同工单/产品/班次）→ 不可比较，可并存
-        if (identityA.key !== identityB.key) {
+        } else if (identityA.key !== identityB.key) {
+          // 不同业务对象（如不同工单/产品/班次）→ 不可比较，可并存
           entries.push({
             ...base,
             state: 'NOT_COMPARABLE',

@@ -8,6 +8,17 @@ import { writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { createHash } from 'node:crypto'
 import {
+  deriveDowntimeCandidates,
+  deriveOperatingState,
+  detectOccurrenceOverlaps,
+  detectPlannedStopOverlaps,
+  materializeOccurrence,
+  plannedProduction,
+  resolveDowntime,
+  type ConflictPolicy as PolicyType,
+  type ShiftTemplateInput,
+} from '../../../../src/models/operations/index'
+import {
   FACT_DIGEST_EXCLUDED_FIELDS,
   FACT_DIGEST_INCLUDED_FIELDS,
   assertScope,
@@ -482,6 +493,280 @@ await scenario('W1', 'W1-19', 'R05 业务身份：不同工单同产品不可比
   const cycleP2 = fact({ factId: 'r05-c2', kind: 'ideal.cycle', payload: { productRef: 'P-2', idealCycleMs: 2000 }, source: 'MANUAL', sourceRef: 'b' })
   assert(classifyOverlaps([cycleP1, cycleP2])[0].state === 'NOT_COMPARABLE', '不同产品节拍应不可比较')
   return '不同工单同产品 → 不可比较；身份缺失 → 不可比较；同工单同产品 → 可裁决；不同产品节拍 → 不可比较'
+})
+
+/* ================================================================== */
+/* W2 · 设备运营状态（与工艺阶段分离）                                */
+/* ================================================================== */
+
+const W2 = { from: T, to: T + 3_600_000 }
+
+const stateFact = (overrides: Partial<BusinessFactEnvelope> = {}) =>
+  fact({
+    factId: 'st-1',
+    kind: 'operating.state',
+    payload: { state: 'RUNNING' },
+    source: 'MANUAL',
+    sourceRef: 'op-1',
+    confirmedBy: 'supervisor',
+    confirmedAt: T,
+    effectiveFrom: W2.from,
+    effectiveTo: W2.to,
+    ...overrides,
+  })
+
+await scenario('W2', 'W2-1', '单源已确认状态 → RUNNING 完整区间', () => {
+  const result = deriveOperatingState({ equipmentId: 'eq-1', window: W2, facts: [stateFact()] })
+  assert(result.intervals.length === 1, `区间数 ${result.intervals.length} ≠ 1`)
+  const interval = result.intervals[0]
+  assert(interval.state === 'RUNNING', `状态 ${interval.state}`)
+  assert(interval.completeness === 'complete' && interval.evaluation === 'ok', '完整度/评价不符')
+  assert(interval.factIds.includes('st-1'), '缺少证据事实 ID')
+  return 'RUNNING / complete / ok，携带来源事实'
+})
+
+await scenario('W2', 'W2-2', '无运行状态事实 → UNKNOWN（不复用工艺阶段）', () => {
+  const result = deriveOperatingState({ equipmentId: 'eq-1', window: W2, facts: [fact({ kind: 'production.count' })] })
+  assert(result.intervals.length === 1 && result.intervals[0].state === 'UNKNOWN', '缺证据应为 UNKNOWN')
+  assert(result.intervals[0].source === 'NO_TRUSTED_SOURCE', `来源 ${result.intervals[0].source}`)
+  // 结构上没有接收工艺阶段/周期派生结果的入口（不把 phase 当状态）
+  const signature = deriveOperatingState.toString()
+  assert(!/phase|cycle|process_derived|deriveProcess/.test(signature), '状态派生不得读取工艺派生结果')
+  return '无状态事实 → UNKNOWN；派生函数不接触工艺阶段'
+})
+
+await scenario('W2', 'W2-3', '多来源冲突未裁决 → UNKNOWN/UNRESOLVED（不猜）', () => {
+  const running = stateFact({ factId: 'st-run', payload: { state: 'RUNNING' }, source: 'MANUAL' })
+  const stopped = stateFact({ factId: 'st-stop', payload: { state: 'STOPPED' }, source: 'PLC' })
+  const result = deriveOperatingState({ equipmentId: 'eq-1', window: W2, facts: [running, stopped] })
+  assert(result.unresolved.length === 1, `未裁决冲突数 ${result.unresolved.length} ≠ 1`)
+  assert(result.intervals.every((i) => i.state === 'UNKNOWN'), '未裁决时应为 UNKNOWN')
+  assert(result.intervals[0].source === 'CONFLICT_UNRESOLVED', `来源 ${result.intervals[0].source}`)
+  return 'RUNNING/STOPPED 未裁决 → UNKNOWN + unresolved 证据'
+})
+
+await scenario('W2', 'W2-4', '经批准策略裁决 → 采用胜出来源', () => {
+  const running = stateFact({ factId: 'st-run', payload: { state: 'RUNNING' }, source: 'MANUAL' })
+  const stopped = stateFact({ factId: 'st-stop', payload: { state: 'STOPPED' }, source: 'PLC' })
+  const approvedPolicy: PolicyType = {
+    policyId: 'policy-state-w2',
+    version: 'v1',
+    approvedBy: 'plant-owner',
+    approvedAt: T,
+    status: 'APPROVED',
+    scope: { kinds: ['operating.state'], equipmentIds: ['eq-1'] },
+    precedence: [
+      { source: 'PLC', rank: 10 },
+      { source: 'MANUAL', rank: 5 },
+    ],
+  }
+  const result = deriveOperatingState({ equipmentId: 'eq-1', window: W2, facts: [running, stopped], policy: approvedPolicy })
+  assert(result.intervals.length === 1, `区间数 ${result.intervals.length}`)
+  assert(result.intervals[0].state === 'STOPPED', `应采纳 PLC STOPPED，实际 ${result.intervals[0].state}`)
+  assert(result.intervals[0].factIds.includes('st-stop'), '缺少胜出事实证据')
+  return '批准策略裁决 → PLC STOPPED 生效'
+})
+
+await scenario('W2', 'W2-5', '仅 DRAFT 状态事实 → UNKNOWN（未确认不得当状态）', () => {
+  const draft = stateFact({ factId: 'st-draft', status: 'DRAFT', confirmedBy: null, confirmedAt: null })
+  const result = deriveOperatingState({ equipmentId: 'eq-1', window: W2, facts: [draft] })
+  assert(result.intervals[0].state === 'UNKNOWN', `DRAFT 应为 UNKNOWN，实际 ${result.intervals[0].state}`)
+  assert(/未确认/.test(result.intervals[0].reason), `原因：${result.intervals[0].reason}`)
+  return 'DRAFT → UNKNOWN（不得视为运行）'
+})
+
+await scenario('W2', 'W2-6', '缺口相交 / 陈旧 → UNKNOWN（不虚构完整区间）', () => {
+  const gapResult = deriveOperatingState({
+    equipmentId: 'eq-1',
+    window: W2,
+    facts: [stateFact()],
+    gaps: [{ fromAt: T + 600_000, toAt: T + 1_200_000 }],
+  })
+  const gapInterval = gapResult.intervals.find((i) => i.startAt === T + 600_000)
+  assert(gapInterval !== undefined && gapInterval.state === 'UNKNOWN', '缺口区间应为 UNKNOWN')
+  assert(gapInterval?.completeness === 'incomplete', `完整度 ${String(gapInterval?.completeness)}`)
+  const staleResult = deriveOperatingState({
+    equipmentId: 'eq-1',
+    window: W2,
+    facts: [stateFact({ effectiveTo: null, recordedAt: T, confirmedAt: T })],
+    staleAfterMs: 60_000,
+  })
+  assert(staleResult.intervals.some((i) => i.source === 'STALE'), '陈旧状态应标记 STALE')
+  return '缺口 → incomplete/UNKNOWN；陈旧 → STALE/UNKNOWN'
+})
+
+/* ================================================================== */
+/* W2 · 停机候选与确认分离                                            */
+/* ================================================================== */
+
+await scenario('W2', 'W2-7', '状态派生停机候选：confirmed 恒为 false', () => {
+  const stopInterval = {
+    startAt: T + 600_000,
+    endAt: T + 1_200_000,
+    state: 'STOPPED' as const,
+    source: 'FACT' as const,
+    completeness: 'complete' as const,
+    evaluation: 'ok' as const,
+    factIds: ['st-stop'],
+    reason: '来源 PLC',
+  }
+  const candidates = deriveDowntimeCandidates([stopInterval])
+  assert(candidates.length === 1, `候选数 ${candidates.length}`)
+  assert(candidates[0].confirmed === false, '候选不得自动确认')
+  assert(candidates[0].durationMs === 600_000, `时长 ${candidates[0].durationMs}`)
+  const tooShort = deriveDowntimeCandidates([{ ...stopInterval, endAt: T + 600_100 }])
+  assert(tooShort.length === 0, '过短区间不应成为候选')
+  return '候选 confirmed=false；低于阈值不产生候选'
+})
+
+await scenario('W2', 'W2-8', '候选不自动升级；无确认事实时 confirmed 为空', () => {
+  const candidates = deriveDowntimeCandidates([
+    { startAt: T, endAt: T + 3_600_000, state: 'STOPPED', source: 'FACT', completeness: 'complete', evaluation: 'ok', factIds: ['st-x'], reason: 'x' },
+  ])
+  const resolution = resolveDowntime({ equipmentId: 'eq-1', candidates, facts: [], window: W2 })
+  assert(resolution.confirmed.length === 0, `不应有已确认停机，实际 ${resolution.confirmed.length}`)
+  assert(resolution.candidates.length === 1, '候选应保留')
+  return '长时候选也不会自动确认'
+})
+
+await scenario('W2', 'W2-9', '确认停机缺原因 → reasonRef=null / lossCategory=UNKNOWN（不自动故障）', () => {
+  const confirmedNoReason = fact({
+    factId: 'dt-1',
+    kind: 'downtime.event',
+    payload: { reasonRef: null, lossCategory: 'UNPLANNED' },
+    effectiveFrom: T,
+    effectiveTo: T + 600_000,
+  })
+  const resolution = resolveDowntime({ equipmentId: 'eq-1', candidates: [], facts: [confirmedNoReason], window: W2 })
+  assert(resolution.confirmed.length === 1, '应识别 1 条已确认停机')
+  assert(resolution.confirmed[0].reasonRef === null, '原因应为 null')
+  assert(resolution.confirmed[0].lossCategory === 'UNKNOWN', `损失类别应 UNKNOWN，实际 ${resolution.confirmed[0].lossCategory}`)
+  return '无原因 → null + UNKNOWN（不猜测故障）'
+})
+
+await scenario('W2', 'W2-10', '已确认停机与 RUNNING 冲突 → 保留双方证据', () => {
+  const downtimeFact = fact({
+    factId: 'dt-conflict',
+    kind: 'downtime.event',
+    payload: { reasonRef: 'R-PLAN', lossCategory: 'PLANNED' },
+    effectiveFrom: T,
+    effectiveTo: T + 600_000,
+  })
+  const stateIntervals = deriveOperatingState({ equipmentId: 'eq-1', window: W2, facts: [stateFact()] }).intervals
+  const resolution = resolveDowntime({
+    equipmentId: 'eq-1',
+    candidates: [],
+    facts: [downtimeFact],
+    stateIntervals,
+    window: W2,
+  })
+  assert(resolution.conflicts.length === 1, `冲突数 ${resolution.conflicts.length} ≠ 1`)
+  assert(resolution.conflicts[0].downtimeFactIds.includes('dt-conflict'), '冲突证据缺失')
+  assert(resolution.confirmed.length === 1, '冲突时不得丢弃已确认停机')
+  return '停机 vs RUNNING → 冲突证据保留（不静默择一）'
+})
+
+await scenario('W2', 'W2-11', '两条停机重叠且原因不同 → 未裁决 / 策略裁决', () => {
+  const a = fact({ factId: 'dt-a', kind: 'downtime.event', payload: { reasonRef: 'R-1', lossCategory: 'UNPLANNED' }, effectiveFrom: T, effectiveTo: T + 600_000, source: 'MANUAL' })
+  const b = fact({ factId: 'dt-b', kind: 'downtime.event', payload: { reasonRef: 'R-2', lossCategory: 'PLANNED' }, effectiveFrom: T + 300_000, effectiveTo: T + 900_000, source: 'MES' })
+  const unresolved = resolveDowntime({ equipmentId: 'eq-1', candidates: [], facts: [a, b], window: W2 })
+  assert(unresolved.unresolved.length === 1, `未裁决数 ${unresolved.unresolved.length}`)
+  assert(unresolved.confirmed.length === 0, '未裁决时不得发布停机事实')
+  const policy: PolicyType = {
+    policyId: 'policy-dt',
+    version: 'v1',
+    approvedBy: 'plant-owner',
+    approvedAt: T,
+    status: 'APPROVED',
+    scope: { kinds: ['downtime.event'], equipmentIds: ['eq-1'] },
+    precedence: [
+      { source: 'MES', rank: 10 },
+      { source: 'MANUAL', rank: 5 },
+    ],
+  }
+  const resolved = resolveDowntime({ equipmentId: 'eq-1', candidates: [], facts: [a, b], window: W2, policy })
+  assert(resolved.confirmed.length === 1 && resolved.confirmed[0].factIds.includes('dt-b'), '应按策略采纳 MES')
+  return '重叠停机：未裁决 → 空；批准策略 → MES 胜出'
+})
+
+/* ================================================================== */
+/* W2 · 班次 / 休息 / 计划停机                                        */
+/* ================================================================== */
+
+const dayShift: ShiftTemplateInput = {
+  templateId: 'tpl-day',
+  code: 'DAY',
+  name: '白班',
+  timezone: 'Asia/Shanghai',
+  startTime: '08:00',
+  endTime: '20:00',
+  breaks: [{ start: '12:00', end: '12:30', label: '午休' }],
+}
+
+const nightShift: ShiftTemplateInput = {
+  templateId: 'tpl-night',
+  code: 'NIGHT',
+  name: '夜班',
+  timezone: 'Asia/Shanghai',
+  startTime: '20:00',
+  endTime: '08:00',
+  breaks: [],
+}
+
+const DAY0 = Date.UTC(2026, 0, 5) // 2026-01-05T00:00Z
+const TZ = 480 // Asia/Shanghai (UTC+8)
+
+await scenario('W2', 'W2-12', '班次半开区间与跨午夜（+24h）', () => {
+  const day = materializeOccurrence({ template: dayShift, scopeId: 'line-1', dayEpochMs: DAY0, timezoneOffsetMinutes: TZ })
+  assert(day.endAt - day.startAt === 12 * 3_600_000, `白班时长 ${day.endAt - day.startAt}`)
+  assert(day.crossesMidnight === false, '白班不应跨午夜')
+  const night = materializeOccurrence({ template: nightShift, scopeId: 'line-1', dayEpochMs: DAY0, timezoneOffsetMinutes: TZ })
+  assert(night.crossesMidnight === true, '夜班应跨午夜')
+  assert(night.endAt - night.startAt === 12 * 3_600_000, `夜班时长 ${night.endAt - night.startAt}`)
+  assert(night.endAt > night.startAt, '跨午夜后端点必须大于起点（半开区间）')
+  return `白班 ${day.endAt - day.startAt}ms；夜班跨午夜 ${night.endAt - night.startAt}ms`
+})
+
+await scenario('W2', 'W2-13', '计划生产时间 = 班次 − 休息 − 已确认计划停机', () => {
+  const day = materializeOccurrence({ template: dayShift, scopeId: 'line-1', dayEpochMs: DAY0, timezoneOffsetMinutes: TZ })
+  const window = { from: day.startAt, to: day.endAt }
+  const noStops = plannedProduction({ window, occurrences: [day], plannedStops: [], scopeId: 'line-1' })
+  assert(noStops.plannedProductionMs === 12 * 3_600_000 - 30 * 60_000, `扣休息后 ${noStops.plannedProductionMs}`)
+  const confirmedStop = { stopId: 'ps-1', scopeId: 'line-1', fromAt: day.startAt, toAt: day.startAt + 3_600_000, reasonRef: 'R-PLAN', confirmed: true }
+  const withStop = plannedProduction({ window, occurrences: [day], plannedStops: [confirmedStop], scopeId: 'line-1' })
+  assert(withStop.plannedProductionMs === noStops.plannedProductionMs - 3_600_000, `扣停工后 ${withStop.plannedProductionMs}`)
+  const draftStop = { ...confirmedStop, stopId: 'ps-draft', confirmed: false }
+  const withDraftStop = plannedProduction({ window, occurrences: [day], plannedStops: [draftStop], scopeId: 'line-1' })
+  assert(withDraftStop.plannedProductionMs === noStops.plannedProductionMs, '未确认计划停机不得扣除')
+  assert(withDraftStop.diagnostics.some((d) => d.code === 'PLANNED_STOP_UNCONFIRMED'), '缺少未确认提示')
+  return `扣休息 ${noStops.plannedProductionMs}ms；扣停工 ${withStop.plannedProductionMs}ms；未确认不扣`
+})
+
+await scenario('W2', 'W2-14', '班次/计划停机重叠必须暴露（不静默合并）', () => {
+  const day1 = materializeOccurrence({ template: dayShift, scopeId: 'line-1', dayEpochMs: DAY0, timezoneOffsetMinutes: TZ })
+  const day2 = materializeOccurrence({ template: dayShift, scopeId: 'line-1', dayEpochMs: DAY0, timezoneOffsetMinutes: TZ })
+  const shiftOverlap = detectOccurrenceOverlaps([{ ...day1, occurrenceId: 'o1' }, { ...day2, occurrenceId: 'o2' }])
+  assert(shiftOverlap.length === 1, `班次重叠数 ${shiftOverlap.length}`)
+  const stops = [
+    { stopId: 'ps-a', scopeId: 'line-1', fromAt: day1.startAt, toAt: day1.startAt + 3_600_000, reasonRef: 'R1', confirmed: true },
+    { stopId: 'ps-b', scopeId: 'line-1', fromAt: day1.startAt + 1_800_000, toAt: day1.startAt + 5_400_000, reasonRef: 'R2', confirmed: true },
+  ]
+  const stopOverlap = detectPlannedStopOverlaps(stops)
+  assert(stopOverlap.length === 1, `停工重叠数 ${stopOverlap.length}`)
+  assert(stopOverlap[0].reason.includes('重叠'), '重叠原因缺失')
+  return '班次重叠与计划停机重叠均被显式报告'
+})
+
+await scenario('W2', 'W2-15', '窗口裁剪：部分覆盖与零计划时间告警', () => {
+  const day = materializeOccurrence({ template: dayShift, scopeId: 'line-1', dayEpochMs: DAY0, timezoneOffsetMinutes: TZ })
+  const halfWindow = { from: day.startAt + 6 * 3_600_000, to: day.endAt }
+  const clipped = plannedProduction({ window: halfWindow, occurrences: [day], plannedStops: [], scopeId: 'line-1' })
+  assert(clipped.plannedProductionMs === 6 * 3_600_000, `裁剪后 ${clipped.plannedProductionMs}`)
+  const emptyWindow = { from: day.endAt, to: day.endAt + 3_600_000 }
+  const empty = plannedProduction({ window: emptyWindow, occurrences: [day], plannedStops: [], scopeId: 'line-1' })
+  assert(empty.plannedProductionMs === 0, '窗口外应为 0')
+  assert(empty.diagnostics.some((d) => d.code === 'PLANNED_TIME_ZERO'), '零计划时间应有告警（不得据此算 Availability）')
+  return '部分覆盖正确裁剪；零计划时间产生告警'
 })
 
 /* ------------------------------------------------------------------ */

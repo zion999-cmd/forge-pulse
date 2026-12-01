@@ -1,6 +1,12 @@
 /**
- * P010 · 标准设备运营与业务事实（W1 契约层）
+ * P010 · 标准设备运营与业务事实
  *
- * 仅契约与纯函数校验；不含数据库、OEE 计算、状态机或能力网关（后续工作包）。
+ * W1：业务事实与身份契约（facts）
+ * W2：设备运营状态、停机事件/原因、班次与计划停机（operatingState / downtime / schedule）
+ *
+ * 仍为纯 TS：不含数据库、OEE 计算（W4）或能力网关（W6）。
  */
 export * from './facts'
+export * from './operatingState'
+export * from './downtime'
+export * from './schedule'
