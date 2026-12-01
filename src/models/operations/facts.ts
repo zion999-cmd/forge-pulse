@@ -479,13 +479,49 @@ export interface OverlapEntry {
   }
 }
 
-function businessKeyOf(fact: BusinessFactEnvelope): string | null {
+/**
+ * R05：按 `FactKind` 定义**可比较业务身份**（组合字段），不再"取第一个非空字段"。
+ *  - `fields`：参与身份比较的字段（组合键，含 null 占位）；
+ *  - `required`：必须全部存在的字段；任一缺失 → 身份不完整，**不得比较**（不能凭巧合字段决定权威）。
+ */
+export const FACT_BUSINESS_IDENTITY: Partial<Record<FactKind, { fields: readonly string[]; required: readonly string[] }>> = {
+  'production.context': { fields: ['workOrderRef', 'productRef'], required: ['workOrderRef', 'productRef'] },
+  'ideal.cycle': { fields: ['productRef', 'moldRef'], required: ['productRef'] },
+  'shift.template': { fields: ['code'], required: ['code'] },
+  'shift.occurrence': { fields: ['shiftId', 'lineId'], required: ['shiftId'] },
+  'planned.stop': { fields: ['lineId', 'reasonRef'], required: ['lineId'] },
+  'downtime.reason': { fields: ['reasonCode'], required: ['reasonCode'] },
+  'downtime.event': { fields: ['reasonRef'], required: [] },
+  'operating.state': { fields: [], required: [] },
+  'production.count': { fields: ['countSlotId', 'unit'], required: [] },
+  'quality.count': { fields: ['countSlotId'], required: [] },
+}
+
+export interface BusinessIdentity {
+  kind: FactKind
+  /** 完整身份键（规范化字符串）；身份不完整时为 null */
+  key: string | null
+  fields: readonly string[]
+  missing: readonly string[]
+}
+
+/** 计算某事实的业务身份（不比较、不裁决，只做身份构造） */
+export function businessIdentityOf(fact: BusinessFactEnvelope): BusinessIdentity {
+  const spec = FACT_BUSINESS_IDENTITY[fact.kind]
+  if (!spec || spec.fields.length === 0) return { kind: fact.kind, key: null, fields: [], missing: [] }
   const payload = fact.payload as Record<string, unknown>
-  for (const key of ['businessKey', 'productRef', 'workOrderRef', 'lineId', 'shiftId', 'contextId'] as const) {
-    const value = payload[key]
-    if (typeof value === 'string' && value.trim().length > 0) return value
+  const read = (field: string): string | null => {
+    const value = payload[field]
+    return typeof value === 'string' && value.trim().length > 0 ? value : null
   }
-  return null
+  const missing = spec.required.filter((field) => read(field) === null)
+  const values = Object.fromEntries(spec.fields.map((field) => [field, read(field)]))
+  return {
+    kind: fact.kind,
+    key: missing.length > 0 ? null : canonicalStringify(values),
+    fields: spec.fields,
+    missing,
+  }
 }
 
 function valueOf(fact: BusinessFactEnvelope): string {
@@ -498,17 +534,21 @@ function valueOf(fact: BusinessFactEnvelope): string {
   return canonicalStringify(payload)
 }
 
+/**
+ * R04：策略授权校验闭环。
+ * 只有**通过 validateConflictPolicy()**、`status=APPROVED`、批准主体/时间有效、
+ * 且作用域命中的策略才可以裁决；不完整/非法的策略一律不得取得权威。
+ */
 function policyApplies(
   policy: ConflictPolicy | null,
   kind: FactKind,
   equipmentId: string,
 ): policy is ConflictPolicy {
-  return (
-    policy !== null &&
-    policy.status === 'APPROVED' &&
-    policy.scope.kinds.includes(kind) &&
-    policy.scope.equipmentIds.includes(equipmentId)
-  )
+  if (policy === null) return false
+  if (!validateConflictPolicy(policy).ok) return false
+  if (policy.status !== 'APPROVED') return false
+  if (!isNonEmpty(policy.approvedBy) || !isFiniteNumber(policy.approvedAt)) return false
+  return policy.scope.kinds.includes(kind) && policy.scope.equipmentIds.includes(equipmentId)
 }
 
 function rankOf(policy: ConflictPolicy, source: FactSource): number {
@@ -551,16 +591,28 @@ export function classifyOverlaps(
         continue
       }
 
-      // 2) 配置类：业务身份不同 → 不可比较（可并存）
+      // 2) 配置类：按业务身份比较（R05）
       if (CONFIG_KINDS.has(a.kind)) {
-        const keyA = businessKeyOf(a)
-        const keyB = businessKeyOf(b)
-        if (keyA !== null && keyB !== null && keyA !== keyB) {
+        const identityA = businessIdentityOf(a)
+        const identityB = businessIdentityOf(b)
+        // 身份不完整 → 不得比较（禁止凭巧合字段决定权威）
+        if (identityA.key === null || identityB.key === null) {
+          const missing = [...new Set([...identityA.missing, ...identityB.missing])]
           entries.push({
             ...base,
             state: 'NOT_COMPARABLE',
-            reason: `业务身份不同（${keyA} vs ${keyB}），不构成冲突`,
-            basis: { rule: 'NOT_COMPARABLE', businessKey: `${keyA}|${keyB}` },
+            reason: `业务身份不完整（缺少 ${missing.join('/') || '必要字段'}），无法比较`,
+            basis: { rule: 'NOT_COMPARABLE', businessKey: null },
+          })
+          continue
+        }
+        // 不同业务对象（如不同工单/产品/班次）→ 不可比较，可并存
+        if (identityA.key !== identityB.key) {
+          entries.push({
+            ...base,
+            state: 'NOT_COMPARABLE',
+            reason: `业务身份不同（${identityA.key} vs ${identityB.key}），不构成冲突`,
+            basis: { rule: 'NOT_COMPARABLE', businessKey: `${identityA.key}|${identityB.key}` },
           })
           continue
         }

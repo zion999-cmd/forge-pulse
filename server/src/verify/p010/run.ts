@@ -389,6 +389,101 @@ await scenario('W1', 'W1-17', '权限作用域：越权设备/事实类型被拒
   return '设备作用域 + 事实类型作用域均生效'
 })
 
+await scenario('W1', 'W1-18', 'R04 策略授权闭环：批准信息不完整/非法策略不得裁决', () => {
+  const manual = fact({ factId: 'r04-manual', kind: 'operating.state', payload: { state: 'RUNNING' }, source: 'MANUAL', sourceRef: 'op' })
+  const plc = fact({ factId: 'r04-plc', kind: 'operating.state', payload: { state: 'STOPPED' }, source: 'PLC', sourceRef: 'plc' })
+  const basePolicy: ConflictPolicy = {
+    policyId: 'policy-r04',
+    version: 'v1',
+    approvedBy: 'plant-owner',
+    approvedAt: T,
+    status: 'APPROVED',
+    scope: { kinds: ['operating.state'], equipmentIds: ['eq-1'] },
+    precedence: [
+      { source: 'PLC', rank: 10 },
+      { source: 'MANUAL', rank: 5 },
+    ],
+  }
+  // 合法策略可裁决（对照）
+  assert(classifyOverlaps([manual, plc], basePolicy)[0].state === 'POLICY_RESOLVED', '合法策略应裁决')
+
+  const invalidCases: { label: string; policy: ConflictPolicy }[] = [
+    { label: 'approvedBy 缺失', policy: { ...basePolicy, approvedBy: null } },
+    { label: 'approvedAt 缺失', policy: { ...basePolicy, approvedAt: null } },
+    { label: 'precedence 为空', policy: { ...basePolicy, precedence: [] } },
+    { label: 'precedence.rank 非有限数值', policy: { ...basePolicy, precedence: [{ source: 'PLC', rank: Number.NaN }, { source: 'MANUAL', rank: 5 }] } },
+    { label: 'precedence 含未知来源', policy: { ...basePolicy, precedence: [{ source: 'FAKE' as never, rank: 9 }, { source: 'MANUAL', rank: 5 }] } },
+    { label: 'scope 未包含该 kind', policy: { ...basePolicy, scope: { kinds: ['production.count'], equipmentIds: ['eq-1'] } } },
+  ]
+  for (const item of invalidCases) {
+    // scope 未命中属"结构合法但不适用"，其余为结构非法 → 两者都不得裁决
+    if (item.label !== 'scope 未包含该 kind') {
+      assert(!validateConflictPolicy(item.policy).ok, `${item.label} 应被 validateConflictPolicy 拒绝`)
+    }
+    const result = classifyOverlaps([manual, plc], item.policy)
+    assert(result[0].state === 'UNRESOLVED_CONFLICT', `${item.label} 不得裁决，实际 ${result[0].state}`)
+    assert(result[0].winnerFactId === undefined, `${item.label} 不得产生权威事实`)
+  }
+  return `合法策略裁决；${invalidCases.length} 类非法/不完整策略均不得裁决`
+})
+
+await scenario('W1', 'W1-19', 'R05 业务身份：不同工单同产品不可比较；身份缺失不裁决', () => {
+  const approvedPolicy: ConflictPolicy = {
+    policyId: 'policy-r05',
+    version: 'v1',
+    approvedBy: 'plant-owner',
+    approvedAt: T,
+    status: 'APPROVED',
+    scope: { kinds: ['production.context', 'ideal.cycle'], equipmentIds: ['eq-1'] },
+    precedence: [
+      { source: 'MES', rank: 10 },
+      { source: 'MANUAL', rank: 5 },
+    ],
+  }
+  // 同产品不同工单 → 两个不同业务对象，不得误判为同一对象（更不能裁决）
+  const ctxWoA = fact({
+    factId: 'r05-wo-a',
+    kind: 'production.context',
+    payload: { workOrderRef: 'WO-A', productRef: 'P-1', plannedCycleMs: 1000 },
+    source: 'MANUAL',
+    sourceRef: 'wo-a',
+  })
+  const ctxWoB = fact({
+    factId: 'r05-wo-b',
+    kind: 'production.context',
+    payload: { workOrderRef: 'WO-B', productRef: 'P-1', plannedCycleMs: 1200 },
+    source: 'MES',
+    sourceRef: 'wo-b',
+  })
+  const sameProduct = classifyOverlaps([ctxWoA, ctxWoB], approvedPolicy)
+  assert(sameProduct[0].state === 'NOT_COMPARABLE', `不同工单应不可比较，实际 ${sameProduct[0].state}`)
+  assert(sameProduct[0].winnerFactId === undefined, '不可比较时不得产生权威')
+
+  // 身份缺失（缺 workOrderRef）→ 不得比较、不得裁决
+  const missingIdentity = fact({ factId: 'r05-no-wo', kind: 'production.context', payload: { productRef: 'P-1' }, source: 'MES', sourceRef: 'mes-x' })
+  const incomplete = classifyOverlaps([ctxWoA, missingIdentity], approvedPolicy)
+  assert(incomplete[0].state === 'NOT_COMPARABLE', `身份不完整应不可比较，实际 ${incomplete[0].state}`)
+  assert(/身份不完整/.test(incomplete[0].reason), `原因应说明身份不完整：${incomplete[0].reason}`)
+
+  // 同一工单 + 同一产品 → 才是同一业务对象（可裁决）
+  const sameWoMes = fact({
+    factId: 'r05-same-mes',
+    kind: 'production.context',
+    payload: { workOrderRef: 'WO-A', productRef: 'P-1', plannedCycleMs: 1200 },
+    source: 'MES',
+    sourceRef: 'mes-a',
+  })
+  const comparable = classifyOverlaps([ctxWoA, sameWoMes], approvedPolicy)
+  assert(comparable[0].state === 'POLICY_RESOLVED', `同工单同产品应可裁决，实际 ${comparable[0].state}`)
+  assert(comparable[0].winnerFactId === 'r05-same-mes', 'MES rank 更高应胜出')
+
+  // 节拍：不同产品 → 不可比较
+  const cycleP1 = fact({ factId: 'r05-c1', kind: 'ideal.cycle', payload: { productRef: 'P-1', idealCycleMs: 1000 }, source: 'MANUAL', sourceRef: 'a' })
+  const cycleP2 = fact({ factId: 'r05-c2', kind: 'ideal.cycle', payload: { productRef: 'P-2', idealCycleMs: 2000 }, source: 'MANUAL', sourceRef: 'b' })
+  assert(classifyOverlaps([cycleP1, cycleP2])[0].state === 'NOT_COMPARABLE', '不同产品节拍应不可比较')
+  return '不同工单同产品 → 不可比较；身份缺失 → 不可比较；同工单同产品 → 可裁决；不同产品节拍 → 不可比较'
+})
+
 /* ------------------------------------------------------------------ */
 /* 报告                                                              */
 /* ------------------------------------------------------------------ */
