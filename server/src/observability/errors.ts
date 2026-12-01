@@ -85,6 +85,7 @@ export const ERROR_CATALOG = {
   FACT_PREVIOUS_NOT_FOUND: { domain: 'business', retryable: false, affectsData: false, needsHuman: false, description: '声明的前驱事实不存在' },
   FACT_CHAIN_IDENTITY_MISMATCH: { domain: 'business', retryable: false, affectsData: false, needsHuman: true, description: '修订链改变了设备或事实类型（禁止借 replacesFactId 占有他设备链）' },
   FACT_WRITE_REQUIRES_TRANSACTION: { domain: 'business', retryable: false, affectsData: false, needsHuman: false, description: '事实写入未在受控事务内执行（编程错误，禁止绕过 withFactTransaction）' },
+  FACT_WRITE_INTEGRITY_FAILED: { domain: 'business', retryable: false, affectsData: true, needsHuman: true, description: '写入已发生但回读缺失/内容不一致（事务整体回滚，禁止半提交）' },
   FACT_CONTENT_TAMPERED: { domain: 'business', retryable: false, affectsData: true, needsHuman: true, description: '历史事实内容与固化摘要不一致（禁止静默信任）' },
 
   // 生命周期 / API

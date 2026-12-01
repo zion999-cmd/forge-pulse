@@ -735,6 +735,100 @@ await scenario('K', 'B2-16', 'F03 事实写入成功后 supersession 写入失�
 })
 
 /* ================================================================== */
+/* L · F04 写后完整性故障不得半提交                                    */
+/* ================================================================== */
+
+await scenario('L', 'B2-17', 'F04 写后回读内容不一致 → 抛 FACT_WRITE_INTEGRITY_FAILED、事实与 supersession 全回滚', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await clearAll()
+    const w1 = await submitInTx(db, { fact: fact() })
+    assert(w1.ok, `v1 失败：${w1.issues.map((i) => i.code).join(',')}`)
+    const factsBefore = await countFacts(db)
+    const supersBefore = await countSupersessions(db)
+
+    // 受控故障注入：INSERT 全部放行，但把**写后**对本次新事实的读取结果换成不一致内容
+    const targetFactId = 'b2-f04-2'
+    const wrapExecutor = (exec: SqlDatabase): SqlDatabase =>
+      new Proxy(exec, {
+        get(target, prop, receiver) {
+          if (prop === 'get') {
+            return async (sql: string, params?: unknown[]) => {
+              const row = await target.get<Record<string, unknown>>(sql, params)
+              // 只篡改"按 factId 读取本次新写入事实"的那次回读
+              if (row && typeof sql === 'string' && /FROM business_fact/.test(sql) && params?.[0] === targetFactId) {
+                return { ...row, payload_json: '{"quantity":999,"unit":"pcs","countSlotId":"S1"}' }
+              }
+              return row
+            }
+          }
+          if (prop === 'all') return async (sql: string, params?: unknown[]) => target.all(sql, params)
+          if (prop === 'run') return async (sql: string, params?: unknown[]) => target.run(sql, params)
+          const value = Reflect.get(target, prop, receiver)
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+      })
+
+    let threw: unknown = null
+    try {
+      await submitInTx(
+        db,
+        {
+          fact: fact({ factId: targetFactId, revision: 2, replacesFactId: 'b2-f1', payload: { quantity: 12, unit: 'pcs', countSlotId: 'S1' }, idempotencyKey: 'b2-f04-key-2' }),
+          expectedRevision: 1,
+        },
+        { wrapExecutor },
+      )
+    } catch (err) {
+      threw = err
+    }
+    assert(threw !== null, `${db.dialect}: 写后校验失败必须抛出异常（不得吞掉返回 ok=false）`)
+    const integrity = threw as { name?: string; code?: string; issues?: readonly { code: string }[] }
+    assert(integrity.name === 'FactIntegrityError', `${db.dialect}: 应抛 FactIntegrityError，实际 ${String(integrity.name)}`)
+    assert(integrity.code === 'FACT_WRITE_INTEGRITY_FAILED', `错误码应为 FACT_WRITE_INTEGRITY_FAILED，实际 ${String(integrity.code)}`)
+    assert(
+      integrity.issues?.some((issue) => issue.code === 'FACT_CONTENT_TAMPERED') === true,
+      '异常应携带 FACT_CONTENT_TAMPERED 明细',
+    )
+
+    // 关键：事实 INSERT 与 supersession INSERT 均已执行过，但事务必须整体回滚
+    assert((await countFacts(db)) === factsBefore, `${db.dialect}: 事实行必须回滚（${await countFacts(db)} ≠ ${factsBefore}）`)
+    assert((await countSupersessions(db)) === supersBefore, `${db.dialect}: supersession 必须回滚`)
+    const history = await repo.history(db, 'b2-f1')
+    assert(history.ok && history.entries.length === 1, `回滚后链应为 1 条，实际 ${history.entries.length}`)
+    assert(history.entries[0].supersededByRevision === null, '回滚后被取代标记不得残留')
+
+    // 原链仍可继续修订（无半提交残留）
+    const retry = await submitInTx(db, {
+      fact: fact({ factId: 'b2-f04-recover', revision: 2, replacesFactId: 'b2-f1', payload: { quantity: 12, unit: 'pcs', countSlotId: 'S1' }, idempotencyKey: 'b2-f04-recover-key' }),
+      expectedRevision: 1,
+    })
+    assert(retry.ok && retry.revision === 2, `回滚后重试应成功：${retry.issues.map((i) => i.code).join(',')}`)
+  }
+  return '双方言：写后回读不一致 → FactIntegrityError(FACT_WRITE_INTEGRITY_FAILED)，事实+supersession 全回滚，链可继续修订'
+})
+
+await scenario('L', 'B2-18', 'F04 静态边界：submit() 写入发生后的路径不得 return ok:false', async () => {
+  const source = readFileSync(resolve(ROOT, 'server/src/business/factRepository.ts'), 'utf8')
+  // 只截取 submit() 方法体（到下一个方法声明为止），避免误伤只读方法（它们不写库、可安全返回 ok:false）
+  const submitStart = source.indexOf('async submit(')
+  const submitEnd = source.indexOf('/* ---------------- 写入辅助', submitStart) // submit() 方法体的下边界（后续为私有辅助/只读方法）
+  assert(submitStart >= 0 && submitEnd > submitStart, '未定位 submit() 方法体')
+  const submitBody = source.slice(submitStart, submitEnd)
+  const marker = '// 7) supersession 元数据'
+  const markerIndex = submitBody.indexOf(marker)
+  assert(markerIndex > 0, '未找到"写入已发生"的分界标记')
+  const beforeWrites = submitBody.slice(0, markerIndex)
+  const afterWrites = submitBody.slice(markerIndex)
+  // 写入前：仍允许返回业务错误结果（未产生任何写入）
+  assert(/return fail\(|return \{ ok: false/.test(beforeWrites), '写入前拒绝路径应返回业务错误结果')
+  // 写入后：不得出现 ok:false 的正常返回（否则事务会正常提交 → 半提交）
+  const badReturns = [...afterWrites.matchAll(/return\s*\{\s*\n?\s*ok:\s*false/g)]
+  assert(badReturns.length === 0, `submit() 写入后的路径仍存在 return ok:false（会半提交）：${badReturns.length} 处`)
+  assert(/throw new FactIntegrityError/.test(afterWrites), '写入后缺少 FactIntegrityError 抛出')
+  return 'submit() 写入后 0 处 return ok:false（完整性故障一律抛 FactIntegrityError）；写入前拒绝仍返回业务错误'
+})
+
+/* ================================================================== */
 /* 报告                                                               */
 /* ================================================================== */
 
@@ -777,6 +871,17 @@ writeFileSync(
 | **F01 当前版本下推查询** | \`query()\` 的 \`currentOnly\` 用 \`NOT EXISTS (SELECT 1 FROM business_fact_supersession s WHERE s.fact_id = f.fact_id)\` **下推到 SQL**，\`LIMIT\` 作用于最终结果集；\`history()\` 与 \`query()\` 的 supersession 查询均**带范围谓词**（链内 / 本次返回的 factId 集合），不再全表扫描。B2-14 用 211 个 revision 证明 current-only 仍命中唯一 v211 |
 | **F02 修订链身份** | 修订时必须与前驱同 \`equipmentId\` 且同 \`kind\`，否则 \`FACT_CHAIN_IDENTITY_MISMATCH\`（\`path=equipmentId\`/\`kind\`），**不产生新 revision 或 supersession**；他设备的**独立新事实**（\`revision=1\`）仍可提交。B2-6 已由"跨设备正例"改为拒绝反例 |
 | **F03 事务原子性** | 写入仅接受 \`withFactTransaction()\` 创建的**受控句柄**（模块私有 brand + 结算状态）：类型层禁止直接传 \`SqlDatabase\`，运行层直接抛 \`FACT_WRITE_REQUIRES_TRANSACTION\`；B4 审计可与事实/supersession 同事务加入。B2-15 验证非受控与已结算句柄被拒；B2-16 用执行器包装在**事实已插入后**令 supersession 写入失败 → 异常上抛、两表全回滚、原链仍可继续修订（不吞异常、不返回 ok=false） |
+
+## 复审整改（F04）
+
+| 项 | 问题 | 修正 |
+| --- | --- | --- |
+| **F04 写后校验失败导致半提交** | \`submit()\` 在 \`business_fact\`/\`business_fact_supersession\` 已插入后，若写后回读缺失、Envelope 校验失败或 \`contentDigest\` 不一致，会走 \`return { ok: false }\` 正常结束 → \`withFactTransaction()\` 正常 **COMMIT**，形成"事实已落库但调用方被告知失败"的半提交 | 划清边界：**写入前**（\`inserted === false\` 及之前）的业务拒绝仍返回 \`ok:false\`（未产生任何写入）；**写入后**一律 \`throw new FactIntegrityError(...)\`（\`code=FACT_WRITE_INTEGRITY_FAILED\`，携带 \`FACT_CONTENT_TAMPERED\` 明细），由 \`withFactTransaction()\` 整体回滚。异常**不吞、不改写** |
+
+| 组 | 编号 | 内容 | 结果 |
+| --- | --- | --- | --- |
+| L | **B2-17** | **F04** 受控注入：INSERT 全部成功、写后对该新事实的回读内容被替换为不一致值 → 抛 \`FactIntegrityError(FACT_WRITE_INTEGRITY_FAILED)\`，事实与 supersession 全回滚，链仍 1 条且可继续修订（PG/SQLite 各一遍） | PASS |
+| L | **B2-18** | **F04** 静态边界：写入发生后的代码段不得出现 \`return ok:false\`，且必须有 \`throw new FactIntegrityError\`；写入前拒绝仍返回业务错误 | PASS |
 
 ## 事务边界
 

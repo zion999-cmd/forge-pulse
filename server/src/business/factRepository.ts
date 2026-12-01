@@ -55,6 +55,22 @@ export class FactWriteContractError extends Error {
   }
 }
 
+/**
+ * **写后完整性故障（F04）**：业务 SQL 已产生写入之后发现回读缺失/内容不一致时必须抛出，
+ * 让 `withFactTransaction()` 整体回滚。**绝不允许**用 `return ok:false` 正常结束事务
+ * （那会导致"事实已落库但调用方被告知失败"的半提交）。
+ */
+export class FactIntegrityError extends Error {
+  readonly code: 'FACT_WRITE_INTEGRITY_FAILED'
+  readonly issues: readonly FactStoreIssue[]
+  constructor(message: string, issues: readonly FactStoreIssue[] = []) {
+    super(message)
+    this.name = 'FactIntegrityError'
+    this.code = 'FACT_WRITE_INTEGRITY_FAILED'
+    this.issues = issues
+  }
+}
+
 export interface FactStoreIssue {
   code: FactStoreErrorCode
   path: string
@@ -378,6 +394,8 @@ export class BusinessFactRepository {
     }
 
     // 6) 插入（不使用显式冲突目标：由数据库唯一约束做最终保护，失败后回读精确归类）
+    // ── 分界点：`inserted === false` 之前的所有失败都属于"未产生写入的业务拒绝"（返回 ok:false 安全）；
+    //    一旦插入成功（inserted === true），后续任何失败都必须抛出 FactIntegrityError 以整体回滚。
     const inserted = await this.insertRow(exec, {
       rootFactId,
       fact: input.fact,
@@ -431,10 +449,19 @@ export class BusinessFactRepository {
       )
     }
 
+    // F04：**写入已发生**。此后任何完整性异常都必须抛出（触发整体回滚），不得返回 ok:false
     const stored = await this.selectByFactId(exec, input.fact.factId)
-    const verified = stored ? await this.verifyRow(exec, stored) : null
-    if (!verified || !verified.ok) {
-      return { ok: false, fact: null, idempotentReplay: false, rootFactId: null, revision: null, supersededFactId: null, issues: verified?.issues ?? [{ code: 'FACT_CONTENT_TAMPERED', path: 'factId', message: '写入后回读校验失败' }] }
+    if (!stored) {
+      throw new FactIntegrityError(`写入后回读缺失：factId ${input.fact.factId} 未查到（事务必须回滚）`, [
+        { code: 'FACT_CONTENT_TAMPERED', path: 'factId', message: '写入后回读缺失' },
+      ])
+    }
+    const verified = await this.verifyRow(exec, stored)
+    if (!verified.ok) {
+      throw new FactIntegrityError(
+        `写入后内容校验失败：${verified.issues.map((issue) => `${issue.code}@${issue.path}`).join(',')}（事务必须回滚）`,
+        verified.issues,
+      )
     }
     return {
       ok: true,
