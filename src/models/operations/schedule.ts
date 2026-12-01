@@ -35,6 +35,8 @@ export interface ShiftOccurrence {
   startAt: number
   endAt: number
   breaks: readonly { from: number; to: number; label: string }[]
+  /** 不在本班次区间内（非法配置）：不参与扣除，必须显式报告 */
+  invalidBreaks: readonly { start: string; end: string; label: string; reason: string }[]
   crossesMidnight: boolean
 }
 
@@ -49,6 +51,8 @@ export interface PlannedStop {
 }
 
 export interface PlannedProductionResult {
+  /** F02：班次重叠等不可计算情形为 false；此时 `plannedProductionMs` 恒为 0，不得当作有效分母 */
+  computable: boolean
   plannedProductionMs: number
   /** 有效生产区间（已扣除休息与计划停机，且裁剪到查询窗口） */
   segments: readonly { from: number; to: number }[]
@@ -81,6 +85,14 @@ function localDayStart(dayEpochMs: number, timezoneOffsetMinutes: number): numbe
 /**
  * 物化某个本地日の班次实例（半开区间）。
  * 跨午夜：`endAt = startAt + (24h - start + end)`。
+ *
+ * **休息的日归属**：休息按**绝对时间**落位，必须与班次区间相交。
+ * 对 20:00–次日 08:00 的夜班，模板里的 `01:00–01:30` 属于**次日**凌晨，
+ * 因此候选位置为 `day + 01:00`（班次前，非法）与 `day + 1d + 01:00`（班次内，正确），
+ * 取与班次相交的那个；两个候选都不相交 → 记入 `invalidBreaks` 并报告，不静默丢弃。
+ *
+ * **时区边界**：本函数使用**固定 UTC offset**（`timezoneOffsetMinutes`），
+ * 适用于无夏令时的时区或固定班次口径；**不支持 DST 跳变**（不声称全时区正确）。
  */
 export function materializeOccurrence(input: {
   template: ShiftTemplateInput
@@ -95,13 +107,28 @@ export function materializeOccurrence(input: {
   const durationMin = crossesMidnight ? 24 * 60 - startMin + endMin : endMin - startMin
   const startAt = dayStart + startMin * 60_000
   const endAt = startAt + durationMin * 60_000
-  const breaks = input.template.breaks.map((item) => {
+  const breaks: { from: number; to: number; label: string }[] = []
+  const invalidBreaks: { start: string; end: string; label: string; reason: string }[] = []
+
+  for (const item of input.template.breaks) {
     const bStart = parseHHMM(item.start)
     const bEnd = parseHHMM(item.end)
-    const from = dayStart + bStart * 60_000
-    const to = bEnd > bStart ? dayStart + bEnd * 60_000 : dayStart + (24 * 60) * 60_000 + bEnd * 60_000
-    return { from, to, label: item.label }
-  })
+    const durationMs = (bEnd > bStart ? bEnd - bStart : 24 * 60 - bStart + bEnd) * 60_000
+    // 同一 HH:mm 可能位于本地日起点或次日高点（跨午夜班次）：取**与班次区间相交**的那个
+    const candidates = [dayStart + bStart * 60_000, dayStart + 24 * 60 * 60_000 + bStart * 60_000]
+    const placed = candidates.find((from) => from < endAt && from + durationMs > startAt)
+    if (placed === undefined) {
+      invalidBreaks.push({
+        start: item.start,
+        end: item.end,
+        label: item.label,
+        reason: `休息 ${item.start}-${item.end} 不在班次区间内（班次 ${input.template.startTime}-${input.template.endTime}）`,
+      })
+      continue
+    }
+    breaks.push({ from: placed, to: placed + durationMs, label: item.label })
+  }
+
   return {
     occurrenceId: `${input.template.templateId}|${input.scopeId}|${startAt}`,
     templateId: input.template.templateId,
@@ -109,6 +136,7 @@ export function materializeOccurrence(input: {
     startAt,
     endAt,
     breaks,
+    invalidBreaks,
     crossesMidnight,
   }
 }
@@ -200,6 +228,38 @@ export function plannedProduction(input: {
   scopeId: string
 }): PlannedProductionResult {
   const diagnostics: { code: string; at: number; message: string }[] = []
+
+  // F02：同一作用域内班次重叠 → 拒绝累计（否则可能出现"计划生产时间 > 查询窗口"）
+  const scopeOccurrences = input.occurrences.filter((occurrence) => occurrence.scopeId === input.scopeId)
+  const overlaps = detectOccurrenceOverlaps(scopeOccurrences)
+  if (overlaps.length > 0) {
+    for (const overlap of overlaps) {
+      diagnostics.push({
+        code: 'SHIFT_OVERLAP',
+        at: input.window.from,
+        message: `${overlap.reason}；计划生产时间不可计算（不得静默累计重叠班次）`,
+      })
+    }
+    return {
+      computable: false,
+      plannedProductionMs: 0,
+      segments: [],
+      excluded: { breaks: [], plannedStops: [] },
+      diagnostics,
+    }
+  }
+
+  // 非法休息（不在班次内）只报告，不参与扣除
+  for (const occurrence of scopeOccurrences) {
+    for (const invalid of occurrence.invalidBreaks) {
+      diagnostics.push({
+        code: 'INVALID_BREAK_OUTSIDE_SHIFT',
+        at: occurrence.startAt,
+        message: `班次 ${occurrence.occurrenceId}：${invalid.reason}；该休息不参与扣除`,
+      })
+    }
+  }
+
   const shifts = input.occurrences
     .filter((occurrence) => occurrence.scopeId === input.scopeId)
     .map((occurrence) => ({
@@ -245,6 +305,7 @@ export function plannedProduction(input: {
   }
 
   return {
+    computable: plannedProductionMs > 0,
     plannedProductionMs,
     segments,
     excluded: {

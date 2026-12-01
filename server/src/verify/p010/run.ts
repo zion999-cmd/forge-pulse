@@ -769,6 +769,64 @@ await scenario('W2', 'W2-15', '窗口裁剪：部分覆盖与零计划时间告�
   return '部分覆盖正确裁剪；零计划时间产生告警'
 })
 
+await scenario('W2', 'W2-16', 'F01 跨午夜夜班的休息归属次日凌晨', () => {
+  const nightWithBreak: ShiftTemplateInput = {
+    ...nightShift,
+    breaks: [{ start: '01:00', end: '01:30', label: '夜宵' }],
+  }
+  const night = materializeOccurrence({ template: nightWithBreak, scopeId: 'line-1', dayEpochMs: DAY0, timezoneOffsetMinutes: TZ })
+  assert(night.crossesMidnight, '夜班应跨午夜')
+  assert(night.breaks.length === 1, `休息数 ${night.breaks.length} ≠ 1`)
+  const brk = night.breaks[0]
+
+  // 1) 绝对时间：次日 01:00–01:30（本地 UTC+8）
+  const expectedFrom = Date.UTC(2026, 0, 6, 1, 0) - TZ * 60_000
+  assert(brk.from === expectedFrom, `休息起点 ${new Date(brk.from).toISOString()} ≠ 次日 01:00`)
+  assert(brk.to - brk.from === 30 * 60_000, `休息时长 ${brk.to - brk.from}`)
+  // 2) 覆盖关系：休息必须在班次区间内，且晚于班次起点
+  assert(brk.from >= night.startAt && brk.to <= night.endAt, '休息必须落在班次区间内')
+  assert(brk.from > night.startAt, '次日凌晨休息应晚于当晚 20:00 起点')
+  // 3) 扣除后的计划生产时间
+  const result = plannedProduction({ window: { from: night.startAt, to: night.endAt }, occurrences: [night], plannedStops: [], scopeId: 'line-1' })
+  assert(result.computable, '应可计算')
+  assert(result.plannedProductionMs === 12 * 3_600_000 - 30 * 60_000, `扣除后 ${result.plannedProductionMs}`)
+  const segments = result.segments
+  assert(segments.length === 2, `扣除后应分成 2 段，实际 ${segments.length}`)
+  assert(segments[1].from === brk.to, '第二段应从休息结束开始')
+  return `夜宵休息 ${new Date(brk.from).toISOString()}（次日）→ 计划 ${result.plannedProductionMs}ms / ${segments.length} 段`
+})
+
+await scenario('W2', 'W2-17', 'F01 不在班次内的非法休息：报告且不扣除', () => {
+  const badBreak: ShiftTemplateInput = {
+    ...nightShift,
+    // 夜班 20:00–08:00，13:00 属于班次外
+    breaks: [{ start: '13:00', end: '13:30', label: '非法休息' }],
+  }
+  const night = materializeOccurrence({ template: badBreak, scopeId: 'line-1', dayEpochMs: DAY0, timezoneOffsetMinutes: TZ })
+  assert(night.breaks.length === 0, `非法休息不应进入扣除列表，实际 ${night.breaks.length}`)
+  assert(night.invalidBreaks.length === 1, `应记录 1 条非法休息，实际 ${night.invalidBreaks.length}`)
+  assert(/不在班次区间内/.test(night.invalidBreaks[0].reason), `原因：${night.invalidBreaks[0].reason}`)
+  const result = plannedProduction({ window: { from: night.startAt, to: night.endAt }, occurrences: [night], plannedStops: [], scopeId: 'line-1' })
+  assert(result.plannedProductionMs === 12 * 3_600_000, `非法休息不应扣除，实际 ${result.plannedProductionMs}`)
+  assert(result.diagnostics.some((d) => d.code === 'INVALID_BREAK_OUTSIDE_SHIFT'), '缺少非法休息诊断')
+  return '非法休息：列入 invalidBreaks + 诊断，不扣除'
+})
+
+await scenario('W2', 'W2-18', 'F02 重叠班次不得重复累计（12h 窗口不得返回 24h）', () => {
+  const day = materializeOccurrence({ template: dayShift, scopeId: 'line-1', dayEpochMs: DAY0, timezoneOffsetMinutes: TZ })
+  const duplicate = { ...day, occurrenceId: `${day.occurrenceId}|dup` }
+  const window = { from: day.startAt, to: day.startAt + 12 * 3_600_000 }
+  const result = plannedProduction({ window, occurrences: [day, duplicate], plannedStops: [], scopeId: 'line-1' })
+  assert(result.computable === false, '重叠班次应标记为不可计算')
+  assert(result.plannedProductionMs === 0, `重叠班次不得累计，实际 ${result.plannedProductionMs}`)
+  assert(result.segments.length === 0, '不可计算时不应产出分母区间')
+  assert(result.diagnostics.some((d) => d.code === 'SHIFT_OVERLAP'), '缺少重叠诊断')
+  // 非重叠对照仍可计算
+  const single = plannedProduction({ window, occurrences: [day], plannedStops: [], scopeId: 'line-1' })
+  assert(single.computable && single.plannedProductionMs === 12 * 3_600_000 - 30 * 60_000, `单班次 ${single.plannedProductionMs}`)
+  return '完全重叠的两条班次 → computable=false / 0ms；单班次正常'
+})
+
 /* ------------------------------------------------------------------ */
 /* 报告                                                              */
 /* ------------------------------------------------------------------ */
