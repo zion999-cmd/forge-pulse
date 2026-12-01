@@ -18,6 +18,7 @@ export type ErrorDomain =
   | 'config'
   | 'replay'
   | 'process'
+  | 'business'
   | 'lifecycle'
   | 'api'
 
@@ -73,6 +74,16 @@ export const ERROR_CATALOG = {
   PROCESS_SHADOW_NEEDS_ATTENTION: { domain: 'process', retryable: false, affectsData: false, needsHuman: true, description: '影子任务重试耗尽，需人工恢复' },
   REPLAY_INPUT_DRIFT: { domain: 'replay', retryable: false, affectsData: false, needsHuman: true, description: 'Replay 输入事件与 Manifest 不一致（已保留原记录）' },
   REPLAY_EXEC_FAILED: { domain: 'replay', retryable: true, affectsData: false, needsHuman: true, description: 'Replay 执行失败' },
+
+  // 业务事实账本（P010 W5-B2：提交/修订链/幂等/CAS/分叉/完整性）
+  FACT_INVALID: { domain: 'business', retryable: false, affectsData: false, needsHuman: false, description: '业务事实 Envelope/载荷校验失败' },
+  FACT_NOT_FOUND: { domain: 'business', retryable: false, affectsData: false, needsHuman: false, description: '业务事实或修订链不存在' },
+  FACT_IDEMPOTENCY_CONFLICT: { domain: 'business', retryable: false, affectsData: false, needsHuman: true, description: '同一幂等键对应不同内容' },
+  FACT_REVISION_CONFLICT: { domain: 'business', retryable: false, affectsData: false, needsHuman: true, description: 'expectedRevision/链尾/revision 单调性不符（并发或跳号）' },
+  FACT_FORK_REJECTED: { domain: 'business', retryable: false, affectsData: false, needsHuman: true, description: '同一前驱被并发分叉取代（已存在后继）' },
+  FACT_ID_REUSED: { domain: 'business', retryable: false, affectsData: false, needsHuman: true, description: '修订复用了既有 factId（必须新 factId）' },
+  FACT_PREVIOUS_NOT_FOUND: { domain: 'business', retryable: false, affectsData: false, needsHuman: false, description: '声明的前驱事实不存在' },
+  FACT_CONTENT_TAMPERED: { domain: 'business', retryable: false, affectsData: true, needsHuman: true, description: '历史事实内容与固化摘要不一致（禁止静默信任）' },
 
   // 生命周期 / API
   LIFE_SHUTDOWN: { domain: 'lifecycle', retryable: false, affectsData: false, needsHuman: false, description: '进程收到退出信号' },
