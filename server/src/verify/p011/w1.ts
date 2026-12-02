@@ -15,6 +15,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
+import { spawn } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -22,7 +23,7 @@ import pg from 'pg'
 
 import { openDatabase, type SqlDatabase } from '../../db/database'
 import { runMigrations } from '../../db/migrations'
-import { seedDemoEquipment, demoSeedState, DEMO_SEED_ENV } from '../../domain/demoSeed'
+import { seedDemoEquipment, demoSeedState, checkDemoRuntimeConsistency, DEMO_SEED_ENV } from '../../domain/demoSeed'
 import { startDemoStack, DemoStartupError } from '../../domain/demoStack'
 import { ConfigWorkbenchService } from '../../config/workbench'
 import { IdentityRepository } from '../../business/identity'
@@ -218,14 +219,14 @@ await scenario('A', 'W1-1', '默认 4 设备 / 7 点位 ID 完整保留（种子
   return '双方言：种子装载 4 设备（ID/规则版本不变）+ metadata=SIMULATION/未验证；Demo 点位 7；demoSeedState 一致'
 })
 
-await scenario('A', 'W1-2', '重复启动不覆盖既有配置：二次种子 SKIPPED_EXISTING；已改规则版本保持', async () => {
+await scenario('A', 'W1-2', '重复启动不覆盖既有配置：二次种子零写入；已改规则版本保持', async () => {
   for (const db of [pgDb, liteDb] as const) {
     await resetDb(db)
     assertEq((await seedDemoEquipment(db, { allowDemo: true, now: T })).status, 'SEEDED', `${db.dialect}: 首次`)
     // 模拟"已批准/已编辑"配置
     await db.run("UPDATE equipment SET rule_version = 'PRESS-RULE-APPROVED-v2', name = '已批准压力机 01' WHERE equipment_id = 'press01'")
     const second = await seedDemoEquipment(db, { allowDemo: true, now: T + 1000 })
-    assertEq(second.status, 'SKIPPED_EXISTING', `${db.dialect}: 二次启动必须跳过（不覆盖）`)
+    assertEq(second.status, 'SKIPPED_NON_EMPTY', `${db.dialect}: 二次启动必须跳过（非空库零写入）`)
     assertEq(second.inserted.length, 0, `${db.dialect}: 不得新增设备`)
     const row = await db.get<{ rule_version: string; name: string; updated_at_ms: number }>(
       "SELECT rule_version, name, updated_at_ms FROM equipment WHERE equipment_id = 'press01'",
@@ -234,7 +235,7 @@ await scenario('A', 'W1-2', '重复启动不覆盖既有配置：二次种子 SK
     assertEq(row?.name, '已批准压力机 01', `${db.dialect}: 名称不得被覆盖`)
     assertEq(Number(row?.updated_at_ms), T, `${db.dialect}: updated_at_ms 不得被种子改写`)
   }
-  return '双方言：二次启动 SKIPPED_EXISTING、零新增；已批准 rule_version/名称/updated_at 全部保持（W0-G3 已修复）'
+  return '双方言：二次启动 SKIPPED_NON_EMPTY、零新增/零点位/零规则补写；已批准 rule_version/名称/updated_at 全部保持（W0-G3 已修复）'
 })
 
 await scenario('A', 'W1-3', '演示必须显式：PG 未开启 → DISABLED；PG 未显式 demo → REFUSED_PRODUCTION；SQLite 为本地演示库', async () => {
@@ -627,6 +628,207 @@ await scenario('E', 'W1-11', '数据来源契约：SIMULATION/FIELD 与现场验
   assertEq(DEFAULT_DATA_SOURCE_DECLARATION.mode, 'SIMULATION', 'Demo 缺省声明')
   assertEq(DEFAULT_DATA_SOURCE_DECLARATION.fieldVerified, false, 'Demo 缺省声明未验证')
   return '缺省/未知/SIMULATION+verified 全部 fail-closed 到 SIMULATION+未验证；FIELD 可未验证；事件来源恒 UNKNOWN 且缺口登记 W2（signal_event 无来源列，W1 未改账本）'
+})
+
+/* ================================================================== */
+/* F · R01：种子前置检查与运行配置一致性                               */
+/* ================================================================== */
+
+await scenario('F', 'R01-1', '空 Demo 库首次初始化：4 设备 / 7 点位 / 规则完整', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await resetDb(db)
+    const result = await seedDemoEquipment(db, { allowDemo: true, now: T })
+    assertEq(result.status, 'SEEDED', `${db.dialect}: 空库应初始化`)
+    assertEq(result.inserted.length, 4, `${db.dialect}: 设备数`)
+    const counts = {
+      equipment: await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM equipment').then((row) => Number(row?.c ?? 0)),
+      points: await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM signal_point').then((row) => Number(row?.c ?? 0)),
+      rules: await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM rule_definition').then((row) => Number(row?.c ?? 0)),
+    }
+    assertEq(counts.equipment, 4, `${db.dialect}: equipment 行数`)
+    assertEq(counts.points, 7, `${db.dialect}: signal_point 行数`)
+    assertEq(counts.rules, 2, `${db.dialect}: rule_definition 行数（press + welder）`)
+    const consistency = await checkDemoRuntimeConsistency(db)
+    assertEq(consistency.verdict, 'CONSISTENT_DEMO', `${db.dialect}: 初始化后应为一致 Demo 配置`)
+  }
+  return '双方言：空库 → SEEDED（4 设备 / 7 点位 / 2 规则）；一致性检查 CONSISTENT_DEMO'
+})
+
+await scenario('F', 'R01-2', '完整 Demo 库重复启动：零写入、不重复插入', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await resetDb(db)
+    assertEq((await seedDemoEquipment(db, { allowDemo: true, now: T })).status, 'SEEDED', `${db.dialect}: 首次`)
+    const before = {
+      equipment: await db.all<{ equipment_id: string; updated_at_ms: number }>('SELECT equipment_id, updated_at_ms FROM equipment ORDER BY equipment_id'),
+      points: await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM signal_point').then((row) => Number(row?.c ?? 0)),
+      rules: await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM rule_definition').then((row) => Number(row?.c ?? 0)),
+    }
+    const again = await seedDemoEquipment(db, { allowDemo: true, now: T + 5_000 })
+    assertEq(again.status, 'SKIPPED_NON_EMPTY', `${db.dialect}: 重复启动必须零写入`)
+    assertEq(again.inserted.length, 0, `${db.dialect}: 不得插入设备`)
+    const after = {
+      equipment: await db.all<{ equipment_id: string; updated_at_ms: number }>('SELECT equipment_id, updated_at_ms FROM equipment ORDER BY equipment_id'),
+      points: await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM signal_point').then((row) => Number(row?.c ?? 0)),
+      rules: await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM rule_definition').then((row) => Number(row?.c ?? 0)),
+    }
+    assertEq(JSON.stringify(after.equipment), JSON.stringify(before.equipment), `${db.dialect}: 设备行（含 updated_at）不得变化`)
+    assertEq(after.points, before.points, `${db.dialect}: 点位不得重复插入`)
+    assertEq(after.rules, before.rules, `${db.dialect}: 规则不得重复插入`)
+    assertEq((await checkDemoRuntimeConsistency(db)).verdict, 'CONSISTENT_DEMO', `${db.dialect}: 仍为一致 Demo 配置`)
+  }
+  return '双方言：重复启动 SKIPPED_NON_EMPTY（零设备/零点位/零规则写入，updated_at 不变），一致性仍 CONSISTENT_DEMO'
+})
+
+await scenario('F', 'R01-3', '非空库仅一台设备：不得补入其余 Demo 设备/规则/点位', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await resetDb(db)
+    await db.run(
+      `INSERT INTO equipment (equipment_id, kind, code, name, line, rule_version, modbus_host, modbus_port, modbus_unit_id, poll_interval_ms, created_at_ms, updated_at_ms)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+      ['press01', 'press', 'PRESS01', '现场压力机 01', 'L1', 'PRESS-RULE-FIELD-v9', '10.0.0.5', 502, 1, 200, T, T],
+    )
+    const result = await seedDemoEquipment(db, { allowDemo: true, now: T + 1_000 })
+    assertEq(result.status, 'SKIPPED_NON_EMPTY', `${db.dialect}: 非空库必须零写入`)
+    assertEq(result.inserted.length, 0, `${db.dialect}: 不得补写其余 3 台设备`)
+    const counts = {
+      equipment: await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM equipment').then((row) => Number(row?.c ?? 0)),
+      points: await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM signal_point').then((row) => Number(row?.c ?? 0)),
+      rules: await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM rule_definition').then((row) => Number(row?.c ?? 0)),
+    }
+    assertEq(counts.equipment, 1, `${db.dialect}: 设备仍为 1 台`)
+    assertEq(counts.points, 0, `${db.dialect}: 不得补写 Demo 点位`)
+    assertEq(counts.rules, 0, `${db.dialect}: 不得补写 Demo 规则`)
+    const row = await db.get<{ rule_version: string; modbus_host: string }>("SELECT rule_version, modbus_host FROM equipment WHERE equipment_id = 'press01'")
+    assertEq(row?.rule_version, 'PRESS-RULE-FIELD-v9', `${db.dialect}: 既有规则版本不得被改写`)
+    assertEq(row?.modbus_host, '10.0.0.5', `${db.dialect}: 既有采集端点不得被改写`)
+    // 一致性检查必须判定 MISMATCH（不允许静默以 Demo 规则运行）
+    const consistency = await checkDemoRuntimeConsistency(db)
+    assertEq(consistency.verdict, 'MISMATCH', `${db.dialect}: 与 Demo 不一致必须 MISMATCH`)
+    assert(consistency.issues.some((issue) => /缺少 Demo 设备/.test(issue)), `${db.dialect}: 应指出缺少 Demo 设备`)
+    assert(consistency.issues.some((issue) => /规则版本与 Demo 不一致/.test(issue)), `${db.dialect}: 应指出规则版本不一致`)
+  }
+  return '双方言：非空库（1 台现场设备）→ SKIPPED_NON_EMPTY 零写入（设备/点位/规则均不补），既有规则与端点保持；一致性 MISMATCH'
+})
+
+await scenario('F', 'R01-4', '存在已发布/生效配置版本：不得装载 Demo 种子', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    // ① 仅有 draft 版本
+    await resetDb(db)
+    await db.run(
+      `INSERT INTO config_version (config_version_id, kind, version, status, payload, issues, created_at_ms, activated_at_ms, note)
+       VALUES (?,?,?,?,?,?,?,?,?)`,
+      ['cv-r01-draft', 'plant', 'plant-draft-v1', 'draft', '{}', '[]', T, null, 'draft'],
+    )
+    const draft = await seedDemoEquipment(db, { allowDemo: true, now: T })
+    assertEq(draft.status, 'SKIPPED_CONFIG_PRESENT', `${db.dialect}: 有 draft 版本也不得装载 Demo 种子`)
+    assertEq(draft.inserted.length, 0, `${db.dialect}: 零写入`)
+
+    // ② active（已生效）版本
+    await resetDb(db)
+    await db.run(
+      `INSERT INTO config_version (config_version_id, kind, version, status, payload, issues, created_at_ms, activated_at_ms, note)
+       VALUES (?,?,?,?,?,?,?,?,?)`,
+      ['cv-r01-active', 'plant', 'plant-active-v1', 'active', '{}', '[]', T, T, 'active'],
+    )
+    const active = await seedDemoEquipment(db, { allowDemo: true, now: T })
+    assertEq(active.status, 'SKIPPED_CONFIG_PRESENT', `${db.dialect}: 有生效版本不得装载 Demo 种子`)
+    assertEq(await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM equipment').then((row) => Number(row?.c ?? 0)), 0, `${db.dialect}: 不得写入任何设备`)
+    const consistency = await checkDemoRuntimeConsistency(db)
+    assertEq(consistency.verdict, 'MISMATCH', `${db.dialect}: 有配置版本时不得以 Demo 规则运行`)
+    assert(consistency.issues.some((issue) => /配置版本/.test(issue)), `${db.dialect}: 应指出存在配置版本`)
+  }
+  return '双方言：存在 draft/生效配置版本 → SKIPPED_CONFIG_PRESENT 零写入；一致性检查 MISMATCH（提示使用 PLANT_CONFIG）'
+})
+
+await scenario('F', 'R01-5', '运行配置不一致的启动反例：拒绝以 Demo 模式运行（真实进程）', async () => {
+  const dbPath = resolve(ROOT, `.data/p011-r01-${Date.now()}.sqlite`)
+  const runApi = async (env: Record<string, string>, port: number): Promise<{ code: number | null; output: string }> => {
+    const child = spawn(process.execPath, ['--import', 'tsx', 'server/src/api/index.ts'], {
+      cwd: ROOT,
+      env: { ...process.env, FORGEPULSE_DEMO_SEED: '1', PORT: String(port), INGEST_TOKEN: 'r01', P002_DB: dbPath, ...env },
+    })
+    let output = ''
+    child.stdout?.on('data', (chunk: Buffer) => (output += String(chunk)))
+    child.stderr?.on('data', (chunk: Buffer) => (output += String(chunk)))
+    const exited = new Promise<number | null>((resolvePromise) => child.once('exit', (code) => resolvePromise(code)))
+    const timer = setTimeout(() => child.kill('SIGTERM'), 20_000)
+    const code = await exited
+    clearTimeout(timer)
+    return { code, output }
+  }
+  try {
+    rmSync(`${dbPath}`, { force: true })
+    rmSync(`${dbPath}-wal`, { force: true })
+    rmSync(`${dbPath}-shm`, { force: true })
+
+    // ① 空库 → 正常启动并初始化（随后 SIGTERM 退出码 0）
+    const first = await runApi({}, 18130)
+    assertEq(first.code, 0, `空库启动应优雅退出（实际 ${String(first.code)}）；输出：${first.output.slice(-300)}`)
+    assert(/演示种子：SEEDED/.test(first.output), '空库应写入演示种子')
+
+    // ② 篡改为"现场规则" → 再次启动必须**拒绝**（非零退出 + 明确提示 PLANT_CONFIG）
+    const db = await openDatabase(dbPath, { migrate: false })
+    await db.run("UPDATE equipment SET rule_version = 'PRESS-RULE-FIELD-v9' WHERE equipment_id = 'press01'")
+    await db.close()
+    const mismatch = await runApi({}, 18131)
+    assert(mismatch.code !== 0 && mismatch.code !== null, `规则不一致必须拒绝启动（实际退出码 ${String(mismatch.code)}）`)
+    assert(/拒绝启动（Demo 运行配置不一致）/.test(mismatch.output), `必须输出拒绝原因：${mismatch.output.slice(-200)}`)
+    assert(/规则版本与 Demo 不一致/.test(mismatch.output), '必须指出规则版本不一致')
+    assert(/PLANT_CONFIG/.test(mismatch.output), '必须提示使用正式 PLANT_CONFIG 入口')
+    // ③ 拒绝时不得覆盖数据库
+    const verifyDb = await openDatabase(dbPath, { migrate: false })
+    const row = await verifyDb.get<{ rule_version: string }>("SELECT rule_version FROM equipment WHERE equipment_id = 'press01'")
+    assertEq(row?.rule_version, 'PRESS-RULE-FIELD-v9', '拒绝启动不得覆盖既有规则版本')
+    await verifyDb.close()
+  } finally {
+    rmSync(dbPath, { force: true })
+    rmSync(`${dbPath}-wal`, { force: true })
+    rmSync(`${dbPath}-shm`, { force: true })
+  }
+  return '真实进程：空库正常初始化并优雅退出（0）；把 press01 规则改为现场版本后重启 → 非零退出 + 明确"Demo 运行配置不一致/规则版本不一致/请用 PLANT_CONFIG"，且不覆盖数据库'
+})
+
+await scenario('F', 'R01-6', '正式 PLANT_CONFIG 入口不受影响（真实进程 + 既有业务链路）', async () => {
+  const dbPath = resolve(ROOT, `.data/p011-r01-config-${Date.now()}.sqlite`)
+  rmSync(dbPath, { force: true })
+  const child = spawn(process.execPath, ['--import', 'tsx', 'server/src/api/index.ts'], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      PLANT_CONFIG: 'server/config/plant.poc.json',
+      PORT: '18132',
+      INGEST_TOKEN: 'r01-config',
+      P002_DB: dbPath,
+    },
+  })
+  let output = ''
+  child.stdout?.on('data', (chunk: Buffer) => (output += String(chunk)))
+  child.stderr?.on('data', (chunk: Buffer) => (output += String(chunk)))
+  try {
+    const startedAt = Date.now()
+    while (!/API 已启动/.test(output) && Date.now() - startedAt < 25_000) {
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    assert(/API 已启动/.test(output), `PLANT_CONFIG 启动失败：${output.slice(-400)}`)
+    assert(/已加载配置/.test(output), '必须声明加载了配置包（而非 Demo 种子）')
+    assert(!/演示种子：SEEDED/.test(output), 'PLANT_CONFIG 模式不得装载 Demo 种子')
+    const health = (await (await fetch('http://127.0.0.1:18132/api/v1/health')).json()) as {
+      data?: { equipment?: { equipmentId: string }[]; counts?: { signal_point?: number } }
+    }
+    const ids = (health.data?.equipment ?? []).map((entry) => entry.equipmentId).sort()
+    assertEq(ids.join(','), 'press01,press02,press03,welder01', `配置包设备集合（实际 ${ids.join(',')}）`)
+    assertEq(Number(health.data?.counts?.signal_point ?? 0), 7, '配置包点位投影')
+    // 既有业务链路可用（业务能力目录）
+    const caps = (await (await fetch('http://127.0.0.1:18132/api/v1/business/capabilities')).json()) as { data?: { capabilities?: unknown[] } }
+    assert((caps.data?.capabilities ?? []).length >= 12, '业务能力目录应可用（≥12 项）')
+  } finally {
+    child.kill('SIGTERM')
+    await new Promise((r) => setTimeout(r, 500))
+    rmSync(dbPath, { force: true })
+    rmSync(`${dbPath}-wal`, { force: true })
+    rmSync(`${dbPath}-shm`, { force: true })
+  }
+  return '真实进程：PLANT_CONFIG=plant.poc.json 正常启动（已加载配置、无 Demo 种子）、4 设备/7 点位、业务能力目录 ≥12 项可用'
 })
 
 /* ================================================================== */

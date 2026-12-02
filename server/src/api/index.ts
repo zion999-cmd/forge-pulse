@@ -1,6 +1,6 @@
 import { openDatabase } from '../db/database'
 import { Repository } from '../db/repository'
-import { seedDemoEquipment } from '../domain/demoSeed'
+import { seedDemoEquipment, checkDemoRuntimeConsistency } from '../domain/demoSeed'
 import { IngestionService } from '../ingest/service'
 import { seedConfigs } from '../domain/equipment'
 import { loadPlant } from '../domain/plant'
@@ -107,15 +107,29 @@ if (plantConfigPath) {
     })),
   )
   replayConfigVersionId = 'demo-default'
-  // P011 W1（W0-G3 修复）：演示设备**显式装载、幂等、绝不覆盖既有行**。
-  // 生产（PostgreSQL）未显式开启演示时拒绝装载；已有设备/配置时跳过。
+  // P011 W1-R01：**先做运行配置一致性检查**——数据库已有不同配置时不得静默以 Demo 规则运行。
+  const consistency = await checkDemoRuntimeConsistency(db, { configs })
+  if (consistency.verdict === 'MISMATCH') {
+    console.error('[forge-pulse] 拒绝启动（Demo 运行配置不一致）：')
+    for (const issue of consistency.issues) console.error(`  - ${issue}`)
+    console.error(`[forge-pulse] ${consistency.message}`)
+    await db.close()
+    process.exit(1)
+  }
+  // P011 W1（W0-G3 修复）：演示设备**显式装载、幂等、绝不覆盖既有行**；
+  // 仅允许空演示库初始化（已有设备或配置版本 → 零写入）。
   const demo = await seedDemoEquipment(db, { configs, onEvent: (event) => console.log(`[forge-pulse] ${event.code}: ${event.message}`) })
   if (demo.status === 'REFUSED_PRODUCTION') {
     console.error(`[forge-pulse] 拒绝启动：${demo.message}`)
     await db.close()
     process.exit(1)
   }
-  console.log(`[forge-pulse] 演示种子：${demo.status}（${demo.message}）`)
+  if (demo.status === 'SKIPPED_NON_EMPTY' || demo.status === 'SKIPPED_CONFIG_PRESENT') {
+    // 一致性检查通过（设备与 Demo 完全一致）但种子按 R01 规则不写入 → 继续以 Demo 规则运行
+    console.log(`[forge-pulse] 演示种子：${demo.status}（${demo.message}）`)
+  } else {
+    console.log(`[forge-pulse] 演示种子：${demo.status}（${demo.message}）`)
+  }
   void DEFAULT_EQUIPMENT
 }
 
