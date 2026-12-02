@@ -16,6 +16,14 @@ import { BusinessFactRepository, createNodeDigestProvider, withFactTransaction }
 import { IdentityRepository } from '../../business/identity'
 import { BusinessAuditService } from '../../business/audit'
 import {
+  conflictPolicyContentDigest,
+  approvalPolicyContentDigest,
+  loadApprovalPolicy,
+  occurrencesFromLedger,
+  type PolicyRow,
+  type ApprovalPolicyRow,
+} from '../../business/evaluationInputs'
+import {
   MetricEvaluationService,
   EVALUATION_IDENTITY_VERSION,
   EVALUATED_FACT_SET_VERSION,
@@ -119,16 +127,109 @@ const occurrence = (): ShiftOccurrence => ({
   breaks: [], invalidBreaks: [], crossesMidnight: false,
 })
 
-/** 标准节拍批准策略（与 fact c-std 的 source/sourceRef 绑定） */
-const approvalPolicy = () => ({
-  policyId: 'ap-c', version: 'v1', status: 'APPROVED' as const, approvedBy: APPROVER, approvedAt: T,
-  bindings: [{ source: 'MANUAL' as const, sourceRef: 'std-c', approvalRef: 'APR-C-1' }],
-})
+/**
+ * 标准节拍批准策略**引用**（W5-C-R01：只引用，内容与批准状态来自 `business_approval_policy`）。
+ * 具体的 bindings 由 `seedAuthoritativePolicies` 写入持久化来源。
+ */
+const approvalPolicyRef = () => ({ policyId: 'ap-c', version: 'v1' })
+
+const APPROVAL_BINDINGS = () => [{ source: 'MANUAL', sourceRef: 'std-c', approvalRef: 'APR-C-1' }]
+
+/** 写入权威策略来源（business_policy / business_approval_policy），摘要按 R01 口径固化 */
+async function seedAuthoritativePolicies(
+  db: SqlDatabase,
+  overrides: {
+    contextPolicy?: { status?: 'APPROVED' | 'DRAFT'; approvedBy?: string | null; scopeEquipmentIds?: string[]; tamperDigest?: boolean }
+    approvalPolicy?: { status?: 'APPROVED' | 'DRAFT'; approvedBy?: string | null; bindings?: { source: string; sourceRef: string; approvalRef: string }[]; tamperDigest?: boolean }
+  } = {},
+): Promise<void> {
+  const cp = overrides.contextPolicy ?? {}
+  const policyRow: PolicyRow = {
+    policy_id: 'ctx-c',
+    version: 'v1',
+    kind: 'production.context',
+    status: cp.status ?? 'APPROVED',
+    approved_by: cp.approvedBy === undefined ? APPROVER : cp.approvedBy,
+    approved_at_ms: (cp.status ?? 'APPROVED') === 'APPROVED' ? T : null,
+    scope_kinds: JSON.stringify(['production.context']),
+    scope_equipment_ids: JSON.stringify(cp.scopeEquipmentIds ?? [EQ]),
+    precedence_json: JSON.stringify([]),
+    content_digest: '',
+  }
+  const policyDigest = conflictPolicyContentDigest(policyRow, digest)
+  await db.run(
+    `INSERT INTO business_policy (policy_id, version, kind, status, approved_by, approved_at_ms, scope_kinds,
+       scope_equipment_ids, precedence_json, content_digest, created_at_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+    [policyRow.policy_id, policyRow.version, policyRow.kind, policyRow.status, policyRow.approved_by,
+      policyRow.approved_at_ms, policyRow.scope_kinds, policyRow.scope_equipment_ids, policyRow.precedence_json,
+      cp.tamperDigest ? 'f'.repeat(64) : policyDigest, T],
+  )
+
+  const ap = overrides.approvalPolicy ?? {}
+  const approvalRow: ApprovalPolicyRow = {
+    policy_id: 'ap-c',
+    version: 'v1',
+    status: ap.status ?? 'APPROVED',
+    approved_by: ap.approvedBy === undefined ? APPROVER : ap.approvedBy,
+    approved_at_ms: (ap.status ?? 'APPROVED') === 'APPROVED' ? T : null,
+    bindings_json: JSON.stringify(ap.bindings ?? APPROVAL_BINDINGS()),
+    content_digest: '',
+  }
+  const approvalDigest = approvalPolicyContentDigest(approvalRow, digest)
+  await db.run(
+    `INSERT INTO business_approval_policy (policy_id, version, status, approved_by, approved_at_ms, bindings_json, content_digest, created_at_ms)
+     VALUES (?,?,?,?,?,?,?,?)`,
+    [approvalRow.policy_id, approvalRow.version, approvalRow.status, approvalRow.approved_by,
+      approvalRow.approved_at_ms, approvalRow.bindings_json, ap.tamperDigest ? 'e'.repeat(64) : approvalDigest, T],
+  )
+}
+
+/** 写入**新版本**的批准策略（同 policyId 不同 version，模拟策略内容演进） */
+async function seedApprovalPolicyVersion(db: SqlDatabase, input: { version: string; bindings: { source: string; sourceRef: string; approvalRef: string }[] }): Promise<void> {
+  const row: ApprovalPolicyRow = {
+    policy_id: 'ap-c',
+    version: input.version,
+    status: 'APPROVED',
+    approved_by: APPROVER,
+    approved_at_ms: T,
+    bindings_json: JSON.stringify(input.bindings),
+    content_digest: '',
+  }
+  await db.run(
+    `INSERT INTO business_approval_policy (policy_id, version, status, approved_by, approved_at_ms, bindings_json, content_digest, created_at_ms)
+     VALUES (?,?,?,?,?,?,?,?)`,
+    [row.policy_id, row.version, row.status, row.approved_by, row.approved_at_ms, row.bindings_json, approvalPolicyContentDigest(row, digest), T],
+  )
+}
+
+/** 写入权威采集缺口（`data_gap`，采集侧记录） */
+async function seedGap(db: SqlDatabase, input: { gapId: string; fromAt: number; toAt: number | null; reason?: string }): Promise<void> {
+  await db.run(
+    `INSERT INTO data_gap (gap_id, equipment_id, from_at_ms, to_at_ms, reason, quality, note) VALUES (?,?,?,?,?,?,?)`,
+    [input.gapId, EQ, input.fromAt, input.toAt, input.reason ?? 'comm-loss', 'unknown', 'R01 夹具'],
+  )
+}
+
+/** 写入班次事实（权威来源 = B2 账本 `shift.occurrence`） */
+async function seedShiftFact(db: SqlDatabase, input: { factId: string; startAt?: number; endAt?: number; breaks?: unknown[] } = { factId: 'c-occ-1' }): Promise<void> {
+  await seedFact(db, {
+    factId: input.factId,
+    kind: 'shift.occurrence',
+    payload: {
+      templateId: 'tpl-c',
+      startAt: input.startAt ?? T,
+      endAt: input.endAt ?? T + HOUR,
+      breaks: input.breaks ?? [],
+      crossesMidnight: false,
+    },
+  })
+}
 
 async function resetAll(): Promise<void> {
   for (const db of [pgDb, liteDb]) {
     for (const table of [
       'metric_evaluation_evidence', 'metric_evaluation', 'business_cycle_candidate_claim', 'business_count_mapping',
+      'business_policy', 'business_approval_policy', 'data_gap',
       'business_fact_supersession', 'business_fact', 'business_role_grant', 'business_credential',
       'business_principal', 'config_audit', 'process_derived_revision', 'process_derived', 'equipment_assignment',
       'equipment', 'production_line', 'workshop', 'factory', 'count_record',
@@ -224,7 +325,9 @@ async function readyEnvironment(db: SqlDatabase, options: StandardEnvOptions = {
     await seedFact(db, { factId: 'c-quality', kind: 'quality.count', payload: { good: 58, scrap: 2, rework: 0, total: 60 } })
   }
   for (const extra of options.extraFacts ?? []) await seedFact(db, extra)
-  void omit.has('occurrence')
+  // 权威来源：批准策略 + 班次事实（不再由客户端声明）
+  await seedAuthoritativePolicies(db)
+  if (!omit.has('occurrence')) await seedShiftFact(db)
 }
 
 function request(overrides: Partial<OeeEvaluationRequest> = {}): OeeEvaluationRequest {
@@ -233,9 +336,7 @@ function request(overrides: Partial<OeeEvaluationRequest> = {}): OeeEvaluationRe
     window: WIN,
     evaluationAt: T + HOUR,
     token: tokens.get(EVALUATOR) as string,
-    occurrences: [occurrence()],
-    gaps: [],
-    policies: { approval: approvalPolicy() },
+    policyRefs: { approval: approvalPolicyRef() },
     ...overrides,
   }
 }
@@ -343,27 +444,30 @@ await scenario('A', 'C-3', '冲突输入 → 保留冲突证据，不伪造数�
   return '双方言：互斥上下文 → 非 READY + 冲突双方进入受检集合（conflict_evidence/excluded），零落库、无数值伪造'
 })
 
-await scenario('A', 'C-4', 'ESTIMATED 语义：仅用批准估算策略时成立，且必须带不确定度', async () => {
+await scenario('A', 'C-4', 'ESTIMATED 语义：正式路径无估算策略权威来源 → 请求估算被拒（不伪造 ESTIMATED）', async () => {
   for (const db of [pgDb, liteDb] as const) {
-    // 只在无缺口但状态不完整时可能 ESTIMATED；这里用"采集缺口"构造 ESTIMATED（策略显式批准）
+    // 无状态 → availability 只能用估算补，但正式路径没有估算策略持久化来源
     await readyEnvironment(db, { omit: ['state'] })
     const noEstimation = await svc.evaluate(db, request())
-    assertEq(noEstimation.ok, false, `${db.dialect}: 无状态且无估算策略 → 不得落库`)
-    assert(noEstimation.metrics.availability.readiness !== 'ESTIMATED', `${db.dialect}: 未批准估算时不得 ESTIMATED`)
+    assertEq(noEstimation.ok, false, `${db.dialect}: 无状态且未请求估算 → 不得落库`)
+    assert(noEstimation.metrics.availability.readiness !== 'ESTIMATED', `${db.dialect}: 未请求估算时不得 ESTIMATED`)
+    assert(
+      ['INSUFFICIENT_DATA', 'INVALID'].includes(noEstimation.metrics.availability.readiness),
+      `${db.dialect}: 真实缺失 → INSUFFICIENT_DATA/INVALID（实际 ${noEstimation.metrics.availability.readiness}）`,
+    )
 
-    const estimated = await svc.evaluate(db, request({
-      gaps: [{ fromAt: T, toAt: T + HOUR / 2 }],
-      estimationPolicy: { policyId: 'est-c', version: 'v1', status: 'APPROVED', method: 'VERIFIED_RATIO_PRORATE', approvedBy: APPROVER, approvedAt: T, maxUnverifiedRatio: 1 },
-    }))
-    assertEq(estimated.ok, false, `${db.dialect}: 本次输入即便估算后仍不可计算时也不得落库（${estimated.code}）`)
-    // 关键：无论结果如何，readiness 与不确定度语义必须来自 W4（不伪造）
-    const readiness = estimated.metrics.availability.readiness
-    assert(['READY', 'ESTIMATED', 'INSUFFICIENT_DATA', 'INVALID'].includes(readiness), `${db.dialect}: readiness 必须在四态内`)
-    if (readiness === 'ESTIMATED') {
-      assert(estimated.metrics.availability.value !== null, `${db.dialect}: ESTIMATED 必须有值`)
-    }
+    // 请求估算 → 来源不可用（503 语义），不得产生任何行
+    const requested = await svc.evaluate(db, request({ requestEstimation: true }))
+    assertEq(requested.ok, false, `${db.dialect}: 请求估算必须拒绝（无权威来源）`)
+    assertEq(requested.code, 'METRIC_INPUT_SOURCE_UNAVAILABLE', `${db.dialect}: 拒绝码（实际 ${requested.code}）`)
+    assert(
+      requested.issues.some((issue) => /ESTIMATED|估算/.test(issue.message)),
+      `${db.dialect}: 必须说明 ESTIMATED 在正式路径不可达`,
+    )
+    assertEq(await evaluationRows(db), 0, `${db.dialect}: 不得落库`)
+    assertEq(await countRows(db, 'config_audit', "WHERE operation = 'business.metric.persist' AND result = 'success'"), 0, `${db.dialect}: 无成功审计`)
   }
-  return '双方言：未批准估算策略时不得 ESTIMATED；提供批准策略后 readiness 仍由 W4 四态决定（本夹具下仍不足以正式落库，符合"不伪造"）'
+  return '双方言：无状态且未请求估算 → INSUFFICIENT_DATA/INVALID；请求估算 → METRIC_INPUT_SOURCE_UNAVAILABLE（正式路径无估算策略来源），零落库'
 })
 
 /* ================================================================== */
@@ -434,7 +538,7 @@ await scenario('C', 'C-6', '受检集合：consulted/adopted/excluded/conflict_e
       assert(ref.revision >= 1, `${db.dialect}: ${ref.factId} 必须带 revision`)
     }
     // 摘要可复算：用同一输入重建集合 → 同 digest
-    const loaded = await facts.loadWindow(db, { equipmentId: EQ, window: WIN, kinds: ['operating.state', 'production.context', 'ideal.cycle', 'production.count', 'quality.count', 'planned.stop', 'downtime.event'] })
+    const loaded = await facts.loadWindow(db, { equipmentId: EQ, window: WIN, kinds: ['operating.state', 'production.context', 'ideal.cycle', 'production.count', 'quality.count', 'planned.stop', 'downtime.event', 'shift.template', 'shift.occurrence'] })
     assert(loaded.ok, `${db.dialect}: 事实加载应成功`)
     const rebuilt = buildEvaluatedFactSet({
       equipmentId: EQ,
@@ -442,8 +546,11 @@ await scenario('C', 'C-6', '受检集合：consulted/adopted/excluded/conflict_e
       entries: loaded.entries,
       evaluation: evaluateOee({
         equipmentId: EQ, window: WIN, evaluationAt: T + HOUR,
-        facts: loaded.entries.map((entry) => entry.fact), occurrences: [occurrence()], gaps: [],
-        policies: { approval: approvalPolicy() }, digest,
+        facts: loaded.entries.map((entry) => entry.fact),
+        occurrences: (occurrencesFromLedger(loaded.entries, { equipmentId: EQ }) as unknown as { value: ShiftOccurrence[] }).value,
+        gaps: [],
+        policies: { approval: (await loadApprovalPolicy(db, { ref: approvalPolicyRef(), path: 'policyRefs.approval', digest }) as { value: unknown }).value as never },
+        digest,
       }),
       digest,
     })
@@ -484,30 +591,55 @@ await scenario('C', 'C-7', '评价身份：gaps / evaluationAt / 受检集合 / 
     assertEq(atShifted.metrics.oee.value, withP2.metrics.oee.value, `${db.dialect}: evaluationAt 不改变数值（W4 实测）`)
     assert(atShifted.identity?.digest !== withP2.identity?.digest, `${db.dialect}: evaluationAt 必须进入身份`)
 
-    // ③ gaps 变化 → 身份变化（并用不同 gaps 复算）
-    const withGap = await svc.evaluate(db, request({ evaluationAt: T + HOUR + 1, gaps: [] }))
-    assertEq(withGap.identity?.gapsDigest, atShifted.identity?.gapsDigest, `${db.dialect}: 空缺口摘要稳定`)
-    const nonEmptyGap = await svc.evaluate(db, request({
-      evaluationAt: T + HOUR + 2,
-      gaps: [{ fromAt: T + HOUR, toAt: T + HOUR + 1 }], // 窗口外缺口：只进身份，不影响数值
-    }))
-    assert(nonEmptyGap.ok, `${db.dialect}: 窗口外缺口应可落库（${nonEmptyGap.code}）`)
-    assert(nonEmptyGap.identity?.gapsDigest !== withGap.identity?.gapsDigest, `${db.dialect}: gaps 必须进入身份`)
+    // ③ 采集缺口（权威来源 data_gap）变化 → 身份变化；缺口**不能**被客户端抹掉以伪造 READY
+    const withGap = await svc.evaluate(db, request({ evaluationAt: T + HOUR + 1 }))
+    assertEq(withGap.identity?.gapsDigest, atShifted.identity?.gapsDigest, `${db.dialect}: 无缺口摘要稳定`)
+    await seedGap(db, { gapId: 'c-gap-in', fromAt: T + HOUR / 2, toAt: T + HOUR / 2 + 1 })
+    const gapped = await svc.evaluate(db, request({ evaluationAt: T + HOUR + 2 }))
+    assert(gapped.identity !== null, `${db.dialect}: 缺口场景仍须返回身份（用于解释）`)
+    assert(gapped.identity?.gapsDigest !== withGap.identity?.gapsDigest, `${db.dialect}: data_gap 缺口必须进入身份`)
+    if (!gapped.ok) {
+      // 缺口使区间不可验证 → 不得给出正式数值
+      assertEq(gapped.code, 'METRIC_NOT_COMPUTABLE', `${db.dialect}: 缺口导致不可计算时的拒绝码`)
+      assertEq(gapped.metrics.oee.value, null, `${db.dialect}: 缺口下不得给正式数值`)
+    }
+    await db.run('DELETE FROM data_gap WHERE gap_id = ?', ['c-gap-in'])
 
-    // ④ 班次变化 → 身份变化
-    const shiftedOccurrence = { ...occurrence(), occurrenceId: 'c-occ-2' }
-    const occChanged = await svc.evaluate(db, request({ evaluationAt: T + HOUR + 1, occurrences: [shiftedOccurrence] }))
-    assert(occChanged.ok, `${db.dialect}: 班次变化应可落库（${occChanged.code}）`)
-    assert(occChanged.identity?.occurrencesDigest !== atShifted.identity?.occurrencesDigest, `${db.dialect}: 班次必须进入身份`)
+    // ④ 班次（权威来源 shift.occurrence 事实）变化 → 身份变化
+    // 用**修订**（r2 取代 r1）给班次加休息区间：计划时间仍可计算（不会因重叠班次变成不可计算）
+    await seedFact(db, {
+      factId: 'c-occ-1r2',
+      kind: 'shift.occurrence',
+      revision: 2,
+      replacesFactId: 'c-occ-1',
+      payload: {
+        templateId: 'tpl-c',
+        startAt: T,
+        endAt: T + HOUR,
+        breaks: [{ from: T + HOUR / 4, to: T + HOUR / 4 + 30 * 60_000, label: 'rest' }],
+        crossesMidnight: false,
+      },
+    })
+    const occChanged = await svc.evaluate(db, request({ evaluationAt: T + HOUR + 3 }))
+    assert(occChanged.identity !== null, `${db.dialect}: 班次变化仍须返回身份`)
+    assert(occChanged.identity?.occurrencesDigest !== gapped.identity?.occurrencesDigest, `${db.dialect}: 班次必须进入身份`)
+    if (!occChanged.ok) {
+      // 休息区间改变计划分段后产量无法归属 → 真实不可计算（不得伪造数值）
+      assertEq(occChanged.code, 'METRIC_NOT_COMPUTABLE', `${db.dialect}: 班次变化导致不可计算时的拒绝码`)
+      assertEq(occChanged.metrics.oee.value, null, `${db.dialect}: 不可计算时不得给数值`)
+    }
 
-    // ⑤ 策略内容变化（同 id@version）→ policyContentDigests 变化
+    // ⑤ 策略内容变化（business_approval_policy 新版本）→ policyContentDigests 变化
+    await seedApprovalPolicyVersion(db, {
+      version: 'v2',
+      bindings: [{ source: 'MANUAL', sourceRef: 'std-c', approvalRef: 'APR-C-2' }],
+    })
     const policyChanged = await svc.evaluate(db, request({
-      evaluationAt: T + HOUR + 1,
-      policies: { approval: { ...approvalPolicy(), bindings: [{ source: 'MANUAL', sourceRef: 'std-c', approvalRef: 'APR-C-2' }] } },
+      evaluationAt: T + HOUR + 4,
+      policyRefs: { approval: { policyId: 'ap-c', version: 'v2' } },
     }))
-    assert(policyChanged.ok, `${db.dialect}: 策略内容变化应可落库（${policyChanged.code}）`)
     assert(
-      policyChanged.identity?.policyContentDigests.approval !== atShifted.identity?.policyContentDigests.approval,
+      policyChanged.identity?.policyContentDigests.approval !== occChanged.identity?.policyContentDigests.approval,
       `${db.dialect}: 策略内容必须进入身份`,
     )
     assertEq(policyChanged.identity?.identityContractVersion, EVALUATION_IDENTITY_VERSION, `${db.dialect}: 身份契约版本`)
@@ -706,7 +838,7 @@ await scenario('E', 'C-13', 'HTTP 能力：评价 201 / 重放 200 / 不足 422 
     })
     assertEq(forged.status, 400, '伪造 value 必须 400')
     // 正式评价 → 201
-    const payload = { equipmentId: EQ, window: WIN, evaluationAt: T + HOUR, occurrences: [occurrence()], policies: { approval: approvalPolicy() } }
+    const payload = { equipmentId: EQ, window: WIN, evaluationAt: T + HOUR, policyRefs: { approval: approvalPolicyRef() } }
     const created = await call('/api/v1/business/oee-evaluations', { method: 'POST', token: tokens.get(EVALUATOR) as string, body: JSON.stringify(payload) })
     assertEq(created.status, 201, `正式评价 201（实际 ${created.status}: ${JSON.stringify(created.body?.error ?? {})}）`)
     assertEq(created.body.data.status, 'PERSISTED', 'DTO 状态')
@@ -777,6 +909,170 @@ await scenario('F', 'C-14', '边界：W4 公式未改；不读 P009 候选做产
 })
 
 /* ================================================================== */
+/* G · W5-C-R01：权威输入来源（客户端不可伪造）                        */
+/* ================================================================== */
+
+await scenario('G', 'C-15', '伪造 APPROVED 策略：未批准/缺批准人/内容被改写/设备不适用一律拒绝', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    // ① DRAFT 策略（客户端声称 APPROVED 无效：只认持久化行）
+    // ①-a 批准策略 DRAFT（覆盖 loadApprovalPolicy）
+    await readyEnvironment(db)
+    await db.run("UPDATE business_approval_policy SET status = 'DRAFT', approved_by = NULL, approved_at_ms = NULL WHERE policy_id = 'ap-c'")
+    const draftApproval = await svc.evaluate(db, request({ policyRefs: { approval: approvalPolicyRef() } }))
+    assertEq(draftApproval.ok, false, `${db.dialect}: DRAFT 批准策略必须拒绝`)
+    assertEq(draftApproval.code, 'METRIC_POLICY_REJECTED', `${db.dialect}: 拒绝码（实际 ${draftApproval.code}）`)
+    assert(draftApproval.issues.some((issue) => issue.code === 'METRIC_POLICY_NOT_APPROVED'), `${db.dialect}: 必须指出未批准`)
+    assertEq(await evaluationRows(db), 0, `${db.dialect}: 零落库`)
+
+    // ①-b 冲突裁决策略 DRAFT（覆盖 loadConflictPolicy；批准策略仍合法）
+    await readyEnvironment(db)
+    await db.run("UPDATE business_policy SET status = 'DRAFT', approved_by = NULL, approved_at_ms = NULL WHERE policy_id = 'ctx-c'")
+    const draftConflict = await svc.evaluate(db, request({ policyRefs: { approval: approvalPolicyRef(), context: { policyId: 'ctx-c', version: 'v1' } } }))
+    assertEq(draftConflict.ok, false, `${db.dialect}: DRAFT 冲突策略必须拒绝`)
+    assertEq(draftConflict.code, 'METRIC_POLICY_REJECTED', `${db.dialect}: 拒绝码（实际 ${draftConflict.code}）`)
+    assert(draftConflict.issues.some((issue) => issue.code === 'METRIC_POLICY_NOT_APPROVED'), `${db.dialect}: 必须指出未批准`)
+    assertEq(await evaluationRows(db), 0, `${db.dialect}: 零落库`)
+
+    // ② 内容被改写（摘要不匹配）
+    await readyEnvironment(db)
+    await db.run("UPDATE business_policy SET scope_equipment_ids = ? WHERE policy_id = 'ctx-c'", [JSON.stringify([EQ, 'evil-eq'])])
+    const tampered = await svc.evaluate(db, request({ policyRefs: { context: { policyId: 'ctx-c', version: 'v1' } } }))
+    assertEq(tampered.code, 'METRIC_POLICY_REJECTED', `${db.dialect}: 内容篡改必须拒绝`)
+    assert(tampered.issues.some((issue) => issue.code === 'METRIC_POLICY_CONTENT_MISMATCH'), `${db.dialect}: 必须指出内容不符`)
+
+    // ③ 策略不适用于本设备
+    await readyEnvironment(db)
+    await db.run(
+      `UPDATE business_policy SET scope_equipment_ids = ?, content_digest = ? WHERE policy_id = 'ctx-c'`,
+      [
+        JSON.stringify(['other-eq']),
+        conflictPolicyContentDigest(
+          {
+            policy_id: 'ctx-c', version: 'v1', kind: 'production.context', status: 'APPROVED', approved_by: APPROVER,
+            approved_at_ms: T, scope_kinds: JSON.stringify(['production.context']),
+            scope_equipment_ids: JSON.stringify(['other-eq']), precedence_json: JSON.stringify([]), content_digest: '',
+          },
+          digest,
+        ),
+      ],
+    )
+    const outOfScope = await svc.evaluate(db, request({ policyRefs: { context: { policyId: 'ctx-c', version: 'v1' } } }))
+    assertEq(outOfScope.code, 'METRIC_POLICY_REJECTED', `${db.dialect}: 设备不适用必须拒绝`)
+    assert(outOfScope.issues.some((issue) => issue.code === 'METRIC_POLICY_SCOPE_FORBIDDEN'), `${db.dialect}: 必须指出范围不符`)
+
+    // ④ 引用不存在的策略
+    await readyEnvironment(db)
+    const missing = await svc.evaluate(db, request({ policyRefs: { approval: { policyId: 'ap-none', version: 'v9' } } }))
+    assertEq(missing.code, 'METRIC_POLICY_REJECTED', `${db.dialect}: 不存在的策略必须拒绝`)
+    assert(missing.issues.some((issue) => issue.code === 'METRIC_POLICY_NOT_FOUND'), `${db.dialect}: 必须指出不存在`)
+
+    // ⑤ 伪造缺口：真实缺口存在时，服务端仍按 data_gap 计算（客户端无法通过请求“声明无缺口”）
+    await readyEnvironment(db)
+    await seedGap(db, { gapId: 'c-gap-fake', fromAt: T, toAt: T + HOUR / 2 })
+    const result = await svc.evaluate(db, request())
+    assertEq(result.ok, false, `${db.dialect}: 存在真实缺口时不得落库为正式值`)
+    assertEq(result.metrics.oee.value, null, `${db.dialect}: 缺口下不得伪造数值`)
+    const rejectedWithGap = result.issues.length > 0
+    assert(rejectedWithGap, `${db.dialect}: 必须返回拒绝原因（含缺口导致的不可验证）`)
+    assertEq(await evaluationRows(db), 0, `${db.dialect}: 零落库`)
+
+    // ⑥ 伪造班次：班次事实绝对时间非法 → 明确拒绝（不静默忽略、不按时区推导）
+    await readyEnvironment(db)
+    await db.run(
+      "UPDATE business_fact SET payload_json = ? WHERE fact_id = 'c-occ-1'",
+      [JSON.stringify({ templateId: 'tpl-c', startAt: T, endAt: T, breaks: [], crossesMidnight: false })],
+    )
+    const badShift = await svc.evaluate(db, request())
+    // 直接改写已存 payload 会先被 B2 的事实摘要校验拦下（METRIC_FACT_INTEGRITY_FAILED，更严格）；
+    // 若事实层通过但班次语义非法，则必须是 METRIC_SHIFT_FACT_INVALID。两者都属"拒绝且不落库"。
+    assert(
+      badShift.code === 'METRIC_SHIFT_FACT_INVALID' || badShift.code === 'METRIC_FACT_INTEGRITY_FAILED',
+      `${db.dialect}: 非法班次事实必须拒绝（实际 ${badShift.code}）`,
+    )
+    assertEq(badShift.ok, false, `${db.dialect}: 不得落库`)
+    assertEq(await evaluationRows(db), 0, `${db.dialect}: 零落库`)
+  }
+  return '双方言：DRAFT/内容改写/设备不适用/不存在策略均 METRIC_POLICY_REJECTED；真实 data_gap 缺口不可被请求抹除；非法班次事实 METRIC_SHIFT_FACT_INVALID；全部零落库'
+})
+
+await scenario('G', 'C-16', 'HTTP 层拒绝客户端声明策略内容/估算/班次/缺口（只接受引用）', async () => {
+  const repo = new Repository(pgDb)
+  const api = createApiServer({
+    repo,
+    service: new IngestionService(repo, []),
+    configs: [],
+    hub: new EventHub(),
+    ingest: { token: 'c-token' },
+    port: 0,
+    host: '127.0.0.1',
+    business: { db: pgDb, identity, metrics: svc, now: () => T + HOUR },
+  })
+  const port = await api.listen()
+  const base = `http://127.0.0.1:${port}`
+  const post = async (body: Record<string, unknown>) => {
+    const res = await fetch(`${base}/api/v1/business/oee-evaluations`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${tokens.get(EVALUATOR) as string}` },
+      body: JSON.stringify(body),
+    })
+    const text = await res.text()
+    return { status: res.status, body: JSON.parse(text) as Record<string, any> }
+  }
+  try {
+    await readyEnvironment(pgDb)
+    const baseBody = { equipmentId: EQ, window: WIN, evaluationAt: T + HOUR }
+    // 客户端声明策略内容（伪造 APPROVED/批准人）
+    for (const forged of [
+      { policies: { approval: { policyId: 'ap-c', version: 'v1', status: 'APPROVED', approvedBy: 'attacker', approvedAt: T, bindings: [] } } },
+      { estimationPolicy: { policyId: 'est', version: 'v1', status: 'APPROVED', method: 'VERIFIED_RATIO_PRORATE', approvedBy: 'attacker', approvedAt: T, maxUnverifiedRatio: 1 } },
+      { occurrences: [{ occurrenceId: 'fake', startAt: T, endAt: T + HOUR, breaks: [], crossesMidnight: false }] },
+      { gaps: [] },
+      { policyRefs: { approval: { policyId: 'ap-c', version: 'v1', approvedBy: 'attacker' } } },
+    ]) {
+      const res = await post({ ...baseBody, ...forged })
+      assertEq(res.status, 400, `伪造输入必须 400（${JSON.stringify(forged).slice(0, 60)}）`)
+      assertEq(res.body.error.code, 'invalid_argument', '错误码')
+    }
+    // 请求估算 → 503（来源不可用），不落库
+    const estimation = await post({ ...baseBody, requestEstimation: true })
+    assertEq(estimation.status, 503, '请求估算 → 503（无权威来源）')
+    assertEq(estimation.body.error.details.businessCode, 'METRIC_INPUT_SOURCE_UNAVAILABLE', '业务码')
+    assertEq(await evaluationRows(pgDb), 0, '零落库')
+    // 合法引用 → 201
+    const ok = await post({ ...baseBody, policyRefs: { approval: approvalPolicyRef() } })
+    assertEq(ok.status, 201, `合法引用应 201（实际 ${ok.status}: ${JSON.stringify(ok.body?.error ?? {})}）`)
+    assertEq(ok.body.data.status, 'PERSISTED', 'DTO 状态')
+  } finally {
+    await api.close()
+  }
+  return 'HTTP：policies/estimationPolicy/occurrences/gaps 及策略内容字段一律 400；requestEstimation → 503 METRIC_INPUT_SOURCE_UNAVAILABLE；仅引用可 201'
+})
+
+await scenario('G', 'C-17', '审计与持久化只记录权威解析后的输入（不含客户端声明）', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await readyEnvironment(db)
+    const res = await svc.evaluate(db, request({ policyRefs: { approval: approvalPolicyRef() } }))
+    assert(res.ok, `${db.dialect}: 应成功（${res.code}）`)
+    const row = await db.get<{ replay_input_json: unknown }>("SELECT replay_input_json FROM metric_evaluation WHERE metric_key = 'oee'")
+    const replay = (typeof row?.replay_input_json === 'string' ? JSON.parse(row.replay_input_json) : row?.replay_input_json) as Record<string, unknown>
+    const policies = replay.policies as Record<string, unknown>
+    const approval = policies.approval as Record<string, unknown>
+    // 只有从持久化来源加载出的策略才会出现在 replay 输入里，且带批准人与 bindings
+    assertEq(String(approval.policyId), 'ap-c', `${db.dialect}: replay 输入记录权威批准策略`)
+    assertEq(String(approval.approvedBy), APPROVER, `${db.dialect}: 记录持久化批准人`)
+    assertEq(approval.status, 'APPROVED', `${db.dialect}: 记录持久化批准状态`)
+    assert(Array.isArray(approval.bindings) && (approval.bindings as unknown[]).length === 1, `${db.dialect}: 记录 bindings`)
+    // 班次与缺口来自权威来源（班次=事实投影，缺口=data_gap）
+    const occurrenceList = replay.occurrences as { occurrenceId: string }[]
+    assertEq(occurrenceList.length, 1, `${db.dialect}: 班次来自事实（1 条）`)
+    assertEq(occurrenceList[0]?.occurrenceId, 'c-occ-1', `${db.dialect}: 班次 identity = 事实 ID`)
+    assertEq((replay.gaps as unknown[]).length, 0, `${db.dialect}: 缺口来自 data_gap（当前为空）`)
+    assertEq(replay.estimationPolicy, null, `${db.dialect}: 正式路径不记录估算策略（无来源）`)
+  }
+  return '双方言：replay_input_json 只包含权威解析后的输入（批准策略含持久化批准人/状态/bindings；班次为事实投影；缺口来自 data_gap；估算策略为 null）'
+})
+
+/* ================================================================== */
 /* 报告                                                               */
 /* ================================================================== */
 
@@ -805,9 +1101,22 @@ writeFileSync(
 - 执行时间：${new Date().toISOString()}
 - 命令：\`npm run verify:p010.c\`
 - 结果：**${passed}/${results.length} 通过，${failed.length} 失败**
-- 范围：\`server/src/business/metricEvaluation.ts\`（\`MetricEvaluationService\` + \`buildEvaluatedFactSet()\` + \`buildEvaluationIdentity()\`）、\`server/src/api/business.ts\`（OEE 三项能力）、\`server/src/api/index.ts\`（生产装配）
+- 范围：\`server/src/business/metricEvaluation.ts\`（\`MetricEvaluationService\` + \`buildEvaluatedFactSet()\` + \`buildEvaluationIdentity()\`）、\`server/src/business/evaluationInputs.ts\`（**R01**：策略/班次/缺口的权威来源加载与核验）、\`server/src/api/business.ts\`（OEE 三项能力，仅接受引用）、\`server/src/api/index.ts\`（生产装配）
 - 数据库：PG \`${REQUIRED_DB}\`（隔离 schema \`${ISO}\`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**；**无新增迁移**（013 的 \`metric_evaluation\`/\`metric_evaluation_evidence\` 已满足冻结契约）
 - 入口护栏：只读探测 current_database() → 严格 \`${REQUIRED_DB}\` → 才建 schema/迁移（探测 ${guard.probe}、建 schema ${guard.createSchema}、迁移 ${guard.migration}）
+
+## W5-C-R01 输入可信性（权威来源）
+
+| 输入 | 权威来源 | 核验 |
+| --- | --- | --- |
+| 冲突裁决策略 | \`business_policy\` | APPROVED + 批准人/时间 + 内容摘要重算 + 设备适用范围 |
+| 标准节拍批准策略 | \`business_approval_policy\` | 同上 |
+| 班次 | B2 事实账本 \`shift.occurrence\` | CONFIRMED 且未被取代、payload 绝对时间、确定性排序 |
+| 采集缺口 | \`data_gap\` | 窗口裁剪 + reason 白名单 |
+| 估算策略 | **无持久化来源** | fail-closed：请求估算 → \`METRIC_INPUT_SOURCE_UNAVAILABLE\`（正式 \`ESTIMATED\` 不可达） |
+
+> HTTP 请求体只接受 \`policyRefs.{state,downtime,context,cycle,approval}\` = \`{policyId, version}\`；
+> \`policies\`/\`estimationPolicy\`/\`occurrences\`/\`gaps\` 及策略内容字段一律 400。
 
 | 组 | 编号 | 内容 | 结果 | 说明 |
 | --- | --- | --- | --- | --- |

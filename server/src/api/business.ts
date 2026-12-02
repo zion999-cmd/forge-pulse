@@ -22,7 +22,8 @@ import {
 } from '../business/operationsView'
 import { CycleConfirmationService, type CycleCandidateRef, type CycleConfirmationErrorCode } from '../business/cycleConfirmation'
 import { MetricEvaluationService, type MetricEvaluationErrorCode, type OeeEvaluationRequest } from '../business/metricEvaluation'
-import type { ShiftOccurrence, TimeGap, OeePolicies, OeeEstimationPolicy } from '../../../src/models/operations'
+import type { EvaluationPolicyRefs } from '../business/evaluationInputs'
+
 import { CONTRACT_VERSION } from '../../../src/models/contract'
 import type { ApiErrorCode } from '../../../src/models/contract'
 
@@ -138,12 +139,11 @@ export const BUSINESS_CAPABILITIES: readonly BusinessCapability[] = [
       { field: 'equipmentId', required: true, type: 'string', note: '评价设备（须与认证主体 scope 匹配）' },
       { field: 'window.from / window.to', required: true, type: 'epochMs', note: '评价窗口 [from, to)' },
       { field: 'evaluationAt', required: true, type: 'epochMs', note: '显式评价时刻（Replay 纪律：不接受当前时间默认值）' },
-      { field: 'occurrences[]', required: false, type: 'ShiftOccurrence[]', note: '已物化班次（缺省按 WINDOW 基评价）' },
-      { field: 'gaps[]', required: false, type: '{fromAt, toAt}[]', note: '采集缺口（影响不可验证区间）' },
-      { field: 'policies', required: false, type: 'OeePolicies', note: '冲突/批准策略（内容进入评价身份）' },
-      { field: 'estimationPolicy', required: false, type: 'OeeEstimationPolicy', note: '估算策略（ESTIMATED 时必需）' },
+      { field: 'policyRefs.{state,downtime,context,cycle,approval}', required: false, type: '{policyId, version}', note: '策略**引用**；内容/批准状态由 business_policy / business_approval_policy 加载并核验（不接受客户端声明内容）' },
+      { field: 'requestEstimation', required: false, type: 'boolean', note: '请求估算；正式路径无估算策略持久化来源 → 503 METRIC_INPUT_SOURCE_UNAVAILABLE' },
     ],
     output: ['metrics (A/P/Q/OEE readiness+value+reasons)', 'evaluatedFacts', 'identity', 'persisted[]', 'idempotentReplay', 'audit'],
+    // 权威输入来源：策略=business_policy/business_approval_policy，班次=shift.occurrence 事实，缺口=data_gap
     errorCodes: ['unauthenticated', 'forbidden', 'invalid_argument', 'business_rejected', 'business_conflict', 'internal'],
   },
   {
@@ -329,9 +329,16 @@ export function metricErrorStatus(code: MetricEvaluationErrorCode): { status: nu
       return { status: 404, errorCode: 'not_found' }
     case 'METRIC_IDENTITY_RESULT_MISMATCH':
       return { status: 409, errorCode: 'business_conflict' }
+    case 'METRIC_INPUT_CLIENT_DECLARED':
+      return { status: 400, errorCode: 'invalid_argument' }
     case 'METRIC_NOT_COMPUTABLE':
     case 'METRIC_FACT_SET_INCOMPLETE':
+    case 'METRIC_POLICY_REJECTED':
+    case 'METRIC_SHIFT_FACT_INVALID':
       return { status: 422, errorCode: 'business_rejected' }
+    case 'METRIC_INPUT_SOURCE_UNAVAILABLE':
+      // 权威来源缺失（如无估算策略持久化来源）：503（服务端尚未具备该能力，不是客户端参数问题）
+      return { status: 503, errorCode: 'internal' }
     case 'METRIC_FACT_INTEGRITY_FAILED':
     case 'BUSINESS_AUDIT_FAILED':
       return { status: 503, errorCode: 'internal' }
@@ -738,8 +745,18 @@ interface ParsedConfirmation {
   reason: string
 }
 
-type OeeShape = OeeEvaluationRequest extends infer T ? Omit<T, 'token'> : never
+type OeeShape = Omit<OeeEvaluationRequest, 'token'>
 
+/** 客户端**不得**声明的内容字段（必须来自持久化权威来源） */
+const OEE_FORBIDDEN_CONTENT_KEYS = ['policies', 'estimationPolicy', 'occurrences', 'gaps'] as const
+
+/**
+ * 正式 OEE 评价请求校验（W5-C-R01）。
+ *
+ * 只接受"引用"：`policyRefs.{state,downtime,context,cycle,approval}` = `{policyId, version}`。
+ * 明确拒绝客户端声明的策略内容、估算策略、班次与缺口（这些必须来自 `business_policy` /
+ * `business_approval_policy` / `shift.occurrence` 事实 / `data_gap`）。
+ */
 export function validateOeePayload(payload: Record<string, unknown>): ParseResult<OeeShape> {
   const equipmentId = payload.equipmentId
   if (typeof equipmentId !== 'string' || equipmentId.trim().length === 0) return { ok: false, reason: 'equipmentId 必须是非空字符串' }
@@ -752,57 +769,58 @@ export function validateOeePayload(payload: Record<string, unknown>): ParseResul
   const evaluationAt = Number(payload.evaluationAt)
   if (!Number.isFinite(evaluationAt)) return { ok: false, reason: 'evaluationAt 必须显式提供（epoch 毫秒；不接受默认当前时间）' }
 
-  const occurrences: ShiftOccurrence[] = []
-  if (payload.occurrences !== undefined) {
-    if (!Array.isArray(payload.occurrences)) return { ok: false, reason: 'occurrences 必须是数组' }
-    for (const raw of payload.occurrences) {
-      const entry = raw as Record<string, unknown> | null
-      if (!entry || typeof entry !== 'object') return { ok: false, reason: 'occurrences[] 必须是对象' }
-      const startAt = Number(entry.startAt)
-      const endAt = Number(entry.endAt)
-      const occurrenceId = entry.occurrenceId
-      if (typeof occurrenceId !== 'string' || occurrenceId.length === 0) return { ok: false, reason: 'occurrences[].occurrenceId 必须是非空字符串' }
-      if (!Number.isFinite(startAt) || !Number.isFinite(endAt) || endAt <= startAt) return { ok: false, reason: 'occurrences[].startAt/endAt 非法' }
-      const breaks = Array.isArray(entry.breaks)
-        ? (entry.breaks as Record<string, unknown>[]).map((item) => ({ from: Number(item.from), to: Number(item.to), label: String(item.label ?? '') }))
-        : []
-      occurrences.push({
-        occurrenceId,
-        templateId: String(entry.templateId ?? ''),
-        scopeId: String(entry.scopeId ?? equipmentId),
-        startAt,
-        endAt,
-        breaks,
-        invalidBreaks: [],
-        crossesMidnight: entry.crossesMidnight === true,
-      })
+  // ① 拒绝客户端声明"内容"（策略/估算/班次/缺口）
+  for (const key of OEE_FORBIDDEN_CONTENT_KEYS) {
+    if (payload[key] !== undefined) {
+      return {
+        ok: false,
+        reason: `不得声明 ${key}：该输入必须来自持久化权威来源（策略表 / shift.occurrence 事实 / data_gap），只允许通过引用指定`,
+      }
     }
   }
-  const gaps: TimeGap[] = []
-  if (payload.gaps !== undefined) {
-    if (!Array.isArray(payload.gaps)) return { ok: false, reason: 'gaps 必须是数组' }
-    for (const raw of payload.gaps) {
-      const entry = raw as Record<string, unknown> | null
-      const fromAt = Number(entry?.fromAt)
-      const toAtRaw = entry?.toAt
-      const toAt = toAtRaw === null || toAtRaw === undefined ? null : Number(toAtRaw)
-      if (!Number.isFinite(fromAt) || (toAt !== null && !Number.isFinite(toAt))) return { ok: false, reason: 'gaps[] 的 fromAt/toAt 非法' }
-      gaps.push({ fromAt, toAt })
+  // ② 拒绝客户端声明指标数值与摘要
+  for (const forbidden of ['value', 'readiness', 'identityDigest', 'resultDigest', 'factSetDigest', 'adoptedFacts', 'approvedBy', 'approvedAt', 'status']) {
+    if (payload[forbidden] !== undefined) return { ok: false, reason: `不得声明 ${forbidden}：指标数值、摘要与批准状态只能由服务端计算/加载` }
+  }
+
+  // ③ 策略引用（只含 policyId/version）
+  const policyRefs: EvaluationPolicyRefs = {}
+  if (payload.policyRefs !== undefined) {
+    if (typeof payload.policyRefs !== 'object' || payload.policyRefs === null || Array.isArray(payload.policyRefs)) {
+      return { ok: false, reason: 'policyRefs 必须是对象 {state?,downtime?,context?,cycle?,approval?}' }
+    }
+    for (const [key, raw] of Object.entries(payload.policyRefs as Record<string, unknown>)) {
+      if (!['state', 'downtime', 'context', 'cycle', 'approval'].includes(key)) {
+        return { ok: false, reason: `policyRefs.${key} 不是已知策略类型（允许 state/downtime/context/cycle/approval）` }
+      }
+      if (raw === null || raw === undefined) continue
+      const entry = raw as Record<string, unknown>
+      const policyId = entry.policyId
+      const version = entry.version
+      if (typeof policyId !== 'string' || policyId.trim().length === 0) return { ok: false, reason: `policyRefs.${key}.policyId 必须是非空字符串` }
+      if (typeof version !== 'string' || version.trim().length === 0) return { ok: false, reason: `policyRefs.${key}.version 必须是非空字符串` }
+      for (const extra of ['approvedBy', 'approvedAt', 'status', 'scope', 'precedence', 'bindings']) {
+        if (entry[extra] !== undefined) {
+          return { ok: false, reason: `policyRefs.${key}.${extra} 不得由客户端声明（批准状态与内容由持久化策略表决定）` }
+        }
+      }
+      policyRefs[key as keyof EvaluationPolicyRefs] = { policyId, version }
     }
   }
-  const policies = payload.policies === undefined ? {} : (payload.policies as OeePolicies)
-  if (payload.policies !== undefined && (typeof policies !== 'object' || policies === null)) {
-    return { ok: false, reason: 'policies 必须是对象' }
+  if (payload.requestEstimation !== undefined && typeof payload.requestEstimation !== 'boolean') {
+    return { ok: false, reason: 'requestEstimation 必须是布尔值' }
   }
-  const estimationPolicy = payload.estimationPolicy === undefined ? null : (payload.estimationPolicy as OeeEstimationPolicy)
   const contextRef = payload.contextRef === undefined || payload.contextRef === null ? null : String(payload.contextRef)
-  // 客户端不得声明指标数值/身份摘要（服务端计算）
-  for (const forbidden of ['value', 'readiness', 'identityDigest', 'resultDigest', 'factSetDigest', 'adoptedFacts']) {
-    if (payload[forbidden] !== undefined) return { ok: false, reason: `不得声明 ${forbidden}：指标数值与摘要只能由服务端计算` }
-  }
   return {
     ok: true,
-    value: { equipmentId, window: { from, to }, evaluationAt, occurrences, gaps, policies, estimationPolicy, contextRef },
+    value: {
+      equipmentId,
+      window: { from, to },
+      evaluationAt,
+      policyRefs,
+      ...(payload.requestEstimation === true ? { requestEstimation: true } : {}),
+      contextRef,
+    },
   }
 }
 

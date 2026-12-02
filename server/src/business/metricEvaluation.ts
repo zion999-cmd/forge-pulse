@@ -30,6 +30,15 @@ import { IdentityRepository, type AuthenticatedActor, type TestGateRuntimeConfig
 import { BusinessAuditService } from './audit'
 import { canonicalStringify } from '../../../src/models/process/canonical'
 import {
+  estimationPolicySource,
+  loadApprovalPolicy,
+  loadConflictPolicies,
+  loadGaps,
+  occurrencesFromLedger,
+  type EvaluationInputIssue,
+  type EvaluationPolicyRefs,
+} from './evaluationInputs'
+import {
   evaluateOee,
   factContentDigest,
   OEE_DEFINITION_VERSION,
@@ -44,6 +53,7 @@ import {
   type OeeEstimationPolicy,
   type ShiftOccurrence,
   type TimeGap,
+  type IdealCycleApprovalPolicy,
 } from '../../../src/models/operations'
 
 /* ------------------------------------------------------------------ */
@@ -69,6 +79,9 @@ export const CONSUMED_FACT_KINDS: readonly FactKind[] = [
   'quality.count',
   'planned.stop',
   'downtime.event',
+  // W5-C-R01：班次是 W4 的 `occurrences` 权威来源（B2 账本），因此必须进入受检集合
+  'shift.template',
+  'shift.occurrence',
 ]
 
 const METRIC_KEYS: readonly MetricKey[] = ['availability', 'performance', 'quality', 'oee']
@@ -81,6 +94,14 @@ export type MetricEvaluationErrorCode =
   | 'METRIC_IDENTITY_RESULT_MISMATCH'
   | 'METRIC_EVALUATION_NOT_FOUND'
   | 'METRIC_FACT_INTEGRITY_FAILED'
+  /** 客户端声明了必须由服务端权威来源决定的输入（策略/估算/班次/缺口） */
+  | 'METRIC_INPUT_CLIENT_DECLARED'
+  /** 引用的策略不存在 / 未批准 / 内容不符 / 设备范围不符 */
+  | 'METRIC_POLICY_REJECTED'
+  /** 输入来源不可用（估算策略无持久化来源） */
+  | 'METRIC_INPUT_SOURCE_UNAVAILABLE'
+  /** 班次事实不满足物化契约 */
+  | 'METRIC_SHIFT_FACT_INVALID'
   | 'BUSINESS_AUDIT_FAILED'
 
 export interface MetricEvaluationIssue {
@@ -131,17 +152,28 @@ export interface EvaluationIdentity {
 
 /* ---------------- 请求 / 结果 ---------------- */
 
+/**
+ * 正式 OEE 评价请求（W5-C-R01 后）。
+ *
+ * **只接受"引用"，不接受"内容"**：
+ *  - `policyRefs`：冲突/批准策略的 `(policyId, version)`，内容与批准状态由
+ *    `business_policy` / `business_approval_policy` 加载并核验（见 `evaluationInputs.ts`）；
+ *  - 班次由 B2 事实账本的 `shift.occurrence` 投影；采集缺口由 `data_gap` 裁剪加载；
+ *  - **估算策略**无持久化来源 → 正式 `ESTIMATED` 落库路径不可达（fail-closed）。
+ *
+ * 请求体中出现 `policies`/`estimationPolicy`/`occurrences`/`gaps` 内容字段 → 直接拒绝
+ * （`METRIC_INPUT_CLIENT_DECLARED`）。
+ */
 export interface OeeEvaluationRequest {
   equipmentId: string
   window: { from: number; to: number }
   /** 显式评价时刻（Replay 纪律：不得使用当前时间） */
   evaluationAt: number
   token: string
-  gaps?: readonly TimeGap[]
-  /** 已物化班次（B5 `shifts()` 或上层 `materializeOccurrence()` 产物） */
-  occurrences?: readonly ShiftOccurrence[]
-  policies?: OeePolicies
-  estimationPolicy?: OeeEstimationPolicy | null
+  /** 策略引用（只引用，不带内容） */
+  policyRefs?: EvaluationPolicyRefs
+  /** 是否请求使用估算（只能在存在持久化估算策略时才可能成立 → 目前恒拒绝） */
+  requestEstimation?: boolean
   contextRef?: string | null
   runtime?: TestGateRuntimeConfig
 }
@@ -534,16 +566,74 @@ export class MetricEvaluationService {
           }
         }
 
-        // ③ W4 冻结计算（不复制公式）
+        // ③ 权威输入（W5-C-R01）：策略按引用加载核验；班次/缺口来自持久化来源；估算策略 fail-closed
+        const inputIssueCodes: Record<EvaluationInputIssue['code'], MetricEvaluationErrorCode> = {
+          METRIC_INPUT_CLIENT_DECLARED: 'METRIC_INPUT_CLIENT_DECLARED',
+          METRIC_INPUT_SOURCE_UNAVAILABLE: 'METRIC_INPUT_SOURCE_UNAVAILABLE',
+          METRIC_SHIFT_FACT_INVALID: 'METRIC_SHIFT_FACT_INVALID',
+          METRIC_POLICY_NOT_FOUND: 'METRIC_POLICY_REJECTED',
+          METRIC_POLICY_NOT_APPROVED: 'METRIC_POLICY_REJECTED',
+          METRIC_POLICY_CONTENT_MISMATCH: 'METRIC_POLICY_REJECTED',
+          METRIC_POLICY_SCOPE_FORBIDDEN: 'METRIC_POLICY_REJECTED',
+          METRIC_POLICY_INVALID: 'METRIC_POLICY_REJECTED',
+        }
+        const rejectWith = (issues: readonly EvaluationInputIssue[]) => {
+          const code = inputIssueCodes[issues[0].code]
+          return {
+            rejected: true as const,
+            code,
+            issues: issues.map((issue) => ({ code: issue.code, path: issue.path, message: issue.message })),
+          }
+        }
+
+        const policyRefs = request.policyRefs ?? {}
+        const conflictPolicies = await loadConflictPolicies(exec, {
+          equipmentId: request.equipmentId,
+          refs: policyRefs,
+          digest: this.digest,
+        })
+        if (!conflictPolicies.ok) return rejectWith(conflictPolicies.issues)
+
+        let approvalPolicy: IdealCycleApprovalPolicy | null = null
+        if (policyRefs.approval) {
+          const loadedApproval = await loadApprovalPolicy(exec, { ref: policyRefs.approval, path: 'policyRefs.approval', digest: this.digest })
+          if (!loadedApproval.ok) return rejectWith(loadedApproval.issues)
+          approvalPolicy = loadedApproval.value
+        }
+
+        // 估算策略：无持久化权威来源 → 请求估算即 fail-closed（ESTIMATED 在正式路径不可达）
+        if (request.requestEstimation === true) {
+          const estimation = estimationPolicySource()
+          return rejectWith(estimation.ok ? [] : estimation.issues)
+        }
+
+        // 班次：来自 B2 事实账本（不接受客户端声明）
+        const occurrencesLoaded = occurrencesFromLedger(loaded.entries, { equipmentId: request.equipmentId })
+        if (!occurrencesLoaded.ok) return rejectWith(occurrencesLoaded.issues)
+
+        // 采集缺口：来自 data_gap（不接受客户端声明）
+        const gapsLoaded = await loadGaps(exec, { equipmentId: request.equipmentId, window: request.window })
+        if (!gapsLoaded.ok) return rejectWith(gapsLoaded.issues)
+
+        const policies: OeePolicies = {
+          state: conflictPolicies.value.state,
+          downtime: conflictPolicies.value.downtime,
+          context: conflictPolicies.value.context,
+          cycle: conflictPolicies.value.cycle,
+          approval: approvalPolicy,
+        }
+
+        // ④ W4 冻结计算（不复制公式）
         const computed = evaluateOee({
           equipmentId: request.equipmentId,
           window: request.window,
           evaluationAt: request.evaluationAt,
           facts: loaded.entries.map((entry) => entry.fact),
-          occurrences: request.occurrences ?? [],
-          gaps: request.gaps ?? [],
-          policies: request.policies ?? {},
-          estimationPolicy: request.estimationPolicy ?? null,
+          occurrences: occurrencesLoaded.value,
+          gaps: gapsLoaded.value,
+          policies,
+          // 正式路径不提供估算策略（无持久化权威来源）
+          estimationPolicy: null,
           digest: this.digest,
           contextRef: request.contextRef ?? null,
         })
@@ -590,11 +680,11 @@ export class MetricEvaluationService {
         const identity = buildEvaluationIdentity({
           evaluation: computed,
           evaluatedFacts: factSet,
-          gaps: request.gaps ?? [],
-          occurrences: request.occurrences ?? [],
+          gaps: gapsLoaded.value,
+          occurrences: occurrencesLoaded.value,
           plannedStops,
-          policies: request.policies ?? {},
-          estimationPolicy: request.estimationPolicy ?? null,
+          policies,
+          estimationPolicy: null,
           digest: this.digest,
         })
 
@@ -622,6 +712,9 @@ export class MetricEvaluationService {
           computed,
           factSet,
           identity,
+          gaps: gapsLoaded.value,
+          occurrences: occurrencesLoaded.value,
+          policies,
         })
         if ('conflict' in persisted) {
           return {
@@ -732,10 +825,13 @@ export class MetricEvaluationService {
       computed: OeeEvaluation
       factSet: EvaluatedFactSet
       identity: EvaluationIdentity
+      gaps: readonly TimeGap[]
+      occurrences: readonly ShiftOccurrence[]
+      policies: OeePolicies
     },
   ): Promise<{ rows: PersistRow[]; idempotentReplay: boolean } | { conflict: readonly MetricEvaluationIssue[] }> {
     const exec = tx.db
-    const { computed, factSet, identity, request, actor } = input
+    const { computed, factSet, identity, request, actor, gaps, occurrences, policies } = input
     const rows: PersistRow[] = []
     let idempotentReplay = false
 
@@ -782,10 +878,11 @@ export class MetricEvaluationService {
         evaluationAt: request.evaluationAt,
         statisticalBasis: computed.basis.statisticalBasis,
         contextRef: request.contextRef ?? null,
-        gaps: (request.gaps ?? []).map((gap) => ({ from: gap.fromAt, to: gap.toAt })),
-        occurrences: request.occurrences ?? [],
-        policies: request.policies ?? {},
-        estimationPolicy: request.estimationPolicy ?? null,
+        // W5-C-R01：Replay 输入只记录**权威来源解析后**的实际输入（策略内容 + 班次 + 缺口）
+        gaps: gaps.map((gap) => ({ from: gap.fromAt, to: gap.toAt })),
+        occurrences,
+        policies,
+        estimationPolicy: null,
         evaluatedFacts: factSet.facts.map((ref) => ({
           factId: ref.factId,
           revision: ref.revision,
