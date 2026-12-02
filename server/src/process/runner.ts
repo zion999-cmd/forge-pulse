@@ -16,6 +16,7 @@ import {
   type ProcessRuntimeState,
 } from '../../../src/models/process/execution/index'
 import { canonicalStringify } from '../../../src/models/process/canonical'
+import { derivedKeyOf as derivedKeyOfShared } from './derivedIntegrity'
 import { PROCESS_ERRORS, type ProcessExecutionSnapshot, type ProcessRunMode, type ProcessRunStatus, type SerializedProcessCheckpoint } from './types'
 import { sha256Hex } from './store'
 
@@ -386,19 +387,21 @@ export async function runProcess(input: RunProcessInput): Promise<RunProcessOutp
   }
 }
 
-/** F03：稳定派生身份 = 设备 + Profile + Policy + Engine + 定义 + 起点 */
+/**
+ * F03：稳定派生身份 = 设备 + Profile + Policy + Engine + 定义 + 起点。
+ * B6-R01-F01：公式收敛到 `derivedIntegrity.derivedKeyOf()`（单一权威入口，行为不变），
+ * 使"写入口径"与"下游校验口径"永远同源。
+ */
 function derivedKeyOf(snapshot: ProcessExecutionSnapshot, kind: string, definitionId: string, startAt: number): string {
-  return sha256Hex(
-    [
-      snapshot.equipmentId,
-      snapshot.profileVersionId,
-      snapshot.policyDigest,
-      snapshot.engineVersion,
-      kind,
-      definitionId,
-      String(startAt),
-    ].join('|'),
-  )
+  return derivedKeyOfShared({
+    equipmentId: snapshot.equipmentId,
+    profileVersionId: snapshot.profileVersionId,
+    policyDigest: snapshot.policyDigest,
+    engineVersion: snapshot.engineVersion,
+    kind,
+    definitionId,
+    startAt,
+  })
 }
 
 async function appendDerivedRevision(

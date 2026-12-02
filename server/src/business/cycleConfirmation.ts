@@ -37,6 +37,7 @@ import {
 } from './identity'
 import { BusinessAuditService, type AuditAppendResult, type AuditEntryInput } from './audit'
 import { canonicalStringify } from '../../../src/models/process/canonical'
+import { isTrustedProcessInstance, verifyProcessDerivedRevision } from '../process/derivedIntegrity'
 import {
   buildProductionCountConfirmation,
   type CycleCandidate,
@@ -63,6 +64,18 @@ export type CycleConfirmationErrorCode =
   | 'CYCLE_CANDIDATE_INVALID'
   /** 候选不在本次确认窗口内 */
   | 'CYCLE_CANDIDATE_OUT_OF_WINDOW'
+  /** 候选缺少内容摘要（无法证明未被改写） */
+  | 'CYCLE_CANDIDATE_DIGEST_MISSING'
+  /** 候选摘要畸形（非 64 位小写十六进制） */
+  | 'CYCLE_CANDIDATE_DIGEST_MALFORMED'
+  /** 候选内容与固化摘要不一致（payload 被改写） */
+  | 'CYCLE_CANDIDATE_DIGEST_MISMATCH'
+  /** 候选 payload 无法反序列化 */
+  | 'CYCLE_CANDIDATE_PAYLOAD_UNREADABLE'
+  /** 候选身份字段与 payload / derived_key 不一致 */
+  | 'CYCLE_CANDIDATE_IDENTITY_MISMATCH'
+  /** 引用的不是该派生键的最新 revision（历史 revision 不得作为当前候选） */
+  | 'CYCLE_CANDIDATE_STALE_REVISION'
   /** 该候选（或同一物理周期）已被另一份正式产量确认（跨请求防重） */
   | 'CYCLE_CANDIDATE_ALREADY_CONFIRMED'
   /** 映射来源不可用（未注入生产实现 → fail-closed） */
@@ -200,20 +213,34 @@ interface DerivedRevisionRow {
   derived_key: string
   revision: number
   equipment_id: string
+  profile_version_id: string
+  policy_digest: string
+  engine_version: string
   kind: string
+  definition_id: string
   start_at_ms: number
   end_at_ms: number | null
   lifecycle_status: string
   evaluation_status: string
   count_candidate: number | string | null
-  content_digest: string
+  content_digest: string | null
   payload_json: unknown
 }
 
-/** 允许参与确认的派生状态（与 P009 影子/权威语义一致：只有通过评估的 cycle 才可作候选） */
-const CANDIDATE_LIFECYCLE_OK = new Set(['active', 'complete', 'completed', 'closed', 'final', 'finished', 'confirmed'])
-const CANDIDATE_EVALUATION_OK = new Set(['evaluated', 'ok', 'pass', 'passed', 'complete', 'completed'])
-
+/**
+ * 候选来源（P009 `process_derived_revision` 的**只读**投影）。
+ *
+ * B6-R01 整改（fail-closed）：
+ *  - **内容摘要重新核验**：复用 P009 权威公式（`derivedIntegrity.verifyProcessDerivedRevision()`：
+ *    `sha256Hex(canonicalStringify(payload))` 与 `derived_key` 身份公式），**不自造摘要**；
+ *  - 摘要缺失/畸形/不符、身份字段与 payload 不一致 → 拒绝（`CYCLE_CANDIDATE_DIGEST_*` / `CYCLE_CANDIDATE_IDENTITY_MISMATCH`）；
+ *  - **状态权威**：只有 P009 判定为可信完成证据的组合（`lifecycle=complete` **且** `evaluation=ok`
+ *    **且** `gapIntersected=false`）才可参与计数确认；删除无权威依据的宽松别名；
+ *  - **revision 权威**：必须是该 `derived_key` 的**最新 revision**（P009 的读取口径恒定取最新，
+ *    历史 revision 不得作为当前候选被确认）；
+ *  - **计数值**：必须是正整数（P009 只在 `complete && !gap` 时写入 `quantityPerCycle ?? 1`）；
+ *  - `instanceId` 只来自持久化 `payload.instanceId`，**不接受客户端声明**。
+ */
 export class ProcessDerivedCycleCandidateSource implements CycleCandidateSource {
   async loadCandidates(
     db: SqlDatabase,
@@ -227,9 +254,14 @@ export class ProcessDerivedCycleCandidateSource implements CycleCandidateSource 
       const key = `${ref.derivedKey}@r${ref.revision}`
       if (seen.has(key)) continue
       seen.add(key)
+      if (!Number.isInteger(ref.revision) || ref.revision < 1) {
+        issues.push({ code: 'CYCLE_CANDIDATE_INVALID', path: `candidateRefs.${ref.derivedKey}`, message: `候选引用 ${key} 的 revision 必须是 ≥1 的整数` })
+        continue
+      }
       const row = await db.get<DerivedRevisionRow>(
-        `SELECT derived_key, revision, equipment_id, kind, start_at_ms, end_at_ms, lifecycle_status,
-                evaluation_status, count_candidate, content_digest, payload_json
+        `SELECT derived_key, revision, equipment_id, profile_version_id, policy_digest, engine_version, kind,
+                definition_id, start_at_ms, end_at_ms, lifecycle_status, evaluation_status, count_candidate,
+                content_digest, payload_json
            FROM process_derived_revision WHERE derived_key = ? AND revision = ?`,
         [ref.derivedKey, ref.revision],
       )
@@ -241,15 +273,62 @@ export class ProcessDerivedCycleCandidateSource implements CycleCandidateSource 
         issues.push({ code: 'CYCLE_CANDIDATE_INVALID', path: `candidateRefs.${ref.derivedKey}`, message: `候选 ${key} 的派生类型为 ${row.kind}，只有 cycle 可作为产量候选` })
         continue
       }
+      // ① 内容/身份完整性（P009 权威校验，fail-closed）
+      const integrity = verifyProcessDerivedRevision(row)
+      if (!integrity.ok) {
+        for (const issue of integrity.issues) {
+          issues.push({
+            code:
+              issue.code === 'DERIVED_DIGEST_MISSING'
+                ? 'CYCLE_CANDIDATE_DIGEST_MISSING'
+                : issue.code === 'DERIVED_DIGEST_MALFORMED'
+                  ? 'CYCLE_CANDIDATE_DIGEST_MALFORMED'
+                  : issue.code === 'DERIVED_CONTENT_TAMPERED'
+                    ? 'CYCLE_CANDIDATE_DIGEST_MISMATCH'
+                    : issue.code === 'DERIVED_PAYLOAD_UNREADABLE'
+                      ? 'CYCLE_CANDIDATE_PAYLOAD_UNREADABLE'
+                      : 'CYCLE_CANDIDATE_IDENTITY_MISMATCH',
+            path: issue.path,
+            message: `${key}：${issue.message}`,
+          })
+        }
+        continue
+      }
+      const payload = integrity.payload
+      const instanceId = integrity.instanceId
       if (row.equipment_id !== input.equipmentId) {
         issues.push({ code: 'CYCLE_CANDIDATE_INVALID', path: `candidateRefs.${ref.derivedKey}`, message: `候选 ${key} 属于设备 ${row.equipment_id}，与请求设备 ${input.equipmentId} 不一致` })
         continue
       }
-      if (!CANDIDATE_LIFECYCLE_OK.has(String(row.lifecycle_status)) || !CANDIDATE_EVALUATION_OK.has(String(row.evaluation_status))) {
+      // ② revision 权威：必须是该派生键的最新 revision（P009 恒按最新读取）
+      const latest = await db.get<{ revision: number }>(
+        'SELECT MAX(revision) AS revision FROM process_derived_revision WHERE derived_key = ?',
+        [row.derived_key],
+      )
+      const latestRevision = Number(latest?.revision ?? 0)
+      if (Number(row.revision) !== latestRevision) {
+        issues.push({
+          code: 'CYCLE_CANDIDATE_STALE_REVISION',
+          path: `candidateRefs.${ref.derivedKey}`,
+          message: `候选 ${key} 不是该派生键的最新 revision（最新为 r${latestRevision}）：历史 revision 不得作为当前候选确认`,
+        })
+        continue
+      }
+      // ③ 状态权威（P009 可信完成证据）与计数值
+      if (!isTrustedProcessInstance(payload)) {
         issues.push({
           code: 'CYCLE_CANDIDATE_INVALID',
           path: `candidateRefs.${ref.derivedKey}`,
-          message: `候选 ${key} 状态不可用于确认（lifecycle=${row.lifecycle_status}/evaluation=${row.evaluation_status}）`,
+          message: `候选 ${key} 不是 P009 可信完成证据（lifecycle=${row.lifecycle_status}/evaluation=${row.evaluation_status}/gapIntersected=${String(payload.gapIntersected)}）`,
+        })
+        continue
+      }
+      const rawCount = row.count_candidate === null ? null : Number(row.count_candidate)
+      if (rawCount === null || !Number.isInteger(rawCount) || rawCount <= 0) {
+        issues.push({
+          code: 'CYCLE_CANDIDATE_INVALID',
+          path: `candidateRefs.${ref.derivedKey}`,
+          message: `候选 ${key} 的 count_candidate 必须是正整数（实际 ${String(row.count_candidate)}）`,
         })
         continue
       }
@@ -262,16 +341,14 @@ export class ProcessDerivedCycleCandidateSource implements CycleCandidateSource 
         })
         continue
       }
-      const rawCount = row.count_candidate === null ? null : Number(row.count_candidate)
-      if (rawCount !== null && (!Number.isFinite(rawCount) || rawCount < 0)) {
-        issues.push({ code: 'CYCLE_CANDIDATE_INVALID', path: `candidateRefs.${ref.derivedKey}`, message: `候选 ${key} 的 count_candidate 非法（${String(row.count_candidate)}）` })
-        continue
-      }
-      // 业务身份以持久化 payload.instanceId 为准，缺失时退化为 derived_key（跨 revision 稳定，便于防重）
-      const payload = typeof row.payload_json === 'string' ? (JSON.parse(row.payload_json) as Record<string, unknown>) : ((row.payload_json ?? {}) as Record<string, unknown>)
-      const instanceId = typeof payload.instanceId === 'string' && payload.instanceId.length > 0 ? payload.instanceId : row.derived_key
       candidates.push({ instanceId, equipmentId: row.equipment_id, startAt, countCandidate: rawCount })
-      acceptedRefs.push({ derivedKey: row.derived_key, revision: Number(row.revision), contentDigest: row.content_digest, instanceId, countCandidate: rawCount })
+      acceptedRefs.push({
+        derivedKey: row.derived_key,
+        revision: Number(row.revision),
+        contentDigest: String(row.content_digest),
+        instanceId,
+        countCandidate: rawCount,
+      })
     }
     return { ok: issues.length === 0, candidates, acceptedRefs, issues }
   }
@@ -336,26 +413,27 @@ export class CycleConfirmationService {
     await tx.get('SELECT pg_advisory_xact_lock(?, ?) AS locked', [a, b])
   }
 
-  /** 已确认且未被取代的 `production.count` 事实（跨请求防重的**只读**依据） */
+  /**
+   * 已确认且未被取代的 `production.count` 事实（跨请求防重的**只读**依据，B6-R01-F03）。
+   *
+   * 关键点：
+   *  - **不以窗口过滤**：同一候选即使被另一窗口/映射/槽位确认过，也必须在设备维度被发现
+   *    （否则"换窗口/换槽位"即可绕过防重）；
+   *  - 候选身份**只来自事实证据**（W4 冻结契约写入的 `evidenceRefs = [candidateInstanceId…, 'mapping:…']`），
+   *    不使用客户端声明的任何字段；
+   *  - 仅统计**未被取代**的事实（`business_fact_supersession` 无记录），与"当前有效产量"口径一致。
+   */
   private async existingConfirmedCounts(
     tx: SqlDatabase,
-    input: { equipmentId: string; window: { from: number; to: number } },
-  ): Promise<{ factId: string; instanceIds: readonly string[]; window: { from: number; to: number }; idempotencyKey: string }[]> {
-    const rows = await tx.all<{
-      fact_id: string
-      evidence_refs: string
-      effective_from_ms: number
-      effective_to_ms: number | null
-      idempotency_key: string
-      payload_json: unknown
-    }>(
-      `SELECT f.fact_id, f.evidence_refs, f.effective_from_ms, f.effective_to_ms, f.idempotency_key, f.payload_json
+    input: { equipmentId: string },
+  ): Promise<{ factId: string; idempotencyKey: string; instanceIds: readonly string[]; slotIds: readonly string[]; mappingRefs: readonly string[] }[]> {
+    const rows = await tx.all<{ fact_id: string; idempotency_key: string; evidence_refs: string; payload_json: unknown }>(
+      `SELECT f.fact_id, f.idempotency_key, f.evidence_refs, f.payload_json
          FROM business_fact f
         WHERE f.equipment_id = ? AND f.kind = 'production.count' AND f.status = 'CONFIRMED'
-          AND f.effective_from_ms < ? AND (f.effective_to_ms IS NULL OR f.effective_to_ms > ?)
           AND NOT EXISTS (SELECT 1 FROM business_fact_supersession s WHERE s.fact_id = f.fact_id)
         ORDER BY f.fact_id ASC`,
-      [input.equipmentId, input.window.to, input.window.from],
+      [input.equipmentId],
     )
     return rows.map((row) => {
       let evidence: unknown = row.evidence_refs
@@ -366,13 +444,18 @@ export class CycleConfirmationService {
           evidence = []
         }
       }
-      const ids = Array.isArray(evidence) ? evidence.filter((entry): entry is string => typeof entry === 'string') : []
-      // 只取候选 instanceId（evidence 里还含 `mapping:*` 引用）
+      const entries = Array.isArray(evidence) ? evidence.filter((entry): entry is string => typeof entry === 'string') : []
+      const payload =
+        typeof row.payload_json === 'string'
+          ? (JSON.parse(row.payload_json) as Record<string, unknown>)
+          : ((row.payload_json ?? {}) as Record<string, unknown>)
       return {
         factId: row.fact_id,
-        instanceIds: ids.filter((entry) => !entry.startsWith('mapping:')),
-        window: { from: Number(row.effective_from_ms), to: row.effective_to_ms === null ? Number.POSITIVE_INFINITY : Number(row.effective_to_ms) },
         idempotencyKey: row.idempotency_key,
+        // W4 冻结契约：evidenceRefs = [候选 instanceId…, `mapping:${mappingId}@${version}`]
+        instanceIds: entries.filter((entry) => !entry.startsWith('mapping:')),
+        slotIds: typeof payload.countSlotId === 'string' ? [payload.countSlotId] : [],
+        mappingRefs: typeof payload.mappingRef === 'string' ? [payload.mappingRef] : [],
       }
     })
   }
@@ -557,12 +640,12 @@ export class CycleConfirmationService {
           }
         }
 
-        // 6) 跨请求重复计数边界（W4 同键幂等 ≠ 全局防重）
-        const existing = await this.existingConfirmedCounts(exec, { equipmentId: request.equipmentId, window: request.window })
+        // 6) 跨请求重复计数边界（W4 同键幂等 ≠ 全局防重；已确认事实跨窗口/映射/槽位一致比较）
+        const existing = await this.existingConfirmedCounts(exec, { equipmentId: request.equipmentId })
         const proposedInstanceIds = built.candidateIds
         for (const row of existing) {
-          const sameKey = row.idempotencyKey === (built.idempotencyKey as string)
-          if (sameKey) continue // 幂等重放：交给 submit() 判定
+          // 同一幂等身份 = 同一请求的重放 → 交给 submit() 判定（不视为重复计入）
+          if (row.idempotencyKey === (built.idempotencyKey as string)) continue
           const overlap = row.instanceIds.filter((id) => proposedInstanceIds.includes(id))
           if (overlap.length > 0) {
             return {
@@ -773,9 +856,18 @@ function toIssue(issue: AuthzIssue): CycleConfirmationIssue {
 }
 
 function pickCandidateCode(issues: readonly CycleConfirmationIssue[]): CycleConfirmationErrorCode {
-  for (const issue of issues) {
-    if (issue.code === 'CYCLE_CANDIDATE_NOT_FOUND') return 'CYCLE_CANDIDATE_NOT_FOUND'
-    if (issue.code === 'CYCLE_CANDIDATE_OUT_OF_WINDOW') return 'CYCLE_CANDIDATE_OUT_OF_WINDOW'
+  const order: CycleConfirmationErrorCode[] = [
+    'CYCLE_CANDIDATE_NOT_FOUND',
+    'CYCLE_CANDIDATE_DIGEST_MISSING',
+    'CYCLE_CANDIDATE_DIGEST_MALFORMED',
+    'CYCLE_CANDIDATE_DIGEST_MISMATCH',
+    'CYCLE_CANDIDATE_PAYLOAD_UNREADABLE',
+    'CYCLE_CANDIDATE_IDENTITY_MISMATCH',
+    'CYCLE_CANDIDATE_OUT_OF_WINDOW',
+    'CYCLE_CANDIDATE_STALE_REVISION',
+  ]
+  for (const code of order) {
+    if (issues.some((issue) => issue.code === code)) return code
   }
   return 'CYCLE_CANDIDATE_INVALID'
 }
