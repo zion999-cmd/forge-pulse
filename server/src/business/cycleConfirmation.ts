@@ -39,7 +39,8 @@ import { BusinessAuditService, type AuditAppendResult, type AuditEntryInput } fr
 import { canonicalStringify } from '../../../src/models/process/canonical'
 import { isTrustedProcessInstance, verifyProcessDerivedRevision } from '../process/derivedIntegrity'
 import {
-  buildProductionCountConfirmation,
+  buildProductionCountConfirmationV2,
+  CYCLE_CONFIRMATION_VERSION_V2,
   type CycleCandidate,
   type CycleConfirmationMapping,
   type DigestProvider,
@@ -78,6 +79,11 @@ export type CycleConfirmationErrorCode =
   | 'CYCLE_CANDIDATE_STALE_REVISION'
   /** 该候选（或同一物理周期）已被另一份正式产量确认（跨请求防重） */
   | 'CYCLE_CANDIDATE_ALREADY_CONFIRMED'
+  /**
+   * 同一候选身份已被正式计入（数据库 claim 唯一约束拒绝）：
+   * 需要走**正式更正流程**（D-B6-1，尚未启用），不得借普通确认入口重新计数。
+   */
+  | 'CYCLE_CORRECTION_REQUIRED'
   /** 映射来源不可用（未注入生产实现 → fail-closed） */
   | 'CYCLE_MAPPING_SOURCE_UNAVAILABLE'
   | 'CYCLE_MAPPING_NOT_FOUND'
@@ -147,7 +153,7 @@ export interface CountMappingRecord extends CycleConfirmationMapping {
   candidateScope: readonly string[]
   /** 映射内容摘要（来源固化；B6 会重算比对） */
   contentDigest: string
-  status: 'APPROVED' | 'DRAFT'
+  status: 'APPROVED' | 'DRAFT' | 'RETIRED'
 }
 
 export interface CountMappingSourceResult {
@@ -413,51 +419,19 @@ export class CycleConfirmationService {
     await tx.get('SELECT pg_advisory_xact_lock(?, ?) AS locked', [a, b])
   }
 
-  /**
-   * 已确认且未被取代的 `production.count` 事实（跨请求防重的**只读**依据，B6-R01-F03）。
-   *
-   * 关键点：
-   *  - **不以窗口过滤**：同一候选即使被另一窗口/映射/槽位确认过，也必须在设备维度被发现
-   *    （否则"换窗口/换槽位"即可绕过防重）；
-   *  - 候选身份**只来自事实证据**（W4 冻结契约写入的 `evidenceRefs = [candidateInstanceId…, 'mapping:…']`），
-   *    不使用客户端声明的任何字段；
-   *  - 仅统计**未被取代**的事实（`business_fact_supersession` 无记录），与"当前有效产量"口径一致。
-   */
-  private async existingConfirmedCounts(
+  /** 已被正式计入的候选身份（只读预检；最终保证在数据库 UNIQUE 约束） */
+  private async findClaimedCandidates(
     tx: SqlDatabase,
-    input: { equipmentId: string },
-  ): Promise<{ factId: string; idempotencyKey: string; instanceIds: readonly string[]; slotIds: readonly string[]; mappingRefs: readonly string[] }[]> {
-    const rows = await tx.all<{ fact_id: string; idempotency_key: string; evidence_refs: string; payload_json: unknown }>(
-      `SELECT f.fact_id, f.idempotency_key, f.evidence_refs, f.payload_json
-         FROM business_fact f
-        WHERE f.equipment_id = ? AND f.kind = 'production.count' AND f.status = 'CONFIRMED'
-          AND NOT EXISTS (SELECT 1 FROM business_fact_supersession s WHERE s.fact_id = f.fact_id)
-        ORDER BY f.fact_id ASC`,
-      [input.equipmentId],
+    input: { equipmentId: string; instanceIds: readonly string[] },
+  ): Promise<string[]> {
+    if (input.instanceIds.length === 0) return []
+    const rows = await tx.all<{ candidate_instance_id: string }>(
+      `SELECT candidate_instance_id FROM business_cycle_candidate_claim
+        WHERE equipment_id = ? AND candidate_instance_id IN (${input.instanceIds.map(() => '?').join(',')})
+        ORDER BY candidate_instance_id ASC`,
+      [input.equipmentId, ...input.instanceIds],
     )
-    return rows.map((row) => {
-      let evidence: unknown = row.evidence_refs
-      if (typeof evidence === 'string') {
-        try {
-          evidence = JSON.parse(evidence)
-        } catch {
-          evidence = []
-        }
-      }
-      const entries = Array.isArray(evidence) ? evidence.filter((entry): entry is string => typeof entry === 'string') : []
-      const payload =
-        typeof row.payload_json === 'string'
-          ? (JSON.parse(row.payload_json) as Record<string, unknown>)
-          : ((row.payload_json ?? {}) as Record<string, unknown>)
-      return {
-        factId: row.fact_id,
-        idempotencyKey: row.idempotency_key,
-        // W4 冻结契约：evidenceRefs = [候选 instanceId…, `mapping:${mappingId}@${version}`]
-        instanceIds: entries.filter((entry) => !entry.startsWith('mapping:')),
-        slotIds: typeof payload.countSlotId === 'string' ? [payload.countSlotId] : [],
-        mappingRefs: typeof payload.mappingRef === 'string' ? [payload.mappingRef] : [],
-      }
-    })
+    return rows.map((row) => row.candidate_instance_id)
   }
 
   /** 记录幂等重放审计（同一业务操作/版本只记一次，避免无限堆积） */
@@ -606,7 +580,7 @@ export class CycleConfirmationService {
         }
 
         // 5) W4 冻结契约（数量/去重/幂等身份全部由它产出）
-        const built = buildProductionCountConfirmation({
+        const built = buildProductionCountConfirmationV2({
           candidates: loaded.candidates,
           countWindow: request.window,
           mapping: {
@@ -640,22 +614,25 @@ export class CycleConfirmationService {
           }
         }
 
-        // 6) 跨请求重复计数边界（W4 同键幂等 ≠ 全局防重；已确认事实跨窗口/映射/槽位一致比较）
-        const existing = await this.existingConfirmedCounts(exec, { equipmentId: request.equipmentId })
-        const proposedInstanceIds = built.candidateIds
-        for (const row of existing) {
-          // 同一幂等身份 = 同一请求的重放 → 交给 submit() 判定（不视为重复计入）
-          if (row.idempotencyKey === (built.idempotencyKey as string)) continue
-          const overlap = row.instanceIds.filter((id) => proposedInstanceIds.includes(id))
-          if (overlap.length > 0) {
+        // 6) 候选身份 claim（**数据库唯一约束兜底**，D-B6-1）：同一 (equipmentId, instanceId)
+        //    只能被正式计入一次。
+        //    · 幂等重放（同 idempotencyKey 的事实已存在）→ 跳过预检，交由 submit() 判定幂等；
+        //    · 其余请求：预检只为给出可解释的早期错误，真正的保证来自
+        //      `business_cycle_candidate_claim` 的 UNIQUE 约束（并发/绕过服务层查询同样生效）。
+        const existingByKey = await exec.get<{ fact_id: string }>('SELECT fact_id FROM business_fact WHERE idempotency_key = ?', [
+          built.idempotencyKey as string,
+        ])
+        if (existingByKey === undefined) {
+          const claimed = await this.findClaimedCandidates(exec, { equipmentId: request.equipmentId, instanceIds: built.candidateIds })
+          if (claimed.length > 0) {
             return {
               rejected: true as const,
-              code: 'CYCLE_CANDIDATE_ALREADY_CONFIRMED' as const,
+              code: 'CYCLE_CORRECTION_REQUIRED' as const,
               issues: [
                 {
-                  code: 'CYCLE_CANDIDATE_ALREADY_CONFIRMED',
+                  code: 'CYCLE_CORRECTION_REQUIRED',
                   path: 'candidateRefs',
-                  message: `候选 ${overlap.join(',')} 已被事实 ${row.factId} 计入正式产量（禁止跨请求重复计入同一物理周期）`,
+                  message: `候选 ${claimed.join(',')} 已被正式计入产量：需要走正式更正流程（本阶段未启用），不得重新计数`,
                 },
               ],
               actor,
@@ -683,8 +660,29 @@ export class CycleConfirmationService {
           }
         }
 
-        // 8) 成功审计（同一事务；失败抛 BusinessAuditError → 整体回滚）
+        // 7.5) claim 写入（与事实、审计同事务）：数据库 UNIQUE 保证"同一候选只计一次"
         const replay = write.idempotentReplay
+        if (!replay) {
+          try {
+            for (const instanceId of built.candidateIds) {
+              const ref = candidateEvidence.find((entry) => entry.instanceId === instanceId)
+              await exec.run(
+                `INSERT INTO business_cycle_candidate_claim (equipment_id, candidate_instance_id, fact_id, derived_key,
+                   derived_revision, content_digest, claimed_at_ms) VALUES (?,?,?,?,?,?,?)`,
+                [request.equipmentId, instanceId, write.fact.factId, ref?.derivedKey ?? '', ref?.revision ?? 1, ref?.contentDigest ?? '', request.at],
+              )
+            }
+          } catch (err) {
+            const message = String((err as Error)?.message ?? err)
+            if (/unique|duplicate|claim_identity/i.test(message)) {
+              // 唯一约束拒绝 → 整体回滚（事实不留下），返回"需要正式更正流程"
+              throw new ClaimConflictError(`候选已被正式计入：${message.slice(0, 120)}`)
+            }
+            throw err
+          }
+        }
+
+        // 8) 成功审计（同一事务；失败抛 BusinessAuditError → 整体回滚）
         const audit = replay
           ? await this.recordReplayAudit(tx, { actor, factId: write.fact.factId, equipmentId: request.equipmentId, idempotencyKey: write.fact.idempotencyKey })
           : await this.audit.recordSuccessWrite(tx, {
@@ -696,7 +694,9 @@ export class CycleConfirmationService {
               scopeEquipmentId: request.equipmentId,
               actor,
               detail: {
-                contract: CYCLE_CONFIRMATION_VERSION,
+                // 生产契约版本（V2 与 V1 共享算术/幂等身份，仅主体策略不同）
+                contract: CYCLE_CONFIRMATION_VERSION_V2,
+                legacyContract: CYCLE_CONFIRMATION_VERSION,
                 candidateSetDigest: identity?.candidateSetDigest ?? null,
                 mappingDigest: identity?.mappingDigest ?? null,
                 windowDigest: identity?.windowDigest ?? null,
@@ -749,7 +749,12 @@ export class CycleConfirmationService {
     } catch (err) {
       // 成功审计失败 / 事务内完整性异常 → 整体回滚（不得产生"半提交"）
       const auditFailed = (err as Error)?.name === 'BusinessAuditError' || (err as { code?: string })?.code === 'BUSINESS_AUDIT_FAILED'
-      const code: CycleConfirmationErrorCode = auditFailed ? 'BUSINESS_AUDIT_FAILED' : 'CYCLE_WRITE_CONFLICT'
+      const claimConflict = (err as Error)?.name === 'ClaimConflictError'
+      const code: CycleConfirmationErrorCode = auditFailed
+        ? 'BUSINESS_AUDIT_FAILED'
+        : claimConflict
+          ? 'CYCLE_CORRECTION_REQUIRED'
+          : 'CYCLE_WRITE_CONFLICT'
       rejection = {
         code,
         issues: [{ code, path: '$', message: String((err as Error)?.message ?? err).slice(0, 200) }],
@@ -850,6 +855,14 @@ export class CycleConfirmationService {
 /* ------------------------------------------------------------------ */
 /* 辅助                                                                */
 /* ------------------------------------------------------------------ */
+
+/** 候选身份 claim 唯一冲突（同一候选已被正式计入 → 需要正式更正流程） */
+class ClaimConflictError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ClaimConflictError'
+  }
+}
 
 function toIssue(issue: AuthzIssue): CycleConfirmationIssue {
   return { code: issue.code, path: issue.path, message: issue.message }

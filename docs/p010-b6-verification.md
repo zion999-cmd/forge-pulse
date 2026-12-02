@@ -1,11 +1,20 @@
 # P010 W5-B6 验证记录（周期候选确认 → 正式 production.count · B6-R01 整改后）
 
-- 执行时间：2026-12-02T03:43:56.247Z
+- 执行时间：2026-12-02T04:08:56.025Z
 - 命令：`npm run verify:p010.b6`
-- 结果：**20/20 通过，0 失败**
+- 结果：**25/25 通过，0 失败**
 - 范围：`server/src/business/cycleConfirmation.ts`（`CycleConfirmationService` + `ProcessDerivedCycleCandidateSource` + `CountMappingSource` 契约）、`server/src/process/derivedIntegrity.ts`（P009 派生完整性权威校验，被 `runner.ts` 复用）
-- 数据库：PG `forgepulse_test`（隔离 schema `b6_iso_273a71`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**
+- 数据库：PG `forgepulse_test`（隔离 schema `b6_iso_e593d8`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**
 - 入口护栏：只读探测 current_database() → 严格 `forgepulse_test` → 才建 schema/迁移（探测 1、建 schema 1、迁移 2）
+
+## 正式生产计数闭环（014 / V2 / claim）交付要点
+
+| 项 | 内容 | 验证 |
+| --- | --- | --- |
+| 迁移 014（仅前向新增） | `business_count_mapping`（版本不可变 + 审批证据 CHECK + 数量>0）+ `business_cycle_candidate_claim`（`UNIQUE(equipment_id,candidate_instance_id)` / `UNIQUE(fact_id)`）；DDL 来自 schema 文件双方言同源，历史迁移 001–013 未改 | B6-25（版本行、表齐备、历史表保持、约束由 DB 强制执行）、B1-27 |
+| 生产契约 V2 | `buildProductionCountConfirmationV2()`（`ConfirmationSubjectPolicy` 参数化）；与 V1 **同一实现**，仅主体策略不同；旧函数/旧常量/旧 Golden 不动 | p010 89/89 不变；B6-21（真实 USER） |
+| 映射持久化适配 | `SqlCountMappingSource`（读表 + 摘要重算）+ `CountMappingPublisher`（B3 `policy.publish` + B4 `business.count_mapping.publish` 同事务 + 版本不可变） | B6-22（审批证据/发布审计/幂等/冲突/授权拒绝/DDL CHECK/适配器摘要拒绝） |
+| 候选身份 claim | 确认事务内写 claim（与事实、审计同事务）；数据库 UNIQUE 兜底；冲突 → `CYCLE_CORRECTION_REQUIRED`（需正式更正流程） | B6-23（跨窗口/映射/槽位 + PG 双连接并发恰好一次）、B6-24（原子回滚）、B6-20（DB 约束探针） |
 
 ## B6-R01 整改要点
 
@@ -37,6 +46,11 @@
 | I | B6-18 | 候选内容篡改/摘要缺失/畸形一律拒绝（fail-closed） | PASS | 双方言：列/payload(instanceId/count/设备/周期/时间)篡改、摘要缺失/畸形/错误、derived_key 身份不符 全部 fail-closed（零产量/零成功审计） |
 | I | B6-19 | P009 状态与版本权威判定（正反例） | PASS | 双方言：complete+ok 且最新 revision 可确认；active/incomplete/aborted/unknown/anomaly/undetermined/缺口/0/null 全部拒绝；历史 revision → CYCLE_CANDIDATE_STALE_REVISION |
 | I | B6-20 | 跨请求候选身份与重复计数边界（映射/窗口/槽位） | PASS | 双方言：换槽位/扩大窗口/改映射数量均无法绕过防重；无重叠允许；客户端声明身份无效；并确认"无 DDL 唯一约束"残余风险客观存在 |
+| J | B6-21 | 真实 USER 主体确认成功（不依赖 test 开关） | PASS | 双方言：真实 USER 主体在 test 开关关闭时可成功确认（confirmedBy=真实主体、recordedBy=system）；同环境下 test:* 被 B3 双闸门拒绝 |
+| J | B6-22 | 持久化映射与审批证据：版本不可变 / 发布审计 / 幂等 / 篡改检测 | PASS | 双方言：映射持久化（批准人/时间/审批证据/摘要可复算）+ 发布审计（actor/scope/版本）+ 幂等与版本不可变 + 授权拒绝 + DDL CHECK 兜底 |
+| J | B6-23 | 候选身份数据库兜底：跨窗口/映射/槽位 + 并发只计一次 | PASS | 双方言：跨窗口/跨映射/跨槽位均被 claim 唯一约束拦住（CYCLE_CORRECTION_REQUIRED）；真实 PG 双连接并发同一候选恰好一个成功，产量/claim 均为 1 |
+| J | B6-24 | 事实 / claim / 审计原子提交（任一步失败全回滚） | PASS | 双方言：审计失败与 claim 冲突均导致事实/claim/成功审计全回滚（失败只留失败审计，无孤儿成功审计） |
+| J | B6-25 | 迁移 014：仅前向新增，双方言结构一致，历史迁移未被改写 | PASS | 双方言：014 已应用且表齐备、历史迁移与历史表保持、claim 唯一约束由数据库强制执行（源码核对 012/013/014 独立存在） |
 
 ## B6-0 冻结契约兼容性结论（不变）
 

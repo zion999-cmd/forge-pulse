@@ -29,7 +29,13 @@ import {
   type CountMappingRecord,
   type CycleConfirmationRequest,
 } from '../../business/cycleConfirmation'
-import { InMemoryCountMappingSource, CYCLE_MAPPING_TEST_MODE_ENV } from '../../business/countMappingTestSupport'
+import {
+  CountMappingPublisher,
+  SqlCountMappingSource,
+  mappingContentDigest,
+  readCountMapping,
+  COUNT_MAPPING_PUBLISH_OPERATION,
+} from '../../business/countMapping'
 import { derivedKeyOf, processDerivedContentDigest } from '../../process/derivedIntegrity'
 import { buildProductionCountConfirmation, type DigestProvider } from '../../../../src/models/operations'
 
@@ -37,9 +43,8 @@ const ROOT = resolve(import.meta.dirname, '../../../..')
 const REPORT = resolve(ROOT, 'docs/p010-b6-verification.md')
 const REQUIRED_DB = 'forgepulse_test'
 
-// 测试专用开关（仅本进程）：test:* 身份双闸门 + 映射测试来源
+// 测试专用开关（仅本进程）：`test:*` 身份双闸门（真实 USER 主体确认**不需要**该开关，见 B6-21）
 process.env.FORGEPULSE_ALLOW_TEST_SUBJECTS = '1'
-process.env[CYCLE_MAPPING_TEST_MODE_ENV] = '1'
 
 interface Row {
   id: string
@@ -131,6 +136,8 @@ async function resetAll(): Promise<void> {
     for (const table of [
       'metric_evaluation_evidence',
       'metric_evaluation',
+      'business_cycle_candidate_claim',
+      'business_count_mapping',
       'business_fact_supersession',
       'business_fact',
       'business_role_grant',
@@ -301,9 +308,68 @@ function ref(cycleId: string, revision?: number): { derivedKey: string; revision
   return { derivedKey: entry.derivedKey, revision: revision ?? entry.revision }
 }
 
-const mappingSource = new InMemoryCountMappingSource({ digest })
+const mappingSource = new SqlCountMappingSource({ digest })
+const mappingPublisher = new CountMappingPublisher({ identity, audit, digest })
 
-function mappingRecord(overrides: Partial<Omit<CountMappingRecord, 'contentDigest'>> = {}): Omit<CountMappingRecord, 'contentDigest'> {
+interface PublishOverrides {
+  mappingId?: string
+  version?: string
+  quantityPerCandidate?: number
+  unit?: string
+  countSlotId?: string
+  status?: 'APPROVED' | 'DRAFT' | 'RETIRED'
+  approvedBy?: string | null
+  approvedAt?: number | null
+  approvalRef?: string | null
+  equipmentIds?: readonly string[]
+  candidateScope?: readonly string[]
+  token?: string
+}
+
+/** 通过**受控发布入口**（B3 授权 + B4 审计）写入持久化映射 */
+async function publishMapping(db: SqlDatabase, overrides: PublishOverrides = {}): Promise<CountMappingPublisherResultLike> {
+  const { token, ...rest } = overrides
+  const record = mappingRecord(rest)
+  const result = await mappingPublisher.publish(db, {
+    token: token ?? (tokens.get(APPROVER) as string),
+    at: T + 5000,
+    mapping: {
+      mappingId: record.mappingId,
+      version: record.version,
+      quantityPerCandidate: record.quantityPerCandidate,
+      unit: record.unit,
+      countSlotId: record.countSlotId,
+      status: record.status,
+      approvedBy: record.approvedBy,
+      approvedAt: record.approvedAt,
+      approvalRef: record.approvalRef,
+      equipmentIds: record.equipmentIds,
+      candidateScope: record.candidateScope,
+    },
+  })
+  return result
+}
+
+interface CountMappingPublisherResultLike {
+  ok: boolean
+  code: string | null
+  idempotentReplay: boolean
+  issues: readonly { code: string; path: string; message: string }[]
+  auditId: string | null
+}
+
+/** 篡改已发布映射（**绕过服务层**直接改库，用于验证读侧摘要重算） */
+async function tamperMapping(db: SqlDatabase, patch: { quantityPerCandidate?: string; unit?: string; countSlotId?: string }): Promise<void> {
+  const entries = Object.entries(patch)
+  const assignments = entries.map(([column]) => `${column === 'quantityPerCandidate' ? 'quantity_per_candidate' : column === 'countSlotId' ? 'count_slot_id' : column} = ?`).join(', ')
+  await db.run(`UPDATE business_count_mapping SET ${assignments} WHERE mapping_id = ? AND version = ?`, [
+    ...entries.map(([, value]) => value),
+    'map-b6',
+    'v1',
+  ])
+}
+
+function mappingRecord(overrides: PublishOverrides = {}): Omit<CountMappingRecord, 'contentDigest'> {
   return {
     mappingId: 'map-b6',
     version: 'v1',
@@ -317,7 +383,7 @@ function mappingRecord(overrides: Partial<Omit<CountMappingRecord, 'contentDiges
     candidateScope: ['*'],
     status: 'APPROVED',
     ...overrides,
-  }
+  } as Omit<CountMappingRecord, 'contentDigest'>
 }
 
 function request(overrides: Partial<CycleConfirmationRequest> = {}): CycleConfirmationRequest {
@@ -360,7 +426,7 @@ async function readyEnvironment(db: SqlDatabase): Promise<void> {
   await seedIdentity(db)
   await seedCycle(db, { cycleId: 'b6-cycle-1', countCandidate: 3 })
   await seedCycle(db, { cycleId: 'b6-cycle-2', countCandidate: 2, startAt: T + 200_000 })
-  mappingSource.put(mappingRecord())
+  await publishMapping(db)
 }
 
 /* ================================================================== */
@@ -415,30 +481,51 @@ await scenario('A', 'B6-1', '完整确认链路生成正式 production.count（�
 await scenario('B', 'B6-2', '未批准/非法映射拒绝，零正式产量', async () => {
   for (const db of [pgDb, liteDb] as const) {
     await readyEnvironment(db)
-    mappingSource.put(mappingRecord({ status: 'DRAFT' }))
-    const unapproved = await service().confirm(db, request())
+    // ① DRAFT 映射可登记（未批准），但不得用于确认
+    const draft = await publishMapping(db, { version: 'v-draft', status: 'DRAFT', approvedBy: null, approvedAt: null, approvalRef: null })
+    assert(draft.ok, `${db.dialect}: DRAFT 映射应可登记（${draft.code}）`)
+    const unapproved = await service().confirm(db, request({ mappingRef: { mappingId: 'map-b6', version: 'v-draft', countSlotId: 'slot-b6' } }))
     assertEq(unapproved.code, 'CYCLE_MAPPING_NOT_APPROVED', `${db.dialect}: 未批准映射必须拒绝`)
     assertEq(await productionCounts(db), 0, `${db.dialect}: 零产量`)
     assertEq(await successAudits(db), 0, `${db.dialect}: 零成功审计`)
 
     await readyEnvironment(db)
-    mappingSource.put(mappingRecord({ approvedBy: null, approvedAt: null }))
-    const noApprover = await service().confirm(db, request())
-    assertEq(noApprover.code, 'CYCLE_MAPPING_NOT_APPROVED', `${db.dialect}: 缺批准人必须拒绝`)
-
+    // ② 发布层就不接受"APPROVED 但缺批准证据"的映射（B3/B4 前置校验 + DDL CHECK 双重）
     await readyEnvironment(db)
-    mappingSource.put(mappingRecord({ quantityPerCandidate: 0 }))
-    const zeroQty = await service().confirm(db, request())
-    assertEq(zeroQty.code, 'CYCLE_MAPPING_INVALID', `${db.dialect}: 数量必须为正`)
+    const noApprover = await publishMapping(db, { version: 'v-missing-approver', approvedBy: null, approvedAt: null, approvalRef: null })
+    assertEq(noApprover.ok, false, `${db.dialect}: APPROVED 缺批准证据不得发布`)
+    assertEq(noApprover.code, 'COUNT_MAPPING_INVALID', `${db.dialect}: 发布拒绝码`)
+    const afterInvalid = await service().confirm(db, request({ mappingRef: { mappingId: 'map-b6', version: 'v-missing-approver', countSlotId: 'slot-b6' } }))
+    assertEq(afterInvalid.code, 'CYCLE_MAPPING_NOT_FOUND', `${db.dialect}: 未成功发布的映射不存在`)
 
+    // ③ 数量必须为正（发布层拒绝）
     await readyEnvironment(db)
-    mappingSource.tamper('map-b6', 'v1', { quantityPerCandidate: 5 })
+    const zeroQty = await publishMapping(db, { version: 'v-zero', quantityPerCandidate: 0 })
+    assertEq(zeroQty.ok, false, `${db.dialect}: 数量为 0 不得发布`)
+    assertEq(zeroQty.code, 'COUNT_MAPPING_INVALID', `${db.dialect}: 发布拒绝码`)
+
+    // ④ 绕过服务层改写已发布映射内容 → 读侧摘要重算拒绝
+    await readyEnvironment(db)
+    await tamperMapping(db, { quantityPerCandidate: '5' })
     const tampered = await service().confirm(db, request())
     assertEq(tampered.code, 'CYCLE_MAPPING_CONTENT_MISMATCH', `${db.dialect}: 篡改映射必须拒绝`)
+    assertEq(await productionCounts(db), 0, `${db.dialect}: 零产量`)
 
+    // ⑤ 映射不适用本设备
     await readyEnvironment(db)
-    mappingSource.put(mappingRecord({ equipmentIds: ['other-eq'] }))
-    const wrongEquipment = await service().confirm(db, request())
+    await db.run(
+      `INSERT INTO equipment (equipment_id, kind, code, name, line, rule_version, modbus_host, modbus_port, modbus_unit_id, poll_interval_ms, created_at_ms, updated_at_ms)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+      ['b6-eq-other', 'press', 'B6-EO', 'B6 其他设备', 'L1', 'v1', '127.0.0.1', 502, 1, 1000, T, T],
+    )
+    await identity.createPrincipal(db, { subject: 'test:b6-approver-other', kind: 'USER', createdAt: T })
+    const cred = await identity.createCredential(db, { credentialId: 'cred-b6-ap2', subject: 'test:b6-approver-other', createdAt: T })
+    assert(cred.ok && cred.issued !== null, '第二批准人凭据签发失败')
+    tokens.set('test:b6-approver-other', cred.issued.token)
+    await identity.grantRole(db, { grantId: 'g-b6-5', subject: 'test:b6-approver-other', role: 'approver', scopeKind: 'EQUIPMENT', scopeId: 'b6-eq-other', grantedBy: 'test:admin', grantedAt: T })
+    const otherOnly = await publishMapping(db, { version: 'v-other', equipmentIds: ['b6-eq-other'], token: tokens.get('test:b6-approver-other') as string })
+    assert(otherOnly.ok, `${db.dialect}: 仅他设备的映射应可发布（${otherOnly.code}）`)
+    const wrongEquipment = await service().confirm(db, request({ mappingRef: { mappingId: 'map-b6', version: 'v-other', countSlotId: 'slot-b6' } }))
     assertEq(wrongEquipment.code, 'CYCLE_MAPPING_NOT_APPLICABLE', `${db.dialect}: 设备不适用必须拒绝`)
 
     await readyEnvironment(db)
@@ -474,8 +561,9 @@ await scenario('C', 'B6-3', '无权限、错误 scope、职责分离、冒称确
     assert(badToken.issues.some((issue) => issue.code === 'AUTH_UNAUTHENTICATED'), `${db.dialect}: 认证失败码`)
 
     await readyEnvironment(db)
-    mappingSource.put(mappingRecord({ approvedBy: CONFIRMER, approvedAt: T + 1000 }))
-    const sameSubject = await service().confirm(db, request())
+    const sameSubjectMapping = await publishMapping(db, { version: 'v-self', approvedBy: CONFIRMER, approvalRef: 'APR-SELF' })
+    assert(sameSubjectMapping.ok, `${db.dialect}: 批准人=确认人的映射仍可登记（由确认时拒绝）`)
+    const sameSubject = await service().confirm(db, request({ mappingRef: { mappingId: 'map-b6', version: 'v-self', countSlotId: 'slot-b6' } }))
     assertEq(sameSubject.code, 'CYCLE_DUTY_SEPARATION', `${db.dialect}: 确认人=批准人必须拒绝`)
     assertEq(await productionCounts(db), 0, `${db.dialect}: 零产量`)
     assertEq(await failureAudits(db, 'CYCLE_DUTY_SEPARATION'), 1, `${db.dialect}: 职责分离失败应留痕`)
@@ -514,12 +602,12 @@ await scenario('D', 'B6-5', '同键异内容冲突（幂等键被不同内容复
     const svc = service()
     const first = await svc.confirm(db, request())
     assert(first.ok, `${db.dialect}: 首次确认应成功`)
-    mappingSource.put(mappingRecord({ quantityPerCandidate: 3 }))
-    const second = await svc.confirm(db, request())
-    assertEq(second.code, 'CYCLE_CANDIDATE_ALREADY_CONFIRMED', `${db.dialect}: 同候选换映射内容不得重复计入`)
+    await publishMapping(db, { version: 'v-q3', quantityPerCandidate: 3 })
+    const second = await svc.confirm(db, request({ mappingRef: { mappingId: 'map-b6', version: 'v-q3', countSlotId: 'slot-b6' } }))
+    assertEq(second.code, 'CYCLE_CORRECTION_REQUIRED', `${db.dialect}: 同候选换映射内容不得重复计入（需正式更正）`)
     assert(second.identity !== null && second.identity.digest !== first.identity?.digest, `${db.dialect}: 映射内容变化必须改变身份摘要`)
     assertEq(await productionCounts(db), 1, `${db.dialect}: 不得双计`)
-    const fresh = await svc.confirm(db, request({ candidateRefs: [ref('b6-cycle-2')] }))
+    const fresh = await svc.confirm(db, request({ candidateRefs: [ref('b6-cycle-2')], mappingRef: { mappingId: 'map-b6', version: 'v-q3', countSlotId: 'slot-b6' } }))
     assert(fresh.ok, `${db.dialect}: 无重叠候选应允许（${fresh.code}）`)
     assert(fresh.factId !== first.factId, `${db.dialect}: 内容变化必须换 factId`)
     assertEq(fresh.quantity, 6, `${db.dialect}: 2 候选 × 3（新映射内容）`)
@@ -576,9 +664,9 @@ await scenario('D', 'B6-6', '映射内容/身份变化 → 幂等身份摘要变
 
     const first = await svc.confirm(db, request())
     assert(first.ok, `${db.dialect}: v1 确认应成功`)
-    mappingSource.put(mappingRecord({ version: 'v2' }))
+    await publishMapping(db, { version: 'v2' })
     const second = await svc.confirm(db, request({ mappingRef: { mappingId: 'map-b6', version: 'v2', countSlotId: 'slot-b6' } }))
-    assertEq(second.code, 'CYCLE_CANDIDATE_ALREADY_CONFIRMED', `${db.dialect}: 同候选换映射不得重复计入（D-B6-1）`)
+    assertEq(second.code, 'CYCLE_CORRECTION_REQUIRED', `${db.dialect}: 同候选换映射不得重复计入（需正式更正）`)
     assert(second.identity !== null && second.identity.digest !== first.identity?.digest, `${db.dialect}: 应暴露身份已变化`)
     assertEq(await productionCounts(db), 1, `${db.dialect}: 不得产生第二条正式产量`)
     const fresh = await svc.confirm(db, request({ candidateRefs: [ref('b6-cycle-2')], mappingRef: { mappingId: 'map-b6', version: 'v2', countSlotId: 'slot-b6' } }))
@@ -608,7 +696,7 @@ await scenario('D', 'B6-7', '确认窗口变化 → 幂等身份摘要变化', a
     const first = await svc.confirm(db, request())
     assert(first.ok, `${db.dialect}: 基准确认应成功`)
     const shifted = await svc.confirm(db, request({ window: { from: T + 60_000, to: T + HOUR + 60_000 } }))
-    assertEq(shifted.code, 'CYCLE_CANDIDATE_ALREADY_CONFIRMED', `${db.dialect}: 同候选换窗口不得重复计入（D-B6-1）`)
+    assertEq(shifted.code, 'CYCLE_CORRECTION_REQUIRED', `${db.dialect}: 同候选换窗口不得重复计入（需正式更正）`)
     assert(shifted.identity !== null && shifted.identity.digest !== first.identity?.digest, `${db.dialect}: 应暴露窗口身份已变化`)
     assertEq(await productionCounts(db), 1, `${db.dialect}: 只有 1 条正式产量`)
     const invalid = await svc.confirm(db, request({ window: { from: T + HOUR, to: T } }))
@@ -722,12 +810,12 @@ await scenario('E', 'B6-13', '候选来源真实性 + 跨请求重复计数边�
     const rederived = await seedCycle(db, { cycleId: 'b6-cycle-1r', profileVersionId: 'profile-b6-9', instanceId: 'b6-cycle-1', countCandidate: 4 })
     const reConfirm = await svc.confirm(db, request({ candidateRefs: [{ derivedKey: rederived.derivedKey, revision: 1 }] }))
     assertEq(reConfirm.ok, false, `${db.dialect}: 同一物理周期重新派生后再次确认必须拒绝`)
-    assertEq(reConfirm.code, 'CYCLE_CANDIDATE_ALREADY_CONFIRMED', `${db.dialect}: 跨请求防重码`)
+    assertEq(reConfirm.code, 'CYCLE_CORRECTION_REQUIRED', `${db.dialect}: 跨请求防重码（需正式更正）`)
     assertEq(await productionCounts(db), 1, `${db.dialect}: 不得产生第二条正式产量`)
 
     // ② 扩大候选集合（含已确认候选 + 新候选）→ 拒绝
     const expanded = await svc.confirm(db, request({ candidateRefs: [ref('b6-cycle-1', 1), ref('b6-cycle-2')] }))
-    assertEq(expanded.code, 'CYCLE_CANDIDATE_ALREADY_CONFIRMED', `${db.dialect}: 集合含已确认候选必须拒绝`)
+    assertEq(expanded.code, 'CYCLE_CORRECTION_REQUIRED', `${db.dialect}: 集合含已确认候选必须拒绝`)
 
     // ③ 不含已确认候选的新集合 → 允许
     const independent = await svc.confirm(db, request({ candidateRefs: [ref('b6-cycle-2')] }))
@@ -804,7 +892,7 @@ await scenario('F', 'B6-12', '真实 PostgreSQL 双连接并发确认（数据�
     const rejected = [c, d].filter((r) => !r.ok)
     assert(rejected.length >= 1, '至少一个被拒绝')
     assert(
-      rejected.every((r) => r.code === 'CYCLE_CANDIDATE_ALREADY_CONFIRMED' || r.code === 'CYCLE_WRITE_CONFLICT'),
+      rejected.every((r) => r.code === 'CYCLE_CORRECTION_REQUIRED' || r.code === 'CYCLE_WRITE_CONFLICT'),
       `并发重叠集合的拒绝码应可解释（实际 ${rejected.map((r) => r.code).join(',')}）`,
     )
     assertEq(await productionCounts(pgDb), 2, '并发重叠集合不得产生两份产量（基准 1 + 新增 1）')
@@ -838,8 +926,9 @@ await scenario('F', 'B6-16', '全链路无半提交、无虚假成功审计（�
       }
     }
     assertEq(await productionCounts(db), 0, `${db.dialect}: 全部失败请求不得产生任何正式产量`)
-    const successAll = await countRows(db, 'config_audit', "WHERE result = 'success'")
-    assertEq(successAll, 0, `${db.dialect}: 不得存在任何虚假成功审计`)
+    // 注：映射发布本身会写 `business.count_mapping.publish` 成功审计（B4 契约），此处只审计确认链路
+    const successAll = await countRows(db, 'config_audit', "WHERE result = 'success' AND operation = 'business.cycle.confirm'")
+    assertEq(successAll, 0, `${db.dialect}: 不得存在任何虚假成功审计（确认链路）`)
     assertEq(await failureAudits(db), auditable, `${db.dialect}: 每个可审计的失败请求都应留失败审计`)
     const orphan = await db.get<{ c: number }>(
       `SELECT COUNT(*) AS c FROM config_audit a
@@ -1065,18 +1154,18 @@ await scenario('I', 'B6-20', '跨请求候选身份与重复计数边界（映�
     assert(first.ok, `${db.dialect}: 首次确认应成功`)
 
     // ① 更换计数槽位（新映射记录，不同 countSlotId）：候选仍重叠 → 拒绝
-    mappingSource.put(mappingRecord({ mappingId: 'map-b6-slot', version: 'v1', countSlotId: 'slot-b6-b' }))
+    await publishMapping(db, { mappingId: 'map-b6-slot', version: 'v1', countSlotId: 'slot-b6-b' })
     const slotChanged = await svc.confirm(db, request({ mappingRef: { mappingId: 'map-b6-slot', version: 'v1', countSlotId: 'slot-b6-b' } }))
-    assertEq(slotChanged.code, 'CYCLE_CANDIDATE_ALREADY_CONFIRMED', `${db.dialect}: 换槽位不得绕过防重`)
+    assertEq(slotChanged.code, 'CYCLE_CORRECTION_REQUIRED', `${db.dialect}: 换槽位不得绕过防重`)
 
     // ② 更换确认窗口（扩大）→ 拒绝
     const wideWindow = await svc.confirm(db, request({ window: { from: T, to: T + 4 * HOUR } }))
-    assertEq(wideWindow.code, 'CYCLE_CANDIDATE_ALREADY_CONFIRMED', `${db.dialect}: 扩大窗口不得绕过防重`)
+    assertEq(wideWindow.code, 'CYCLE_CORRECTION_REQUIRED', `${db.dialect}: 扩大窗口不得绕过防重`)
 
     // ③ 更换单位/数量内容的映射 → 拒绝
-    mappingSource.put(mappingRecord({ mappingId: 'map-b6-q', version: 'v1', unit: 'cartons', quantityPerCandidate: 7 }))
+    await publishMapping(db, { mappingId: 'map-b6-q', version: 'v1', unit: 'cartons', quantityPerCandidate: 7 })
     const qtyChanged = await svc.confirm(db, request({ mappingRef: { mappingId: 'map-b6-q', version: 'v1', countSlotId: 'slot-b6' } }))
-    assertEq(qtyChanged.code, 'CYCLE_CANDIDATE_ALREADY_CONFIRMED', `${db.dialect}: 改映射数量不得绕过防重`)
+    assertEq(qtyChanged.code, 'CYCLE_CORRECTION_REQUIRED', `${db.dialect}: 改映射数量不得绕过防重`)
 
     // ④ 无重叠候选 → 允许
     const fresh = await svc.confirm(db, request({ candidateRefs: [ref('b6-cycle-2')] }))
@@ -1099,14 +1188,282 @@ await scenario('I', 'B6-20', '跨请求候选身份与重复计数边界（映�
       digest,
     })
     assert(built.ok && built.fact !== null, `${db.dialect}: 探针事实应可构造`)
-    let accepted = false
-    await withFactTransaction(db, async (tx) => {
-      const write = await facts.submit(tx, { fact: built.fact as never })
-      accepted = write.ok
-    })
-    assertEq(accepted, true, `${db.dialect}: 残余风险探针：数据库层面确实无候选身份唯一约束（已登记为 D-B6-1）`)
+    // ⑦ 数据库约束兜底：绕过服务层直接插入重复 claim 必须被 UNIQUE 拒绝
+    let duplicateClaimRejected = false
+    try {
+      await db.run(
+        `INSERT INTO business_cycle_candidate_claim (equipment_id, candidate_instance_id, fact_id, derived_key,
+           derived_revision, content_digest, claimed_at_ms) VALUES (?,?,?,?,?,?,?)`,
+        [EQ, 'b6-cycle-1', 'b6-probe-fact', 'probe-key', 1, 'probe-digest', T + 7200_000],
+      )
+    } catch {
+      duplicateClaimRejected = true
+    }
+    assertEq(duplicateClaimRejected, true, `${db.dialect}: 同一候选身份第二次 claim 必须被数据库 UNIQUE 拒绝`)
   }
   return '双方言：换槽位/扩大窗口/改映射数量均无法绕过防重；无重叠允许；客户端声明身份无效；并确认"无 DDL 唯一约束"残余风险客观存在'
+})
+
+/* ================================================================== */
+/* J · 正式生产计数闭环（014 / V2 / claim）                            */
+/* ================================================================== */
+
+await scenario('J', 'B6-21', '真实 USER 主体确认成功（不依赖 test 开关）', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await resetAll()
+    await seedIdentity(db)
+    // 真实生产主体：不以 test: 开头，kind=USER
+    const REAL_USER = 'alice.zhang'
+    await identity.createPrincipal(db, { subject: REAL_USER, kind: 'USER', createdAt: T })
+    const cred = await identity.createCredential(db, { credentialId: 'cred-b6-real', subject: REAL_USER, createdAt: T })
+    assert(cred.ok && cred.issued !== null, `${db.dialect}: 真实主体凭据签发失败`)
+    const realToken = cred.issued.token
+    await identity.grantRole(db, { grantId: 'g-b6-real', subject: REAL_USER, role: 'confirmer', scopeKind: 'EQUIPMENT', scopeId: EQ, grantedBy: 'test:admin', grantedAt: T })
+    await seedCycle(db, { cycleId: 'b6-cycle-1', countCandidate: 3 })
+    await seedCycle(db, { cycleId: 'b6-cycle-2', countCandidate: 2, startAt: T + 200_000 })
+    await publishMapping(db)
+
+    const original = process.env.FORGEPULSE_ALLOW_TEST_SUBJECTS
+    try {
+      // 关闭 test 开关：真实主体必须仍可确认，`test:*` 必须被拒（证明不依赖测试开关、且闸门仍有效）
+      process.env.FORGEPULSE_ALLOW_TEST_SUBJECTS = '0'
+      const withRealUser = await service().confirm(db, request({ token: realToken }))
+      assert(withRealUser.ok, `${db.dialect}: 真实 USER 主体应可确认（${withRealUser.code}：${withRealUser.issues.map((i) => i.code).join(',')}）`)
+      assertEq(await productionCounts(db), 1, `${db.dialect}: 写入 1 条正式产量`)
+      const fact = await db.get<{ confirmed_by: string; recorded_by: string }>('SELECT confirmed_by, recorded_by FROM business_fact WHERE kind = ?', ['production.count'])
+      assertEq(fact?.confirmed_by, REAL_USER, `${db.dialect}: 确认人必须是真实主体`)
+      assertEq(fact?.recorded_by, 'system', `${db.dialect}: 录入方仍为 system（W4 派生契约）`)
+
+      // `test:*` 主体在开关关闭时必须被 B3 双闸门拒绝（生产防测试身份）
+      const testSubject = await service().confirm(db, request({ candidateRefs: [ref('b6-cycle-2', 1)], token: tokens.get(CONFIRMER) as string }))
+      assertEq(testSubject.code, 'CYCLE_AUTH_FAILED', `${db.dialect}: 关闭开关后 test:* 必须被拒`)
+      assert(testSubject.issues.some((issue) => issue.code === 'AUTH_FORBIDDEN'), `${db.dialect}: 拒绝应来自 B3 双闸门`)
+      assertEq(await productionCounts(db), 1, `${db.dialect}: 被拒请求不得新增产量`)
+    } finally {
+      if (original === undefined) delete process.env.FORGEPULSE_ALLOW_TEST_SUBJECTS
+      else process.env.FORGEPULSE_ALLOW_TEST_SUBJECTS = original
+    }
+  }
+  return '双方言：真实 USER 主体在 test 开关关闭时可成功确认（confirmedBy=真实主体、recordedBy=system）；同环境下 test:* 被 B3 双闸门拒绝'
+})
+
+await scenario('J', 'B6-22', '持久化映射与审批证据：版本不可变 / 发布审计 / 幂等 / 篡改检测', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await readyEnvironment(db)
+    // ① 已发布映射可从数据库读取，内容摘要与 B6 口径一致
+    const stored = await readCountMapping(db, { mappingId: 'map-b6', version: 'v1' })
+    assert(stored !== null, `${db.dialect}: 映射应已持久化`)
+    assertEq(stored?.status, 'APPROVED', `${db.dialect}: 状态`)
+    assertEq(stored?.approvedBy, APPROVER, `${db.dialect}: 批准人`)
+    assertEq(stored?.approvalRef, 'APR-B6-1', `${db.dialect}: 审批证据引用`)
+    assertEq(stored?.approvedAt, T + 1000, `${db.dialect}: 批准时间`)
+    assertEq(stored?.quantityPerCandidate, 2, `${db.dialect}: 每候选数量`)
+    assertEq(mappingContentDigest(stored as never, digest), stored?.contentDigest, `${db.dialect}: 摘要必须与重算一致`)
+
+    // ② 发布确有审计（B3 actor + B4 同事务）
+    const publishAudit = await db.get<{ actor: string; scope_equipment_id: string; to_version: string; detail: unknown }>(
+      `SELECT actor, scope_equipment_id, to_version, detail FROM config_audit
+        WHERE operation = ? AND result = 'success' ORDER BY audit_id ASC LIMIT 1`,
+      [COUNT_MAPPING_PUBLISH_OPERATION],
+    )
+    assert(publishAudit !== undefined, `${db.dialect}: 应有映射发布成功审计`)
+    assertEq(publishAudit.actor, APPROVER, `${db.dialect}: 发布审计 actor 必须是认证主体`)
+    assertEq(publishAudit.to_version, 'v1', `${db.dialect}: 审计版本`)
+    assertEq(publishAudit.scope_equipment_id, EQ, `${db.dialect}: 审计设备 scope`)
+
+    // ③ 版本不可变：同键同内容重复发布 → 幂等（不新增行/不重复审计）；同键异内容 → 冲突
+    const before = await countRows(db, 'business_count_mapping')
+    const replay = await publishMapping(db)
+    assert(replay.ok, `${db.dialect}: 同内容重复发布应幂等成功`)
+    assertEq(replay.idempotentReplay, true, `${db.dialect}: 应标记幂等`)
+    assertEq(await countRows(db, 'business_count_mapping'), before, `${db.dialect}: 幂等发布不得新增行`)
+    const conflict = await publishMapping(db, { quantityPerCandidate: 5 })
+    assertEq(conflict.ok, false, `${db.dialect}: 同键异内容必须拒绝`)
+    assertEq(conflict.code, 'COUNT_MAPPING_PUBLISH_CONFLICT', `${db.dialect}: 冲突码`)
+    assertEq(await countRows(db, 'business_count_mapping'), before, `${db.dialect}: 冲突不得改写既有映射`)
+
+    // ④ 未经批准的映射不得发布（B3 approver 角色必需）
+    const noRole = await publishMapping(db, { version: 'v-noRole', token: tokens.get(NOBODY) as string })
+    assertEq(noRole.ok, false, `${db.dialect}: 无 approver 角色不得发布`)
+    assertEq(noRole.code, 'COUNT_MAPPING_AUTH_FAILED', `${db.dialect}: 授权失败码`)
+
+    // ⑤ DDL CHECK：APPROVED 缺批准证据无法直接落库（绕过服务层的防线）
+    let checkRejected = false
+    try {
+      await db.run(
+        `INSERT INTO business_count_mapping (mapping_id, version, quantity_per_candidate, unit, count_slot_id, status,
+           approved_by, approved_at_ms, approval_ref, equipment_ids_json, candidate_scope_json, content_digest, created_at_ms)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        ['map-b6', 'v-check', '2', 'pcs', 'slot-b6', 'APPROVED', null, null, null, '["b6-eq-1"]', '["*"]', 'digest', T],
+      )
+    } catch {
+      checkRejected = true
+    }
+    assertEq(checkRejected, true, `${db.dialect}: APPROVED 缺批准证据必须被 DDL CHECK 拒绝`)
+
+    // ⑥ **适配器层**摘要重算（纵深防御第一道）：绕过服务层改写内容 → 适配器必须拒绝
+    await tamperMapping(db, { unit: 'cartons' })
+    const adapter = await mappingSource.resolveMapping(db, {
+      equipmentId: EQ,
+      mappingRef: { mappingId: 'map-b6', version: 'v1', countSlotId: 'slot-b6' },
+      at: T + 5000,
+    })
+    assertEq(adapter.ok, false, `${db.dialect}: 适配器必须拒绝被改写的映射`)
+    assertEq(adapter.issues[0]?.code, 'CYCLE_MAPPING_CONTENT_MISMATCH', `${db.dialect}: 适配器拒绝码`)
+    // 服务层二次校验同样拒绝（纵深防御第二道）
+    const afterTamper = await service().confirm(db, request())
+    assertEq(afterTamper.code, 'CYCLE_MAPPING_CONTENT_MISMATCH', `${db.dialect}: 服务层也必须拒绝`)
+    assertEq(await productionCounts(db), 0, `${db.dialect}: 篡改映射零产量`)
+  }
+  return '双方言：映射持久化（批准人/时间/审批证据/摘要可复算）+ 发布审计（actor/scope/版本）+ 幂等与版本不可变 + 授权拒绝 + DDL CHECK 兜底'
+})
+
+await scenario('J', 'B6-23', '候选身份数据库兜底：跨窗口/映射/槽位 + 并发只计一次', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await readyEnvironment(db)
+    const svc = service()
+    const first = await svc.confirm(db, request())
+    assert(first.ok, `${db.dialect}: 首次确认应成功`)
+    const claims = await countRows(db, 'business_cycle_candidate_claim')
+    assertEq(claims, 1, `${db.dialect}: 每个已确认候选落 1 条 claim（实际 ${claims}）`)
+
+    // 跨窗口 / 跨映射 / 跨槽位：全部因 claim 唯一约束被拒（需正式更正）
+    await publishMapping(db, { mappingId: 'map-b6-w', version: 'v1', countSlotId: 'slot-b6-w' })
+    const wideWindow = await svc.confirm(db, request({ window: { from: T, to: T + 4 * HOUR } }))
+    assertEq(wideWindow.code, 'CYCLE_CORRECTION_REQUIRED', `${db.dialect}: 跨窗口需正式更正`)
+    const otherSlot = await svc.confirm(db, request({ mappingRef: { mappingId: 'map-b6-w', version: 'v1', countSlotId: 'slot-b6-w' } }))
+    assertEq(otherSlot.code, 'CYCLE_CORRECTION_REQUIRED', `${db.dialect}: 跨槽位需正式更正`)
+    assertEq(await productionCounts(db), 1, `${db.dialect}: 仍只有 1 条产量`)
+    assertEq(await countRows(db, 'business_cycle_candidate_claim'), 1, `${db.dialect}: claim 未被污染`)
+  }
+
+  // 真实 PG 双连接并发（不同幂等键、同一候选）：claim 唯一约束兜底，恰好一个成功
+  await readyEnvironment(pgDb)
+  await publishMapping(pgDb, { mappingId: 'map-b6-cc', version: 'v1' })
+  const db2 = await openDatabase(pgUrlInSchema(ISO), { migrate: false })
+  try {
+    const [a, b] = await Promise.all([
+      service().confirm(pgDb, request()),
+      service().confirm(db2, request({ mappingRef: { mappingId: 'map-b6-cc', version: 'v1', countSlotId: 'slot-b6' }, window: { from: T + 1, to: T + HOUR } })),
+    ])
+    const ok = [a, b].filter((r) => r.ok).length
+    assertEq(ok, 1, `并发不同窗口的同一候选：必须恰好一个成功（实际 ${ok}：${a.code}/${b.code}）`)
+    const loser = [a, b].find((r) => !r.ok)
+    assert(loser !== undefined, '必须有一个被拒绝')
+    assertEq(loser?.code, 'CYCLE_CORRECTION_REQUIRED', `被拒绝者应要求正式更正（实际 ${loser?.code}）`)
+    assertEq(await productionCounts(pgDb), 1, '并发下正式产量只能有 1 条')
+    assertEq(await countRows(pgDb, 'business_cycle_candidate_claim'), 1, '并发下 claim 只能有 1 条')
+  } finally {
+    await db2.close()
+  }
+  return '双方言：跨窗口/跨映射/跨槽位均被 claim 唯一约束拦住（CYCLE_CORRECTION_REQUIRED）；真实 PG 双连接并发同一候选恰好一个成功，产量/claim 均为 1'
+})
+
+await scenario('J', 'B6-24', '事实 / claim / 审计原子提交（任一步失败全回滚）', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    // ① 审计失败 → 事实与 claim 均不落库
+    await readyEnvironment(db)
+    const failingAudit = new BusinessAuditService({
+      now: () => T,
+      newId: () => {
+        throw new Error('B6 注入：审计 ID 生成失败')
+      },
+    })
+    const svc = new CycleConfirmationService({
+      facts,
+      identity,
+      audit: failingAudit,
+      candidateSource: new ProcessDerivedCycleCandidateSource(),
+      mappingSource,
+      digest,
+    })
+    const failed = await svc.confirm(db, request())
+    assertEq(failed.code, 'BUSINESS_AUDIT_FAILED', `${db.dialect}: 审计失败码（实际 ${failed.code}）`)
+    assertEq(await productionCounts(db), 0, `${db.dialect}: 事实必须回滚`)
+    assertEq(await countRows(db, 'business_cycle_candidate_claim'), 0, `${db.dialect}: claim 必须回滚`)
+    assertEq(await successAudits(db), 0, `${db.dialect}: 无成功审计`)
+
+    // ② claim 冲突 → 事实不得落库（用另一幂等身份、同一候选）
+    await readyEnvironment(db)
+    await service().confirm(db, request())
+    assertEq(await productionCounts(db), 1, `${db.dialect}: 首次成功`)
+    const beforeFacts = await productionCounts(db)
+    const beforeClaims = await countRows(db, 'business_cycle_candidate_claim')
+    await publishMapping(db, { mappingId: 'map-b6-x', version: 'v1' })
+    const conflict = await service().confirm(db, request({ mappingRef: { mappingId: 'map-b6-x', version: 'v1', countSlotId: 'slot-b6' } }))
+    assertEq(conflict.code, 'CYCLE_CORRECTION_REQUIRED', `${db.dialect}: claim 冲突码`)
+    assertEq(await productionCounts(db), beforeFacts, `${db.dialect}: 冲突不得留下第二条约产量`)
+    assertEq(await countRows(db, 'business_cycle_candidate_claim'), beforeClaims, `${db.dialect}: claim 数不变`)
+    // 失败请求只留失败审计（不伪造成功）
+    assertEq(await failureAudits(db, 'CYCLE_CORRECTION_REQUIRED'), 1, `${db.dialect}: 应为该失败留失败审计`)
+    const orphan = await db.get<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM config_audit a WHERE a.operation = 'business.cycle.confirm' AND a.result = 'success'
+         AND NOT EXISTS (SELECT 1 FROM business_fact f WHERE f.fact_id = a.target_id)`,
+    )
+    assertEq(Number(orphan?.c ?? 0), 0, `${db.dialect}: 无"成功审计无事实"孤儿`)
+  }
+  return '双方言：审计失败与 claim 冲突均导致事实/claim/成功审计全回滚（失败只留失败审计，无孤儿成功审计）'
+})
+
+await scenario('J', 'B6-25', '迁移 014：仅前向新增，双方言结构一致，历史迁移未被改写', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    const versions = (await db.all<{ version: string }>('SELECT version FROM schema_migrations ORDER BY version')).map((row) => row.version)
+    // 历史迁移仍在（001–013 未被删除/改写）
+    for (const version of [
+      '001_baseline',
+      '003_replay_audit',
+      '007_process_kernel_persistence',
+      '010_process_shadow_job_bigint_times',
+      '011_process_shadow_event_ids',
+      '012_business_fact_ledger',
+      '013_business_identity_and_metric_evaluation',
+      '014_business_count_mapping_and_candidate_claim',
+    ]) {
+      assert(versions.includes(version), `${db.dialect}: 缺少迁移版本 ${version}（实际 ${versions.join(',')}）`)
+    }
+    // 014 表存在
+    const tables =
+      db.dialect === 'postgres'
+        ? (await db.all<{ table_name: string }>(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()",
+          )).map((row) => row.table_name)
+        : (await db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")).map((row) => row.name)
+    for (const table of ['business_count_mapping', 'business_cycle_candidate_claim']) {
+      assert(tables.includes(table), `${db.dialect}: 缺 014 表 ${table}`)
+    }
+    // 历史表仍在（012/013）
+    for (const table of ['business_fact', 'business_fact_supersession', 'business_policy', 'business_approval_policy', 'business_principal', 'business_credential', 'business_role_grant', 'metric_evaluation', 'metric_evaluation_evidence']) {
+      assert(tables.includes(table), `${db.dialect}: 历史表 ${table} 不得被 014 影响`)
+    }
+    // claim 唯一约束在两种方言上都生效（结构性验证：重复插入被拒）
+    let rejected = false
+    try {
+      await db.run(
+        `INSERT INTO business_cycle_candidate_claim (equipment_id, candidate_instance_id, fact_id, derived_key,
+           derived_revision, content_digest, claimed_at_ms) VALUES (?,?,?,?,?,?,?)`,
+        [EQ, 'b6-mig-candidate', 'b6-mig-fact-1', 'k', 1, 'd', T],
+      )
+      await db.run(
+        `INSERT INTO business_cycle_candidate_claim (equipment_id, candidate_instance_id, fact_id, derived_key,
+           derived_revision, content_digest, claimed_at_ms) VALUES (?,?,?,?,?,?,?)`,
+        [EQ, 'b6-mig-candidate', 'b6-mig-fact-2', 'k', 1, 'd', T],
+      )
+    } catch {
+      rejected = true
+    }
+    assertEq(rejected, true, `${db.dialect}: claim 唯一约束必须由数据库强制执行`)
+    await db.run('DELETE FROM business_cycle_candidate_claim WHERE candidate_instance_id = ?', ['b6-mig-candidate'])
+  }
+  // 源码级：历史迁移体未被改动（014 之前无新增版本，012/013 仍在）
+  const migrationsSource = readFileSync(resolve(ROOT, 'server/src/db/migrations/index.ts'), 'utf8')
+  for (const version of ['012_business_fact_ledger', '013_business_identity_and_metric_evaluation', '014_business_count_mapping_and_candidate_claim']) {
+    assert(migrationsSource.includes(version), `迁移源缺少 ${version}`)
+  }
+  assert(
+    migrationsSource.indexOf('014_business_count_mapping_and_candidate_claim') < migrationsSource.indexOf('012_business_fact_ledger'),
+    '014 迁移体应作为独立新增条目存在（不包裹/不修改 012 迁移体）',
+  )
+  return '双方言：014 已应用且表齐备、历史迁移与历史表保持、claim 唯一约束由数据库强制执行（源码核对 012/013/014 独立存在）'
 })
 
 /* ================================================================== */
@@ -1153,6 +1510,15 @@ writeFileSync(
 - 范围：\`server/src/business/cycleConfirmation.ts\`（\`CycleConfirmationService\` + \`ProcessDerivedCycleCandidateSource\` + \`CountMappingSource\` 契约）、\`server/src/process/derivedIntegrity.ts\`（P009 派生完整性权威校验，被 \`runner.ts\` 复用）
 - 数据库：PG \`${REQUIRED_DB}\`（隔离 schema \`${ISO}\`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**
 - 入口护栏：只读探测 current_database() → 严格 \`${REQUIRED_DB}\` → 才建 schema/迁移（探测 ${guard.probe}、建 schema ${guard.createSchema}、迁移 ${guard.migration}）
+
+## 正式生产计数闭环（014 / V2 / claim）交付要点
+
+| 项 | 内容 | 验证 |
+| --- | --- | --- |
+| 迁移 014（仅前向新增） | \`business_count_mapping\`（版本不可变 + 审批证据 CHECK + 数量>0）+ \`business_cycle_candidate_claim\`（\`UNIQUE(equipment_id,candidate_instance_id)\` / \`UNIQUE(fact_id)\`）；DDL 来自 schema 文件双方言同源，历史迁移 001–013 未改 | B6-25（版本行、表齐备、历史表保持、约束由 DB 强制执行）、B1-27 |
+| 生产契约 V2 | \`buildProductionCountConfirmationV2()\`（\`ConfirmationSubjectPolicy\` 参数化）；与 V1 **同一实现**，仅主体策略不同；旧函数/旧常量/旧 Golden 不动 | p010 89/89 不变；B6-21（真实 USER） |
+| 映射持久化适配 | \`SqlCountMappingSource\`（读表 + 摘要重算）+ \`CountMappingPublisher\`（B3 \`policy.publish\` + B4 \`business.count_mapping.publish\` 同事务 + 版本不可变） | B6-22（审批证据/发布审计/幂等/冲突/授权拒绝/DDL CHECK/适配器摘要拒绝） |
+| 候选身份 claim | 确认事务内写 claim（与事实、审计同事务）；数据库 UNIQUE 兜底；冲突 → \`CYCLE_CORRECTION_REQUIRED\`（需正式更正流程） | B6-23（跨窗口/映射/槽位 + PG 双连接并发恰好一次）、B6-24（原子回滚）、B6-20（DB 约束探针） |
 
 ## B6-R01 整改要点
 

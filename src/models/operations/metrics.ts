@@ -1614,7 +1614,40 @@ export interface ProductionCountConfirmation {
  *  - `evidenceRefs` 携带候选 instanceId 与映射引用，`idempotencyKey` 由候选集合摘要决定（重投幂等）；
  *  - **本函数不入库、不写账本**，返回对象交 W5 受控持久化。
  */
+/**
+ * 确认主体的信任策略（**版本化契约的唯一差异点**）：
+ *  - `TEST_ONLY`：W4 冻结契约（`cycle-confirmation@1`）—— 仅接受显式测试主体 `test:*`；
+ *  - `AUTHENTICATED`：生产契约（`cycle-confirmation@2`）—— 接受 **B3 已认证的真实主体**
+ *    （USER/SERVICE），由调用方（W5-B6）保证 `confirmedBy === 认证主体` 且职责分离。
+ *
+ * 数量、候选去重、映射、窗口、幂等身份与职责分离规则在两种策略下**完全相同**：
+ * 策略只决定"谁有资格成为确认主体"，不改变任何算术或身份公式。
+ */
+export type ConfirmationSubjectPolicy = 'TEST_ONLY' | 'AUTHENTICATED'
+
+/** 生产契约版本（W5-B6 使用；旧 `cycle-confirmation@1` 保持不变） */
+export const CYCLE_CONFIRMATION_VERSION_V2 = 'cycle-confirmation@2'
+
+/** W4 冻结契约（保持原行为：仅 `test:*` 主体） */
 export function buildProductionCountConfirmation(input: ProductionCountConfirmationInput): ProductionCountConfirmation {
+  return buildCountConfirmation(input, 'TEST_ONLY')
+}
+
+/**
+ * 生产契约 V2：与 V1 **同一实现**，仅把"确认主体策略"参数化为 `AUTHENTICATED`。
+ * 旧函数、旧常量、旧 Golden 均保持不变；V2 不复制任何算术/去重/身份逻辑。
+ */
+export function buildProductionCountConfirmationV2(
+  input: ProductionCountConfirmationInput,
+  policy: ConfirmationSubjectPolicy = 'AUTHENTICATED',
+): ProductionCountConfirmation {
+  return buildCountConfirmation(input, policy)
+}
+
+function buildCountConfirmation(
+  input: ProductionCountConfirmationInput,
+  subjectPolicy: ConfirmationSubjectPolicy,
+): ProductionCountConfirmation {
   const issues: ConfirmationIssue[] = []
   const push = (code: ConfirmationIssueCode, path: string, message: string) => issues.push({ code, path, message })
   const persistence = { owner: 'W5' as const, applied: false as const }
@@ -1680,8 +1713,16 @@ export function buildProductionCountConfirmation(input: ProductionCountConfirmat
   if (mapping && isNonEmptyString(mapping.approvedBy) && mapping.approvedBy === confirmedBy) {
     push('DUTY_SEPARATION_VIOLATION', 'confirmation.confirmedBy', '确认人不得与映射批准人相同（approval ≠ confirmation）')
   }
-  if (!input.confirmation.subject.startsWith('test:')) {
-    push('CONFIRMATION_INCOMPLETE', 'confirmation.subject', 'W5 前仅接受显式测试主体（test:*）')
+  // 主体策略（V1: TEST_ONLY / V2: AUTHENTICATED）——唯一差异点；其余规则完全共享
+  if (subjectPolicy === 'TEST_ONLY') {
+    if (!input.confirmation.subject.startsWith('test:')) {
+      push('CONFIRMATION_INCOMPLETE', 'confirmation.subject', 'W5 前仅接受显式测试主体（test:*）')
+    }
+  } else {
+    // 生产策略：确认主体必须与确认人一致（真实主体由 B3 authenticate() 签发，此处做一致性兜底）
+    if (!isNonEmptyString(input.confirmation.confirmedBy) || input.confirmation.subject !== input.confirmation.confirmedBy) {
+      push('DUTY_SEPARATION_VIOLATION', 'confirmation.subject', '生产契约要求确认主体与确认人一致（不得冒称他人）')
+    }
   }
 
   const mapped = candidatesToProduction({

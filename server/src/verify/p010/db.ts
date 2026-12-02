@@ -24,7 +24,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import pg from 'pg'
 import { openDatabase, parseSchemaTables, type SqlDatabase } from '../../db/database'
-import { listAppliedMigrations, P010_W5A_TABLES, runMigrations } from '../../db/migrations'
+import { listAppliedMigrations, P010_W5A_TABLES, P010_W5B6_TABLE_LIST, runMigrations } from '../../db/migrations'
 
 const ROOT = resolve(import.meta.dirname, '../../../..')
 const REPORT = resolve(ROOT, 'docs/p010-b1-verification.md')
@@ -255,6 +255,7 @@ async function sharedSnapshot(): Promise<string> {
     'process_derived_revision',
     'config_audit',
     ...P010_W5A_TABLES,
+    ...P010_W5B6_TABLE_LIST,
   ]) {
     if (!tables.includes(table)) continue
     const cols = (await columnsOf(shared, table, 'public')).map((c) => `${c.name}:${c.type}`).join(',')
@@ -281,6 +282,8 @@ async function preparePre012(db: SqlDatabase): Promise<void> {
   // 先建出完整结构（001 会建全部表），再降到 012 之前
   // 依赖反序：先删引用 business_principal 的子表，再删主体表
   for (const table of [
+    'business_cycle_candidate_claim',
+    'business_count_mapping',
     'metric_evaluation_evidence',
     'metric_evaluation',
     'business_role_grant',
@@ -293,7 +296,11 @@ async function preparePre012(db: SqlDatabase): Promise<void> {
   ]) {
     await db.exec(`DROP TABLE IF EXISTS ${table}`)
   }
-  for (const version of ['012_business_fact_ledger', '013_business_identity_and_metric_evaluation']) {
+  for (const version of [
+    '012_business_fact_ledger',
+    '013_business_identity_and_metric_evaluation',
+    '014_business_count_mapping_and_candidate_claim',
+  ]) {
     await db.run('DELETE FROM schema_migrations WHERE version = ?', [version])
   }
   if (db.dialect === 'postgres') {
@@ -442,6 +449,39 @@ await scenario('A', 'B1-1', '迁移 012/013 已应用，9 张 P010 表齐备（�
   const liteVersions = (await listAppliedMigrations(lite)).map((v) => v.version)
   assert(liteVersions.includes(PRE_012) && liteVersions.includes('013_business_identity_and_metric_evaluation'), 'SQLite 缺 012/013')
   return `共享库版本 ${versions.length} 个；P010 表 9 张齐备（本项只读，无写操作）`
+})
+
+await scenario('A', 'B1-27', '迁移 014：计数映射与候选 claim 表齐备（仅前向新增，历史表不受影响）', async () => {
+  const pgTables = await tablesOf(shared, 'public')
+  const liteTables = await tablesOf(lite)
+  for (const table of P010_W5B6_TABLE_LIST) {
+    assert(pgTables.includes(table), `PG 缺 014 表 ${table}`)
+    assert(liteTables.includes(table), `SQLite 缺 014 表 ${table}`)
+  }
+  // 历史表仍在
+  for (const table of P010_W5A_TABLES) {
+    assert(pgTables.includes(table) && liteTables.includes(table), `014 不得影响历史表 ${table}`)
+  }
+  const pgVersions = (await listAppliedMigrations(shared)).map((v) => v.version)
+  assert(pgVersions.includes('014_business_count_mapping_and_candidate_claim'), 'PG 未记录 014 版本')
+  // claim 唯一约束由数据库强制执行（双方言）
+  for (const db of [shared, lite] as const) {
+    let rejected = false
+    try {
+      for (const factId of ['b1-claim-f1', 'b1-claim-f2']) {
+        await db.run(
+          `INSERT INTO business_cycle_candidate_claim (equipment_id, candidate_instance_id, fact_id, derived_key,
+             derived_revision, content_digest, claimed_at_ms) VALUES (?,?,?,?,?,?,?)`,
+          ['b1-claim-eq', 'b1-claim-cand', factId, 'b1-key', 1, 'b1-digest', T],
+        )
+      }
+    } catch {
+      rejected = true
+    }
+    assert(rejected, `${db.dialect}: claim 唯一约束未生效`)
+    await db.run('DELETE FROM business_cycle_candidate_claim WHERE equipment_id = ?', ['b1-claim-eq'])
+  }
+  return `双方言：014 表齐备（${P010_W5B6_TABLE_LIST.join('/')}），历史 P010 表不受影响，claim 唯一约束由数据库强制执行`
 })
 
 await scenario('A', 'B1-2', 'business_fact 列集合/类型族与冻结设计一致（PG 与 SQLite 语义一致）', async () => {
@@ -891,9 +931,12 @@ await scenario('C', 'B1-17', 'PG 双连接并发迁移（隔离 schema，不删�
     assert(dupes.length === 0, `版本重复：${dupes.join(',')}`)
     const tables = await tablesOf(db1, ISO_UPGRADE)
     for (const table of P010_W5A_TABLES) assert(tables.includes(table), `并发迁移后缺表 ${table}`)
-    // 两连接各自只会"看到"对方已提交的部分 → 合计应用数 = 2（012 + 013），不会重复应用同一版本
-    assert(a.applied.length + b.applied.length === 2, `并发合计应用 ${a.applied.length}+${b.applied.length} ≠ 2（可能存在重复应用）`)
-    return `隔离 schema 并发：合计应用 ${a.applied.length}+${b.applied.length}=2 个版本，最终 ${versions.length} 个版本无重复（${elapsed}ms，advisory lock 串行化）`
+    // 两连接各自只会"看到"对方已提交的部分 → 合计应用数 = 3（012 + 013 + 014），不会重复应用同一版本
+    assert(
+      a.applied.length + b.applied.length === 3,
+      `并发合计应用 ${a.applied.length}+${b.applied.length} ≠ 3（可能存在重复应用）`,
+    )
+    return `隔离 schema 并发：合计应用 ${a.applied.length}+${b.applied.length}=3 个版本（012/013/014），最终 ${versions.length} 个版本无重复（${elapsed}ms，advisory lock 串行化）`
   } finally {
     await db1.close()
     await db2.close()

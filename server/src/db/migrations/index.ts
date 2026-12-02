@@ -69,6 +69,15 @@ const P010_W5A_IDENTITY_TABLES = [
   'metric_evaluation_evidence',
 ] as const
 
+/**
+ * P010 W5-B6（014）：正式生产计数闭环 —— 计数映射存 + 候选身份 claim。
+ * 只做**前向新增**：历史迁移（001–013）与既有表结构不变。
+ */
+const P010_W5B6_TABLES = ['business_count_mapping', 'business_cycle_candidate_claim'] as const
+
+/** 014 创建的 P010 表（供迁移结构验证复用） */
+export const P010_W5B6_TABLE_LIST = P010_W5B6_TABLES
+
 /** 被迁移创建的全部 P010 表（供迁移结构验证复用） */
 export const P010_W5A_TABLES = [...P010_W5A_LEDGER_TABLES, ...P010_W5A_IDENTITY_TABLES] as const
 
@@ -221,6 +230,15 @@ export async function runMigrations(
           }
           // 既有库的 config_audit 由 003 创建（不含 scope 列）→ 前向补列；新库由 schema 直接带上
           await addColumnIfMissing(d, 'config_audit', 'scope_equipment_id', 'TEXT')
+        },
+      },
+      {
+        version: '014_business_count_mapping_and_candidate_claim',
+        name: 'P010 W5-B6：计数映射（版本不可变/审批证据）+ 候选身份 claim 唯一约束（幂等，仅前向新增）',
+        up: async (d) => {
+          for (const table of P010_W5B6_TABLES) {
+            await createTableIfMissing(d, table)
+          }
         },
       },
       {

@@ -982,3 +982,48 @@ CREATE TABLE IF NOT EXISTS metric_evaluation_evidence (
   CONSTRAINT metric_evaluation_evidence_fact_revision CHECK (fact_revision >= 1)
 );
 CREATE INDEX IF NOT EXISTS idx_metric_evaluation_evidence_fact ON metric_evaluation_evidence (fact_id, fact_revision);
+
+-- 014 · W5-B6 正式生产计数闭环（D-B6-1/D-B6-2 落地）
+-- 计数映射：版本不可变（(mapping_id, version) 一行一内容，content_digest 固化）；
+-- 已批准映射必须同时具备批准人/批准时间/审批证据引用。
+CREATE TABLE IF NOT EXISTS business_count_mapping (
+  mapping_id             TEXT   NOT NULL,
+  version                TEXT   NOT NULL,
+  quantity_per_candidate NUMERIC(18,6) NOT NULL,
+  unit                   TEXT   NOT NULL,
+  count_slot_id          TEXT   NOT NULL,
+  status                 TEXT   NOT NULL,
+  approved_by            TEXT,
+  approved_at_ms         BIGINT,
+  approval_ref           TEXT,
+  equipment_ids_json     TEXT   NOT NULL DEFAULT '[]',
+  candidate_scope_json   TEXT   NOT NULL DEFAULT '[]',
+  content_digest         TEXT   NOT NULL,
+  created_at_ms          BIGINT NOT NULL,
+  PRIMARY KEY (mapping_id, version),
+  CONSTRAINT business_count_mapping_status CHECK (status IN ('APPROVED','DRAFT','RETIRED')),
+  CONSTRAINT business_count_mapping_approval CHECK (
+    status <> 'APPROVED' OR (approved_by IS NOT NULL AND approved_at_ms IS NOT NULL AND approval_ref IS NOT NULL)
+  ),
+  CONSTRAINT business_count_mapping_quantity CHECK (quantity_per_candidate > 0),
+  CONSTRAINT business_count_mapping_identity CHECK (
+    length(mapping_id) > 0 AND length(version) > 0 AND length(unit) > 0
+    AND length(count_slot_id) > 0 AND length(content_digest) > 0
+  )
+);
+CREATE INDEX IF NOT EXISTS idx_business_count_mapping_scope ON business_count_mapping (status, count_slot_id);
+
+-- 候选身份 claim：**同一候选身份最多被正式计入一次**（数据库唯一约束兜底，并发/重复请求不再依赖服务层查询）
+CREATE TABLE IF NOT EXISTS business_cycle_candidate_claim (
+  equipment_id           TEXT   NOT NULL,
+  candidate_instance_id  TEXT   NOT NULL,
+  fact_id                TEXT   NOT NULL,
+  derived_key            TEXT   NOT NULL,
+  derived_revision       INTEGER NOT NULL,
+  content_digest         TEXT   NOT NULL,
+  claimed_at_ms          BIGINT NOT NULL,
+  CONSTRAINT business_cycle_candidate_claim_fact UNIQUE (fact_id),
+  CONSTRAINT business_cycle_candidate_claim_identity UNIQUE (equipment_id, candidate_instance_id),
+  CONSTRAINT business_cycle_candidate_claim_revision CHECK (derived_revision >= 1)
+);
+CREATE INDEX IF NOT EXISTS idx_business_cycle_candidate_claim_derived ON business_cycle_candidate_claim (derived_key);
