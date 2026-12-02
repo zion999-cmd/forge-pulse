@@ -25,6 +25,7 @@ import { MetricEvaluationService, type MetricEvaluationErrorCode, type OeeEvalua
 import type { EvaluationPolicyRefs } from '../business/evaluationInputs'
 import { MetricReplayService, type ReplayErrorCode } from '../business/metricReplay'
 import { CapabilityGateway, type GatewayErrorCode } from '../capabilities/gateway'
+import { BusinessFactEntryService, ENTRY_FACT_KINDS, type FactEntryErrorCode } from '../business/factEntry'
 import type { CapabilityRegistry } from '../capabilities/registry'
 
 import { CONTRACT_VERSION } from '../../../src/models/contract'
@@ -201,6 +202,69 @@ export const BUSINESS_CAPABILITIES: readonly BusinessCapability[] = [
     errorCodes: ['unauthenticated', 'forbidden', 'invalid_argument', 'business_rejected', 'business_conflict', 'internal'],
   },
   {
+    name: 'business.fact.submit',
+    method: 'POST',
+    path: '/api/v1/business/facts',
+    mutation: true,
+    permission: { action: 'fact.submit', scope: 'EQUIPMENT' },
+    input: [
+      { field: 'equipmentId', required: true, type: 'string', note: '目标设备（授权按该设备判定）' },
+      { field: 'kind', required: true, type: `enum(${ENTRY_FACT_KINDS.join('|')})`, note: '事实类型；production.count 必须走周期确认' },
+      { field: 'effectiveFrom / effectiveTo', required: true, type: 'epochMs|null', note: '半开生效区间' },
+      { field: 'payload', required: true, type: 'object', note: 'W1 载荷契约' },
+      { field: 'reason', required: true, type: 'string', note: '录入理由' },
+    ],
+    output: ['factId', 'rootFactId', 'revision', 'status (DRAFT)', 'recordedBy', 'idempotencyKey', 'audit'],
+    errorCodes: ['unauthenticated', 'forbidden', 'invalid_argument', 'business_conflict', 'business_rejected'],
+  },
+  {
+    name: 'business.fact.revise',
+    method: 'POST',
+    path: '/api/v1/business/facts/:factId/revise',
+    mutation: true,
+    permission: { action: 'fact.revise', scope: 'EQUIPMENT' },
+    input: [
+      { field: 'expectedRevision', required: true, type: 'integer', note: 'CAS：期望链尾 revision' },
+      { field: 'payload / effectiveFrom / effectiveTo', required: false, type: 'partial', note: '未提供则沿用链尾内容' },
+      { field: 'reason', required: true, type: 'string', note: '修订理由' },
+    ],
+    output: ['factId', 'revision (r+1)', 'status (DRAFT)', 'audit'],
+    errorCodes: ['unauthenticated', 'forbidden', 'invalid_argument', 'business_conflict', 'business_rejected'],
+  },
+  {
+    name: 'business.fact.confirm',
+    method: 'POST',
+    path: '/api/v1/business/facts/:factId/confirm',
+    mutation: true,
+    permission: { action: 'fact.confirm', scope: 'EQUIPMENT' },
+    input: [{ field: 'reason', required: true, type: 'string', note: '确认理由；确认人不得等于录入人' }],
+    output: ['factId', 'revision (r+1)', 'status (CONFIRMED)', 'confirmedBy', 'audit'],
+    errorCodes: ['unauthenticated', 'forbidden', 'invalid_argument', 'business_conflict', 'business_rejected'],
+  },
+  {
+    name: 'business.fact.reject',
+    method: 'POST',
+    path: '/api/v1/business/facts/:factId/reject',
+    mutation: true,
+    permission: { action: 'fact.reject', scope: 'EQUIPMENT' },
+    input: [{ field: 'reason', required: true, type: 'string', note: '拒绝理由' }],
+    output: ['factId', 'revision (r+1)', 'status (REJECTED)', 'confirmedBy', 'audit'],
+    errorCodes: ['unauthenticated', 'forbidden', 'invalid_argument', 'business_conflict', 'business_rejected'],
+  },
+  {
+    name: 'business.fact.query',
+    method: 'GET',
+    path: '/api/v1/business/equipment/:equipmentId/facts',
+    mutation: false,
+    permission: { action: 'fact.read', scope: 'EQUIPMENT' },
+    input: [
+      { field: 'from / to', required: true, type: 'epochMs', note: '半开查询窗口' },
+      { field: 'kinds', required: false, type: 'csv', note: '事实类型过滤（缺省为可录入类型）' },
+    ],
+    output: ['facts[] (factId/revision/status/recordedBy/confirmedBy/contentDigest/supersededByRevision/payload)'],
+    errorCodes: ['unauthenticated', 'forbidden', 'invalid_argument'],
+  },
+  {
     name: 'production.count.confirm',
     method: 'POST',
     path: '/api/v1/business/cycle-confirmations',
@@ -238,6 +302,8 @@ export interface BusinessApiDeps {
   cycles?: CycleConfirmationService
   metrics?: MetricEvaluationService
   replays?: MetricReplayService
+  /** W7-R01 受控业务事实录入服务（未注入时按默认依赖构建） */
+  factEntry?: BusinessFactEntryService
   /** W6 只读能力 Gateway（未注入时按默认 Registry 构建） */
   capabilityGateway?: CapabilityGateway
   capabilityRegistry?: CapabilityRegistry
@@ -395,6 +461,25 @@ export function replayErrorStatus(code: ReplayErrorCode): { status: number; erro
   }
 }
 
+/** W7-R01 事实录入错误码 → HTTP 状态 */
+export function factEntryErrorStatus(code: FactEntryErrorCode): { status: number; errorCode: ApiErrorCode } {
+  switch (code) {
+    case 'FACT_ENTRY_AUTH_FAILED':
+      return { status: 403, errorCode: 'forbidden' }
+    case 'FACT_ENTRY_KIND_NOT_ALLOWED':
+    case 'FACT_ENTRY_INVALID':
+      return { status: 400, errorCode: 'invalid_argument' }
+    case 'FACT_ENTRY_NOT_FOUND':
+      return { status: 404, errorCode: 'not_found' }
+    case 'FACT_ENTRY_CONFLICT':
+      return { status: 409, errorCode: 'business_conflict' }
+    case 'FACT_ENTRY_STATE_INVALID':
+      return { status: 409, errorCode: 'business_rejected' }
+    case 'BUSINESS_AUDIT_FAILED':
+      return { status: 503, errorCode: 'internal' }
+  }
+}
+
 /** W6 Gateway 错误码 → HTTP 状态 */
 export function capabilityErrorStatus(code: GatewayErrorCode): { status: number; errorCode: ApiErrorCode } {
   switch (code) {
@@ -475,6 +560,7 @@ interface HandlerDeps {
   cycles: CycleConfirmationService
   metrics: MetricEvaluationService
   replays: MetricReplayService
+  factEntry: BusinessFactEntryService
   now: () => number
 }
 
@@ -559,7 +645,133 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     cycles: deps.cycles ?? new CycleConfirmationService({ identity }),
     metrics: deps.metrics ?? new MetricEvaluationService({ identity }),
     replays: deps.replays ?? new MetricReplayService({ identity }),
+    factEntry: deps.factEntry ?? new BusinessFactEntryService({ identity }),
     now,
+  }
+
+  // ---------------- W7-R01：受控业务事实录入（提交 / 修订 / 确认 / 拒绝 / 查询） ----------------
+  if (path === `${PREFIX}/facts` && req.method === 'POST') {
+    const token = bearerToken(req)
+    if (token === null) {
+      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：业务录入必须经真实用户授权')
+      return true
+    }
+    const body = await readJson(req)
+    if (!body.ok) {
+      sendError(res, 400, 'invalid_argument', body.reason)
+      return true
+    }
+    const shape = validateFactSubmitPayload((body.body ?? {}) as Record<string, unknown>)
+    if (!shape.ok) {
+      sendError(res, 400, 'invalid_argument', shape.reason)
+      return true
+    }
+    const at = shape.value.at === null ? handlers.now() : shape.value.at
+    const result = await handlers.factEntry.submit(handlers.db, { token, at, fact: shape.value.fact })
+    return finishFactEntry(res, result, result.idempotentReplay ? 200 : 201)
+  }
+
+  if (path.startsWith(`${PREFIX}/facts/`) && (path.endsWith('/revise') || path.endsWith('/confirm') || path.endsWith('/reject'))) {
+    if (req.method !== 'POST') {
+      sendError(res, 405, 'invalid_argument', '事实操作仅支持 POST')
+      return true
+    }
+    const token = bearerToken(req)
+    if (token === null) {
+      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：事实操作必须经真实用户授权')
+      return true
+    }
+    const action = path.endsWith('/revise') ? 'revise' : path.endsWith('/confirm') ? 'confirm' : 'reject'
+    const suffix = `/${action}`
+    const factId = decodeURIComponent(path.slice(`${PREFIX}/facts/`.length, path.length - suffix.length))
+    if (factId.length === 0 || factId.includes('/')) {
+      sendError(res, 400, 'invalid_argument', '缺少 factId')
+      return true
+    }
+    const body = await readJson(req)
+    if (!body.ok) {
+      sendError(res, 400, 'invalid_argument', body.reason)
+      return true
+    }
+    const raw = (body.body ?? {}) as Record<string, unknown>
+    const at = raw.at === undefined ? handlers.now() : Number(raw.at)
+    if (!Number.isFinite(at)) {
+      sendError(res, 400, 'invalid_argument', 'at 必须是有限数值（epoch 毫秒）')
+      return true
+    }
+    if (action === 'revise') {
+      const expectedRevision = Number(raw.expectedRevision)
+      if (!Number.isInteger(expectedRevision) || expectedRevision < 1) {
+        sendError(res, 400, 'invalid_argument', 'expectedRevision 必须是 ≥1 的整数（修订采用 CAS）')
+        return true
+      }
+      if (typeof raw.reason !== 'string' || raw.reason.trim().length === 0) {
+        sendError(res, 400, 'invalid_argument', 'reason 必须是非空字符串')
+        return true
+      }
+      const result = await handlers.factEntry.revise(handlers.db, {
+        token,
+        at,
+        chainFactId: factId,
+        expectedRevision,
+        payload: raw.payload === undefined ? undefined : (raw.payload as Record<string, unknown>),
+        effectiveFrom: raw.effectiveFrom === undefined ? undefined : Number(raw.effectiveFrom),
+        effectiveTo: raw.effectiveTo === undefined ? undefined : raw.effectiveTo === null ? null : Number(raw.effectiveTo),
+        reason: raw.reason,
+        evidenceRefs: Array.isArray(raw.evidenceRefs) ? (raw.evidenceRefs as string[]) : undefined,
+      })
+      return finishFactEntry(res, result, 201)
+    }
+    if (typeof raw.reason !== 'string' || raw.reason.trim().length === 0) {
+      sendError(res, 400, 'invalid_argument', 'reason 必须是非空字符串')
+      return true
+    }
+    const result = await handlers.factEntry.decide(handlers.db, {
+      token,
+      at,
+      chainFactId: factId,
+      reason: raw.reason,
+      decision: action === 'confirm' ? 'CONFIRMED' : 'REJECTED',
+    })
+    return finishFactEntry(res, result, 200)
+  }
+
+  if (path.startsWith(`${PREFIX}/equipment/`) && path.endsWith('/facts') && req.method === 'GET') {
+    const equipmentId = path.slice(PREFIX.length + '/equipment/'.length, path.length - '/facts'.length)
+    if (equipmentId.length === 0 || equipmentId.includes('/')) {
+      sendError(res, 400, 'invalid_argument', '缺少设备 ID')
+      return true
+    }
+    const window = parseWindow(url)
+    if (!window.ok) {
+      sendError(res, 400, 'invalid_argument', window.reason)
+      return true
+    }
+    const at = parseAt(url, handlers.now)
+    if (!at.ok) {
+      sendError(res, 400, 'invalid_argument', at.reason)
+      return true
+    }
+    const kindsParam = url.searchParams.get('kinds')
+    const kinds = kindsParam === null || kindsParam.length === 0 ? undefined : kindsParam.split(',').map((entry) => entry.trim()).filter((entry) => entry.length > 0)
+    const result = await handlers.factEntry.listIn(handlers.db, {
+      equipmentId,
+      window: window.value,
+      at: at.value,
+      token: bearerToken(req) ?? '',
+      ...(kinds === undefined ? {} : { kinds: kinds as never }),
+    })
+    if (!result.ok) {
+      const mapped = factEntryErrorStatus((result.code ?? 'FACT_ENTRY_INVALID') as FactEntryErrorCode)
+      sendError(res, mapped.status, mapped.errorCode, result.issues[0]?.message ?? '事实查询被拒绝', {
+        businessCode: result.code,
+        codes: result.issues.map((issue) => issue.code),
+        reasons: result.issues.map((issue) => issue.message),
+      })
+      return true
+    }
+    sendOk(res, 200, { capability: 'business.fact.query', equipmentId, window: window.value, facts: result.facts }, { count: result.facts.length })
+    return true
   }
 
   // ---------------- W6：只读能力发现（无需认证；不含业务数据） ----------------
@@ -983,6 +1195,106 @@ interface ParsedConfirmation {
   candidateRefs: readonly CycleCandidateRef[]
   mappingRef: { mappingId: string; version: string; countSlotId: string }
   reason: string
+}
+
+function finishFactEntry(res: ServerResponse, result: Awaited<ReturnType<BusinessFactEntryService['submit']>>, successStatus: number): true {
+  const headers: Record<string, string> = result.audit.auditDegraded ? { 'x-audit-degraded': '1' } : {}
+  if (result.ok && result.fact !== null) {
+    sendOk(
+      res,
+      successStatus,
+      {
+        factId: result.fact.factId,
+        rootFactId: result.fact.rootFactId,
+        revision: result.fact.revision,
+        kind: result.fact.kind,
+        status: result.fact.status,
+        equipmentId: result.fact.equipmentId,
+        recordedBy: result.fact.recordedBy,
+        confirmedBy: result.fact.confirmedBy,
+        effectiveFrom: result.fact.effectiveFrom,
+        effectiveTo: result.fact.effectiveTo,
+        idempotencyKey: result.fact.idempotencyKey,
+        idempotentReplay: result.idempotentReplay,
+        audit: result.audit,
+      },
+      { idempotentReplay: result.idempotentReplay },
+      headers,
+    )
+    return true
+  }
+  let mapped = factEntryErrorStatus((result.code ?? 'FACT_ENTRY_INVALID') as FactEntryErrorCode)
+  if (result.code === 'FACT_ENTRY_AUTH_FAILED') {
+    // 认证失败（缺/错凭据、凭据过期、主体禁用、测试闸门）→ 401；权限/职责分离/作用域 → 403
+    const unauthenticated = result.issues.some((issue) =>
+      ['AUTH_UNAUTHENTICATED', 'AUTH_CREDENTIAL_EXPIRED', 'AUTH_CREDENTIAL_REVOKED', 'AUTH_PRINCIPAL_DISABLED', 'AUTH_TEST_GATE_INVALID'].includes(issue.code),
+    )
+    mapped = unauthenticated ? { status: 401, errorCode: 'unauthenticated' } : { status: 403, errorCode: 'forbidden' }
+  }
+  sendError(
+    res,
+    mapped.status,
+    mapped.errorCode,
+    result.issues[0]?.message ?? '业务事实操作被拒绝',
+    {
+      businessCode: result.code,
+      codes: result.issues.map((issue) => issue.code),
+      paths: result.issues.map((issue) => issue.path),
+      reasons: result.issues.map((issue) => issue.message),
+      audit: result.audit,
+    },
+    headers,
+  )
+  return true
+}
+
+/** 事实提交请求体校验（shape 层；身份/状态一律由服务端决定） */
+function validateFactSubmitPayload(
+  payload: Record<string, unknown>,
+): { ok: true; value: { at: number | null; fact: Parameters<BusinessFactEntryService['submit']>[1]['fact'] } } | { ok: false; reason: string } {
+  for (const forbidden of ['status', 'recordedBy', 'confirmedBy', 'confirmedAt', 'recordedAt', 'revision', 'replacesFactId']) {
+    if (payload[forbidden] !== undefined) {
+      return { ok: false, reason: `不得声明 ${forbidden}：状态/身份/版本只能由服务端与仓储决定` }
+    }
+  }
+  const equipmentId = payload.equipmentId
+  if (typeof equipmentId !== 'string' || equipmentId.trim().length === 0) return { ok: false, reason: 'equipmentId 必须是非空字符串' }
+  const kind = payload.kind
+  if (typeof kind !== 'string' || kind.length === 0) return { ok: false, reason: 'kind 必须是非空字符串' }
+  if (kind === 'production.count') {
+    return { ok: false, reason: '正式产量必须经 POST /api/v1/business/cycle-confirmations（候选 + 已批准映射 + claim），不得经业务录入直接写入' }
+  }
+  const effectiveFrom = Number(payload.effectiveFrom)
+  if (!Number.isFinite(effectiveFrom)) return { ok: false, reason: 'effectiveFrom 必须是有限数值（epoch 毫秒）' }
+  const effectiveToRaw = payload.effectiveTo
+  const effectiveTo = effectiveToRaw === null || effectiveToRaw === undefined ? null : Number(effectiveToRaw)
+  if (effectiveTo !== null && (!Number.isFinite(effectiveTo) || effectiveTo <= effectiveFrom)) {
+    return { ok: false, reason: 'effectiveTo 必须是有限数值且 > effectiveFrom（半开区间）' }
+  }
+  const body = payload.payload
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) return { ok: false, reason: 'payload 必须是对象（W1 载荷契约）' }
+  const reason = payload.reason
+  if (typeof reason !== 'string' || reason.trim().length === 0) return { ok: false, reason: 'reason 必须是非空字符串' }
+  const atRaw = payload.at === undefined ? null : Number(payload.at)
+  if (atRaw !== null && !Number.isFinite(atRaw)) return { ok: false, reason: 'at 必须是有限数值（epoch 毫秒）' }
+  return {
+    ok: true,
+    value: {
+      at: atRaw,
+      fact: {
+        equipmentId,
+        kind: kind as never,
+        effectiveFrom,
+        effectiveTo,
+        payload: body as Record<string, unknown>,
+        source: typeof payload.source === 'string' ? (payload.source as never) : 'MANUAL',
+        sourceRef: typeof payload.sourceRef === 'string' ? payload.sourceRef : `manual:${equipmentId}`,
+        reason,
+        evidenceRefs: Array.isArray(payload.evidenceRefs) ? (payload.evidenceRefs as string[]) : [],
+        ...(typeof payload.idempotencyKey === 'string' ? { idempotencyKey: payload.idempotencyKey } : {}),
+      },
+    },
+  }
 }
 
 type OeeShape = Omit<OeeEvaluationRequest, 'token'>

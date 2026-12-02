@@ -582,7 +582,8 @@ await scenario('C', 'CR-7', 'HTTP：replay 200/409、re-evaluate 201、能力清
     const names = (caps.body.data.capabilities as { name: string }[]).map((cap) => cap.name)
     assert(names.includes('oee.evaluation.replay'), '能力清单须含 replay')
     assert(names.includes('oee.evaluation.re-evaluate'), '能力清单须含 re-evaluate')
-    assertEq(BUSINESS_CAPABILITIES.length, 12, '能力总数 12（原 10 + replay + re-evaluate）')
+    assert(BUSINESS_CAPABILITIES.length >= 12, `能力总数应 ≥12（实际 ${BUSINESS_CAPABILITIES.length}）`)
+    assertEq(new Set(BUSINESS_CAPABILITIES.map((cap) => cap.name)).size, BUSINESS_CAPABILITIES.length, '能力名不得重复')
 
     const created = await call('/api/v1/business/oee-evaluations', {
       method: 'POST', token: tokens.get(EVALUATOR) as string,

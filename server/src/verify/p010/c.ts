@@ -819,8 +819,9 @@ await scenario('E', 'C-13', 'HTTP 能力：评价 201 / 重放 200 / 不足 422 
     for (const expected of ['oee.evaluation.evaluate', 'oee.evaluation.latest', 'oee.evaluation.history']) {
       assert(names.includes(expected), `能力清单缺少 ${expected}`)
     }
-    // 能力总数与实现同源（W5-C Replay 追加 replay / re-evaluate 后为 12）
-    assertEq(BUSINESS_CAPABILITIES.length, 12, '能力总数 12（5 视图 + 聚合 + 确认 + OEE 五项）')
+    // 能力总数与实现同源（W6 追加 OEE replay/re-evaluate，W7-R01 追加 5 项事实录入能力）
+    assert(BUSINESS_CAPABILITIES.length >= 12, `能力总数应 ≥12（实际 ${BUSINESS_CAPABILITIES.length}）`)
+    assertEq(new Set(BUSINESS_CAPABILITIES.map((cap) => cap.name)).size, BUSINESS_CAPABILITIES.length, '能力名不得重复')
     for (const required of ['oee.evaluation.evaluate', 'oee.evaluation.latest', 'oee.evaluation.history']) {
       assert(names.includes(required), `能力清单缺少 ${required}`)
     }

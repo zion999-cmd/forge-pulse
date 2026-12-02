@@ -29,6 +29,7 @@ import { CycleConfirmationService, ProcessDerivedCycleCandidateSource } from '..
 import { CountMappingPublisher, SqlCountMappingSource } from '../../business/countMapping'
 import { approvalPolicyContentDigest, conflictPolicyContentDigest, type PolicyRow, type ApprovalPolicyRow } from '../../business/evaluationInputs'
 import { CapabilityGateway } from '../../capabilities/gateway'
+import { BusinessFactEntryService } from '../../business/factEntry'
 import { derivedKeyOf, processDerivedContentDigest } from '../../process/derivedIntegrity'
 import { createApiServer } from '../../api/server'
 import { Repository } from '../../db/repository'
@@ -125,9 +126,11 @@ const EQ = 'w7-eq-1'
 const WIN = { from: T, to: T + HOUR }
 
 const ANALYST = 'test:w7-analyst'
+const RECORDER = 'test:w7-recorder'
 const CONFIRMER = 'test:w7-confirmer'
 const APPROVER = 'test:w7-approver'
 const OUTSIDER = 'test:w7-outsider'
+const BOTH_ROLES = 'test:w7-dual-role'
 const INGEST_TOKEN = 'w7-ingest-token'
 const tokens = new Map<string, string>()
 
@@ -160,9 +163,11 @@ async function seedIdentity(db: SqlDatabase): Promise<void> {
   )
   for (const [subject, role, scope] of [
     [ANALYST, 'reader', EQ],
+    [RECORDER, 'recorder', EQ],
     [CONFIRMER, 'confirmer', EQ],
     [APPROVER, 'approver', EQ],
     [OUTSIDER, 'reader', 'w7-eq-other'],
+    [BOTH_ROLES, 'recorder', EQ],
   ] as const) {
     await identity.createPrincipal(db, { subject, kind: 'USER', createdAt: T })
     const issued = await identity.createCredential(db, { credentialId: `cred-${subject}`, subject, createdAt: T })
@@ -170,6 +175,8 @@ async function seedIdentity(db: SqlDatabase): Promise<void> {
     tokens.set(subject, issued.issued.token)
     await identity.grantRole(db, { grantId: `g-${subject}`, subject, role, scopeKind: 'EQUIPMENT', scopeId: scope, grantedBy: 'test:admin', grantedAt: T })
   }
+  // 多角色主体（recorder + confirmer）：用于验证"多角色不构成职责分离豁免"
+  await identity.grantRole(db, { grantId: 'g-dual-confirmer', subject: BOTH_ROLES, role: 'confirmer', scopeKind: 'EQUIPMENT', scopeId: EQ, grantedBy: 'test:admin', grantedAt: T })
 }
 
 /* ---------------- 事实夹具（经 B2 受控事务；**非**生产录入入口） ---------------- */
@@ -321,6 +328,81 @@ async function publishMapping(db: SqlDatabase, override: { version?: string; qua
   assert(result.ok, `映射发布失败：${result.code}`)
 }
 
+/**
+ * 经**真实 HTTP 接口**录入并确认一条业务事实（W7-R01）。
+ * 录入=DRAFT（recorder 主体），确认=独立 confirmer 主体（职责分离）。
+ */
+async function enterFact(
+  h: Harness,
+  input: { equipmentId?: string; kind: string; effectiveFrom: number; effectiveTo: number | null; payload: Record<string, unknown>; reason: string; sourceRef?: string },
+): Promise<{ factId: string; revision: number }> {
+  const submit = await http(h.base, '/api/v1/business/facts', {
+    method: 'POST',
+    token: tokens.get(RECORDER) as string,
+    body: JSON.stringify({
+      equipmentId: input.equipmentId ?? EQ,
+      kind: input.kind,
+      effectiveFrom: input.effectiveFrom,
+      effectiveTo: input.effectiveTo,
+      payload: input.payload,
+      source: 'MANUAL',
+      sourceRef: input.sourceRef ?? `manual:${input.kind}`,
+      reason: input.reason,
+      evidenceRefs: [`evidence://${input.kind}`],
+      at: T + 30,
+    }),
+  })
+  assertEq(submit.status, 201, `录入 ${input.kind} 应 201（实际 ${submit.status}: ${JSON.stringify(submit.body?.error ?? {})}）`)
+  assertEq(submit.body.data.status, 'DRAFT', `录入后状态应为 DRAFT（${input.kind}）`)
+  assertEq(submit.body.data.recordedBy, RECORDER, `录入人必须为认证主体（${input.kind}）`)
+  const confirm = await http(h.base, `/api/v1/business/facts/${encodeURIComponent(String(submit.body.data.factId))}/confirm`, {
+    method: 'POST',
+    token: tokens.get(CONFIRMER) as string,
+    body: JSON.stringify({ reason: `W7 确认 ${input.kind}`, at: T + 40 }),
+  })
+  assertEq(confirm.status, 200, `确认 ${input.kind} 应 200（实际 ${confirm.status}: ${JSON.stringify(confirm.body?.error ?? {})}）`)
+  assertEq(confirm.body.data.status, 'CONFIRMED', `确认后状态应为 CONFIRMED（${input.kind}）`)
+  assertEq(confirm.body.data.confirmedBy, CONFIRMER, `确认人必须为独立主体（${input.kind}）`)
+  assertEq(confirm.body.data.recordedBy, RECORDER, `确认不改变录入人（职责分离可见）`)
+  return { factId: String(confirm.body.data.factId), revision: Number(confirm.body.data.revision) }
+}
+
+/** 经真实 HTTP 录入全套 OEE 输入事实（替代原夹具） */
+async function enterOeeInputs(h: Harness, options: { omit?: readonly ('count' | 'quality' | 'state' | 'context' | 'cycle')[] } = {}): Promise<{ qualityFactId: string | null }> {
+  const omit = new Set(options.omit ?? [])
+  if (!omit.has('state')) await enterFact(h, { kind: 'operating.state', effectiveFrom: T, effectiveTo: T + HOUR, payload: { state: 'RUNNING' }, reason: 'W7 运行状态录入' })
+  if (!omit.has('context')) {
+    await enterFact(h, { kind: 'production.context', effectiveFrom: T, effectiveTo: T + HOUR, payload: { productRef: 'P-W7', workOrderRef: 'WO-W7' }, reason: 'W7 生产上下文录入' })
+  }
+  if (!omit.has('cycle')) {
+    await enterFact(h, { kind: 'ideal.cycle', effectiveFrom: T, effectiveTo: T + HOUR, payload: { productRef: 'P-W7', idealCycleMs: 60_000, unit: 'ms', approvedBy: 'process-owner' }, reason: 'W7 标准节拍录入', sourceRef: 'std-w7' })
+  }
+  if (!omit.has('count')) {
+    // 正式产量**必须**经周期确认（本入口显式拒绝 production.count），这里用 B6 HTTP 端点
+    const candidate = await seedCycleCandidate(h.dbForCandidate, { cycleId: `w7-prod-${randomBytes(2).toString('hex')}`, count: 30 })
+    await publishMapping(h.dbForCandidate)
+    const confirm = await http(h.base, '/api/v1/business/cycle-confirmations', {
+      method: 'POST',
+      token: tokens.get(CONFIRMER) as string,
+      body: JSON.stringify({
+        equipmentId: EQ, at: T + HOUR, window: WIN,
+        candidateRefs: [{ derivedKey: candidate.derivedKey, revision: candidate.revision }],
+        mappingRef: { mappingId: 'map-w7', version: 'v1', countSlotId: 'slot-w7' },
+        reason: 'W7 正式产量（经周期确认）',
+      }),
+    })
+    assertEq(confirm.status, 201, `正式产量确认应 201（实际 ${confirm.status}: ${JSON.stringify(confirm.body?.error ?? {})}）`)
+  }
+  let qualityFactId: string | null = null
+  if (!omit.has('quality')) {
+    const quality = await enterFact(h, { kind: 'quality.count', effectiveFrom: T, effectiveTo: T + HOUR, payload: { good: 58, scrap: 2, rework: 0, total: 60 }, reason: 'W7 质量数量录入' })
+    qualityFactId = quality.factId
+  }
+  await enterFact(h, { kind: 'shift.occurrence', effectiveFrom: T, effectiveTo: T + HOUR, payload: { templateId: 'tpl-w7', startAt: T, endAt: T + HOUR, breaks: [], crossesMidnight: false }, reason: 'W7 班次录入' })
+  await seedPolicies(h.dbForCandidate)
+  return { qualityFactId }
+}
+
 async function countRows(db: SqlDatabase, table: string, where = ''): Promise<number> {
   const row = await db.get<{ c: number }>(`SELECT COUNT(*) AS c FROM ${table} ${where}`)
   return Number(row?.c ?? 0)
@@ -329,7 +411,7 @@ const productionCounts = (db: SqlDatabase) => countRows(db, 'business_fact', "WH
 
 /* ---------------- HTTP 服务（真实入口） ---------------- */
 
-interface Harness { base: string; close: () => Promise<void> }
+interface Harness { base: string; close: () => Promise<void>; dbForCandidate: SqlDatabase }
 
 async function startApi(db: SqlDatabase, options: { audit?: BusinessAuditService } = {}): Promise<Harness> {
   const repo = new Repository(db)
@@ -354,11 +436,12 @@ async function startApi(db: SqlDatabase, options: { audit?: BusinessAuditService
       metrics: metricsForDb,
       replays: new MetricReplayService({ facts, identity, audit: options.audit ?? audit, metrics: metricsForDb, digest }),
       capabilityGateway: new CapabilityGateway({ db, identity, audit: options.audit ?? audit, operations, metrics: metricsForDb }),
+      factEntry: new BusinessFactEntryService({ facts, identity, audit: options.audit ?? audit, digest }),
       now: () => NOW,
     },
   })
   const port = await api.listen()
-  return { base: `http://127.0.0.1:${port}`, close: async () => api.close() }
+  return { base: `http://127.0.0.1:${port}`, close: async () => api.close(), dbForCandidate: db }
 }
 
 async function http(
@@ -482,43 +565,44 @@ await scenario('1', 'W7-2', '流程②：周期候选 → 已批准映射 → �
   }
 })
 
-await scenario('1', 'W7-3', '流程③：授权人工业务录入闭环 —— **实际缺失**（如实报告，不新增功能）', async () => {
-  // 代码级核查：B3 authorizeWrite + B2 submit 是否被任何**业务服务/HTTP 端点**组合为可用录入闭环
-  const sources: { path: string; text: string }[] = [
-    { path: 'server/src/api/business.ts', text: readFileSync(resolve(ROOT, 'server/src/api/business.ts'), 'utf8') },
-    { path: 'server/src/business/identity.ts', text: readFileSync(resolve(ROOT, 'server/src/business/identity.ts'), 'utf8') },
-    { path: 'server/src/business/factRepository.ts', text: readFileSync(resolve(ROOT, 'server/src/business/factRepository.ts'), 'utf8') },
-  ]
-  const apiSource = sources[0].text
-  // ① API 层是否存在业务事实录入端点（submit/revise）
-  const factEndpoints = [...apiSource.matchAll(/name:\s*'([a-z.]*fact[a-z.]*)'/g)].map((m) => m[1])
-  assertEq(factEndpoints.length, 0, `API 能力目录不应声称提供事实录入（发现 ${factEndpoints.join(',')}）`)
-  // ② 是否存在调用 facts.submit 的业务服务（写入编排）
-  const businessDir = readFileSync(resolve(ROOT, 'server/src/business/cycleConfirmation.ts'), 'utf8')
-  const submitCallers = ['cycleConfirmation', 'operationsView', 'identity', 'audit', 'countMapping', 'metricEvaluation', 'metricReplay']
-    .map((name) => ({ name, text: readFileSync(resolve(ROOT, `server/src/business/${name}.ts`), 'utf8') }))
-    .filter((entry) => /\.submit\(/.test(entry.text))
-    .map((entry) => entry.name)
-  // 唯一允许的写入编排是 B6 周期确认（产量事实），不存在"任意业务事实（班次/状态/停机/上下文/节拍/质量）"录入服务
-  assertEq(submitCallers.join(','), 'cycleConfirmation', `事实写入编排仅应存在于 B6（实际 ${submitCallers.join(',') || '无'}）`)
-  assert(businessDir.includes('facts.submit'), 'B6 周期确认是唯一事实写入编排')
-  // ③ B3 的 authorizeWrite 有 submit/revise 能力，但**无调用者**（未被任何业务/HTTP 层使用）
-  const authorizeWriteCallers = ['api/business', 'api/server', 'api/index', 'business/cycleConfirmation', 'business/operationsView']
-    .map((name) => ({ name, text: readFileSync(resolve(ROOT, `server/src/${name}.ts`), 'utf8') }))
-    .filter((entry) => entry.text.includes('authorizeWrite('))
-    .map((entry) => entry.name)
-  assertEq(authorizeWriteCallers.length, 0, `authorizeWrite 不应有生产调用者（发现 ${authorizeWriteCallers.join(',')}）`)
-  // ④ 归档影响：P010 要求的"授权人工录入（班次/状态/停机/上下文/节拍/质量）"只能通过 B2 仓储（受控事务）写入，
-  //    即：**没有生产可用的业务录入闭环**。
-  return 'BLOCKED：不存在授权人工业务录入闭环（API 无 fact 录入能力；唯一事实写入编排是 B6 周期确认；B3 authorizeWrite 无生产调用者）。影响：班次/运行状态/停机/生产上下文/标准节拍/质量数量无法经真实服务与授权录入，只能由 B2 仓储受控事务（或验证夹具）写入；P010 相关验收项按 BLOCKED 报告，W7 不新增产品功能'
+await scenario('1', 'W7-3', '流程③：授权人工业务录入闭环（真实 HTTP：提交 DRAFT → 独立确认 → 查询）', async () => {
+  await resetAll()
+  await seedIdentity(pgDb)
+  const h = await startApi(pgDb)
+  try {
+    const r = await enterFact(h, { kind: 'operating.state', effectiveFrom: T, effectiveTo: T + HOUR, payload: { state: 'RUNNING' }, reason: 'W7 流程③ 运行状态录入' })
+    // 查询（按权限）
+    const list = await http(h.base, `/api/v1/business/equipment/${EQ}/facts?from=${T}&to=${T + HOUR}`, { token: tokens.get(ANALYST) as string })
+    assertEq(list.status, 200, `查询 200（实际 ${list.status}）`)
+    const facts = list.body.data.facts as { factId: string; revision: number; status: string; recordedBy: string; confirmedBy: string | null; contentDigest: string }[]
+    assert(facts.length >= 2, `应看到 r1(DRAFT) 与 r2(CONFIRMED)（实际 ${facts.length}）`)
+    const confirmed = facts.find((fact) => fact.status === 'CONFIRMED')
+    assert(confirmed !== undefined, '必须能查到已确认事实')
+    assertEq(confirmed?.recordedBy, RECORDER, '录入人 = recorder 主体')
+    assertEq(confirmed?.confirmedBy, CONFIRMER, '确认人 = 独立 confirmer 主体（职责分离）')
+    assert(/^[0-9a-f]{64}$/.test(String(confirmed?.contentDigest)), '事实引用带内容摘要')
+    assertEq(r.factId, confirmed?.factId, '确认返回与查询一致')
+    // 审计：提交/确认各 1 条，且 actor 正确
+    assertEq(await countRows(pgDb, 'config_audit', "WHERE operation = 'business.fact.submit' AND result = 'success'"), 1, '提交审计')
+    assertEq(await countRows(pgDb, 'config_audit', "WHERE operation = 'business.fact.confirm' AND result = 'success'"), 1, '确认审计')
+    const submitAudit = await pgDb.get<{ actor: string; scope_equipment_id: string }>("SELECT actor, scope_equipment_id FROM config_audit WHERE operation = 'business.fact.submit' AND result = 'success'")
+    assertEq(submitAudit?.actor, RECORDER, '提交审计 actor')
+    assertEq(submitAudit?.scope_equipment_id, EQ, '提交审计设备作用域')
+    const confirmAudit = await pgDb.get<{ actor: string }>("SELECT actor FROM config_audit WHERE operation = 'business.fact.confirm' AND result = 'success'")
+    assertEq(confirmAudit?.actor, CONFIRMER, '确认审计 actor')
+    return '真实 HTTP 闭环：recorder 提交 DRAFT（r1）→ 独立 confirmer 确认（r2 CONFIRMED，recordedBy≠confirmedBy）→ 按权限查询可见两版本且带摘要；提交/确认审计 actor 与设备作用域正确'
+  } finally {
+    await h.close()
+  }
 })
 
 await scenario('1', 'W7-4', '流程④：正式 OEE 评价 → 证据持久化 → 历史查询（真实 HTTP）', async () => {
   await resetAll()
   await seedIdentity(pgDb)
-  await seedBusinessFacts(pgDb)
   const h = await startApi(pgDb)
   try {
+    // W7-R01：业务事实经**真实 HTTP 录入 + 独立确认**（不使用夹具直接写事实）
+    await enterOeeInputs(h)
     const evaluate = await http(h.base, '/api/v1/business/oee-evaluations', {
       method: 'POST',
       token: tokens.get(CONFIRMER) as string,
@@ -552,15 +636,15 @@ await scenario('1', 'W7-4', '流程④：正式 OEE 评价 → 证据持久化 �
 await scenario('1', 'W7-5', '流程⑤：ORIGINAL 历史重放 → CURRENT 当前重评（真实 HTTP）', async () => {
   await resetAll()
   await seedIdentity(pgDb)
-  await seedBusinessFacts(pgDb)
   const h = await startApi(pgDb)
   try {
+    const entered = await enterOeeInputs(h)
     const evaluate = await http(h.base, '/api/v1/business/oee-evaluations', {
       method: 'POST',
       token: tokens.get(CONFIRMER) as string,
       body: JSON.stringify({ equipmentId: EQ, window: WIN, evaluationAt: T + HOUR, policyRefs: { approval: { policyId: 'ap-w7', version: 'v1' } } }),
     })
-    assertEq(evaluate.status, 201, '评价 201')
+    assertEq(evaluate.status, 201, `评价 201（实际 ${evaluate.status}: ${JSON.stringify(evaluate.body?.error ?? {})}）`)
     const evaluationId = String((evaluate.body.data.persisted as { metricKey: string; evaluationId: string }[]).find((row) => row.metricKey === 'oee')?.evaluationId)
     const replay = await http(h.base, `/api/v1/business/oee-evaluations/${encodeURIComponent(evaluationId)}/replay`, {
       method: 'POST',
@@ -569,8 +653,21 @@ await scenario('1', 'W7-5', '流程⑤：ORIGINAL 历史重放 → CURRENT 当�
     assertEq(replay.status, 200, `ORIGINAL 重放 200（实际 ${replay.status}: ${JSON.stringify(replay.body?.error ?? {})}）`)
     assertEq(replay.body.data.verdict, 'REPRODUCED', 'verdict=REPRODUCED')
     assertEq(await countRows(pgDb, 'metric_evaluation'), 4, 'ORIGINAL 不新增评价')
-    // 事实变化 → CURRENT 当前重评（追加 revision）
-    await seedFact(pgDb, { factId: 'w7-count-r2', kind: 'production.count', revision: 2, replacesFactId: 'w7-count', payload: { quantity: 50, unit: 'pcs', countSlotId: 'S1' } })
+    // 事实变化（**经真实 HTTP 周期确认**新增一笔正式产量）→ CURRENT 当前重评
+    const extra = await seedCycleCandidate(pgDb, { cycleId: 'w7-cycle-extra', count: 10, startAt: T + 200_000 })
+    // 不同计数槽（避免同槽两笔产量构成未裁决冲突）
+    await publishMapping(pgDb, { version: 'v-extra', countSlotId: 'slot-w7-2' })
+    const extraConfirm = await http(h.base, '/api/v1/business/cycle-confirmations', {
+      method: 'POST',
+      token: tokens.get(CONFIRMER) as string,
+      body: JSON.stringify({
+        equipmentId: EQ, at: T + HOUR, window: WIN,
+        candidateRefs: [{ derivedKey: extra.derivedKey, revision: extra.revision }],
+        mappingRef: { mappingId: 'map-w7', version: 'v-extra', countSlotId: 'slot-w7-2' },
+        reason: 'W7 事实变化：追加正式产量',
+      }),
+    })
+    assertEq(extraConfirm.status, 201, `追加正式产量 201（实际 ${extraConfirm.status}: ${JSON.stringify(extraConfirm.body?.error ?? {})}）`)
     const current = await http(h.base, '/api/v1/business/oee-evaluations/re-evaluate', {
       method: 'POST',
       token: tokens.get(CONFIRMER) as string,
@@ -583,8 +680,9 @@ await scenario('1', 'W7-5', '流程⑤：ORIGINAL 历史重放 → CURRENT 当�
     assertEq(await countRows(pgDb, 'metric_evaluation'), 8, '历史 4 行 + 新 4 行')
     const r1 = await pgDb.get<{ basis_mode: string }>("SELECT basis_mode FROM metric_evaluation WHERE metric_key = 'oee' AND revision = 1")
     assertEq(r1?.basis_mode, 'ORIGINAL', '历史行仍为 ORIGINAL（不被改写）')
-    // 历史损坏 → 重放必须指不可恢复
-    await pgDb.run("UPDATE business_fact SET payload_json = ? WHERE fact_id = 'w7-quality'", [JSON.stringify({ good: 1, scrap: 1, rework: 0, total: 2 })])
+    // 历史损坏 → 重放必须指不可恢复（直接改写已持久化的事实内容）
+    assert(entered.qualityFactId !== null, '必须记录质量事实 ID')
+    await pgDb.run('UPDATE business_fact SET payload_json = ? WHERE fact_id = ?', [JSON.stringify({ good: 1, scrap: 1, rework: 0, total: 2 }), entered.qualityFactId])
     const broken = await http(h.base, `/api/v1/business/oee-evaluations/${encodeURIComponent(evaluationId)}/replay`, {
       method: 'POST',
       token: tokens.get(ANALYST) as string,
@@ -601,9 +699,9 @@ await scenario('1', 'W7-5', '流程⑤：ORIGINAL 历史重放 → CURRENT 当�
 await scenario('1', 'W7-6', '流程⑥：Capability 发现 → 四项只读调用 → 权限与审计（真实 HTTP）', async () => {
   await resetAll()
   await seedIdentity(pgDb)
-  await seedBusinessFacts(pgDb)
   const h = await startApi(pgDb)
   try {
+    await enterOeeInputs(h)
     const discovery = await http(h.base, '/api/v1/capabilities')
     assertEq(discovery.status, 200, '能力发现 200')
     const caps = discovery.body.data.capabilities as { id: string; effect: string }[]
@@ -815,12 +913,20 @@ await scenario('2', 'W7-10', '反例：同一周期跨窗口/跨映射不得重�
 await scenario('2', 'W7-11', '反例：历史损坏时重放必须指出不可恢复；Capability 不得写库或绕权限', async () => {
   await resetAll()
   await seedIdentity(pgDb)
-  await seedBusinessFacts(pgDb)
+  const h = await startApi(pgDb)
+  let enteredQualityFactId: string | null = null
+  try {
+    const entered = await enterOeeInputs(h)
+    enteredQualityFactId = entered.qualityFactId
+  } finally {
+    await h.close()
+  }
   const created = await metrics.evaluate(pgDb, { equipmentId: EQ, window: WIN, evaluationAt: T + HOUR, token: tokens.get(CONFIRMER) as string, policyRefs: { approval: { policyId: 'ap-w7', version: 'v1' } } } as never)
   assert(created.ok, '前置评价应成功')
   const evaluationId = String((created.persisted as readonly { metricKey: string; evaluationId: string }[]).find((row) => row.metricKey === 'oee')?.evaluationId)
   // 损坏历史事实
-  await pgDb.run("UPDATE business_fact SET payload_json = ? WHERE fact_id = 'w7-quality'", [JSON.stringify({ good: 9, scrap: 0, rework: 0, total: 9 })])
+  assert(enteredQualityFactId !== null, '必须记录质量事实 ID')
+  await pgDb.run('UPDATE business_fact SET payload_json = ? WHERE fact_id = ?', [JSON.stringify({ good: 9, scrap: 0, rework: 0, total: 9 }), enteredQualityFactId])
   const replay = await replays.replayOriginal(pgDb, { evaluationId, token: tokens.get(ANALYST) as string, at: T + 2 * HOUR })
   assertEq(replay.verdict, 'IRRECOVERABLE', '损坏历史必须 IRRECOVERABLE')
   assert(replay.unrecoverable.length > 0, '必须列出不可恢复项')
@@ -846,6 +952,150 @@ await scenario('2', 'W7-11', '反例：历史损坏时重放必须指出不可�
 })
 
 /* ================================================================== */
+/* 四、W7-R01：录入闭环的拒绝路径与一致性                              */
+/* ================================================================== */
+
+await scenario('4', 'W7-13', '录入拒绝：伪造身份/越权/跨设备/职责分离/绕过审批/正式产量旁路', async () => {
+  await resetAll()
+  await seedIdentity(pgDb)
+  const h = await startApi(pgDb)
+  try {
+    const base = { equipmentId: EQ, kind: 'operating.state', effectiveFrom: T, effectiveTo: T + HOUR, payload: { state: 'RUNNING' }, reason: 'W7-R01 反例', at: T + 30 }
+    // ① 未认证
+    const anon = await http(h.base, '/api/v1/business/facts', { method: 'POST', body: JSON.stringify(base) })
+    assertEq(anon.status, 401, '未认证 401')
+    // ② 无效凭据
+    const badToken = await http(h.base, '/api/v1/business/facts', { method: 'POST', token: 'fp_w7r01_bogus_token_zzzzzzzzzzzzzzzz', body: JSON.stringify(base) })
+    assertEq(badToken.status, 401, '无效凭据 401')
+    // ③ 客户端伪造身份/状态字段
+    for (const forged of [
+      { recordedBy: 'someone-else' },
+      { confirmedBy: 'someone-else' },
+      { status: 'CONFIRMED' },
+      { revision: 7 },
+      { replacesFactId: 'x' },
+    ]) {
+      const res = await http(h.base, '/api/v1/business/facts', { method: 'POST', token: tokens.get(RECORDER) as string, body: JSON.stringify({ ...base, ...forged }) })
+      assertEq(res.status, 400, `伪造字段应 400（${Object.keys(forged)[0]}）`)
+    }
+    // ④ 越权设备（recorder 只授权 EQ）
+    const crossDevice = await http(h.base, '/api/v1/business/facts', {
+      method: 'POST',
+      token: tokens.get(RECORDER) as string,
+      body: JSON.stringify({ ...base, equipmentId: 'w7-eq-other' }),
+    })
+    assertEq(crossDevice.status, 403, '跨设备录入必须 403')
+    // ⑤ 正式产量旁路（必须走周期确认）
+    const productionBypass = await http(h.base, '/api/v1/business/facts', {
+      method: 'POST',
+      token: tokens.get(RECORDER) as string,
+      body: JSON.stringify({ ...base, kind: 'production.count', payload: { quantity: 999, unit: 'pcs', countSlotId: 'S9' } }),
+    })
+    assertEq(productionBypass.status, 400, '正式产量不得经业务录入（400）')
+    assertEq(await productionCounts(pgDb), 0, '不得产生正式产量')
+    // ⑤-b 服务层同样必须拒绝（纵深防御，不依赖 HTTP 校验层）
+    const directBypass = await new BusinessFactEntryService({ facts, identity, audit, digest }).submit(pgDb, {
+      token: tokens.get(RECORDER) as string,
+      at: T + 30,
+      fact: { equipmentId: EQ, kind: 'production.count', effectiveFrom: T, effectiveTo: T + HOUR, payload: { quantity: 999, unit: 'pcs', countSlotId: 'S9' }, reason: 'W7-R01 服务层产量旁路' },
+    })
+    assertEq(directBypass.ok, false, '服务层必须拒绝正式产量旁路')
+    assertEq(directBypass.code, 'FACT_ENTRY_KIND_NOT_ALLOWED', '服务层拒绝码')
+    assertEq(await productionCounts(pgDb), 0, '服务层拒绝后仍零产量')
+    // ⑥ 提交后由**录入人自己**确认 → 职责分离拒绝
+    const submit = await http(h.base, '/api/v1/business/facts', { method: 'POST', token: tokens.get(RECORDER) as string, body: JSON.stringify(base) })
+    assertEq(submit.status, 201, '合法提交 201')
+    // ⑦ 多角色主体自己录入再自己确认 → 职责分离拒绝（多角色不构成豁免）
+    const dualSubmit = await http(h.base, '/api/v1/business/facts', { method: 'POST', token: tokens.get(BOTH_ROLES) as string, body: JSON.stringify({ ...base, reason: 'W7-R01 多角色自确认' }) })
+    assertEq(dualSubmit.status, 201, '多角色主体可录入')
+    const selfConfirm = await http(h.base, `/api/v1/business/facts/${encodeURIComponent(String(dualSubmit.body.data.factId))}/confirm`, {
+      method: 'POST',
+      token: tokens.get(BOTH_ROLES) as string,
+      body: JSON.stringify({ reason: 'W7-R01 自确认（应拒绝）', at: T + 40 }),
+    })
+    assertEq(selfConfirm.status, 403, '录入人自确认必须 403（职责分离）')
+    assert(
+      JSON.stringify(selfConfirm.body.error.details ?? {}).includes('AUTH_DUTY_SEPARATION'),
+      `必须指出职责分离（实际 ${JSON.stringify(selfConfirm.body.error.details ?? {})}）`,
+    )
+    // ⑦ 客户端不得直接把提交变成 CONFIRMED（本服务只产出 DRAFT）
+    const stillDraft = await pgDb.get<{ c: number }>("SELECT COUNT(*) AS c FROM business_fact WHERE status = 'CONFIRMED'")
+    assertEq(Number(stillDraft?.c ?? 0), 0, '不得存在未确认即 CONFIRMED 的事实')
+    // ⑧ 事实表只有 1 条 DRAFT（拒绝路径未写入）
+    assertEq(await countRows(pgDb, 'business_fact'), 2, '拒绝路径不得写入额外事实（仅 2 条合法 DRAFT）')
+    return '未认证/无效凭据 401；伪造 recordedBy/confirmedBy/status/revision/replacesFactId 400；跨设备 403；production.count 旁路 400；录入人自确认 403（AUTH_DUTY_SEPARATION）；事实表仅 1 条 DRAFT'
+  } finally {
+    await h.close()
+  }
+})
+
+await scenario('4', 'W7-14', '幂等与并发：同键重放不重复写入；并发修订不分叉；审计故障全回滚', async () => {
+  await resetAll()
+  await seedIdentity(pgDb)
+  const h = await startApi(pgDb)
+  try {
+    const payload = { equipmentId: EQ, kind: 'production.context', effectiveFrom: T, effectiveTo: T + HOUR, payload: { productRef: 'P-W7', workOrderRef: 'WO-W7' }, reason: 'W7-R01 幂等', at: T + 30 }
+    const first = await http(h.base, '/api/v1/business/facts', { method: 'POST', token: tokens.get(RECORDER) as string, body: JSON.stringify(payload) })
+    assertEq(first.status, 201, '首次 201')
+    const replay = await http(h.base, '/api/v1/business/facts', { method: 'POST', token: tokens.get(RECORDER) as string, body: JSON.stringify(payload) })
+    assertEq(replay.status, 200, '同键重放 200（幂等）')
+    assertEq(replay.body.data.factId, first.body.data.factId, '重放返回原 factId')
+    assertEq(replay.body.data.idempotentReplay, true, '重放标记')
+    assertEq(await countRows(pgDb, 'business_fact'), 1, '重放不重复写入')
+    assertEq(await countRows(pgDb, 'config_audit', "WHERE operation = 'business.fact.submit' AND result = 'success'"), 1, '重放不重复审计')
+
+    // 确认后再修订 → 拒绝（已确认记录不可覆盖）
+    const confirm = await http(h.base, `/api/v1/business/facts/${encodeURIComponent(String(first.body.data.factId))}/confirm`, {
+      method: 'POST', token: tokens.get(CONFIRMER) as string, body: JSON.stringify({ reason: 'W7-R01 确认', at: T + 40 }),
+    })
+    assertEq(confirm.status, 200, '确认 200')
+    const reviseConfirmed = await http(h.base, `/api/v1/business/facts/${encodeURIComponent(String(confirm.body.data.factId))}/revise`, {
+      method: 'POST', token: tokens.get(RECORDER) as string, body: JSON.stringify({ expectedRevision: Number(confirm.body.data.revision), reason: '覆盖已确认', at: T + 50 }),
+    })
+    assertEq(reviseConfirmed.status, 409, '已确认事实不得修订（409）')
+
+    // 并发修订同一 DRAFT 链尾 → 只有一个成功（CAS + UNIQUE(replaces_fact_id)）
+    const draft = await http(h.base, '/api/v1/business/facts', {
+      method: 'POST', token: tokens.get(RECORDER) as string,
+      body: JSON.stringify({ ...payload, payload: { productRef: 'P-W7', workOrderRef: 'WO-W7', note: 'draft' }, reason: 'W7-R01 并发修订' }),
+    })
+    assertEq(draft.status, 201, 'DRAFT 201')
+    const draftId = String(draft.body.data.factId)
+    const revisions = await Promise.all([0, 1].map((index) => http(h.base, `/api/v1/business/facts/${encodeURIComponent(draftId)}/revise`, {
+      method: 'POST', token: tokens.get(RECORDER) as string,
+      body: JSON.stringify({ expectedRevision: 1, payload: { productRef: 'P-W7', workOrderRef: `WO-${index}` }, reason: `并发修订 ${index}`, at: T + 60 }),
+    })))
+    const okCount = revisions.filter((res) => res.status === 201).length
+    assertEq(okCount, 1, `并发修订只能一个成功（实际 ${okCount}）`)
+    const rejected = revisions.find((res) => res.status !== 201)
+    assertEq(rejected?.status, 409, '另一个必须 409（版本冲突/分叉拒绝）')
+    // 无分叉：链上 revision 连续
+    const chain = await pgDb.all<{ revision: number }>('SELECT revision FROM business_fact WHERE root_fact_id = ? ORDER BY revision', [draftId])
+    assertEq(chain.map((row) => Number(row.revision)).join(','), '1,2', '链上 revision 必须连续（无分叉）')
+
+    // 审计故障 → 全部回滚（无半成品、无孤儿成功审计）
+    const failingAudit = new BusinessAuditService({ now: () => T, newId: () => { throw new Error('W7-R01 注入：审计失败') } })
+    const failingEntry = new BusinessFactEntryService({ facts, identity, audit: failingAudit, digest })
+    const before = await countRows(pgDb, 'business_fact')
+    const failed = await failingEntry.submit(pgDb, {
+      token: tokens.get(RECORDER) as string,
+      at: T + 70,
+      fact: { equipmentId: EQ, kind: 'operating.state', effectiveFrom: T, effectiveTo: T + HOUR, payload: { state: 'IDLE' }, reason: 'W7-R01 审计故障' },
+    })
+    assertEq(failed.code, 'BUSINESS_AUDIT_FAILED', '审计失败必须拒绝')
+    assertEq(await countRows(pgDb, 'business_fact'), before, '不得留下半成品事实')
+    const orphan = await pgDb.get<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM config_audit a WHERE a.operation LIKE 'business.fact.%' AND a.result = 'success'
+         AND NOT EXISTS (SELECT 1 FROM business_fact f WHERE f.fact_id = a.target_id)`,
+    )
+    assertEq(Number(orphan?.c ?? 0), 0, '不得存在孤儿成功审计')
+    return '同键重放 200 同 factId 且不重复写入/审计；已确认不可修订（409）；并发修订仅一个成功且链 revision 连续（无分叉）；审计故障全回滚且无孤儿成功审计'
+  } finally {
+    await h.close()
+  }
+})
+
+/* ================================================================== */
 /* 三、交付判定（G1–G6 / V01–V14）                                     */
 /* ================================================================== */
 
@@ -853,16 +1103,16 @@ interface VerdictRow { id: string; verdict: 'PASS' | 'BLOCKED' | 'DEFERRED' | 'N
 
 const verdicts: VerdictRow[] = [
   { id: 'G1 设备运营与工艺派生', verdict: 'PASS', evidence: 'W7-1（HTTP ingest → signal_event → cycle_record 派生，规则版本可追溯）' },
-  { id: 'G2 业务事实账本与修订链', verdict: 'BLOCKED', evidence: 'W7-3：无授权人工录入闭环（B2 仓储可直接写，但生产入口缺失）；账本/修订链本身由 B2 18/18 覆盖' },
+  { id: 'G2 业务事实账本与修订链', verdict: 'PASS', evidence: 'W7-3 + W7-13 + W7-14（真实 HTTP 授权录入/确认/修订闭环；职责分离、幂等、CAS、无分叉、审计同事务）+ B2 18/18' },
   { id: 'G3 正式生产计数闭环', verdict: 'PASS', evidence: 'W7-2（候选→已批准映射→授权确认→production.count + claim + 审计，重复确认拒绝）' },
   { id: 'G4 OEE 评价与证据', verdict: 'PASS', evidence: 'W7-4 + W7-7（四态 readiness、证据集合、缺失/缺口/冲突不伪造）' },
   { id: 'G5 Replay（ORIGINAL/CURRENT）', verdict: 'PASS', evidence: 'W7-5 + W7-11（REPRODUCED / IRRECOVERABLE / CURRENT 追加 revision）' },
   { id: 'G6 AI-Ready 只读能力', verdict: 'PASS', evidence: 'W7-6 + W7-11（Registry/Gateway/权限/审计分离/不写库）' },
   { id: 'V01 采集→派生可运行', verdict: 'PASS', evidence: 'W7-1' },
-  { id: 'V02 无 MES 闭环', verdict: 'PASS', evidence: 'W7-1/2/4/5/6（全部经真实 HTTP 入口）' },
+  { id: 'V02 无 MES 闭环', verdict: 'PASS', evidence: 'W7-1/2/3/4/5/6（采集、录入、确认、评价、重放、能力全部经真实 HTTP 入口；无测试夹具直接写事实）' },
   { id: 'V03 候选不得直接计入产量', verdict: 'PASS', evidence: 'W7-8（未完成候选、DRAFT 映射均拒绝，零产量）' },
   { id: 'V04 产量需授权确认', verdict: 'PASS', evidence: 'W7-2 + W7-8（confirmer 主体 + 已批准映射）' },
-  { id: 'V05 授权人工业务录入', verdict: 'BLOCKED', evidence: 'W7-3：不存在生产可用的录入闭环（仅 B2 仓储接口）' },
+  { id: 'V05 授权人工业务录入', verdict: 'PASS', evidence: 'W7-3（录入 → 独立确认 → 查询）+ W7-13（伪造/越权/职责分离/产量旁路全拒绝）+ W7-14（幂等/并发/审计回滚）' },
   { id: 'V06 四态 readiness 不伪造', verdict: 'PASS', evidence: 'W7-7（缺输入/缺口/冲突均非 READY，value=null）' },
   { id: 'V07 评价证据可追溯', verdict: 'PASS', evidence: 'W7-4（identity/factSet 摘要 + 证据行 + 审计）' },
   { id: 'V08 Replay 不可恢复时必须失败', verdict: 'PASS', evidence: 'W7-11（IRRECOVERABLE + unrecoverable[]）' },
@@ -882,9 +1132,10 @@ await scenario('3', 'W7-12', '交付判定矩阵（G1–G6 / V01–V14）：无 
   const blocked = verdicts.filter((row) => row.verdict === 'BLOCKED')
   const notVerified = verdicts.filter((row) => row.verdict === 'NOT VERIFIED')
   assertEq(notVerified.length, 0, '不得存在 NOT VERIFIED 项（本轮全部取得证据或明确阻断）')
-  assertEq(blocked.length, 2, `BLOCKED 项应恰为 2 项（实际 ${blocked.map((row) => row.id).join(' / ')}）`)
-  assert(blocked.every((row) => row.id.includes('G2') || row.id.includes('V05')), 'BLOCKED 仅限授权人工录入闭环')
-  return `判定矩阵 ${verdicts.length} 项：PASS ${counts.PASS ?? 0} / BLOCKED ${counts.BLOCKED ?? 0}（G2、V05：授权人工录入闭环缺失）/ DEFERRED ${counts.DEFERRED ?? 0} / NOT VERIFIED ${counts['NOT VERIFIED'] ?? 0}`
+  // W7-R01 后 G2/V05 已由真实 HTTP 闭环闭合 → 不应再有 BLOCKED 项
+  assertEq(blocked.length, 0, `不得存在 BLOCKED 项（实际 ${blocked.map((row) => row.id).join(' / ')}）`)
+  assertEq(counts.DEFERRED ?? 0, 1, '恰好 1 项 DEFERRED（P011/Copilot/MCP/PLC）')
+  return `判定矩阵 ${verdicts.length} 项：PASS ${counts.PASS ?? 0} / BLOCKED ${counts.BLOCKED ?? 0} / DEFERRED ${counts.DEFERRED ?? 0} / NOT VERIFIED ${counts['NOT VERIFIED'] ?? 0}`
 })
 
 /* ---------------- 报告 ---------------- */

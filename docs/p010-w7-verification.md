@@ -1,9 +1,9 @@
 # P010 W7 验证记录（全链路独立验证与阶段交付）
 
-- 执行时间：2026-12-02T07:51:25.817Z
+- 执行时间：2026-12-02T08:11:33.915Z
 - 命令：`npm run verify:p010.w7`
-- 结果：**12/12 通过，0 失败**
-- 环境：PG `forgepulse_test`（隔离 schema `w7_iso_53f02a`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**；**无新增迁移**
+- 结果：**14/14 通过，0 失败**
+- 环境：PG `forgepulse_test`（隔离 schema `w7_iso_62d3ef`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**；**无新增迁移**
 - 入口：真实 `createApiServer`（HTTP `/api/v1/ingest`、`/api/v1/business/*`、`/api/v1/capabilities/*`）+ 生产装配的服务对象
 - 护栏：只读探测 current_database() → 严格 `forgepulse_test` → 才建 schema/迁移（探测 1、建 schema 1、迁移 2）
 
@@ -13,7 +13,7 @@
 | --- | --- | --- | --- |
 | W7-1 | 流程①：HTTP 采集 → 事件持久化 → 周期派生（真实服务入口） | PASS | HTTP ingest 持久化 4 事件 → 派生 1 个周期（total_ms=2300ms，rule=PRESS-RULE-v0.1-demo）；ingest_batch=1；P009 权威=LEGACY |
 | W7-2 | 流程②：周期候选 → 已批准映射 → 授权确认 → 正式产量事实（真实 HTTP） | PASS | HTTP 确认 → 1 条 production.count（数量 6，RULE_DERIVED/system 录入/真实主体确认）+ 1 claim + 审计 4 要素；换映射重复确认 409（不双计） |
-| W7-3 | 流程③：授权人工业务录入闭环 —— **实际缺失**（如实报告，不新增功能） | PASS | BLOCKED：不存在授权人工业务录入闭环（API 无 fact 录入能力；唯一事实写入编排是 B6 周期确认；B3 authorizeWrite 无生产调用者）。影响：班次/运行状态/停机/生产上下文/标准节拍/质量数量无法经真实服务与授权录入，只能由 B2 仓储受控事务（或验证夹具）写入；P010 相关验收项按 BLOCKED 报告，W7 不新增产品功能 |
+| W7-3 | 流程③：授权人工业务录入闭环（真实 HTTP：提交 DRAFT → 独立确认 → 查询） | PASS | 真实 HTTP 闭环：recorder 提交 DRAFT（r1）→ 独立 confirmer 确认（r2 CONFIRMED，recordedBy≠confirmedBy）→ 按权限查询可见两版本且带摘要；提交/确认审计 actor 与设备作用域正确 |
 | W7-4 | 流程④：正式 OEE 评价 → 证据持久化 → 历史查询（真实 HTTP） | PASS | HTTP 评价 201（4 指标 READY、4 行、证据覆盖受检集合、1 条成功审计）→ latest/history 200；身份/受检集合/Replay 输入摘要齐备 |
 | W7-5 | 流程⑤：ORIGINAL 历史重放 → CURRENT 当前重评（真实 HTTP） | PASS | ORIGINAL 重放 REPRODUCED（不新增评价）→ 事实变化后 CURRENT 201（revision=2、previous=r1、历史行仍 ORIGINAL）→ 事实损坏后重放 409 IRRECOVERABLE |
 | W7-6 | 流程⑥：Capability 发现 → 四项只读调用 → 权限与审计（真实 HTTP） | PASS | 发现 4 项 READ_ONLY → 四次调用均 200 且四态 readiness、各 1 条调用审计、零评价写入；越权 401 且无业务数据；写能力 404 |
@@ -33,16 +33,16 @@
 | 项 | 判定 | 证据 |
 | --- | --- | --- |
 | G1 设备运营与工艺派生 | **PASS** | W7-1（HTTP ingest → signal_event → cycle_record 派生，规则版本可追溯） |
-| G2 业务事实账本与修订链 | **BLOCKED** | W7-3：无授权人工录入闭环（B2 仓储可直接写，但生产入口缺失）；账本/修订链本身由 B2 18/18 覆盖 |
+| G2 业务事实账本与修订链 | **PASS** | W7-3 + W7-13 + W7-14（真实 HTTP 授权录入/确认/修订闭环；职责分离、幂等、CAS、无分叉、审计同事务）+ B2 18/18 |
 | G3 正式生产计数闭环 | **PASS** | W7-2（候选→已批准映射→授权确认→production.count + claim + 审计，重复确认拒绝） |
 | G4 OEE 评价与证据 | **PASS** | W7-4 + W7-7（四态 readiness、证据集合、缺失/缺口/冲突不伪造） |
 | G5 Replay（ORIGINAL/CURRENT） | **PASS** | W7-5 + W7-11（REPRODUCED / IRRECOVERABLE / CURRENT 追加 revision） |
 | G6 AI-Ready 只读能力 | **PASS** | W7-6 + W7-11（Registry/Gateway/权限/审计分离/不写库） |
 | V01 采集→派生可运行 | **PASS** | W7-1 |
-| V02 无 MES 闭环 | **PASS** | W7-1/2/4/5/6（全部经真实 HTTP 入口） |
+| V02 无 MES 闭环 | **PASS** | W7-1/2/3/4/5/6（采集、录入、确认、评价、重放、能力全部经真实 HTTP 入口；无测试夹具直接写事实） |
 | V03 候选不得直接计入产量 | **PASS** | W7-8（未完成候选、DRAFT 映射均拒绝，零产量） |
 | V04 产量需授权确认 | **PASS** | W7-2 + W7-8（confirmer 主体 + 已批准映射） |
-| V05 授权人工业务录入 | **BLOCKED** | W7-3：不存在生产可用的录入闭环（仅 B2 仓储接口） |
+| V05 授权人工业务录入 | **PASS** | W7-3（录入 → 独立确认 → 查询）+ W7-13（伪造/越权/职责分离/产量旁路全拒绝）+ W7-14（幂等/并发/审计回滚） |
 | V06 四态 readiness 不伪造 | **PASS** | W7-7（缺输入/缺口/冲突均非 READY，value=null） |
 | V07 评价证据可追溯 | **PASS** | W7-4（identity/factSet 摘要 + 证据行 + 审计） |
 | V08 Replay 不可恢复时必须失败 | **PASS** | W7-11（IRRECOVERABLE + unrecoverable[]） |
@@ -56,7 +56,7 @@
 | P010 全量 Replay 数据（受检集合） | **PASS** | W7-4/W7-5（replay_input_json 按受检集合落库） |
 | P011 / Copilot / MCP / PLC 控制 | **DEFERRED** | 明确不在 P010 批准范围（本阶段禁止） |
 
-统计：PASS 20 / BLOCKED 2 / DEFERRED 1 / NOT VERIFIED 0
+统计：PASS 22 / BLOCKED 0 / DEFERRED 1 / NOT VERIFIED 0
 
 ## 四、阻断项（BLOCKED）与影响
 
@@ -80,22 +80,6 @@
 5. Replay 的 `gaps` 对可落库评价恒为空（W4 使含缺口的窗口不可计算），故缺口不是可观测分歧点。
 
 ## 六、可重现性
-
-**干净克隆实测（本次交付）**：`git clone` → `git checkout 6d8e750` → `npm ci` → 复用 `.env.pg`（`forgepulse_test`）
-
-| 命令 | 结果 |
-| --- | --- |
-| `npx tsx server/src/verify/p010/w7.ts` | **12/12 通过** |
-| `npx tsx server/src/verify/p010/w6.ts` | 12/12 |
-| `npx tsx server/src/verify/p010/cReplay.ts` | 11/11 |
-| `npx tsx server/src/verify/p010/c.ts` | 17/17 |
-| `npx tsx server/src/verify/p010/b7.ts` | 15/15 |
-| `npx tsx server/src/verify/p009/run.ts` | 110/110 |
-| `npx tsx server/src/verify/p010/run.ts` | 89/89 |
-| `npm run lint` / `npx tsc -b` / `npm run build` | 通过 |
-
-改动仅限自动生成的验证记录文档（脚本回写），无源码漂移 → 同一 SHA 可重复执行。
-
 
 - 本报告由 `npm run verify:p010.w7` 自动生成；隔离 schema 每次随机创建并在结束时销毁，
   因此**同一 SHA 在干净克隆中可重复执行**（无跨运行状态）。
