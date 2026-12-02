@@ -81,6 +81,22 @@
 
 ## 六、可重现性
 
+**干净克隆实测（本次交付）**：`git clone` → `git checkout 6d8e750` → `npm ci` → 复用 `.env.pg`（`forgepulse_test`）
+
+| 命令 | 结果 |
+| --- | --- |
+| `npx tsx server/src/verify/p010/w7.ts` | **12/12 通过** |
+| `npx tsx server/src/verify/p010/w6.ts` | 12/12 |
+| `npx tsx server/src/verify/p010/cReplay.ts` | 11/11 |
+| `npx tsx server/src/verify/p010/c.ts` | 17/17 |
+| `npx tsx server/src/verify/p010/b7.ts` | 15/15 |
+| `npx tsx server/src/verify/p009/run.ts` | 110/110 |
+| `npx tsx server/src/verify/p010/run.ts` | 89/89 |
+| `npm run lint` / `npx tsc -b` / `npm run build` | 通过 |
+
+改动仅限自动生成的验证记录文档（脚本回写），无源码漂移 → 同一 SHA 可重复执行。
+
+
 - 本报告由 `npm run verify:p010.w7` 自动生成；隔离 schema 每次随机创建并在结束时销毁，
   因此**同一 SHA 在干净克隆中可重复执行**（无跨运行状态）。
 - 复现步骤：`git clone` → `npm ci` → 配置 `.env.pg`（`forgepulse_test`）→ `npm run verify:p010.w7`。
