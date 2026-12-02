@@ -1,5 +1,6 @@
 import { openDatabase } from '../db/database'
 import { Repository } from '../db/repository'
+import { seedDemoEquipment } from '../domain/demoSeed'
 import { IngestionService } from '../ingest/service'
 import { seedConfigs } from '../domain/equipment'
 import { loadPlant } from '../domain/plant'
@@ -22,6 +23,7 @@ import { MetricEvaluationService } from '../business/metricEvaluation'
 import { MetricReplayService } from '../business/metricReplay'
 import { CapabilityGateway } from '../capabilities/gateway'
 import { BusinessFactEntryService } from '../business/factEntry'
+import { ConfigWorkbenchService } from '../config/workbench'
 
 /**
  * 后端服务入口。
@@ -86,6 +88,8 @@ if (plantConfigPath) {
   // Replay 使用**编译结果快照**（不可变引用），不依赖可变的配置文件路径
   replaySnapshot = buildConfigSnapshot(loaded.compiled)
   replayConfigVersionId = loaded.plant.configVersion
+  // P011 W1：正式配置装载仍以配置包为真源（写库用于运行时投影）；
+  // 演示种子另走显式、非覆盖路径（见下方 else 分支 + demoSeed）。
   await repo.upsertEquipment(configs, Date.now())
   console.log(
     `[forge-pulse] 已加载配置 ${loaded.plant.configVersion}（${plantConfigPath}）：设备 ${configs.length} 台` +
@@ -103,7 +107,15 @@ if (plantConfigPath) {
     })),
   )
   replayConfigVersionId = 'demo-default'
-  await repo.upsertEquipment(configs, Date.now())
+  // P011 W1（W0-G3 修复）：演示设备**显式装载、幂等、绝不覆盖既有行**。
+  // 生产（PostgreSQL）未显式开启演示时拒绝装载；已有设备/配置时跳过。
+  const demo = await seedDemoEquipment(db, { configs, onEvent: (event) => console.log(`[forge-pulse] ${event.code}: ${event.message}`) })
+  if (demo.status === 'REFUSED_PRODUCTION') {
+    console.error(`[forge-pulse] 拒绝启动：${demo.message}`)
+    await db.close()
+    process.exit(1)
+  }
+  console.log(`[forge-pulse] 演示种子：${demo.status}（${demo.message}）`)
   void DEFAULT_EQUIPMENT
 }
 
@@ -217,6 +229,7 @@ const business = {
   }),
   metrics: metricService,
   factEntry: new BusinessFactEntryService({ facts: businessFacts, identity: businessIdentity, audit: businessAudit, digest: businessDigest }),
+  configWorkbench: new ConfigWorkbenchService({ identity: businessIdentity }),
   capabilityGateway: new CapabilityGateway({
     db,
     identity: businessIdentity,
@@ -261,6 +274,7 @@ console.log(`[forge-pulse] 写入接口：${ingestToken ? '已启用（Bearer To
 console.log('[forge-pulse] 业务能力：/api/v1/business/capabilities（只读视图需 fact.read，正式确认需 cycle.confirm，OEE 评价需 metric.persist）')
 console.log('[forge-pulse] AI-Ready 只读能力：GET /api/v1/capabilities 发现，POST /api/v1/capabilities/<id>:invoke 调用（READ_ONLY）')
 console.log('[forge-pulse] 业务录入：POST /api/v1/business/facts（DRAFT）、/facts/<id>/{revise,confirm,reject}、GET /equipment/<id>/facts')
+console.log('[forge-pulse] 配置工作台：POST /api/v1/config/validate、POST /api/v1/config/drafts、GET /api/v1/config/versions[/:id]（草稿不含 activate/rollback）')
 
 let shuttingDown = false
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {

@@ -12,6 +12,7 @@ const NAV = [
   { to: '/welder/welder01', label: '对焊机详情', icon: 'welder', match: '/welder' },
   { to: '/history', label: '历史分析', icon: 'history', match: '/history' },
   { to: '/diagnostics', label: '采集诊断', icon: 'diagnostics', match: '/diagnostics' },
+  { to: '/config', label: '配置工作台', icon: 'grid', match: '/config' },
 ]
 
 export function AppShell() {

@@ -5,6 +5,7 @@ import { PressDetailPage } from '../pages/PressDetail'
 import { WelderDetailPage } from '../pages/WelderDetail'
 import { HistoryPage } from '../pages/History'
 import { DiagnosticsPage } from '../pages/Diagnostics'
+import { ConfigWorkbenchPage } from '../pages/ConfigWorkbench'
 
 export default function App() {
   return (
@@ -15,6 +16,7 @@ export default function App() {
         <Route path="/welder/:id" element={<WelderDetailPage />} />
         <Route path="/history" element={<HistoryPage />} />
         <Route path="/diagnostics" element={<DiagnosticsPage />} />
+        <Route path="/config" element={<ConfigWorkbenchPage />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
     </Routes>

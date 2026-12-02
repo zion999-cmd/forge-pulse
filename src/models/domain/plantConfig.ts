@@ -76,6 +76,15 @@ export interface PlantConfig {
   equipmentRuleBindings: EquipmentRuleBinding[]
   roleBindings: SignalRoleBinding[]
   phaseDefinitions: ProcessPhaseDefinition[]
+  /**
+   * P011 W1：配置期数据来源声明（**可选**，向后兼容）。
+   * 缺省按 `SIMULATION` + 未现场验证处理（见 `dataSource.ts`）。
+   */
+  dataSource?: {
+    mode?: string
+    fieldVerified?: boolean
+    basis?: string
+  }
   oee?: OeeSampleBundle
 }
 

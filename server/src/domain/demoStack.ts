@@ -1,0 +1,258 @@
+/**
+ * P011 W1 · 单一开发演示启动入口（仿真从站 → Collector → API → Dashboard）
+ *
+ * 目标（W0-G2 / 验收 2）：一条命令起完整链路，且**失败时指明具体组件与错误**，
+ * **绝不自动退回浏览器 Mock**（W0-G4 的禁区）。
+ *
+ * 设计原则：
+ *  - 只编排**已有程序**（`modbus/sim` 从站、`collector`、`api`、`vite`），不新增模拟专用后端；
+ *  - 每个子进程带 `component` 标签；任一组件启动失败/提前退出 → 抛 `DemoStartupError(component)`；
+ *  - 就绪判据用**真实探活**（TCP 连接模拟从站端口、HTTP `/api/v1/health`、采集端 `online`），
+ *    不用固定 sleep 代替"启动完成"；
+ *  - 提供 `stop()` 与信号处理，退出时清理全部子进程。
+ */
+
+import { spawn, type ChildProcess } from 'node:child_process'
+import { connect } from 'node:net'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+
+export type DemoComponent = 'sim' | 'collector' | 'api' | 'ui'
+
+export class DemoStartupError extends Error {
+  readonly code = 'DEMO_STARTUP_FAILED' as const
+  constructor(
+    readonly component: DemoComponent,
+    message: string,
+  ) {
+    super(`[${component}] ${message}`)
+    this.name = 'DemoStartupError'
+  }
+}
+
+export interface DemoStackOptions {
+  root: string
+  /** 是否启动 Dashboard（headless 验证时为 false） */
+  withUi?: boolean
+  apiPort?: number
+  ingestToken?: string
+  /** 模拟从站读取的配置（默认 server/config/simulator.example.json） */
+  simConfig?: string
+  collectorConfig?: string
+  /** 各组件就绪超时（默认 15s） */
+  readyTimeoutMs?: number
+  /** 测试注入：记录日志 */
+  onLog?: (component: DemoComponent, line: string) => void
+  /** 测试注入：跳过 ui 时也返回 baseUrl（默认 http://127.0.0.1:<apiPort>） */
+}
+
+export interface DemoStack {
+  apiBaseUrl: string
+  components: { component: DemoComponent; pid: number | null }[]
+  logs: () => readonly { component: DemoComponent; line: string }[]
+  stop: () => Promise<void>
+}
+
+function waitTcp(port: number, host: string, timeoutMs: number): Promise<boolean> {
+  return new Promise((resolvePromise) => {
+    const startedAt = Date.now()
+    const attempt = () => {
+      const socket = connect({ port, host })
+      socket.setTimeout(1_000)
+      const done = (ok: boolean) => {
+        socket.removeAllListeners()
+        socket.destroy()
+        if (ok) resolvePromise(true)
+        else if (Date.now() - startedAt > timeoutMs) resolvePromise(false)
+        else setTimeout(attempt, 100)
+      }
+      socket.once('connect', () => done(true))
+      socket.once('error', () => done(false))
+      socket.once('timeout', () => done(false))
+    }
+    attempt()
+  })
+}
+
+async function waitHttp(url: string, timeoutMs: number): Promise<number | null> {
+  const startedAt = Date.now()
+  while (Date.now() - startedAt <= timeoutMs) {
+    try {
+      const response = await fetch(url)
+      if (response.ok) return response.status
+      await new Promise((r) => setTimeout(r, 100))
+    } catch {
+      await new Promise((r) => setTimeout(r, 100))
+    }
+  }
+  return null
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+/**
+ * 启动演示链路（**无 mock 回退**）。
+ *
+ * 失败语义：`DemoStartupError` 携带 `component` + 具体错误文本（含子进程最后输出行），
+ * 调用方（脚本/测试）必须显式报错退出，不得降级到浏览器模拟。
+ */
+export async function startDemoStack(options: DemoStackOptions): Promise<DemoStack> {
+  const root = options.root
+  const apiPort = options.apiPort ?? 8090
+  const ingestToken = options.ingestToken ?? 'demo-ingest-token'
+  const readyTimeoutMs = options.readyTimeoutMs ?? 15_000
+  const logs: { component: DemoComponent; line: string }[] = []
+  const children: { component: DemoComponent; child: ChildProcess }[] = []
+  const simConfigPath = resolve(root, options.simConfig ?? 'server/config/simulator.example.json')
+  const collectorConfigPath = resolve(root, options.collectorConfig ?? 'server/config/collector.example.json')
+  let simulator: { slaves: { equipmentId: string; host: string; port: number }[] }
+  try {
+    simulator = JSON.parse(readFileSync(simConfigPath, 'utf8')) as { slaves: { equipmentId: string; host: string; port: number }[] }
+  } catch (err) {
+    throw new DemoStartupError('sim', `无法读取模拟从站配置 ${simConfigPath}：${String((err as Error)?.message ?? err)}`)
+  }
+
+  const push = (component: DemoComponent, line: string) => {
+    const text = line.trimEnd()
+    if (text.length === 0) return
+    logs.push({ component, line: text })
+    options.onLog?.(component, text)
+  }
+
+  // 派生 collector 配置：ingestUrl/队列路径与本次编排一致（不改示例文件）
+  let collectorTemplate: Record<string, unknown> & { devices?: { equipmentId: string; host: string; port: number }[] }
+  try {
+    collectorTemplate = JSON.parse(readFileSync(collectorConfigPath, 'utf8')) as typeof collectorTemplate
+  } catch (err) {
+    throw new DemoStartupError('collector', `无法读取采集端配置 ${collectorConfigPath}：${String((err as Error)?.message ?? err)}`)
+  }
+  const derivedCollectorPath = resolve(root, `.data/p011-demo-collector-${process.pid}.json`)
+  collectorTemplate.ingestUrl = `http://127.0.0.1:${apiPort}/api/v1/ingest`
+  collectorTemplate.ingestToken = ingestToken
+  collectorTemplate.queue = { ...(collectorTemplate.queue as Record<string, unknown>), path: resolve(root, `.data/p011-demo-queue-${process.pid}.json`) }
+  collectorTemplate.devices = (collectorTemplate.devices ?? []).map((device) => {
+    const slave = simulator.slaves.find((entry) => entry.equipmentId === device.equipmentId)
+    return slave ? { ...device, host: slave.host, port: slave.port } : device
+  })
+  mkdirSync(dirname(derivedCollectorPath), { recursive: true })
+  writeFileSync(derivedCollectorPath, JSON.stringify(collectorTemplate, null, 2), 'utf8')
+
+  const start = (component: DemoComponent, args: string[], env: Record<string, string>): ChildProcess => {
+    const child = spawn('npx', ['tsx', ...args], {
+      cwd: root,
+      env: { ...process.env, ...env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    children.push({ component, child })
+    child.stdout?.on('data', (chunk: Buffer) => push(component, String(chunk)))
+    child.stderr?.on('data', (chunk: Buffer) => push(component, String(chunk)))
+    return child
+  }
+
+  /** 组件必须仍存活：端口被占用等情况下子进程会立即退出，不能仅凭"端口可连"判定就绪 */
+  const assertAlive = (component: DemoComponent): void => {
+    const entry = children.find((item) => item.component === component)
+    if (!entry) return
+    if (entry.child.exitCode !== null || entry.child.signalCode !== null) {
+      throw new DemoStartupError(
+        component,
+        `组件进程已退出（exitCode=${String(entry.child.exitCode)} signal=${String(entry.child.signalCode)}）；最后输出：${tail(component)}`,
+      )
+    }
+  }
+
+  const tail = (component: DemoComponent, limit = 6): string => {
+    const lines = logs.filter((entry) => entry.component === component).map((entry) => entry.line)
+    return lines.slice(-limit).join(' | ') || '(无输出)'
+  }
+
+  const stopAll = async () => {
+    for (const entry of children.reverse()) {
+      entry.child.kill('SIGTERM')
+    }
+    await sleep(150)
+    for (const entry of children) {
+      if (!entry.child.killed) entry.child.kill('SIGKILL')
+    }
+  }
+
+  try {
+    // ① 模拟从站（真 Modbus TCP）
+    start('sim', ['server/src/modbus/sim/index.ts', simConfigPath], { FORGEPULSE_DEMO_SEED: '1' })
+    for (const slave of simulator.slaves) {
+      const ok = await waitTcp(slave.port, slave.host, readyTimeoutMs)
+      if (!ok) throw new DemoStartupError('sim', `模拟从站 ${slave.equipmentId} 未在 ${readyTimeoutMs}ms 内监听 ${slave.host}:${slave.port}；最后输出：${tail('sim')}`)
+      assertAlive('sim')
+    }
+
+    // ② API（演示设备由显式种子装载，幂等不覆盖）
+    start('api', ['server/src/api/index.ts'], {
+      PORT: String(apiPort),
+      HOST: '127.0.0.1',
+      INGEST_TOKEN: ingestToken,
+      FORGEPULSE_DEMO_SEED: '1',
+      P002_DB: process.env.P002_DB ?? '.data/p011-demo.sqlite',
+    })
+    const healthStatus = await waitHttp(`http://127.0.0.1:${apiPort}/api/v1/health`, readyTimeoutMs)
+    if (healthStatus === null) throw new DemoStartupError('api', `API 未在 ${readyTimeoutMs}ms 内就绪（/api/v1/health）；最后输出：${tail('api')}`)
+    assertAlive('api')
+
+    // ③ 采集端（真 Modbus TCP 客户端 → HTTP ingest）
+    start('collector', ['server/src/collector/index.ts', derivedCollectorPath], {
+      INGEST_TOKEN: ingestToken,
+      FORGEPULSE_DEMO_SEED: '1',
+    })
+    // 注意：/api/v1/health 返回统一信封 { data, meta }
+    const health = (await (await fetch(`http://127.0.0.1:${apiPort}/api/v1/health`)).json()) as {
+      data?: { equipment?: { equipmentId: string; commStatus?: string }[] }
+    }
+
+    // ④ Dashboard（可选；不启动则明确说明，不启用 mock 回退）
+    if (options.withUi !== false) {
+      const vite = spawn('npm', ['run', 'dev', '--', '--port', '5173', '--strictPort'], {
+        cwd: root,
+        env: { ...process.env, VITE_DATA_SOURCE: 'live', VITE_API_BASE: `http://127.0.0.1:${apiPort}` },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      children.push({ component: 'ui', child: vite })
+      vite.stdout?.on('data', (chunk: Buffer) => push('ui', String(chunk)))
+      vite.stderr?.on('data', (chunk: Buffer) => push('ui', String(chunk)))
+      const uiOk = await waitTcp(5173, '127.0.0.1', readyTimeoutMs)
+      if (!uiOk) throw new DemoStartupError('ui', `Dashboard 未在 ${readyTimeoutMs}ms 内监听 5173；最后输出：${tail('ui')}`)
+    }
+
+    // ⑤ 采集就绪判据：**每台设备都有真实事件落库**（不用固定 sleep，也不靠"看起来在线"）
+    const deviceIds = (health.data?.equipment ?? []).map((device) => device.equipmentId)
+    const startedAt = Date.now()
+    let flowing: string[] = []
+    while (Date.now() - startedAt <= readyTimeoutMs) {
+      flowing = []
+      for (const equipmentId of deviceIds) {
+        const response = await fetch(`http://127.0.0.1:${apiPort}/api/v1/events?equipmentId=${encodeURIComponent(equipmentId)}&limit=1`)
+        if (!response.ok) continue
+        const body = (await response.json()) as { data?: unknown[] }
+        if ((body.data ?? []).length > 0) flowing.push(equipmentId)
+      }
+      if (deviceIds.length > 0 && flowing.length === deviceIds.length) break
+      await sleep(250)
+    }
+    assertAlive('collector')
+    if (deviceIds.length === 0 || flowing.length !== deviceIds.length) {
+      throw new DemoStartupError(
+        'collector',
+        `采集未就绪（${readyTimeoutMs}ms）：有事件的设备 ${flowing.length}/${deviceIds.length}（${flowing.join(',') || '无'}）；` +
+          `collector 最后输出：${tail('collector')}；api 最后输出：${tail('api', 3)}`,
+      )
+    }
+
+    return {
+      apiBaseUrl: `http://127.0.0.1:${apiPort}`,
+      components: children.map((entry) => ({ component: entry.component, pid: entry.child.pid ?? null })),
+      logs: () => logs,
+      stop: stopAll,
+    }
+  } catch (err) {
+    await stopAll()
+    throw err
+  }
+}

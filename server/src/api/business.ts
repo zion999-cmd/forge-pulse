@@ -26,6 +26,7 @@ import type { EvaluationPolicyRefs } from '../business/evaluationInputs'
 import { MetricReplayService, type ReplayErrorCode } from '../business/metricReplay'
 import { CapabilityGateway, type GatewayErrorCode } from '../capabilities/gateway'
 import { BusinessFactEntryService, ENTRY_FACT_KINDS, type FactEntryErrorCode } from '../business/factEntry'
+import { ConfigWorkbenchService, type ConfigWorkbenchErrorCode } from '../config/workbench'
 import type { CapabilityRegistry } from '../capabilities/registry'
 
 import { CONTRACT_VERSION } from '../../../src/models/contract'
@@ -307,6 +308,8 @@ export interface BusinessApiDeps {
   /** W6 只读能力 Gateway（未注入时按默认 Registry 构建） */
   capabilityGateway?: CapabilityGateway
   capabilityRegistry?: CapabilityRegistry
+  /** P011 W1 配置工作台（草稿/验证/查询；无 activate/rollback） */
+  configWorkbench?: ConfigWorkbenchService
   /** 服务端当前时刻（测试可注入；不得用于业务计算的时间语义） */
   now?: () => number
 }
@@ -461,6 +464,25 @@ export function replayErrorStatus(code: ReplayErrorCode): { status: number; erro
   }
 }
 
+/** P011 W1 配置工作台错误码 → HTTP 状态 */
+export function configWorkbenchErrorStatus(code: ConfigWorkbenchErrorCode): { status: number; errorCode: ApiErrorCode } {
+  switch (code) {
+    case 'CONFIG_AUTH_FAILED':
+      return { status: 403, errorCode: 'forbidden' }
+    case 'CONFIG_SCOPE_INSUFFICIENT':
+      return { status: 403, errorCode: 'forbidden' }
+    case 'CONFIG_INVALID':
+    case 'CONFIG_PROCESS_PROFILE_INVALID':
+      return { status: 400, errorCode: 'invalid_argument' }
+    case 'CONFIG_VERSION_NOT_FOUND':
+      return { status: 404, errorCode: 'not_found' }
+    case 'CONFIG_DRAFT_STALE_BASE':
+      return { status: 409, errorCode: 'business_conflict' }
+    case 'CONFIG_AUDIT_FAILED':
+      return { status: 503, errorCode: 'internal' }
+  }
+}
+
 /** W7-R01 事实录入错误码 → HTTP 状态 */
 export function factEntryErrorStatus(code: FactEntryErrorCode): { status: number; errorCode: ApiErrorCode } {
   switch (code) {
@@ -561,6 +583,7 @@ interface HandlerDeps {
   metrics: MetricEvaluationService
   replays: MetricReplayService
   factEntry: BusinessFactEntryService
+  configWorkbench: ConfigWorkbenchService
   now: () => number
 }
 
@@ -634,7 +657,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
   const url = new URL(req.url ?? '/', 'http://localhost')
   const path = url.pathname.replace(/\/+$/, '') || '/'
   // W6 只读能力路径与 B7 业务路径共用同一处理器
-  if (!path.startsWith(PREFIX) && !path.startsWith('/api/v1/capabilities')) return false
+  if (!path.startsWith(PREFIX) && !path.startsWith('/api/v1/capabilities') && !path.startsWith('/api/v1/config')) return false
 
   const identity = deps.identity ?? new IdentityRepository()
   const now = deps.now ?? (() => Date.now())
@@ -646,6 +669,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     metrics: deps.metrics ?? new MetricEvaluationService({ identity }),
     replays: deps.replays ?? new MetricReplayService({ identity }),
     factEntry: deps.factEntry ?? new BusinessFactEntryService({ identity }),
+    configWorkbench: deps.configWorkbench ?? new ConfigWorkbenchService({ identity }),
     now,
   }
 
@@ -771,6 +795,139 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       return true
     }
     sendOk(res, 200, { capability: 'business.fact.query', equipmentId, window: window.value, facts: result.facts }, { count: result.facts.length })
+    return true
+  }
+
+  // ---------------- P011 W1：配置工作台（草稿 / 校验 / 查询；无 activate/rollback） ----------------
+  if (path === '/api/v1/config/validate' && req.method === 'POST') {
+    const body = await readJson(req)
+    if (!body.ok) {
+      sendError(res, 400, 'invalid_argument', body.reason)
+      return true
+    }
+    const raw = (body.body ?? {}) as Record<string, unknown>
+    const outcome = handlers.configWorkbench.validate({
+      config: raw.config,
+      ...(raw.processProfile === undefined ? {} : { processProfile: raw.processProfile as never }),
+    })
+    sendOk(
+      res,
+      outcome.ok ? 200 : 400,
+      {
+        ok: outcome.ok,
+        issues: outcome.issues,
+        warnings: outcome.warnings,
+        dataSource: outcome.dataSource,
+        identity: outcome.identity,
+        ...(outcome.compiled ? { compiled: outcome.compiled } : {}),
+      },
+      { capability: 'config.validate' },
+    )
+    if (!outcome.ok) res.statusCode = 400
+    return true
+  }
+
+  if (path === '/api/v1/config/drafts' && req.method === 'POST') {
+    const token = bearerToken(req)
+    if (token === null) {
+      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：配置草稿写入必须经真实用户授权')
+      return true
+    }
+    const body = await readJson(req)
+    if (!body.ok) {
+      sendError(res, 400, 'invalid_argument', body.reason)
+      return true
+    }
+    const raw = (body.body ?? {}) as Record<string, unknown>
+    const at = raw.at === undefined ? handlers.now() : Number(raw.at)
+    if (!Number.isFinite(at)) {
+      sendError(res, 400, 'invalid_argument', 'at 必须是有限数值（epoch 毫秒）')
+      return true
+    }
+    if (typeof raw.note !== 'string' || raw.note.trim().length === 0) {
+      sendError(res, 400, 'invalid_argument', 'note 必须是非空字符串（草稿说明）')
+      return true
+    }
+    if (!('baseActiveConfigVersionId' in raw)) {
+      sendError(res, 400, 'invalid_argument', '必须声明 baseActiveConfigVersionId（并发保护；无生效版本传 null）')
+      return true
+    }
+    const baseActiveConfigVersionId = raw.baseActiveConfigVersionId === null ? null : String(raw.baseActiveConfigVersionId)
+    const outcome = await handlers.configWorkbench.saveDraft(handlers.db, {
+      token,
+      at,
+      config: raw.config as never,
+      note: raw.note,
+      baseActiveConfigVersionId,
+      ...(raw.processProfile === undefined ? {} : { processProfile: raw.processProfile as never }),
+    })
+    if (outcome.ok) {
+      sendOk(res, 201, { ...outcome, capability: 'config.draft.create' }, { capability: 'config.draft.create' })
+      return true
+    }
+    const mapped = configWorkbenchErrorStatus((outcome.code ?? 'CONFIG_INVALID') as ConfigWorkbenchErrorCode)
+    sendError(res, mapped.status, mapped.errorCode, outcome.issues[0]?.message ?? '配置草稿被拒绝', {
+      businessCode: outcome.code,
+      codes: outcome.issues.map((issue) => issue.code),
+      paths: outcome.issues.map((issue) => issue.path ?? ''),
+      reasons: outcome.issues.map((issue) => issue.message),
+      warnings: outcome.warnings,
+    })
+    return true
+  }
+
+  if (path === '/api/v1/config/versions' && req.method === 'GET') {
+    const at = parseAt(url, handlers.now)
+    if (!at.ok) {
+      sendError(res, 400, 'invalid_argument', at.reason)
+      return true
+    }
+    const outcome = await handlers.configWorkbench.listVersions(handlers.db, {
+      token: bearerToken(req) ?? '',
+      at: at.value,
+      kind: url.searchParams.get('kind') ?? 'plant',
+    })
+    if (!outcome.ok) {
+      const mapped = configWorkbenchErrorStatus((outcome.code ?? 'CONFIG_AUTH_FAILED') as ConfigWorkbenchErrorCode)
+      sendError(res, mapped.status, mapped.errorCode, outcome.issues[0]?.message ?? '配置版本查询被拒绝', {
+        businessCode: outcome.code,
+        codes: outcome.issues.map((issue) => issue.code),
+      })
+      return true
+    }
+    sendOk(res, 200, { capability: 'config.version.list', versions: outcome.versions }, { count: outcome.versions.length })
+    return true
+  }
+
+  if (path.startsWith('/api/v1/config/versions/') && req.method === 'GET') {
+    const configVersionId = decodeURIComponent(path.slice('/api/v1/config/versions/'.length))
+    const at = parseAt(url, handlers.now)
+    if (!at.ok) {
+      sendError(res, 400, 'invalid_argument', at.reason)
+      return true
+    }
+    const outcome = await handlers.configWorkbench.getVersion(handlers.db, {
+      token: bearerToken(req) ?? '',
+      at: at.value,
+      configVersionId,
+    })
+    if (!outcome.ok) {
+      const mapped = configWorkbenchErrorStatus((outcome.code ?? 'CONFIG_VERSION_NOT_FOUND') as ConfigWorkbenchErrorCode)
+      sendError(res, mapped.status, mapped.errorCode, outcome.issues[0]?.message ?? '配置版本不可读', {
+        businessCode: outcome.code,
+        codes: outcome.issues.map((issue) => issue.code),
+      })
+      return true
+    }
+    sendOk(res, 200, { capability: 'config.version.get', version: outcome.version })
+    return true
+  }
+
+  // 明确拒绝 W2 能力（防止 W1 阶段被误调用）
+  if (path.startsWith('/api/v1/config/') && req.method === 'POST' && /\/(activate|rollback|approve|simulate)$/.test(path)) {
+    sendError(res, 409, 'business_rejected', '该操作属于 P011 W2（审批/生效/回滚/仿真），W1 未实现：草稿 API 不得触发运行态变更', {
+      businessCode: 'CONFIG_W2_NOT_IMPLEMENTED',
+    })
     return true
   }
 
