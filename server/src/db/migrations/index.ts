@@ -91,6 +91,67 @@ const P009_TABLES = [
   'process_comparison',
 ] as const
 
+/**
+ * P010 W5-B6 修复（015）：`business_cycle_candidate_claim` 早期版本带 `UNIQUE(fact_id)`，
+ * 使"多候选一次确认"（N 条 claim 共享同一 `production.count.fact_id`）无法落库。
+ *
+ * 修复策略（幂等、只前向、不改写 014 迁移体）：
+ *  - PostgreSQL：`ALTER TABLE ... DROP CONSTRAINT IF EXISTS business_cycle_candidate_claim_fact`
+ *    （列与数据保持），再建 `fact_id` 普通索引；
+ *  - SQLite：无法 DROP 表内约束 → 新建同构表 → 复制数据 → 删除旧表 → 重命名（同一事务内），
+ *    并在重建前**检测**旧约束是否仍在（已修复则跳过，避免无谓重建）。
+ */
+async function repairCandidateClaimFactUniqueness(db: SqlDatabase): Promise<void> {
+  if (db.dialect === 'postgres') {
+    const constraint = await db.get<{ constraint_name: string }>(
+      `SELECT constraint_name FROM information_schema.table_constraints
+        WHERE table_schema = current_schema() AND table_name = 'business_cycle_candidate_claim'
+          AND constraint_type = 'UNIQUE'
+          AND constraint_name = 'business_cycle_candidate_claim_fact'`,
+    )
+    if (constraint) {
+      await db.exec('ALTER TABLE business_cycle_candidate_claim DROP CONSTRAINT business_cycle_candidate_claim_fact')
+    }
+    await db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_business_cycle_candidate_claim_fact ON business_cycle_candidate_claim (fact_id)',
+    )
+    return
+  }
+
+  // SQLite：检测表定义里是否仍带有旧唯一约束
+  const row = await db.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'business_cycle_candidate_claim'")
+  const legacy = row !== undefined && /business_cycle_candidate_claim_fact/i.test(row.sql ?? '')
+  if (!legacy) {
+    await db.exec(
+      'CREATE INDEX IF NOT EXISTS idx_business_cycle_candidate_claim_fact ON business_cycle_candidate_claim (fact_id)',
+    )
+    return
+  }
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS business_cycle_candidate_claim_fixed (
+      equipment_id           TEXT   NOT NULL,
+      candidate_instance_id  TEXT   NOT NULL,
+      fact_id                TEXT   NOT NULL,
+      derived_key            TEXT   NOT NULL,
+      derived_revision       INTEGER NOT NULL,
+      content_digest         TEXT   NOT NULL,
+      claimed_at_ms          INTEGER NOT NULL,
+      CONSTRAINT business_cycle_candidate_claim_identity UNIQUE (equipment_id, candidate_instance_id),
+      CONSTRAINT business_cycle_candidate_claim_revision CHECK (derived_revision >= 1)
+    )
+  `)
+  await db.exec(`
+    INSERT OR IGNORE INTO business_cycle_candidate_claim_fixed
+      (equipment_id, candidate_instance_id, fact_id, derived_key, derived_revision, content_digest, claimed_at_ms)
+    SELECT equipment_id, candidate_instance_id, fact_id, derived_key, derived_revision, content_digest, claimed_at_ms
+      FROM business_cycle_candidate_claim
+  `)
+  await db.exec('DROP TABLE business_cycle_candidate_claim')
+  await db.exec('ALTER TABLE business_cycle_candidate_claim_fixed RENAME TO business_cycle_candidate_claim')
+  await db.exec('CREATE INDEX IF NOT EXISTS idx_business_cycle_candidate_claim_derived ON business_cycle_candidate_claim (derived_key)')
+  await db.exec('CREATE INDEX IF NOT EXISTS idx_business_cycle_candidate_claim_fact ON business_cycle_candidate_claim (fact_id)')
+}
+
 async function createTableIfMissing(db: SqlDatabase, table: string): Promise<void> {
   const statements = schemaDdlFor(db.dialect, [table])
   for (const statement of statements) {
@@ -230,6 +291,13 @@ export async function runMigrations(
           }
           // 既有库的 config_audit 由 003 创建（不含 scope 列）→ 前向补列；新库由 schema 直接带上
           await addColumnIfMissing(d, 'config_audit', 'scope_equipment_id', 'TEXT')
+        },
+      },
+      {
+        version: '015_business_candidate_claim_multi_candidate',
+        name: 'P010 W5-B6 修复：claim 支持多候选共享单一产量事实（去 UNIQUE(fact_id)，保留候选身份唯一 + fact_id 普通索引）',
+        up: async (d) => {
+          await repairCandidateClaimFactUniqueness(d)
         },
       },
       {

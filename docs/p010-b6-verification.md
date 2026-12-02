@@ -1,17 +1,25 @@
 # P010 W5-B6 验证记录（周期候选确认 → 正式 production.count · B6-R01 整改后）
 
-- 执行时间：2026-12-02T04:08:56.025Z
+- 执行时间：2026-12-02T04:26:55.514Z
 - 命令：`npm run verify:p010.b6`
-- 结果：**25/25 通过，0 失败**
+- 结果：**29/29 通过，0 失败**
 - 范围：`server/src/business/cycleConfirmation.ts`（`CycleConfirmationService` + `ProcessDerivedCycleCandidateSource` + `CountMappingSource` 契约）、`server/src/process/derivedIntegrity.ts`（P009 派生完整性权威校验，被 `runner.ts` 复用）
-- 数据库：PG `forgepulse_test`（隔离 schema `b6_iso_e593d8`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**
+- 数据库：PG `forgepulse_test`（隔离 schema `b6_iso_6a2d64`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**
 - 入口护栏：只读探测 current_database() → 严格 `forgepulse_test` → 才建 schema/迁移（探测 1、建 schema 1、迁移 2）
+
+## 多候选修复（迁移 015）交付要点
+
+| 项 | 内容 | 验证 |
+| --- | --- | --- |
+| 约束修正 | `business_cycle_candidate_claim` 去掉 `UNIQUE(fact_id)`（多候选共享同一 `production.count.fact_id`），保留 `UNIQUE(equipment_id, candidate_instance_id)`，`fact_id` 改为普通索引 `idx_business_cycle_candidate_claim_fact` | B6-26（3 候选 → 1 事实/3 claim 共享 fact_id）、B1-27（双方言共享允许 + 候选唯一仍强制） |
+| 前向迁移 015 | `015_business_candidate_claim_multi_candidate`：PG `DROP CONSTRAINT IF EXISTS` + 建索引；SQLite 检测旧约束后"建新表→复制数据→重命名"，幂等；不改写 014 迁移体 | B6-29（复现旧结构缺陷 → 015 修复且数据保留 → 多候选确认/重放正常） |
+| 事务与防重不变 | 事实 + 全部 claim + 成功审计同一事务；任一 claim 失败全部回滚；重复确认仍 `CYCLE_CORRECTION_REQUIRED`；同键重放不重复生成事实/claim | B6-27（部分已确认整批拒绝、无部分成功）、B6-28（PG 双连接多候选并发 + 审计故障全量回滚） |
 
 ## 正式生产计数闭环（014 / V2 / claim）交付要点
 
 | 项 | 内容 | 验证 |
 | --- | --- | --- |
-| 迁移 014（仅前向新增） | `business_count_mapping`（版本不可变 + 审批证据 CHECK + 数量>0）+ `business_cycle_candidate_claim`（`UNIQUE(equipment_id,candidate_instance_id)` / `UNIQUE(fact_id)`）；DDL 来自 schema 文件双方言同源，历史迁移 001–013 未改 | B6-25（版本行、表齐备、历史表保持、约束由 DB 强制执行）、B1-27 |
+| 迁移 014（仅前向新增） | `business_count_mapping`（版本不可变 + 审批证据 CHECK + 数量>0）+ `business_cycle_candidate_claim`（候选身份唯一；`fact_id` 唯一约束已由 **015** 移除，见下节）；DDL 来自 schema 文件双方言同源，历史迁移 001–013 未改 | B6-25（版本行、表齐备、历史表保持、约束由 DB 强制执行）、B1-27 |
 | 生产契约 V2 | `buildProductionCountConfirmationV2()`（`ConfirmationSubjectPolicy` 参数化）；与 V1 **同一实现**，仅主体策略不同；旧函数/旧常量/旧 Golden 不动 | p010 89/89 不变；B6-21（真实 USER） |
 | 映射持久化适配 | `SqlCountMappingSource`（读表 + 摘要重算）+ `CountMappingPublisher`（B3 `policy.publish` + B4 `business.count_mapping.publish` 同事务 + 版本不可变） | B6-22（审批证据/发布审计/幂等/冲突/授权拒绝/DDL CHECK/适配器摘要拒绝） |
 | 候选身份 claim | 确认事务内写 claim（与事实、审计同事务）；数据库 UNIQUE 兜底；冲突 → `CYCLE_CORRECTION_REQUIRED`（需正式更正流程） | B6-23（跨窗口/映射/槽位 + PG 双连接并发恰好一次）、B6-24（原子回滚）、B6-20（DB 约束探针） |
@@ -51,6 +59,10 @@
 | J | B6-23 | 候选身份数据库兜底：跨窗口/映射/槽位 + 并发只计一次 | PASS | 双方言：跨窗口/跨映射/跨槽位均被 claim 唯一约束拦住（CYCLE_CORRECTION_REQUIRED）；真实 PG 双连接并发同一候选恰好一个成功，产量/claim 均为 1 |
 | J | B6-24 | 事实 / claim / 审计原子提交（任一步失败全回滚） | PASS | 双方言：审计失败与 claim 冲突均导致事实/claim/成功审计全回滚（失败只留失败审计，无孤儿成功审计） |
 | J | B6-25 | 迁移 014：仅前向新增，双方言结构一致，历史迁移未被改写 | PASS | 双方言：014 已应用且表齐备、历史迁移与历史表保持、claim 唯一约束由数据库强制执行（源码核对 012/013/014 独立存在） |
+| K | B6-26 | 3 个周期一次确认：1 条产量事实 + 3 条 claim + 数量正确；重放不重复 | PASS | 双方言：3 候选 → 1 事实 + 3 claim（共享同一 fact_id）+ 数量 12；同键重放仍为 1 事实/3 claim |
+| K | B6-27 | 部分候选已被确认：整批拒绝，无部分成功 | PASS | 双方言：含已确认候选的整批被整体拒绝（0 新增事实/claim/审计），未占用候选随后仍可确认 |
+| K | B6-28 | 多候选并发与审计故障：DB 兜底 + 全量回滚 | PASS | PG 双连接：同键多候选并发收敛（1 事实/3 claim）；跨键同批候选全部被 claim 约束拒绝；审计故障时事实与 3 条 claim 全量回滚 |
+| K | B6-29 | 从已应用 014 的旧库升级到 015 后多候选确认正常（双方言） | PASS | 双方言：复现旧结构缺陷 → 015 修复（数据保留、多 claim 共享 fact_id、候选唯一性仍强制）→ 升级后多候选确认与重放均正常 |
 
 ## B6-0 冻结契约兼容性结论（不变）
 

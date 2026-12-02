@@ -300,6 +300,7 @@ async function preparePre012(db: SqlDatabase): Promise<void> {
     '012_business_fact_ledger',
     '013_business_identity_and_metric_evaluation',
     '014_business_count_mapping_and_candidate_claim',
+    '015_business_candidate_claim_multi_candidate',
   ]) {
     await db.run('DELETE FROM schema_migrations WHERE version = ?', [version])
   }
@@ -464,6 +465,7 @@ await scenario('A', 'B1-27', '迁移 014：计数映射与候选 claim 表齐备
   }
   const pgVersions = (await listAppliedMigrations(shared)).map((v) => v.version)
   assert(pgVersions.includes('014_business_count_mapping_and_candidate_claim'), 'PG 未记录 014 版本')
+  assert(pgVersions.includes('015_business_candidate_claim_multi_candidate'), 'PG 未记录 015 版本')
   // claim 唯一约束由数据库强制执行（双方言）
   for (const db of [shared, lite] as const) {
     let rejected = false
@@ -931,12 +933,12 @@ await scenario('C', 'B1-17', 'PG 双连接并发迁移（隔离 schema，不删�
     assert(dupes.length === 0, `版本重复：${dupes.join(',')}`)
     const tables = await tablesOf(db1, ISO_UPGRADE)
     for (const table of P010_W5A_TABLES) assert(tables.includes(table), `并发迁移后缺表 ${table}`)
-    // 两连接各自只会"看到"对方已提交的部分 → 合计应用数 = 3（012 + 013 + 014），不会重复应用同一版本
+    // 两连接各自只会"看到"对方已提交的部分 → 合计应用数 = 4（012 + 013 + 014 + 015），不会重复应用同一版本
     assert(
-      a.applied.length + b.applied.length === 3,
-      `并发合计应用 ${a.applied.length}+${b.applied.length} ≠ 3（可能存在重复应用）`,
+      a.applied.length + b.applied.length === 4,
+      `并发合计应用 ${a.applied.length}+${b.applied.length} ≠ 4（可能存在重复应用）`,
     )
-    return `隔离 schema 并发：合计应用 ${a.applied.length}+${b.applied.length}=3 个版本（012/013/014），最终 ${versions.length} 个版本无重复（${elapsed}ms，advisory lock 串行化）`
+    return `隔离 schema 并发：合计应用 ${a.applied.length}+${b.applied.length}=4 个版本（012/013/014/015），最终 ${versions.length} 个版本无重复（${elapsed}ms，advisory lock 串行化）`
   } finally {
     await db1.close()
     await db2.close()

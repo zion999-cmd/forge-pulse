@@ -386,13 +386,17 @@ function mappingRecord(overrides: PublishOverrides = {}): Omit<CountMappingRecor
   } as Omit<CountMappingRecord, 'contentDigest'>
 }
 
+/** 未 seed 时给出占位引用（仅当调用方已显式覆盖 candidateRefs 时才可能出现） */
+const safeRef = (cycleId: string): { derivedKey: string; revision: number } =>
+  seeded.has(cycleId) ? ref(cycleId) : { derivedKey: `unseeded:${cycleId}`, revision: 1 }
+
 function request(overrides: Partial<CycleConfirmationRequest> = {}): CycleConfirmationRequest {
   return {
     equipmentId: EQ,
     token: tokens.get(CONFIRMER) ?? 'missing-token',
     at: T + 3600_000,
     window: WIN,
-    candidateRefs: [ref('b6-cycle-1', 1)],
+    candidateRefs: [safeRef('b6-cycle-1')],
     mappingRef: { mappingId: 'map-b6', version: 'v1', countSlotId: 'slot-b6' },
     reason: 'B6 周期确认',
     ...overrides,
@@ -1451,7 +1455,23 @@ await scenario('J', 'B6-25', '迁移 014：仅前向新增，双方言结构一�
     } catch {
       rejected = true
     }
-    assertEq(rejected, true, `${db.dialect}: claim 唯一约束必须由数据库强制执行`)
+    assertEq(rejected, true, `${db.dialect}: 候选身份唯一约束必须由数据库强制执行`)
+    // 015 修复后：多个候选 claim 允许共享同一 fact_id（多候选一次确认的必要条件）
+    let sharedAllowed = true
+    const sharedFact = 'b6-mig-shared-fact'
+    try {
+      for (const candidate of ['b6-mig-c1', 'b6-mig-c2', 'b6-mig-c3']) {
+        await db.run(
+          `INSERT INTO business_cycle_candidate_claim (equipment_id, candidate_instance_id, fact_id, derived_key,
+             derived_revision, content_digest, claimed_at_ms) VALUES (?,?,?,?,?,?,?)`,
+          [EQ, candidate, sharedFact, 'k', 1, 'd', T],
+        )
+      }
+    } catch {
+      sharedAllowed = false
+    }
+    assertEq(sharedAllowed, true, `${db.dialect}: 多候选 claim 必须允许共享同一 fact_id`)
+    assertEq(await db.run('DELETE FROM business_cycle_candidate_claim WHERE fact_id = ?', [sharedFact]) .then((r) => r.changes), 3, `${db.dialect}: 清理共享 claim`)
     await db.run('DELETE FROM business_cycle_candidate_claim WHERE candidate_instance_id = ?', ['b6-mig-candidate'])
   }
   // 源码级：历史迁移体未被改动（014 之前无新增版本，012/013 仍在）
@@ -1464,6 +1484,238 @@ await scenario('J', 'B6-25', '迁移 014：仅前向新增，双方言结构一�
     '014 迁移体应作为独立新增条目存在（不包裹/不修改 012 迁移体）',
   )
   return '双方言：014 已应用且表齐备、历史迁移与历史表保持、claim 唯一约束由数据库强制执行（源码核对 012/013/014 独立存在）'
+})
+
+/* ================================================================== */
+/* K · 多候选一次确认（015 修复）                                      */
+/* ================================================================== */
+
+/** 模拟"已应用 014 的旧库"：还原带 `UNIQUE(fact_id)` 的旧结构并删除 015 版本行 */
+async function simulateLegacy014ClaimTable(db: SqlDatabase): Promise<void> {
+  await db.exec('DROP TABLE IF EXISTS business_cycle_candidate_claim')
+  if (db.dialect === 'postgres') {
+    await db.exec(`CREATE TABLE business_cycle_candidate_claim (
+      equipment_id           TEXT   NOT NULL,
+      candidate_instance_id  TEXT   NOT NULL,
+      fact_id                TEXT   NOT NULL,
+      derived_key            TEXT   NOT NULL,
+      derived_revision       INTEGER NOT NULL,
+      content_digest         TEXT   NOT NULL,
+      claimed_at_ms          BIGINT NOT NULL,
+      CONSTRAINT business_cycle_candidate_claim_fact UNIQUE (fact_id),
+      CONSTRAINT business_cycle_candidate_claim_identity UNIQUE (equipment_id, candidate_instance_id),
+      CONSTRAINT business_cycle_candidate_claim_revision CHECK (derived_revision >= 1)
+    )`)
+    await db.exec('CREATE INDEX IF NOT EXISTS idx_business_cycle_candidate_claim_derived ON business_cycle_candidate_claim (derived_key)')
+  } else {
+    await db.exec(`CREATE TABLE business_cycle_candidate_claim (
+      equipment_id           TEXT   NOT NULL,
+      candidate_instance_id  TEXT   NOT NULL,
+      fact_id                TEXT   NOT NULL,
+      derived_key            TEXT   NOT NULL,
+      derived_revision       INTEGER NOT NULL,
+      content_digest         TEXT   NOT NULL,
+      claimed_at_ms          INTEGER NOT NULL,
+      CONSTRAINT business_cycle_candidate_claim_fact UNIQUE (fact_id),
+      CONSTRAINT business_cycle_candidate_claim_identity UNIQUE (equipment_id, candidate_instance_id),
+      CONSTRAINT business_cycle_candidate_claim_revision CHECK (derived_revision >= 1)
+    )`)
+  }
+  await db.run('DELETE FROM schema_migrations WHERE version = ?', ['015_business_candidate_claim_multi_candidate'])
+}
+
+/** 三候选环境（数量 3/2/1，映射 2 件/候选 → 12） */
+async function readyMultiCandidateEnvironment(db: SqlDatabase): Promise<{ refs: { derivedKey: string; revision: number }[] }> {
+  await resetAll()
+  await seedIdentity(db)
+  await seedCycle(db, { cycleId: 'b6-multi-1', countCandidate: 3 })
+  await seedCycle(db, { cycleId: 'b6-multi-2', countCandidate: 2, startAt: T + 200_000 })
+  await seedCycle(db, { cycleId: 'b6-multi-3', countCandidate: 1, startAt: T + 300_000 })
+  await publishMapping(db)
+  return { refs: [ref('b6-multi-1'), ref('b6-multi-2'), ref('b6-multi-3')] }
+}
+
+await scenario('K', 'B6-26', '3 个周期一次确认：1 条产量事实 + 3 条 claim + 数量正确；重放不重复', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    const { refs } = await readyMultiCandidateEnvironment(db)
+    const svc = service()
+    const result = await svc.confirm(db, request({ candidateRefs: refs }))
+    assert(result.ok, `${db.dialect}: 多候选确认应成功（${result.code}：${result.issues.map((i) => `${i.code}@${i.path}`).join(',')}）`)
+    assertEq(result.quantity, 12, `${db.dialect}: (3+2+1)×2`)
+    assertEq(result.candidateIds.length, 3, `${db.dialect}: 3 个候选参与`)
+    assertEq(await productionCounts(db), 1, `${db.dialect}: 只生成 1 条 production.count`)
+    assertEq(await countRows(db, 'business_cycle_candidate_claim'), 3, `${db.dialect}: 3 条 claim`)
+    // 3 条 claim 共享同一 fact_id（015 修复的核心不变量）
+    const claims = await db.all<{ fact_id: string }>('SELECT fact_id FROM business_cycle_candidate_claim')
+    assertEq(new Set(claims.map((row) => row.fact_id)).size, 1, `${db.dialect}: 3 条 claim 必须指向同一 fact_id`)
+    assertEq(claims[0]?.fact_id, result.factId, `${db.dialect}: claim 的 fact_id 必须等于产量事实`)
+    assertEq(await successAudits(db), 1, `${db.dialect}: 1 条成功审计`)
+    // 事实载荷与候选证据
+    const fact = await db.get<{ payload_json: unknown; evidence_refs: unknown }>('SELECT payload_json, evidence_refs FROM business_fact WHERE fact_id = ?', [result.factId])
+    const payload = (typeof fact?.payload_json === 'string' ? JSON.parse(fact.payload_json) : fact?.payload_json) as Record<string, unknown>
+    assertEq(Number(payload.candidateCount), 3, `${db.dialect}: 载荷候选数`)
+    assertEq(Number(payload.quantity), 12, `${db.dialect}: 载荷数量`)
+    const evidence = (typeof fact?.evidence_refs === 'string' ? JSON.parse(fact.evidence_refs) : fact?.evidence_refs) as string[]
+    assertEq(evidence.filter((entry) => !entry.startsWith('mapping:')).length, 3, `${db.dialect}: 证据含 3 个候选身份`)
+
+    // 重放：仍 1 条事实 / 3 条 claim（不重复生成）
+    const replay = await svc.confirm(db, request({ candidateRefs: refs }))
+    assert(replay.ok, `${db.dialect}: 重放应成功（${replay.code}）`)
+    assertEq(replay.idempotentReplay, true, `${db.dialect}: 重放标记`)
+    assertEq(replay.factId, result.factId, `${db.dialect}: 重放返回原 factId`)
+    assertEq(await productionCounts(db), 1, `${db.dialect}: 重放不新增事实`)
+    assertEq(await countRows(db, 'business_cycle_candidate_claim'), 3, `${db.dialect}: 重放不新增 claim`)
+    assertEq(await successAudits(db), 1, `${db.dialect}: 重放不新增成功审计`)
+  }
+  return '双方言：3 候选 → 1 事实 + 3 claim（共享同一 fact_id）+ 数量 12；同键重放仍为 1 事实/3 claim'
+})
+
+await scenario('K', 'B6-27', '部分候选已被确认：整批拒绝，无部分成功', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    const { refs } = await readyMultiCandidateEnvironment(db)
+    const svc = service()
+    // 先单独确认候选 1
+    const first = await svc.confirm(db, request({ candidateRefs: [refs[0]] }))
+    assert(first.ok, `${db.dialect}: 单候选确认应成功（${first.code}）`)
+    assertEq(await productionCounts(db), 1, `${db.dialect}: 1 条事实`)
+    assertEq(await countRows(db, 'business_cycle_candidate_claim'), 1, `${db.dialect}: 1 条 claim`)
+
+    // 再整批（含已被确认的候选 1）→ 整批拒绝，不得只写 2 与 3
+    const batch = await svc.confirm(db, request({ candidateRefs: refs }))
+    assertEq(batch.ok, false, `${db.dialect}: 含已确认候选的整批必须拒绝`)
+    assertEq(batch.code, 'CYCLE_CORRECTION_REQUIRED', `${db.dialect}: 拒绝码（需正式更正）`)
+    assertEq(await productionCounts(db), 1, `${db.dialect}: 不得新增事实（无部分成功）`)
+    assertEq(await countRows(db, 'business_cycle_candidate_claim'), 1, `${db.dialect}: 不得新增 claim（无部分成功）`)
+    assertEq(await successAudits(db), 1, `${db.dialect}: 不得新增成功审计`)
+
+    // 未被占用的 2+3 仍可成功（证明整批拒绝没有污染状态）
+    const rest = await svc.confirm(db, request({ candidateRefs: [refs[1], refs[2]] }))
+    assert(rest.ok, `${db.dialect}: 未占用候选应允许（${rest.code}）`)
+    assertEq(rest.quantity, 6, `${db.dialect}: (2+1)×2`)
+    assertEq(await productionCounts(db), 2, `${db.dialect}: 2 条事实`)
+    assertEq(await countRows(db, 'business_cycle_candidate_claim'), 3, `${db.dialect}: 累计 3 条 claim`)
+  }
+  return '双方言：含已确认候选的整批被整体拒绝（0 新增事实/claim/审计），未占用候选随后仍可确认'
+})
+
+await scenario('K', 'B6-28', '多候选并发与审计故障：DB 兜底 + 全量回滚', async () => {
+  // ① 真实 PG 双连接：同键并发（3 候选）→ 同一 factId 与 3 条 claim
+  const { refs } = await readyMultiCandidateEnvironment(pgDb)
+  const db2 = await openDatabase(pgUrlInSchema(ISO), { migrate: false })
+  try {
+    const [a, b] = await Promise.all([service().confirm(pgDb, request({ candidateRefs: refs })), service().confirm(db2, request({ candidateRefs: refs }))])
+    assertEq([a, b].filter((r) => r.ok).length, 2, `同键并发：两次都应返回成功（${a.code}/${b.code}）`)
+    assertEq(a.factId, b.factId, '同键并发必须收敛到同一 factId')
+    assertEq(await productionCounts(pgDb), 1, '同键并发只能写 1 条事实')
+    assertEq(await countRows(pgDb, 'business_cycle_candidate_claim'), 3, '同键并发只能写 3 条 claim')
+
+    // ② 不同幂等键（平移窗口）、同一批候选并发 → 恰好一个成功
+    await publishMapping(pgDb, { mappingId: 'map-b6-mc', version: 'v1' })
+    const [c, d] = await Promise.all([
+      service().confirm(pgDb, request({ candidateRefs: refs, window: { from: T + 1, to: T + HOUR + 2 } })),
+      service().confirm(db2, request({ candidateRefs: refs, window: { from: T + 1, to: T + HOUR + 3 } })),
+    ])
+    assertEq([c, d].filter((r) => r.ok).length, 0, `同一批候选的第二次确认必须全部被 claim 约束拒绝（${c.code}/${d.code}）`)
+    for (const rejected of [c, d]) {
+      assertEq(rejected.code, 'CYCLE_CORRECTION_REQUIRED', '拒绝码应为"需要正式更正"')
+    }
+    assertEq(await productionCounts(pgDb), 1, '仍为 1 条事实')
+    assertEq(await countRows(pgDb, 'business_cycle_candidate_claim'), 3, 'claim 仍为 3 条')
+  } finally {
+    await db2.close()
+  }
+
+  // ③ 审计故障：3 候选 + 审计失败 → 事实与 3 条 claim 全部回滚
+  for (const db of [pgDb, liteDb] as const) {
+    await readyMultiCandidateEnvironment(db)
+    const failingAudit = new BusinessAuditService({
+      now: () => T,
+      newId: () => {
+        throw new Error('B6 注入：审计 ID 生成失败')
+      },
+    })
+    const svc = new CycleConfirmationService({
+      facts,
+      identity,
+      audit: failingAudit,
+      candidateSource: new ProcessDerivedCycleCandidateSource(),
+      mappingSource,
+      digest,
+    })
+    const failed = await svc.confirm(db, request({ candidateRefs: [ref('b6-multi-1'), ref('b6-multi-2'), ref('b6-multi-3')] }))
+    assertEq(failed.code, 'BUSINESS_AUDIT_FAILED', `${db.dialect}: 审计失败码（实际 ${failed.code}）`)
+    assertEq(await productionCounts(db), 0, `${db.dialect}: 事实必须回滚`)
+    assertEq(await countRows(db, 'business_cycle_candidate_claim'), 0, `${db.dialect}: 3 条 claim 必须全部回滚`)
+    assertEq(await successAudits(db), 0, `${db.dialect}: 无成功审计`)
+  }
+  return 'PG 双连接：同键多候选并发收敛（1 事实/3 claim）；跨键同批候选全部被 claim 约束拒绝；审计故障时事实与 3 条 claim 全量回滚'
+})
+
+await scenario('K', 'B6-29', '从已应用 014 的旧库升级到 015 后多候选确认正常（双方言）', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    // ① 先产生一条已确认产量（claim 落在**当前**结构中），再还原"014 旧结构"以模拟存量库
+    await readyMultiCandidateEnvironment(db)
+    const first = await service().confirm(db, request({ candidateRefs: [ref('b6-multi-1')] }))
+    assert(first.ok, `${db.dialect}: 旧结构下单候选确认应成功`)
+    assertEq(await countRows(db, 'business_cycle_candidate_claim'), 1, `${db.dialect}: 1 条 claim`)
+
+    // ② 模拟已应用 014 的存量库：重建带 UNIQUE(fact_id) 的旧表 + 删除 015 版本行 + 迁移既有 claim 行
+    await simulateLegacy014ClaimTable(db)
+    await db.run(
+      `INSERT INTO business_cycle_candidate_claim (equipment_id, candidate_instance_id, fact_id, derived_key,
+         derived_revision, content_digest, claimed_at_ms) VALUES (?,?,?,?,?,?,?)`,
+      [EQ, 'b6-multi-1', first.factId as string, 'legacy-derived', 1, 'legacy-digest', T],
+    )
+    let legacyRejected = false
+    try {
+      await db.run(
+        `INSERT INTO business_cycle_candidate_claim (equipment_id, candidate_instance_id, fact_id, derived_key,
+           derived_revision, content_digest, claimed_at_ms) VALUES (?,?,?,?,?,?,?)`,
+        [EQ, 'b6-legacy-probe', first.factId as string, 'k', 1, 'd', T],
+      )
+    } catch {
+      legacyRejected = true
+    }
+    assertEq(legacyRejected, true, `${db.dialect}: 旧结构下"多候选共享同一事实"必须失败（缺陷复现）`)
+
+    // ③ 执行迁移 015 → 结构修复、数据保留
+    const upgrade = await runMigrations(db)
+    assert(
+      upgrade.applied.includes('015_business_candidate_claim_multi_candidate'),
+      `${db.dialect}: 应应用 015（实际 ${upgrade.applied.join(',')}）`,
+    )
+    assertEq(await countRows(db, 'business_cycle_candidate_claim'), 1, `${db.dialect}: 升级必须保留既有 claim`)
+    await db.run(
+      `INSERT INTO business_cycle_candidate_claim (equipment_id, candidate_instance_id, fact_id, derived_key,
+         derived_revision, content_digest, claimed_at_ms) VALUES (?,?,?,?,?,?,?)`,
+      [EQ, 'b6-multi-probe', first.factId as string, 'k', 1, 'd', T],
+    )
+    assertEq(await countRows(db, 'business_cycle_candidate_claim'), 2, `${db.dialect}: 升级后多 claim 可共享同一 fact_id`)
+    await db.run('DELETE FROM business_cycle_candidate_claim WHERE candidate_instance_id = ?', ['b6-multi-probe'])
+
+    let dupRejected = false
+    try {
+      await db.run(
+        `INSERT INTO business_cycle_candidate_claim (equipment_id, candidate_instance_id, fact_id, derived_key,
+           derived_revision, content_digest, claimed_at_ms) VALUES (?,?,?,?,?,?,?)`,
+        [EQ, 'b6-multi-1', 'other-fact', 'k', 1, 'd', T],
+      )
+    } catch {
+      dupRejected = true
+    }
+    assertEq(dupRejected, true, `${db.dialect}: 升级后候选身份唯一性仍必须由数据库强制`)
+
+    // ④ 升级后多候选确认（新候选 2+3）正常；重放幂等
+    const rest = await service().confirm(db, request({ candidateRefs: [ref('b6-multi-2'), ref('b6-multi-3')] }))
+    assert(rest.ok, `${db.dialect}: 升级后多候选确认应成功（${rest.code}：${rest.issues.map((i) => i.code).join(',')}）`)
+    assertEq(rest.quantity, 6, `${db.dialect}: (2+1)×2`)
+    assertEq(await countRows(db, 'business_cycle_candidate_claim'), 3, `${db.dialect}: claim 累计 3 条`)
+    assertEq(await productionCounts(db), 2, `${db.dialect}: 事实累计 2 条`)
+    const replay = await service().confirm(db, request({ candidateRefs: [ref('b6-multi-2'), ref('b6-multi-3')] }))
+    assert(replay.ok && replay.idempotentReplay, `${db.dialect}: 升级后重放应幂等`)
+    assertEq(await countRows(db, 'business_cycle_candidate_claim'), 3, `${db.dialect}: 重放不新增 claim`)
+  }
+  return '双方言：复现旧结构缺陷 → 015 修复（数据保留、多 claim 共享 fact_id、候选唯一性仍强制）→ 升级后多候选确认与重放均正常'
 })
 
 /* ================================================================== */
@@ -1511,11 +1763,19 @@ writeFileSync(
 - 数据库：PG \`${REQUIRED_DB}\`（隔离 schema \`${ISO}\`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**
 - 入口护栏：只读探测 current_database() → 严格 \`${REQUIRED_DB}\` → 才建 schema/迁移（探测 ${guard.probe}、建 schema ${guard.createSchema}、迁移 ${guard.migration}）
 
+## 多候选修复（迁移 015）交付要点
+
+| 项 | 内容 | 验证 |
+| --- | --- | --- |
+| 约束修正 | \`business_cycle_candidate_claim\` 去掉 \`UNIQUE(fact_id)\`（多候选共享同一 \`production.count.fact_id\`），保留 \`UNIQUE(equipment_id, candidate_instance_id)\`，\`fact_id\` 改为普通索引 \`idx_business_cycle_candidate_claim_fact\` | B6-26（3 候选 → 1 事实/3 claim 共享 fact_id）、B1-27（双方言共享允许 + 候选唯一仍强制） |
+| 前向迁移 015 | \`015_business_candidate_claim_multi_candidate\`：PG \`DROP CONSTRAINT IF EXISTS\` + 建索引；SQLite 检测旧约束后"建新表→复制数据→重命名"，幂等；不改写 014 迁移体 | B6-29（复现旧结构缺陷 → 015 修复且数据保留 → 多候选确认/重放正常） |
+| 事务与防重不变 | 事实 + 全部 claim + 成功审计同一事务；任一 claim 失败全部回滚；重复确认仍 \`CYCLE_CORRECTION_REQUIRED\`；同键重放不重复生成事实/claim | B6-27（部分已确认整批拒绝、无部分成功）、B6-28（PG 双连接多候选并发 + 审计故障全量回滚） |
+
 ## 正式生产计数闭环（014 / V2 / claim）交付要点
 
 | 项 | 内容 | 验证 |
 | --- | --- | --- |
-| 迁移 014（仅前向新增） | \`business_count_mapping\`（版本不可变 + 审批证据 CHECK + 数量>0）+ \`business_cycle_candidate_claim\`（\`UNIQUE(equipment_id,candidate_instance_id)\` / \`UNIQUE(fact_id)\`）；DDL 来自 schema 文件双方言同源，历史迁移 001–013 未改 | B6-25（版本行、表齐备、历史表保持、约束由 DB 强制执行）、B1-27 |
+| 迁移 014（仅前向新增） | \`business_count_mapping\`（版本不可变 + 审批证据 CHECK + 数量>0）+ \`business_cycle_candidate_claim\`（候选身份唯一；\`fact_id\` 唯一约束已由 **015** 移除，见下节）；DDL 来自 schema 文件双方言同源，历史迁移 001–013 未改 | B6-25（版本行、表齐备、历史表保持、约束由 DB 强制执行）、B1-27 |
 | 生产契约 V2 | \`buildProductionCountConfirmationV2()\`（\`ConfirmationSubjectPolicy\` 参数化）；与 V1 **同一实现**，仅主体策略不同；旧函数/旧常量/旧 Golden 不动 | p010 89/89 不变；B6-21（真实 USER） |
 | 映射持久化适配 | \`SqlCountMappingSource\`（读表 + 摘要重算）+ \`CountMappingPublisher\`（B3 \`policy.publish\` + B4 \`business.count_mapping.publish\` 同事务 + 版本不可变） | B6-22（审批证据/发布审计/幂等/冲突/授权拒绝/DDL CHECK/适配器摘要拒绝） |
 | 候选身份 claim | 确认事务内写 claim（与事实、审计同事务）；数据库 UNIQUE 兜底；冲突 → \`CYCLE_CORRECTION_REQUIRED\`（需正式更正流程） | B6-23（跨窗口/映射/槽位 + PG 双连接并发恰好一次）、B6-24（原子回滚）、B6-20（DB 约束探针） |

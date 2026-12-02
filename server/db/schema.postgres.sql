@@ -1022,8 +1022,10 @@ CREATE TABLE IF NOT EXISTS business_cycle_candidate_claim (
   derived_revision       INTEGER NOT NULL,
   content_digest         TEXT   NOT NULL,
   claimed_at_ms          BIGINT NOT NULL,
-  CONSTRAINT business_cycle_candidate_claim_fact UNIQUE (fact_id),
+  -- 多候选确认产生的 N 条 claim 共享**同一个** production.count.fact_id：
+  -- fact_id 只保留普通查询索引（不做唯一约束），唯一性只在候选身份上。
   CONSTRAINT business_cycle_candidate_claim_identity UNIQUE (equipment_id, candidate_instance_id),
   CONSTRAINT business_cycle_candidate_claim_revision CHECK (derived_revision >= 1)
 );
 CREATE INDEX IF NOT EXISTS idx_business_cycle_candidate_claim_derived ON business_cycle_candidate_claim (derived_key);
+CREATE INDEX IF NOT EXISTS idx_business_cycle_candidate_claim_fact ON business_cycle_candidate_claim (fact_id);
