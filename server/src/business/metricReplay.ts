@@ -548,15 +548,56 @@ export class MetricReplayService {
       runtime?: TestGateRuntimeConfig
     },
   ): Promise<CurrentReEvaluationResult> {
-    // 历史（原始）评价：用于区分"当前重评 vs 原始复核"
-    const previousRows = await db.all<{ revision: number; metric_key: string; value: number | null; readiness: string; result_digest: string }>(
-      `SELECT revision, metric_key, value, readiness, result_digest FROM metric_evaluation
-        WHERE equipment_id = ? AND window_from_ms = ? AND window_to_ms = ? AND basis_mode = 'ORIGINAL'
-        ORDER BY metric_key ASC, revision DESC`,
-      [input.equipmentId, input.window.from, input.window.to],
-    )
+    /**
+     * **先认证授权，再读历史**（Replay-R01）。
+     *
+     * 历史 `previous` 含 OEE 数值 / readiness / 结果摘要，属业务数据：
+     * 必须在 B3 `authenticate()` + `authorize('metric.persist', equipmentId)` **通过之后**才可读取，
+     * 且查询本身也按 `equipment_id` 约束（双重作用域）。认证/授权失败时 `previous` 恒为 null，
+     * 响应中不得出现任何历史数值、readiness 或摘要。
+     */
+    const gate = await db.readOnly(async (ro) => {
+      const auth = await this.identity.authenticate(ro, { token: input.token, at: input.evaluationAt, runtime: input.runtime })
+      if (!auth.actor) {
+        return { ok: false as const, issues: auth.issues }
+      }
+      const decision = await this.identity.authorize(ro, {
+        actor: auth.actor,
+        action: 'metric.persist',
+        equipmentId: input.equipmentId,
+        at: input.evaluationAt,
+      })
+      if (!decision.ok) {
+        return { ok: false as const, issues: decision.issues }
+      }
+      // 授权通过后才读取历史（同一设备作用域）
+      const previousRows = await ro.all<{ revision: number; metric_key: string; value: number | null; readiness: string; result_digest: string }>(
+        `SELECT revision, metric_key, value, readiness, result_digest FROM metric_evaluation
+          WHERE equipment_id = ? AND window_from_ms = ? AND window_to_ms = ? AND basis_mode = 'ORIGINAL'
+          ORDER BY metric_key ASC, revision DESC`,
+        [input.equipmentId, input.window.from, input.window.to],
+      )
+      return { ok: true as const, rows: previousRows }
+    })
+
+    if (!gate.ok) {
+      // 认证/授权失败：不读取、不返回任何历史业务数据，也不新增评价
+      return {
+        ok: false,
+        code: 'METRIC_AUTH_FAILED',
+        issues: gate.issues.map((issue) => ({ code: issue.code, path: issue.path, message: issue.message })),
+        equipmentId: input.equipmentId,
+        window: input.window,
+        previous: null,
+        persisted: [],
+        idempotentReplay: false,
+        basisMode: 'CURRENT',
+        audit: { operation: 'business.metric.re_evaluate', auditId: null, auditDegraded: false },
+      }
+    }
+
     const latestByMetric = new Map<string, { revision: number; metric_key: string; value: number | null; readiness: string; result_digest: string }>()
-    for (const row of previousRows) if (!latestByMetric.has(row.metric_key)) latestByMetric.set(row.metric_key, row)
+    for (const row of gate.rows) if (!latestByMetric.has(row.metric_key)) latestByMetric.set(row.metric_key, row)
     const previous = latestByMetric.size === 0
       ? null
       : {

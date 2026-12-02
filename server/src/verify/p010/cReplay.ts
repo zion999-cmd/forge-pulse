@@ -723,6 +723,134 @@ await scenario('D', 'CR-9', 'ORIGINAL 校验"记录摘要 vs 实际内容"（记
 })
 
 /* ================================================================== */
+/* E · Replay-R01：当前重评的认证/授权边界（真实 HTTP）                 */
+/* ================================================================== */
+
+await scenario('E', 'CR-10', '未授权/越权请求不泄露历史 OEE 数据，也不新增评价（真实 HTTP）', async () => {
+  await readyEnvironment(pgDb)
+  // 另一个设备的 reader（用于越权场景）
+  await pgDb.run(
+    `INSERT INTO equipment (equipment_id, kind, code, name, line, rule_version, modbus_host, modbus_port, modbus_unit_id, poll_interval_ms, created_at_ms, updated_at_ms)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+    ['cr-eq-other', 'press', 'CR-EO', 'CR 其他设备', 'L1', 'v1', '127.0.0.1', 502, 1, 1000, T, T],
+  )
+  for (const [subject, role, scope] of [
+    ['test:cr-outsider', 'confirmer', 'cr-eq-other'],
+    ['test:cr-readeronly', 'reader', EQ],
+  ] as const) {
+    await identity.createPrincipal(pgDb, { subject, kind: 'USER', createdAt: T })
+    const issued = await identity.createCredential(pgDb, { credentialId: `cred-${subject}`, subject, createdAt: T })
+    assert(issued.ok && issued.issued !== null, `凭据签发失败（${subject}）`)
+    tokens.set(subject, issued.issued.token)
+    await identity.grantRole(pgDb, { grantId: `g-${subject}`, subject, role, scopeKind: 'EQUIPMENT', scopeId: scope, grantedBy: 'test:admin', grantedAt: T })
+  }
+
+  const repo = new Repository(pgDb)
+  const api = createApiServer({
+    repo,
+    service: new IngestionService(repo, []),
+    configs: [],
+    hub: new EventHub(),
+    ingest: { token: 'cr-token' },
+    port: 0,
+    host: '127.0.0.1',
+    business: { db: pgDb, identity, metrics, replays, now: () => T + 2 * HOUR },
+  })
+  const port = await api.listen()
+  const base = `http://127.0.0.1:${port}`
+  const post = async (path: string, body: Record<string, unknown>, token?: string) => {
+    const headers = new Headers({ 'content-type': 'application/json' })
+    if (token !== undefined) headers.set('authorization', `Bearer ${token}`)
+    const res = await fetch(`${base}${path}`, { method: 'POST', headers, body: JSON.stringify(body) })
+    const text = await res.text()
+    let parsed: unknown = text
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      /* 保留原文 */
+    }
+    return { status: res.status, body: parsed as Record<string, any>, raw: text }
+  }
+  /** 断言响应里不含任何历史业务数据（数值/readiness/摘要/revision 明细） */
+  const assertNoHistoryLeak = (raw: string, label: string) => {
+    for (const pattern of ['resultDigest', 'identityDigest', 'factSetDigest', '"readiness"', '"previous"', '"value"', 'snapshotDigest']) {
+      assert(!raw.includes(pattern), `${label}: 响应不得泄露历史业务数据（发现 ${pattern}）`)
+    }
+    assert(!/[0-9a-f]{64}/.test(raw), `${label}: 响应不得包含 64 位摘要`)
+  }
+  try {
+    const body = { equipmentId: EQ, window: WIN, evaluationAt: T + HOUR, policyRefs: { approval: approvalRef() } }
+    const created = await post('/api/v1/business/oee-evaluations', body, tokens.get(EVALUATOR) as string)
+    assertEq(created.status, 201, '前置：正式评价 201')
+    const rowsAfterCreate = await countRows(pgDb, 'metric_evaluation')
+    assertEq(rowsAfterCreate, 4, '前置：4 行')
+
+    // ① 无效凭据
+    const badToken = await post('/api/v1/business/oee-evaluations/re-evaluate', { ...body, evaluationAt: T + 2 * HOUR }, 'fp_cr_bogus_token_zzzzzzzzzzzzzzzzzzzzzz')
+    assertEq(badToken.status, 401, `无效凭据 → 401（实际 ${badToken.status}）`)
+    assertNoHistoryLeak(badToken.raw, '无效凭据')
+
+    // ② 缺凭据
+    const noToken = await post('/api/v1/business/oee-evaluations/re-evaluate', { ...body, evaluationAt: T + 2 * HOUR })
+    assertEq(noToken.status, 401, `缺凭据 → 401（实际 ${noToken.status}）`)
+    assertNoHistoryLeak(noToken.raw, '缺凭据')
+
+    // ③ 有 confirmer 角色但 scope 不含目标设备（越权）
+    const outsider = await post('/api/v1/business/oee-evaluations/re-evaluate', { ...body, evaluationAt: T + 2 * HOUR }, tokens.get('test:cr-outsider') as string)
+    assertEq(outsider.status, 401, `越权 → 401（实际 ${outsider.status}）`)
+    assertNoHistoryLeak(outsider.raw, 'scope 越权')
+
+    // ④ 只有 reader 角色（无 metric.persist）
+    const readerOnly = await post('/api/v1/business/oee-evaluations/re-evaluate', { ...body, evaluationAt: T + 2 * HOUR }, tokens.get('test:cr-readeronly') as string)
+    assertEq(readerOnly.status, 401, `无 metric.persist → 401（实际 ${readerOnly.status}）`)
+    assertNoHistoryLeak(readerOnly.raw, '无写权限')
+
+    // 以上全部不得新增评价
+    assertEq(await countRows(pgDb, 'metric_evaluation'), rowsAfterCreate, '未授权请求不得新增评价行')
+    const reEvaluateAudits = await countRows(pgDb, 'config_audit', "WHERE operation = 'business.metric.re_evaluate'")
+    assertEq(reEvaluateAudits, 0, '未授权请求不得产生重评审计')
+
+    // ⑤ 合法用户：返回 previous 与新评价
+    const owner = await post('/api/v1/business/oee-evaluations/re-evaluate', { ...body, evaluationAt: T + 2 * HOUR }, tokens.get(EVALUATOR) as string)
+    assertEq(owner.status, 201, `合法用户 → 201（实际 ${owner.status}: ${JSON.stringify(owner.body?.error ?? {})}）`)
+    assert(owner.body.data.previous !== null, '合法用户必须返回 previous')
+    assertEq(owner.body.data.previous.revision, 1, 'previous 指向原始 revision=1')
+    assert(Array.isArray(owner.body.data.previous.metrics) && owner.body.data.previous.metrics.length === 4, 'previous 含 4 指标')
+    assert(/^[0-9a-f]{64}$/.test(String(owner.body.data.previous.metrics[0].resultDigest)), 'previous 含结果摘要')
+    assert(owner.body.data.persisted.length === 4, '新评价 4 行')
+    assertEq(owner.body.data.basisMode, 'CURRENT', 'basisMode=CURRENT')
+    assertEq(owner.body.data.persisted[0].revision, 2, '新 revision=2')
+    assertEq(await countRows(pgDb, 'metric_evaluation'), rowsAfterCreate + 4, '合法请求新增 4 行')
+  } finally {
+    await api.close()
+  }
+  return 'HTTP：无效凭据/缺凭据/scope 越权/无写权限 → 401 且响应零历史数据（无数值/readiness/摘要/previous）、零新增评价；合法用户 → 201 且返回 previous（r1 + 4 指标含摘要）与新 revision=2'
+})
+
+await scenario('E', 'CR-11', '服务层：认证/授权失败时 previous 恒为 null（不读取历史）', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await readyEnvironment(db)
+    assert((await metrics.evaluate(db, request())).ok, `${db.dialect}: 前置评价应成功`)
+    const input = { equipmentId: EQ, window: WIN, evaluationAt: T + 2 * HOUR, policyRefs: { approval: approvalRef() } }
+    for (const [label, token] of [
+      ['无效凭据', 'fp_cr_bogus_token_yyyyyyyyyyyyyyyyyyyyyyyy'],
+      ['空凭据', ''],
+    ] as const) {
+      const res = await replays.reEvaluateCurrent(db, { ...input, token })
+      assertEq(res.ok, false, `${db.dialect}: ${label} 必须失败`)
+      assertEq(res.code, 'METRIC_AUTH_FAILED', `${db.dialect}: ${label} 拒绝码`)
+      assertEq(res.previous, null, `${db.dialect}: ${label} 不得返回历史（previous=null）`)
+      assertEq(res.persisted.length, 0, `${db.dialect}: ${label} 不得新增评价`)
+    }
+    // 合法用户仍可拿到 previous
+    const ok = await replays.reEvaluateCurrent(db, { ...input, token: tokens.get(EVALUATOR) as string })
+    assert(ok.ok, `${db.dialect}: 合法用户应成功（${ok.code}）`)
+    assert(ok.previous !== null && ok.previous.revision === 1, `${db.dialect}: 合法用户应拿到 previous r1`)
+  }
+  return '双方言：服务层认证/授权失败 → METRIC_AUTH_FAILED 且 previous=null、零新增；合法用户 previous=r1'
+})
+
+/* ================================================================== */
 /* 报告                                                               */
 /* ================================================================== */
 

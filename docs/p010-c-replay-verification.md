@@ -1,10 +1,10 @@
 # P010 W5-C Replay 验证记录（ORIGINAL 原始重放 / CURRENT 当前重评）
 
-- 执行时间：2026-12-02T06:32:59.357Z
+- 执行时间：2026-12-02T07:02:44.949Z
 - 命令：`npm run verify:p010.c-replay`
-- 结果：**9/9 通过，0 失败**
+- 结果：**11/11 通过，0 失败**
 - 范围：`server/src/business/metricReplay.ts`（`MetricReplayService`）、`server/src/business/metricEvaluation.ts`（`basisMode` / 重评审计）、`server/src/business/factRepository.ts`（`readRevision()` 按版本精确读取）、`server/src/api/business.ts`（replay / re-evaluate 能力）
-- 数据库：PG `forgepulse_test`（隔离 schema `cr_iso_f42bc9`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**；**无新增迁移**
+- 数据库：PG `forgepulse_test`（隔离 schema `cr_iso_87e8d1`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**；**无新增迁移**
 - 入口护栏：只读探测 current_database() → 严格 `forgepulse_test` → 才建 schema/迁移（探测 1、建 schema 1、迁移 2）
 
 | 组 | 编号 | 内容 | 结果 | 说明 |
@@ -18,3 +18,5 @@
 | C | CR-7 | HTTP：replay 200/409、re-evaluate 201、能力清单 12 项 | PASS | HTTP：能力 12 项；评价 201 → replay 200(REPRODUCED)；事实被篡改 → replay 409(IRRECOVERABLE + unrecoverable)；未认证 401；re-evaluate 201（CURRENT、revision=2、含 previous） |
 | D | CR-8 | ORIGINAL 必须按记录版本恢复（含 revision>1），不得用链尾/其他版本冒充 | PASS | 双方言：受检集合记录 r1/r2 两条版本；按记录恢复 → REPRODUCED；把记录改成错误版本 → IRRECOVERABLE（不得用链尾冒充历史版本） |
 | D | CR-9 | ORIGINAL 校验"记录摘要 vs 实际内容"（记录被改写但输入摘要自洽时仍拒绝） | PASS | 双方言：仅改写记录中的 contentDigest（输入摘要自洽）→ 仍判 fact_digest_mismatch / IRRECOVERABLE（逐条核对实际内容摘要） |
+| E | CR-10 | 未授权/越权请求不泄露历史 OEE 数据，也不新增评价（真实 HTTP） | PASS | HTTP：无效凭据/缺凭据/scope 越权/无写权限 → 401 且响应零历史数据（无数值/readiness/摘要/previous）、零新增评价；合法用户 → 201 且返回 previous（r1 + 4 指标含摘要）与新 revision=2 |
+| E | CR-11 | 服务层：认证/授权失败时 previous 恒为 null（不读取历史） | PASS | 双方言：服务层认证/授权失败 → METRIC_AUTH_FAILED 且 previous=null、零新增；合法用户 previous=r1 |

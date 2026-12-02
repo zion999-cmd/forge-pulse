@@ -875,12 +875,15 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       return true
     }
     const mapped = metricErrorStatus(result.code as MetricEvaluationErrorCode)
+    // Replay-R01：认证/授权失败时不得返回任何历史业务数据（数值/readiness/摘要）；
+    // 仅当授权通过（previous 已按设备作用域读取）后才附带历史 revision 概览。
+    const authorizedFailure = result.code !== 'METRIC_AUTH_FAILED' && result.previous !== null
     sendError(res, mapped.status, mapped.errorCode, result.issues[0]?.message ?? '当前重评被拒绝', {
       businessCode: result.code,
       basisMode: 'CURRENT',
       codes: result.issues.map((issue) => issue.code),
       reasons: result.issues.map((issue) => issue.message),
-      previous: result.previous,
+      ...(authorizedFailure ? { previousRevision: result.previous?.revision ?? null } : {}),
     })
     return true
   }
