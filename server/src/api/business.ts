@@ -172,8 +172,22 @@ function meta(extra: Record<string, unknown> = {}): Record<string, unknown> {
   return { contractVersion: CONTRACT_VERSION, generatedAt: new Date().toISOString(), ...extra }
 }
 
-function sendOk(res: ServerResponse, status: number, data: unknown, extra: Record<string, unknown> = {}): void {
-  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+/**
+ * 成功响应。
+ *
+ * **响应头必须在 `writeHead()`/`end()` 之前一次写全**（R01 修复）：
+ * 之前成功分支在 `sendOk()` 之后调用 `res.setHeader()`，一旦 `auditDegraded=true` 就会
+ * 抛出 `ERR_HTTP_HEADERS_SENT` 并让"成功且已提交"的响应变成本地异常。
+ * 现在统一通过 `headers` 参数合并进 `writeHead()`，不提供任何写后再设头的能力。
+ */
+function sendOk(
+  res: ServerResponse,
+  status: number,
+  data: unknown,
+  extra: Record<string, unknown> = {},
+  headers: Record<string, string> = {},
+): void {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers })
   res.end(JSON.stringify({ data, meta: meta(extra) }))
 }
 
@@ -504,14 +518,20 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       return true
     }
     const result = await handlers.cycles.confirm(handlers.db, { ...shape.value, token })
+    // 审计降级标记（成功/失败一致）：作为 writeHead 的一部分写出，绝不写后再 setHeader
     const extraHeaders: Record<string, string> = result.audit.auditDegraded ? { 'x-audit-degraded': '1' } : {}
     if (result.ok) {
-      sendOk(res, result.idempotentReplay ? 200 : 201, cycleConfirmationDto(result), {
-        capability: 'production.count.confirm',
-        idempotentReplay: result.idempotentReplay,
-        auditDegraded: result.audit.auditDegraded,
-      })
-      if (Object.keys(extraHeaders).length > 0) res.setHeader('x-audit-degraded', '1')
+      sendOk(
+        res,
+        result.idempotentReplay ? 200 : 201,
+        cycleConfirmationDto(result),
+        {
+          capability: 'production.count.confirm',
+          idempotentReplay: result.idempotentReplay,
+          auditDegraded: result.audit.auditDegraded,
+        },
+        extraHeaders,
+      )
       return true
     }
     const mapped = businessErrorStatus(result.code as CycleConfirmationErrorCode)

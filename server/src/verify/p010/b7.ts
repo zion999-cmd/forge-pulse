@@ -911,6 +911,139 @@ await scenario('E', 'B7-12', '并发 HTTP 确认：数据库 claim 约束兜底�
 })
 
 /* ================================================================== */
+/* F · R01：响应头写入顺序 + 生产入口挂载                             */
+/* ================================================================== */
+
+await scenario('F', 'B7-13', '审计降级成功响应：x-audit-degraded 在 writeHead 前写好（不抛 ERR_HTTP_HEADERS_SENT）', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await readyEnvironment(db)
+    const refs = await db.all<{ derived_key: string }>("SELECT derived_key FROM process_derived_revision WHERE kind = 'cycle' ORDER BY definition_id")
+    // 注入一个"成功但审计降级"的确认结果（业务服务返回 auditDegraded=true）：
+    // 用于验证 HTTP 适配层的头写入顺序；真实 B6 成功路径在审计不可用时整体回滚（B7-9 已覆盖）。
+    const degradedCycles = {
+      confirm: async () =>
+        ({
+          ok: true,
+          code: null,
+          issues: [],
+          factId: 'fact-degraded-1',
+          quantity: 6,
+          idempotentReplay: false,
+          candidateIds: ['c1', 'c2'],
+          identity: { version: 'cycle-confirmation-identity@1', candidateSetDigest: 'd1', mappingDigest: 'd2', windowDigest: 'd3', digest: 'd4' },
+          evidence: { candidateRefs: [], mappingRef: 'map-b7@v1', mappingApprovalRef: 'APR-B7-1', mappingApprovedBy: APPROVER },
+          audit: { operation: 'business.cycle.confirm', auditId: null, auditDegraded: true },
+        }) as never,
+    } as unknown as CycleConfirmationService
+    const h = await startApi(db, { cycles: degradedCycles })
+    try {
+      const res = await http(h.base, '/api/v1/business/cycle-confirmations', {
+        method: 'POST',
+        token: tokens.get(CONFIRMER),
+        body: JSON.stringify(confirmationBody({ candidateRefs: [{ derivedKey: refs[0].derived_key, revision: 1 }] })),
+      })
+      // 关键：成功响应必须真正成功（此前实现会在 sendOk 之后 setHeader → ERR_HTTP_HEADERS_SENT）
+      assertEq(res.status, 201, `${db.dialect}: 降级成功仍应 201（实际 ${res.status}）`)
+      assertEq(res.body.data.status, 'CONFIRMED', `${db.dialect}: DTO 状态`)
+      assertEq(res.headers.get('x-audit-degraded'), '1', `${db.dialect}: 成功响应必须带 x-audit-degraded: 1`)
+      assertEq(res.body.meta.auditDegraded, true, `${db.dialect}: meta 也标记降级（可被 UI/Copilot 读取）`)
+      // 服务未被本地异常打断：紧接着的请求仍正常
+      const after = await http(h.base, `/api/v1/business/equipment/${EQ}/operations?from=${T}&to=${T + HOUR}`, { token: tokens.get(READER) })
+      assertEq(after.status, 200, `${db.dialect}: 降级响应后服务仍可用`)
+    } finally {
+      await h.close()
+    }
+  }
+  return '双方言：auditDegraded=true 的成功响应 → 201 且带 x-audit-degraded: 1（头在 writeHead 前写全，无 ERR_HTTP_HEADERS_SENT），后续请求正常'
+})
+
+await scenario('F', 'B7-14', '失败响应同样输出 x-audit-degraded；正常响应不输出该头', async () => {
+  for (const db of [pgDb, liteDb] as const) {
+    await readyEnvironment(db)
+    const refs = await db.all<{ derived_key: string }>("SELECT derived_key FROM process_derived_revision WHERE kind = 'cycle' ORDER BY definition_id")
+    // ① 失败 + 降级：确认被拒（409/422），失败审计不可用 → auditDegraded=true
+    const degradedFailureResult = {
+      ok: false,
+      code: 'CYCLE_CORRECTION_REQUIRED',
+      issues: [{ code: 'CYCLE_CORRECTION_REQUIRED', path: 'candidateRefs', message: '候选已计入，需要正式更正流程' }],
+      factId: null,
+      quantity: null,
+      idempotentReplay: false,
+      candidateIds: [],
+      identity: null,
+      evidence: { candidateRefs: [], mappingRef: null, mappingApprovalRef: null, mappingApprovedBy: null },
+      audit: { operation: 'business.cycle.confirm', auditId: null, auditDegraded: true },
+    }
+    const degradedFailure = { confirm: async () => degradedFailureResult } as unknown as CycleConfirmationService
+    const h = await startApi(db, { cycles: degradedFailure })
+    try {
+      const res = await http(h.base, '/api/v1/business/cycle-confirmations', {
+        method: 'POST',
+        token: tokens.get(CONFIRMER),
+        body: JSON.stringify(confirmationBody({ candidateRefs: [{ derivedKey: refs[0].derived_key, revision: 1 }] })),
+      })
+      assertEq(res.status, 409, `${db.dialect}: 失败响应状态（实际 ${res.status}）`)
+      assertEq(res.headers.get('x-audit-degraded'), '1', `${db.dialect}: 失败响应也必须带 x-audit-degraded`)
+      assertEq(res.body.error.details.audit.auditDegraded, true, `${db.dialect}: details.audit 标记降级`)
+
+      // ② 正常失败（未降级）：不得出现该头（避免"永远降级"的误报）
+      const normal = {
+        confirm: async () => ({
+          ...degradedFailureResult,
+          code: 'CYCLE_CANDIDATE_NOT_FOUND',
+          issues: [{ code: 'CYCLE_CANDIDATE_NOT_FOUND', path: 'candidateRefs', message: '候选不存在' }],
+          audit: { operation: 'business.cycle.confirm', auditId: 'aud-fail-1', auditDegraded: false },
+        }),
+      } as unknown as CycleConfirmationService
+      const h2 = await startApi(db, { cycles: normal })
+      try {
+        const res2 = await http(h2.base, '/api/v1/business/cycle-confirmations', {
+          method: 'POST',
+          token: tokens.get(CONFIRMER),
+          body: JSON.stringify(confirmationBody({ candidateRefs: [{ derivedKey: refs[0].derived_key, revision: 1 }] })),
+        })
+        assertEq(res2.status, 404, `${db.dialect}: 正常失败状态`)
+        assertEq(res2.headers.get('x-audit-degraded'), null, `${db.dialect}: 未降级时不得输出该头`)
+      } finally {
+        await h2.close()
+      }
+    } finally {
+      await h.close()
+    }
+  }
+  return '双方言：失败+降级 → 409 且带 x-audit-degraded；未降级失败 → 404 且无该头（避免误报）'
+})
+
+await scenario('F', 'B7-15', '生产服务入口已实际挂载业务能力（源码级接线验证）', async () => {
+  const entry = readFileSync(resolve(ROOT, 'server/src/api/index.ts'), 'utf8')
+  // 必须实际装配并传入 createApiServer
+  for (const required of [
+    'BusinessOperationsViewService',
+    'CycleConfirmationService',
+    'ProcessDerivedCycleCandidateSource',
+    'SqlCountMappingSource',
+    'BusinessAuditService',
+    'IdentityRepository',
+  ]) {
+    assert(entry.includes(required), `生产入口未装配 ${required}（业务能力无法在正式服务中使用）`)
+  }
+  assert(entry.includes('  business,\n})'), '生产入口必须把 business 依赖传入 createApiServer')
+  // 映射来源必须是数据库适配器（不得使用内存/硬编码映射）
+  assert(entry.includes('new SqlCountMappingSource('), '生产入口必须使用数据库映射适配器')
+  assert(!entry.includes('InMemoryCountMappingSource'), '生产入口不得使用内存映射源')
+  // 端到端：以同样装配方式启动 API，能力清单与只读入口可用
+  const h = await startApi(pgDb)
+  try {
+    const caps = await http(h.base, '/api/v1/business/capabilities')
+    assertEq(caps.status, 200, '能力清单可访问')
+    assertEq((caps.body.data.capabilities as unknown[]).length, 7, '能力数量')
+  } finally {
+    await h.close()
+  }
+  return '生产入口 index.ts 已装配 business（视图/确认/映射数据库适配器/审计/身份）并传入 createApiServer；能力清单可访问'
+})
+
+/* ================================================================== */
 /* 报告                                                               */
 /* ================================================================== */
 

@@ -1,11 +1,11 @@
 # P010 W5-B7 验证记录（设备运营业务 HTTP API）
 
-- 执行时间：2026-12-02T05:09:15.321Z
+- 执行时间：2026-12-02T05:26:24.422Z
 - 命令：`npm run verify:p010.b7`
-- 结果：**12/12 通过，0 失败**
+- 结果：**15/15 通过，0 失败**
 - 范围：`server/src/api/business.ts`（业务能力路由/DTO/错误映射/能力清单）、`server/src/api/server.ts`（挂载；`ApiErrorCode` 扩展）
 - 端到端：真实 `createApiServer` 监听 127.0.0.1:0，HTTP 调用与**直接调用业务服务**结果比对
-- 数据库：PG `forgepulse_test`（隔离 schema `b7_iso_d99736`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**
+- 数据库：PG `forgepulse_test`（隔离 schema `b7_iso_b4aac3`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**
 - 入口护栏：只读探测 current_database() → 严格 `forgepulse_test` → 才建 schema/迁移（探测 1、建 schema 1、迁移 2）
 
 ## 能力清单（Dashboard / 未来 Copilot 共用契约）
@@ -34,3 +34,6 @@
 | E | B7-10 | HTTP 层不复制业务规则：源码级边界与既有契约不变 | PASS | HTTP 层仅做适配（认证/参数/DTO/错误映射），无直接业务表写入、无算法复制；冻结文件未改；能力清单 7 项与路由一致 |
 | E | B7-11 | 真实 PG 端到端：读 + 写 + 重放 + 冲突在真实数据库上闭环 | PASS | PG 端到端：读 200（AVAILABLE）、写 201（1 事实/3 claim）、重放 200 同 factId、冲突 409；真实 USER 主体在测试开关关闭时仍可确认 |
 | E | B7-12 | 并发 HTTP 确认：数据库 claim 约束兜底，恰好一次计入 | PASS | PG 并发 HTTP：同键并发收敛同一 factId（1 事实/3 claim）；不同幂等键同候选全部 409，产量不重复 |
+| F | B7-13 | 审计降级成功响应：x-audit-degraded 在 writeHead 前写好（不抛 ERR_HTTP_HEADERS_SENT） | PASS | 双方言：auditDegraded=true 的成功响应 → 201 且带 x-audit-degraded: 1（头在 writeHead 前写全，无 ERR_HTTP_HEADERS_SENT），后续请求正常 |
+| F | B7-14 | 失败响应同样输出 x-audit-degraded；正常响应不输出该头 | PASS | 双方言：失败+降级 → 409 且带 x-audit-degraded；未降级失败 → 404 且无该头（避免误报） |
+| F | B7-15 | 生产服务入口已实际挂载业务能力（源码级接线验证） | PASS | 生产入口 index.ts 已装配 business（视图/确认/映射数据库适配器/审计/身份）并传入 createApiServer；能力清单可访问 |

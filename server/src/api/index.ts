@@ -12,6 +12,12 @@ import { ShadowQueue } from '../process/shadowQueue'
 import { adaptEvents } from '../../../src/models/process/execution/evidence'
 import type { EquipmentEvent } from '../../../src/models/types'
 import { DEFAULT_EQUIPMENT } from '../../../src/mock/equipmentConfig'
+import { BusinessFactRepository, createNodeDigestProvider } from '../business/factRepository'
+import { IdentityRepository } from '../business/identity'
+import { BusinessAuditService } from '../business/audit'
+import { BusinessOperationsViewService } from '../business/operationsView'
+import { CycleConfirmationService, ProcessDerivedCycleCandidateSource } from '../business/cycleConfirmation'
+import { SqlCountMappingSource } from '../business/countMapping'
 
 /**
  * 后端服务入口。
@@ -173,6 +179,34 @@ const service = new IngestionService(repo, configs, {
     : {}),
 })
 
+/* ------------------------------------------------------------------ */
+/* P010 W5-B7：业务能力（五类只读运营视图 + 正式生产计数确认）         */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 业务依赖装配（唯一装配点；HTTP 层只做适配，业务规则在 B5/B6 内）。
+ *
+ * 注意：计数映射来源是**数据库适配器**（迁移 014 的 `business_count_mapping`），
+ * 因此生产环境未登记已批准映射时确认会被 fail-closed 拒绝（不会凭空生成正式产量）。
+ */
+const businessDigest = createNodeDigestProvider()
+const businessFacts = new BusinessFactRepository(businessDigest)
+const businessIdentity = new IdentityRepository({ facts: businessFacts })
+const businessAudit = new BusinessAuditService()
+const business = {
+  db,
+  identity: businessIdentity,
+  operations: new BusinessOperationsViewService({ facts: businessFacts }),
+  cycles: new CycleConfirmationService({
+    facts: businessFacts,
+    identity: businessIdentity,
+    audit: businessAudit,
+    candidateSource: new ProcessDerivedCycleCandidateSource(),
+    mappingSource: new SqlCountMappingSource({ digest: businessDigest }),
+    digest: businessDigest,
+  }),
+}
+
 const lifecycle = { readyForTraffic: true as boolean }
 const api = createApiServer({
   repo,
@@ -188,6 +222,7 @@ const api = createApiServer({
     return lifecycle.readyForTraffic
   },
   replaySnapshotFactory: () => ({ configSnapshot: replaySnapshot, configVersionId: replayConfigVersionId }),
+  business,
 })
 const actual = await api.listen()
 logApi.info('lifecycle.started', 'API 已启动', {
@@ -198,6 +233,7 @@ logApi.info('lifecycle.started', 'API 已启动', {
 })
 console.log(`[forge-pulse] API 已启动 http://${host}:${actual}  (db=${dbFile})`)
 console.log(`[forge-pulse] 写入接口：${ingestToken ? '已启用（Bearer Token）' : '已关闭（未设置 INGEST_TOKEN）'}`)
+console.log('[forge-pulse] 业务能力：/api/v1/business/capabilities（只读视图需 fact.read，正式确认需 cycle.confirm）')
 
 let shuttingDown = false
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
