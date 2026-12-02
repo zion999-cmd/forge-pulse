@@ -14,7 +14,7 @@
  * 隔离纪律：只读探测 `current_database()` → 严格 `forgepulse_test` → 才建隔离 schema / 迁移 / 写入。
  */
 
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -743,10 +743,14 @@ await scenario('F', 'R01-4', '存在已发布/生效配置版本：不得装载 
 await scenario('F', 'R01-5', '运行配置不一致的启动反例：拒绝以 Demo 模式运行（真实进程）', async () => {
   const dbPath = resolve(ROOT, `.data/p011-r01-${Date.now()}.sqlite`)
   const runApi = async (env: Record<string, string>, port: number): Promise<{ code: number | null; output: string }> => {
-    const child = spawn(process.execPath, ['--import', 'tsx', 'server/src/api/index.ts'], {
-      cwd: ROOT,
-      env: { ...process.env, FORGEPULSE_DEMO_SEED: '1', PORT: String(port), INGEST_TOKEN: 'r01', P002_DB: dbPath, ...env },
-    })
+    // R01 证据收口：**显式隔离继承环境**——否则外部 shell 里的 PLANT_CONFIG/DATABASE_URL
+    // 会让子进程走"正式配置包/PG"分支，测试便不再验证 Demo 分支的一致性检查（假绿/假红）。
+    const childEnv: NodeJS.ProcessEnv = { ...process.env }
+    delete childEnv.PLANT_CONFIG
+    delete childEnv.DATABASE_URL
+    delete childEnv.FORGEPULSE_DEMO
+    Object.assign(childEnv, { FORGEPULSE_DEMO_SEED: '1', PORT: String(port), INGEST_TOKEN: 'r01', P002_DB: dbPath }, env)
+    const child = spawn(process.execPath, ['--import', 'tsx', 'server/src/api/index.ts'], { cwd: ROOT, env: childEnv })
     let output = ''
     child.stdout?.on('data', (chunk: Buffer) => (output += String(chunk)))
     child.stderr?.on('data', (chunk: Buffer) => (output += String(chunk)))
@@ -765,6 +769,9 @@ await scenario('F', 'R01-5', '运行配置不一致的启动反例：拒绝以 D
     const first = await runApi({}, 18130)
     assertEq(first.code, 0, `空库启动应优雅退出（实际 ${String(first.code)}）；输出：${first.output.slice(-300)}`)
     assert(/演示种子：SEEDED/.test(first.output), '空库应写入演示种子')
+    // 环境隔离断言：必须走 SQLite Demo 分支（未设置 PLANT_CONFIG/DATABASE_URL）
+    assert(!/已加载配置 /.test(first.output), `子进程不得走 PLANT_CONFIG 分支：${first.output.slice(0, 300)}`)
+    assert(!/PostgreSQL/.test(first.output), '子进程不得走 PostgreSQL 分支')
 
     // ② 篡改为"现场规则" → 再次启动必须**拒绝**（非零退出 + 明确提示 PLANT_CONFIG）
     const db = await openDatabase(dbPath, { migrate: false })
@@ -799,6 +806,9 @@ await scenario('F', 'R01-6', '正式 PLANT_CONFIG 入口不受影响（真实进
       PORT: '18132',
       INGEST_TOKEN: 'r01-config',
       P002_DB: dbPath,
+      // 证据收口：显式清空，避免外部 shell 的 DATABASE_URL 把进程指向 PG
+      DATABASE_URL: undefined,
+      FORGEPULSE_DEMO_SEED: undefined,
     },
   })
   let output = ''
@@ -849,7 +859,13 @@ const passed = results.length - failed.length
 const reportRows = results
   .map((row) => `| ${row.group} | ${row.id} | ${row.name} | ${row.ok ? 'PASS' : 'FAIL'} | ${row.detail.replace(/\|/g, '\\|')} |`)
   .join('\n')
-writeFileSync(
+/**
+ * **证据完整性守卫**：报告一律由本次运行结果生成。
+ * 变异/调试运行（`FORGEPULSE_VERIFY_NO_DOC=1`）不得覆盖已提交的验证记录，
+ * 避免"变异运行的 FAIL 被当成正式证据"或"手工把 FAIL 改成 PASS"。
+ */
+const skipReport = process.env.FORGEPULSE_VERIFY_NO_DOC === '1'
+if (!skipReport) writeFileSync(
   REPORT,
   [
     '# P011 W1 验证记录（默认设备、Demo 启动、配置工作台与数据来源契约）',
@@ -857,6 +873,7 @@ writeFileSync(
     `- 执行时间：${new Date().toISOString()}`,
     '- 命令：`npm run verify:p011.w1`',
     `- 结果：**${passed}/${results.length} 通过，${failed.length} 失败**`,
+    `- 运行指纹：\`${createHash('sha256').update(reportRows).digest('hex').slice(0, 16)}\`（由本次运行结果计算；手工改写表格会与指纹不符）`,
     `- 环境：PG \`${REQUIRED_DB}\`（隔离 schema \`${ISO}\`）+ 临时 SQLite；真 Modbus TCP 模拟从站（端口 15021–15024）`,
     '- 性质：W1 交付（草稿/校验/查询 + Demo 种子与统一启动入口）；**未实现 W2 审批/生效/仿真/回滚、迁移 016、W3/W4**',
     '',

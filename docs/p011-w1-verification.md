@@ -1,9 +1,10 @@
 # P011 W1 验证记录（默认设备、Demo 启动、配置工作台与数据来源契约）
 
-- 执行时间：2026-12-02T11:00:18.791Z
+- 执行时间：2026-12-02T12:03:15.472Z
 - 命令：`npm run verify:p011.w1`
-- 结果：**17/18 通过，1 失败**
-- 环境：PG `forgepulse_test`（隔离 schema `p011w1_iso_810c78`）+ 临时 SQLite；真 Modbus TCP 模拟从站（端口 15021–15024）
+- 结果：**18/18 通过，0 失败**
+- 运行指纹：`e9657427a55a38c5`（由本次运行结果计算；手工改写表格会与指纹不符）
+- 环境：PG `forgepulse_test`（隔离 schema `p011w1_iso_438242`）+ 临时 SQLite；真 Modbus TCP 模拟从站（端口 15021–15024）
 - 性质：W1 交付（草稿/校验/查询 + Demo 种子与统一启动入口）；**未实现 W2 审批/生效/仿真/回滚、迁移 016、W3/W4**
 
 | 组 | 编号 | 内容 | 结果 | 说明 |
@@ -11,7 +12,7 @@
 | A | W1-1 | 默认 4 设备 / 7 点位 ID 完整保留（种子后仍不变化） | PASS | 双方言：种子装载 4 设备（ID/规则版本不变）+ metadata=SIMULATION/未验证；Demo 点位 7；demoSeedState 一致 |
 | A | W1-2 | 重复启动不覆盖既有配置：二次种子零写入；已改规则版本保持 | PASS | 双方言：二次启动 SKIPPED_NON_EMPTY、零新增/零点位/零规则补写；已批准 rule_version/名称/updated_at 全部保持（W0-G3 已修复） |
 | A | W1-3 | 演示必须显式：PG 未开启 → DISABLED；PG 未显式 demo → REFUSED_PRODUCTION；SQLite 为本地演示库 | PASS | 未开启种子 → DISABLED 且零写入；PG 未显式 FORGEPULSE_DEMO → REFUSED_PRODUCTION 且零写入（生产不自动装载） |
-| W1-4-log-api | B | api 输出 | PASS | {"level":"info","time":"2026-12-02T10:59:36.364Z","component":"bootstrap","service":"api","event":"lifecycle.shutdown_begin","errorCode":"LIFE_SHUTDOWN","signal":"SIGTERM","msg":"开始优雅停机"} |
+| W1-4-log-api | B | api 输出 | PASS | {"level":"info","time":"2026-12-02T12:02:52.138Z","component":"bootstrap","service":"api","event":"lifecycle.shutdown_begin","errorCode":"LIFE_SHUTDOWN","signal":"SIGTERM","msg":"开始优雅停机"} |
 | B | W1-4 | 统一入口启动真链路（sim→collector→api），并可采集到在线设备与事件 | PASS | 统一入口（headless）：sim→api→collector 全部就绪；4 设备每台都有真实事件落库；signal_event=7（真 TCP，未回退 Mock） |
 | B | W1-5 | 启动失败必须指明组件与错误（含子进程输出），且不退回 Mock | PASS | 采集端配置缺失 → collector 子进程退出被检测 → DemoStartupError(component=collector) 且错误含底层 ENOENT 与子进程输出；编排器无 Mock 回退 |
 | C | W1-6 | 工作台校验：合法配置通过（含编译结果）；非法模板/缺失绑定被结构化拒绝 | PASS | 合法配置通过（4 设备编译）；缺失绑定/非法模板引用/非法 Profile 三类均结构化拒绝（4/1/1 项错误） |
@@ -24,7 +25,7 @@
 | F | R01-2 | 完整 Demo 库重复启动：零写入、不重复插入 | PASS | 双方言：重复启动 SKIPPED_NON_EMPTY（零设备/零点位/零规则写入，updated_at 不变），一致性仍 CONSISTENT_DEMO |
 | F | R01-3 | 非空库仅一台设备：不得补入其余 Demo 设备/规则/点位 | PASS | 双方言：非空库（1 台现场设备）→ SKIPPED_NON_EMPTY 零写入（设备/点位/规则均不补），既有规则与端点保持；一致性 MISMATCH |
 | F | R01-4 | 存在已发布/生效配置版本：不得装载 Demo 种子 | PASS | 双方言：存在 draft/生效配置版本 → SKIPPED_CONFIG_PRESENT 零写入；一致性检查 MISMATCH（提示使用 PLANT_CONFIG） |
-| F | R01-5 | 运行配置不一致的启动反例：拒绝以 Demo 模式运行（真实进程） | FAIL | 规则不一致必须拒绝启动（实际退出码 0） |
+| F | R01-5 | 运行配置不一致的启动反例：拒绝以 Demo 模式运行（真实进程） | PASS | 真实进程：空库正常初始化并优雅退出（0）；把 press01 规则改为现场版本后重启 → 非零退出 + 明确"Demo 运行配置不一致/规则版本不一致/请用 PLANT_CONFIG"，且不覆盖数据库 |
 | F | R01-6 | 正式 PLANT_CONFIG 入口不受影响（真实进程 + 既有业务链路） | PASS | 真实进程：PLANT_CONFIG=plant.poc.json 正常启动（已加载配置、无 Demo 种子）、4 设备/7 点位、业务能力目录 ≥12 项可用 |
 
 ## 结论摘要
