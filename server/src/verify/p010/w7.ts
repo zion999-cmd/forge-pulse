@@ -1095,6 +1095,75 @@ await scenario('4', 'W7-14', '幂等与并发：同键重放不重复写入；�
   }
 })
 
+await scenario('4', 'W7-15', '提交幂等（W7-R02）：服务端时间变化后重试仍 200 同 factId；同键异内容 409；跨用户不可复用', async () => {
+  await resetAll()
+  await seedIdentity(pgDb)
+  const h = await startApi(pgDb)
+  try {
+    const body = {
+      equipmentId: EQ,
+      kind: 'operating.state',
+      effectiveFrom: T,
+      effectiveTo: T + HOUR,
+      payload: { state: 'RUNNING' },
+      source: 'MANUAL',
+      sourceRef: 'manual:w7-r02',
+      reason: 'W7-R02 幂等',
+      // 注意：**不提供 at** —— 由服务端时间决定 recordedAt
+    }
+    const first = await http(h.base, '/api/v1/business/facts', { method: 'POST', token: tokens.get(RECORDER) as string, body: JSON.stringify(body) })
+    assertEq(first.status, 201, `首次 201（实际 ${first.status}: ${JSON.stringify(first.body?.error ?? {})}）`)
+    const factId = String(first.body.data.factId)
+    const recordedAtFirst = await pgDb.get<{ recorded_at_ms: number }>('SELECT recorded_at_ms FROM business_fact WHERE fact_id = ?', [factId])
+    const factsBefore = await countRows(pgDb, 'business_fact')
+    const auditsBefore = await countRows(pgDb, 'config_audit', "WHERE operation = 'business.fact.submit' AND result = 'success'")
+
+    // ① 服务端时间变化后重试（等待 >1ms 并显式传入不同 at 也会走同一路径）
+    await new Promise((resolve) => setTimeout(resolve, 15))
+    const retry = await http(h.base, '/api/v1/business/facts', { method: 'POST', token: tokens.get(RECORDER) as string, body: JSON.stringify(body) })
+    assertEq(retry.status, 200, `时间变化后重试必须 200（实际 ${retry.status}: ${JSON.stringify(retry.body?.error ?? {})}）`)
+    assertEq(retry.body.data.factId, factId, '重试必须返回同一 factId')
+    assertEq(retry.body.data.idempotentReplay, true, '必须标记幂等重放')
+    // 复用首次提交：不重新生成时间相关内容
+    const recordedAtAfter = await pgDb.get<{ recorded_at_ms: number }>('SELECT recorded_at_ms FROM business_fact WHERE fact_id = ?', [factId])
+    assertEq(Number(recordedAtAfter?.recorded_at_ms), Number(recordedAtFirst?.recorded_at_ms), '重试不得改写 recordedAt')
+    // ② 不新增事实与成功审计
+    assertEq(await countRows(pgDb, 'business_fact'), factsBefore, '重试不得新增事实')
+    assertEq(await countRows(pgDb, 'config_audit', "WHERE operation = 'business.fact.submit' AND result = 'success'"), auditsBefore, '重试不得新增成功审计')
+    // ③ 显式 at 变化也不得改变结论（同一业务内容）
+    const retryWithAt = await http(h.base, '/api/v1/business/facts', { method: 'POST', token: tokens.get(RECORDER) as string, body: JSON.stringify({ ...body, at: T + 5 * HOUR }) })
+    assertEq(retryWithAt.status, 200, '显式 at 变化重试仍 200')
+    assertEq(retryWithAt.body.data.factId, factId, '显式 at 变化重试仍返回同一 factId')
+    // ④ 同键异内容（**客户端显式提供同一幂等键** + 业务内容变化）→ 409
+    const fixedKey = 'w7-r02-fixed-key'
+    const keyed = await http(h.base, '/api/v1/business/facts', { method: 'POST', token: tokens.get(RECORDER) as string, body: JSON.stringify({ ...body, idempotencyKey: fixedKey }) })
+    assertEq(keyed.status, 201, '显式幂等键首次 201')
+    const factsAfterKeyed = await countRows(pgDb, 'business_fact')
+    const tampered = await http(h.base, '/api/v1/business/facts', {
+      method: 'POST',
+      token: tokens.get(RECORDER) as string,
+      body: JSON.stringify({ ...body, idempotencyKey: fixedKey, payload: { state: 'STOPPED' } }),
+    })
+    assertEq(tampered.status, 409, `同键异内容必须 409（实际 ${tampered.status}）`)
+    assertEq(tampered.body.error.details.businessCode, 'FACT_ENTRY_CONFLICT', '冲突业务码')
+    assertEq(await countRows(pgDb, 'business_fact'), factsAfterKeyed, '冲突不得新增事实')
+    // ⑤ 显式共享幂等键 + 他主体 → 拒绝（不得获取/复用他人事实）
+    const sharedKey = String(first.body.data.idempotencyKey)
+    const otherUser = await http(h.base, '/api/v1/business/facts', {
+      method: 'POST',
+      token: tokens.get(BOTH_ROLES) as string,
+      body: JSON.stringify({ ...body, idempotencyKey: sharedKey }),
+    })
+    assertEq(otherUser.status, 409, `他主体复用幂等键必须 409（实际 ${otherUser.status}）`)
+    assertEq(otherUser.body.error.details.businessCode, 'FACT_ENTRY_CONFLICT', '业务码')
+    assert(!JSON.stringify(otherUser.body).includes(factId), '不得向他主体泄露既有 factId')
+    assertEq(await countRows(pgDb, 'business_fact'), factsAfterKeyed, '他主体请求不得新增事实')
+    return '无 at 提交 → 201；服务端时间变化后（含显式 at 变化）重试 200 同 factId、recordedAt 不变、不新增事实/审计；同键异内容 409 FACT_ENTRY_CONFLICT；他主体共享幂等键 409 且不泄露 factId'
+  } finally {
+    await h.close()
+  }
+})
+
 /* ================================================================== */
 /* 三、交付判定（G1–G6 / V01–V14）                                     */
 /* ================================================================== */
@@ -1103,7 +1172,7 @@ interface VerdictRow { id: string; verdict: 'PASS' | 'BLOCKED' | 'DEFERRED' | 'N
 
 const verdicts: VerdictRow[] = [
   { id: 'G1 设备运营与工艺派生', verdict: 'PASS', evidence: 'W7-1（HTTP ingest → signal_event → cycle_record 派生，规则版本可追溯）' },
-  { id: 'G2 业务事实账本与修订链', verdict: 'PASS', evidence: 'W7-3 + W7-13 + W7-14（真实 HTTP 授权录入/确认/修订闭环；职责分离、幂等、CAS、无分叉、审计同事务）+ B2 18/18' },
+  { id: 'G2 业务事实账本与修订链', verdict: 'PASS', evidence: 'W7-3 + W7-13 + W7-14 + W7-15（真实 HTTP 授权录入/确认/修订闭环；职责分离、幂等重试、CAS、无分叉、审计同事务多）+ B2 18/18' },
   { id: 'G3 正式生产计数闭环', verdict: 'PASS', evidence: 'W7-2（候选→已批准映射→授权确认→production.count + claim + 审计，重复确认拒绝）' },
   { id: 'G4 OEE 评价与证据', verdict: 'PASS', evidence: 'W7-4 + W7-7（四态 readiness、证据集合、缺失/缺口/冲突不伪造）' },
   { id: 'G5 Replay（ORIGINAL/CURRENT）', verdict: 'PASS', evidence: 'W7-5 + W7-11（REPRODUCED / IRRECOVERABLE / CURRENT 追加 revision）' },
@@ -1112,7 +1181,7 @@ const verdicts: VerdictRow[] = [
   { id: 'V02 无 MES 闭环', verdict: 'PASS', evidence: 'W7-1/2/3/4/5/6（采集、录入、确认、评价、重放、能力全部经真实 HTTP 入口；无测试夹具直接写事实）' },
   { id: 'V03 候选不得直接计入产量', verdict: 'PASS', evidence: 'W7-8（未完成候选、DRAFT 映射均拒绝，零产量）' },
   { id: 'V04 产量需授权确认', verdict: 'PASS', evidence: 'W7-2 + W7-8（confirmer 主体 + 已批准映射）' },
-  { id: 'V05 授权人工业务录入', verdict: 'PASS', evidence: 'W7-3（录入 → 独立确认 → 查询）+ W7-13（伪造/越权/职责分离/产量旁路全拒绝）+ W7-14（幂等/并发/审计回滚）' },
+  { id: 'V05 授权人工业务录入', verdict: 'PASS', evidence: 'W7-3（录入 → 独立确认 → 查询）+ W7-13（伪造/越权/职责分离/产量旁路全拒绝）+ W7-14（幂等/并发/审计回滚）+ W7-15（时间变化后重试安全、同键异内容 409、跨用户不可复用）' },
   { id: 'V06 四态 readiness 不伪造', verdict: 'PASS', evidence: 'W7-7（缺输入/缺口/冲突均非 READY，value=null）' },
   { id: 'V07 评价证据可追溯', verdict: 'PASS', evidence: 'W7-4（identity/factSet 摘要 + 证据行 + 审计）' },
   { id: 'V08 Replay 不可恢复时必须失败', verdict: 'PASS', evidence: 'W7-11（IRRECOVERABLE + unrecoverable[]）' },
@@ -1183,6 +1252,12 @@ ${results.filter((r) => r.group === '1').map((r) => `| ${r.id} | ${r.name} | ${r
 | 编号 | 反例 | 结果 | 说明 |
 | --- | --- | --- | --- |
 ${results.filter((r) => r.group === '2').map((r) => `| ${r.id} | ${r.name} | ${r.ok ? 'PASS' : 'FAIL'} | ${r.detail.replace(/\|/g, '\\|')} |`).join('\n')}
+
+## 二之二、业务录入闭环与提交幂等（W7-R01 / W7-R02）
+
+| 编号 | 内容 | 结果 | 说明 |
+| --- | --- | --- | --- |
+${results.filter((r) => r.group === '4').map((r) => `| ${r.id} | ${r.name} | ${r.ok ? 'PASS' : 'FAIL'} | ${r.detail.replace(/\|/g, '\\|')} |`).join('\n')}
 
 ## 三、交付判定（G1–G6 / V01–V14）
 

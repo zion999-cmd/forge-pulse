@@ -583,6 +583,25 @@ export class BusinessFactRepository {
   /* ---------------- 确认目标解析（F03/F04，供 B3 确认/拒绝使用） ---------------- */
 
   /**
+   * **只读按幂等键读取（W7-R02）**：供业务录入判断"同键是否已有事实"。
+   *
+   * 只做读取与完整性校验（fail-closed），不参与写入判定；B2 内部写入仍以
+   * `UNIQUE(idempotency_key)` + 内容摘要比较为准（冻结规则未改）。
+   */
+  async readByIdempotencyKey(
+    db: SqlDatabase,
+    idempotencyKey: string,
+  ): Promise<{ ok: boolean; fact: BusinessFactEnvelope | null; contentDigest: string | null; rootFactId: string | null; issues: readonly FactStoreIssue[] }> {
+    const row = await this.selectByKey(db, idempotencyKey)
+    if (!row) return { ok: true, fact: null, contentDigest: null, rootFactId: null, issues: [] }
+    const verified = await this.verifyRow(db, row)
+    if (!verified.ok || verified.fact === null) {
+      return { ok: false, fact: null, contentDigest: null, rootFactId: row.root_fact_id, issues: verified.issues }
+    }
+    return { ok: true, fact: verified.fact, contentDigest: verified.contentDigest, rootFactId: verified.rootFactId, issues: [] }
+  }
+
+  /**
    * **只读单版本读取（W5-C Replay）**：按 `(factId, revision)` 精确读取并做完整性校验。
    *
    * 用途：R-C1 原始重放必须按**历史版本**恢复受检集合（不得用链尾冒充），

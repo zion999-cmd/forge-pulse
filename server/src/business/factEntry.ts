@@ -23,6 +23,7 @@ import {
 } from './factRepository'
 import { IdentityRepository, type TestGateRuntimeConfig } from './identity'
 import { BusinessAuditService } from './audit'
+import { canonicalStringify } from '../../../src/models/process/canonical'
 import type { BusinessFactEnvelope, DigestProvider, FactKind } from '../../../src/models/operations'
 
 /* ------------------------------------------------------------------ */
@@ -262,7 +263,7 @@ export class BusinessFactEntryService {
         })
         if (!decision.ok) return { rejected: true as const, code: 'FACT_ENTRY_AUTH_FAILED' as const, issues: decision.issues.map(toIssue) }
 
-        // ③ 幂等键：缺省由内容派生（同设备/类型/区间/载荷/录入人 → 同键 → 重投幂等）
+        // ③ 幂等键：只由**业务内容**派生（不含 `at`/recordedAt 等易变时间字段）
         const idempotencyKey =
           input.fact.idempotencyKey ??
           `fact:${this.sha(
@@ -272,9 +273,76 @@ export class BusinessFactEntryService {
               effectiveFrom: input.fact.effectiveFrom,
               effectiveTo: input.fact.effectiveTo,
               payload: input.fact.payload,
+              source: input.fact.source ?? 'MANUAL',
+              sourceRef: input.fact.sourceRef ?? `manual:${actor.subject}`,
+              reason: input.fact.reason,
+              evidenceRefs: [...(input.fact.evidenceRefs ?? [])],
               recordedBy: actor.subject,
             }),
           ).slice(0, 40)}`
+
+        // ③-b **重试幂等（W7-R02）**：同键已有事实时，按**业务内容**比对（忽略 recordedAt 等服务端时间）
+        //      · 内容一致 → 直接复用首次提交的事实（不重新生成时间相关内容、不新增事实/审计）；
+        //      · 内容不同 → 显式 409 冲突（不得误判为成功）；
+        //      · 属于其他主体 → 拒绝（禁止通过共享幂等键获取他人事实）。
+        const existing = await this.facts.readByIdempotencyKey(exec, idempotencyKey)
+        if (!existing.ok) {
+          return {
+            rejected: true as const,
+            code: 'FACT_ENTRY_CONFLICT' as const,
+            issues: existing.issues.map((issue) => ({ code: issue.code, path: issue.path, message: issue.message })),
+          }
+        }
+        if (existing.fact !== null) {
+          const prior = existing.fact as BusinessFactEnvelope
+          if (prior.recordedBy !== actor.subject) {
+            return {
+              rejected: true as const,
+              code: 'FACT_ENTRY_CONFLICT' as const,
+              issues: [
+                {
+                  code: 'FACT_ENTRY_CONFLICT',
+                  path: 'idempotencyKey',
+                  message: `幂等键 ${idempotencyKey} 已属于其他主体：不得复用他人事实`,
+                },
+              ],
+            }
+          }
+          const sameBusinessContent =
+            prior.kind === input.fact.kind &&
+            prior.equipmentId === input.fact.equipmentId &&
+            prior.effectiveFrom === input.fact.effectiveFrom &&
+            prior.effectiveTo === input.fact.effectiveTo &&
+            prior.source === (input.fact.source ?? 'MANUAL') &&
+            prior.sourceRef === (input.fact.sourceRef ?? `manual:${actor.subject}`) &&
+            prior.reason === input.fact.reason &&
+            JSON.stringify(prior.evidenceRefs) === JSON.stringify([...(input.fact.evidenceRefs ?? [])]) &&
+            canonicalStringify(prior.payload) === canonicalStringify(input.fact.payload)
+          if (!sameBusinessContent) {
+            return {
+              rejected: true as const,
+              code: 'FACT_ENTRY_CONFLICT' as const,
+              issues: [
+                {
+                  code: 'FACT_ENTRY_CONFLICT',
+                  path: 'idempotencyKey',
+                  message: `幂等键 ${idempotencyKey} 已用于不同业务内容（同键异内容必须拒绝，不得误判为成功）`,
+                },
+              ],
+            }
+          }
+          // 内容一致 → 复用首次提交（重试安全：即使服务端时间已变化）
+          const replayAudit = await this.existingAuditId(exec, prior.factId, operation)
+          return {
+            rejected: false as const,
+            fact: prior,
+            rootFactId: existing.rootFactId ?? prior.factId,
+            idempotentReplay: true,
+            auditId: replayAudit,
+            auditDegraded: false,
+          }
+        }
+
         const factId = `fact-${this.sha(`${idempotencyKey}#r1`).slice(0, 32)}`
         const fact: BusinessFactEnvelope = {
           factId,

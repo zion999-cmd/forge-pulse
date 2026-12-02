@@ -1,9 +1,9 @@
 # P010 W7 验证记录（全链路独立验证与阶段交付）
 
-- 执行时间：2026-12-02T08:11:33.915Z
+- 执行时间：2026-12-02T08:32:07.794Z
 - 命令：`npm run verify:p010.w7`
-- 结果：**14/14 通过，0 失败**
-- 环境：PG `forgepulse_test`（隔离 schema `w7_iso_62d3ef`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**；**无新增迁移**
+- 结果：**15/15 通过，0 失败**
+- 环境：PG `forgepulse_test`（隔离 schema `w7_iso_03d32b`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**；**无新增迁移**
 - 入口：真实 `createApiServer`（HTTP `/api/v1/ingest`、`/api/v1/business/*`、`/api/v1/capabilities/*`）+ 生产装配的服务对象
 - 护栏：只读探测 current_database() → 严格 `forgepulse_test` → 才建 schema/迁移（探测 1、建 schema 1、迁移 2）
 
@@ -28,12 +28,20 @@
 | W7-10 | 反例：同一周期跨窗口/跨映射不得重复计数；事务失败不留半成品/孤儿审计 | PASS | 跨窗口/跨映射重复确认均 CYCLE_CORRECTION_REQUIRED（1 产量/1 claim 不变）；审计注入失败 → 事实/claim 全回滚、无孤儿成功审计 |
 | W7-11 | 反例：历史损坏时重放必须指出不可恢复；Capability 不得写库或绕权限 | PASS | 历史损坏 → IRRECOVERABLE（含不可恢复项，历史评价不改写）；写能力 404；越权 result=null；业务事实/评价/claim 计数不变 |
 
+## 二之二、业务录入闭环与提交幂等（W7-R01 / W7-R02）
+
+| 编号 | 内容 | 结果 | 说明 |
+| --- | --- | --- | --- |
+| W7-13 | 录入拒绝：伪造身份/越权/跨设备/职责分离/绕过审批/正式产量旁路 | PASS | 未认证/无效凭据 401；伪造 recordedBy/confirmedBy/status/revision/replacesFactId 400；跨设备 403；production.count 旁路 400；录入人自确认 403（AUTH_DUTY_SEPARATION）；事实表仅 1 条 DRAFT |
+| W7-14 | 幂等与并发：同键重放不重复写入；并发修订不分叉；审计故障全回滚 | PASS | 同键重放 200 同 factId 且不重复写入/审计；已确认不可修订（409）；并发修订仅一个成功且链 revision 连续（无分叉）；审计故障全回滚且无孤儿成功审计 |
+| W7-15 | 提交幂等（W7-R02）：服务端时间变化后重试仍 200 同 factId；同键异内容 409；跨用户不可复用 | PASS | 无 at 提交 → 201；服务端时间变化后（含显式 at 变化）重试 200 同 factId、recordedAt 不变、不新增事实/审计；同键异内容 409 FACT_ENTRY_CONFLICT；他主体共享幂等键 409 且不泄露 factId |
+
 ## 三、交付判定（G1–G6 / V01–V14）
 
 | 项 | 判定 | 证据 |
 | --- | --- | --- |
 | G1 设备运营与工艺派生 | **PASS** | W7-1（HTTP ingest → signal_event → cycle_record 派生，规则版本可追溯） |
-| G2 业务事实账本与修订链 | **PASS** | W7-3 + W7-13 + W7-14（真实 HTTP 授权录入/确认/修订闭环；职责分离、幂等、CAS、无分叉、审计同事务）+ B2 18/18 |
+| G2 业务事实账本与修订链 | **PASS** | W7-3 + W7-13 + W7-14 + W7-15（真实 HTTP 授权录入/确认/修订闭环；职责分离、幂等重试、CAS、无分叉、审计同事务多）+ B2 18/18 |
 | G3 正式生产计数闭环 | **PASS** | W7-2（候选→已批准映射→授权确认→production.count + claim + 审计，重复确认拒绝） |
 | G4 OEE 评价与证据 | **PASS** | W7-4 + W7-7（四态 readiness、证据集合、缺失/缺口/冲突不伪造） |
 | G5 Replay（ORIGINAL/CURRENT） | **PASS** | W7-5 + W7-11（REPRODUCED / IRRECOVERABLE / CURRENT 追加 revision） |
@@ -42,7 +50,7 @@
 | V02 无 MES 闭环 | **PASS** | W7-1/2/3/4/5/6（采集、录入、确认、评价、重放、能力全部经真实 HTTP 入口；无测试夹具直接写事实） |
 | V03 候选不得直接计入产量 | **PASS** | W7-8（未完成候选、DRAFT 映射均拒绝，零产量） |
 | V04 产量需授权确认 | **PASS** | W7-2 + W7-8（confirmer 主体 + 已批准映射） |
-| V05 授权人工业务录入 | **PASS** | W7-3（录入 → 独立确认 → 查询）+ W7-13（伪造/越权/职责分离/产量旁路全拒绝）+ W7-14（幂等/并发/审计回滚） |
+| V05 授权人工业务录入 | **PASS** | W7-3（录入 → 独立确认 → 查询）+ W7-13（伪造/越权/职责分离/产量旁路全拒绝）+ W7-14（幂等/并发/审计回滚）+ W7-15（时间变化后重试安全、同键异内容 409、跨用户不可复用） |
 | V06 四态 readiness 不伪造 | **PASS** | W7-7（缺输入/缺口/冲突均非 READY，value=null） |
 | V07 评价证据可追溯 | **PASS** | W7-4（identity/factSet 摘要 + 证据行 + 审计） |
 | V08 Replay 不可恢复时必须失败 | **PASS** | W7-11（IRRECOVERABLE + unrecoverable[]） |

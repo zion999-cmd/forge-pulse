@@ -1,11 +1,11 @@
 # P010 W5-B7 验证记录（设备运营业务 HTTP API）
 
-- 执行时间：2026-12-02T08:08:47.512Z
+- 执行时间：2026-12-02T08:29:29.233Z
 - 命令：`npm run verify:p010.b7`
 - 结果：**15/15 通过，0 失败**
 - 范围：`server/src/api/business.ts`（业务能力路由/DTO/错误映射/能力清单）、`server/src/api/server.ts`（挂载；`ApiErrorCode` 扩展）
 - 端到端：真实 `createApiServer` 监听 127.0.0.1:0，HTTP 调用与**直接调用业务服务**结果比对
-- 数据库：PG `forgepulse_test`（隔离 schema `b7_iso_562ff9`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**
+- 数据库：PG `forgepulse_test`（隔离 schema `b7_iso_f44e28`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**
 - 入口护栏：只读探测 current_database() → 严格 `forgepulse_test` → 才建 schema/迁移（探测 1、建 schema 1、迁移 2）
 
 ## 能力清单（Dashboard / 未来 Copilot 共用契约）
