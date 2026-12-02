@@ -555,22 +555,35 @@ await scenario('D', 'W1-9', 'HTTP：校验/草稿/版本查询按权限工作；
     const detail = await call(`/api/v1/config/versions/${encodeURIComponent(configVersionId)}`, { token: tokens.get(APPROVER) as string })
     assertEq(detail.status, 200, '版本详情 200')
     assertEq(detail.body.data.version.status, 'draft', '详情状态 draft')
-    // ⑦ W2 路径必须 409（W1 不实现）
+    // ⑦ W2 路径（P011 W2 放行后）：必须要求认证，且**不得**再返回"未实现"业务码
     for (const action of ['activate', 'rollback', 'approve', 'simulate']) {
-      const res = await call(`/api/v1/config/versions/${encodeURIComponent(configVersionId)}/${action}`, { method: 'POST', token: tokens.get(APPROVER) as string, body: '{}' })
-      assertEq(res.status, 409, `${action} 必须 409（实际 ${res.status}）`)
-      assertEq(res.body.error.details.businessCode, 'CONFIG_W2_NOT_IMPLEMENTED', `${action} 业务码`)
+      const anonymous = await call(`/api/v1/config/versions/${encodeURIComponent(configVersionId)}/${action}`, { method: 'POST', body: '{}' })
+      assertEq(anonymous.status, 401, `${action} 未认证必须 401（实际 ${anonymous.status}）`)
+      const res = await call(`/api/v1/config/versions/${encodeURIComponent(configVersionId)}/${action}`, {
+        method: 'POST',
+        token: tokens.get(APPROVER) as string,
+        body: '{}',
+      })
+      assert(
+        res.body?.error?.details?.businessCode !== 'CONFIG_W2_NOT_IMPLEMENTED',
+        `${action} 已由 W2 实现，不得再返回 CONFIG_W2_NOT_IMPLEMENTED`,
+      )
+      // 缺参数/状态不允许 → 4xx 或 409；关键是不能"静默成功"
+      assert(res.status >= 400, `${action} 缺参数必须被拒绝（实际 ${res.status}）`)
     }
+    // ⑦-b 草稿基线与运行态仍然隔离：草稿未生效前不得出现 active 版本
+    const activeCount = await pgDb.get<{ c: number }>("SELECT COUNT(*) AS c FROM config_version WHERE status = 'active'")
+    assertEq(Number(activeCount?.c ?? 0), 0, 'W1 草稿不得产生生效版本')
     // ⑧ 运行态未被改写（草稿只写 config_version）
     const equipmentCount = await pgDb.get<{ c: number }>('SELECT COUNT(*) AS c FROM equipment')
     assertEq(Number(equipmentCount?.c ?? 0), 5, '设备行数不变（种子 5 台夹具设备）')
   } finally {
     await api.close()
   }
-  return 'HTTP：validate 200（4 设备编译）；草稿 401/403/400/201；版本列表与详情 200（draft）；activate/rollback/approve/simulate 全部 409 CONFIG_W2_NOT_IMPLEMENTED；运行态未改写'
+  return 'HTTP：validate 200（4 设备编译）；草稿 401/403/400/201；版本列表与详情 200（draft）；W2 路径未认证 401 且不再是"未实现"（W2 已放行，见 verify:p011.w2）；草稿未产生 active 版本、运行态未改写'
 })
 
-await scenario('D', 'W1-10', '配置工作台页面存在且只调用 W1 API（无生效/回滚/仿真入口、无 Mock 数据源）', async () => {
+await scenario('D', 'W1-10', '配置工作台页面：W1 能力在 + W2 能力经独立服务（无 Mock 数据源）', async () => {
   const page = readFileSync(resolve(ROOT, 'src/pages/ConfigWorkbench/index.tsx'), 'utf8')
   const client = readFileSync(resolve(ROOT, 'src/services/configApi.ts'), 'utf8')
   for (const token of ['validateConfig', 'saveDraft', 'listVersions', 'getVersion']) {
@@ -585,11 +598,13 @@ await scenario('D', 'W1-10', '配置工作台页面存在且只调用 W1 API（�
   // 路由与导航登记
   assert(readFileSync(resolve(ROOT, 'src/app/App.tsx'), 'utf8').includes('/config'), '路由必须登记 /config')
   assert(readFileSync(resolve(ROOT, 'src/components/AppShell.tsx'), 'utf8').includes("'/config'"), '导航必须登记配置工作台')
-  // 服务端：草稿服务不得暴露 activate/rollback
+  // 服务端：草稿服务**仍然**不得实现 W2 方法（W2 在独立服务 release.ts/simulate.ts 中）
   const service = readFileSync(resolve(ROOT, 'server/src/config/workbench.ts'), 'utf8')
-  assert(!/async (activate|rollback|simulate)\(/.test(service), '工作台服务不得实现 W2 方法')
+  assert(!/async (activate|rollback|simulate)\(/.test(service), '草稿服务不得实现 W2 方法（W2 独立服务）')
   assert(service.includes('config.draft'), '必须写 config.draft 审计')
-  return '页面调用 4 个 W1 API；客户端/服务端均无 activate/rollback/approve/simulate；展示未现场验证；路由与导航已登记'
+  const release = readFileSync(resolve(ROOT, 'server/src/config/release.ts'), 'utf8')
+  assert(/async activate\(|async rollback\(|async approve\(/.test(release), 'W2 受控发布服务必须独立存在')
+  return '页面调用 4 个 W1 API + W2 受控发布面板（显式标注）；草稿服务仍无 W2 方法（W2 独立服务 release.ts）；展示未现场验证与 Collector 需重载；路由与导航已登记'
 })
 
 /* ================================================================== */

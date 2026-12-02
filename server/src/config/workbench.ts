@@ -329,10 +329,35 @@ export class ConfigWorkbenchService {
         const now = input.at
         const id = `cv-plant-draft-${newId('wb')}`
         await tx.run(
-          `INSERT INTO config_version (config_version_id, kind, version, status, payload, issues, created_at_ms, activated_at_ms, note)
-           VALUES (?,?,?,?,?,?,?,?,?)`,
-          [id, 'plant', input.config.configVersion, 'draft', JSON.stringify(input.config), JSON.stringify(validation.issues), now, null, input.note],
+          `INSERT INTO config_version (config_version_id, kind, version, status, payload, issues, created_at_ms, activated_at_ms, note,
+             submitted_by, content_digest, data_source_mode, field_verified, origin, process_profile_json)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          [
+            id,
+            'plant',
+            input.config.configVersion,
+            'draft',
+            JSON.stringify(input.config),
+            JSON.stringify(validation.issues),
+            now,
+            null,
+            input.note,
+            // P011 W2：提交者由 B3 认证主体写入（审批时据此做职责分离，不信任客户端声明）
+            actor.subject,
+            contentDigest,
+            validation.dataSource.mode,
+            tx.dialect === 'postgres' ? validation.dataSource.fieldVerified : (validation.dataSource.fieldVerified ? 1 : 0),
+            'submit',
+            input.processProfile === undefined ? null : JSON.stringify(input.processProfile),
+          ],
         )
+        // P011 W2：作用域投影（逐设备），供生效区间重叠校验（无 FK：与 config_version 同事务写入）
+        for (const equipmentId of equipmentIds) {
+          await tx.run(
+            'INSERT INTO config_version_scope (config_version_id, equipment_id) VALUES (?,?) ON CONFLICT DO NOTHING',
+            [id, equipmentId],
+          )
+        }
         // 审计与草稿写入同一事务：审计失败 → 草稿回滚
         await new ConfigAuditRepository(tx).record({
           auditId: newId('audit'),

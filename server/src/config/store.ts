@@ -13,7 +13,7 @@ import { inc, METRIC } from '../observability/metrics'
  */
 
 export type ConfigKind = 'plant' | 'collector' | 'rules'
-export type ConfigStatus = 'draft' | 'active' | 'archived' | 'rejected'
+export type ConfigStatus = 'draft' | 'approved' | 'active' | 'archived' | 'rejected'
 
 export interface ConfigVersionRecord {
   configVersionId: string

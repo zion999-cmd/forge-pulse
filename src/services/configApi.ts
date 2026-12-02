@@ -1,8 +1,8 @@
 /**
  * P011 W1 · 配置工作台 API 客户端
  *
- * 只做 HTTP 调用（**不自造校验/编译/生效逻辑**）；权限/审计/校验全部在服务端。
- * 明确不含 activate/rollback/approve/simulate 调用（属 W2）。
+ * 只做 HTTP 调用（**不自造校验/编译/生效/仿真逻辑**）；权限/审计/校验/区间/摘要判定全部在服务端。
+ * W1：validate / drafts / versions；W2：simulate / approve / activate / rollback / runtime。
  */
 
 /**
@@ -58,7 +58,7 @@ async function call<T>(path: string, init: RequestInit & { token?: string } = {}
 
 export async function validateConfig(config: unknown, token?: string): Promise<{ status: number } & ValidateResponse> {
   const result = await call<ValidateResponse>('/api/v1/config/validate', { method: 'POST', body: JSON.stringify({ config }), token })
-  return { status: result.status, ...result.body }
+  return { ...result.body, status: result.status }
 }
 
 export async function saveDraft(input: {
@@ -72,7 +72,7 @@ export async function saveDraft(input: {
     token: input.token,
     body: JSON.stringify({ config: input.config, note: input.note, baseActiveConfigVersionId: input.baseActiveConfigVersionId }),
   })
-  return { status: result.status, ...result.body }
+  return { ...result.body, status: result.status }
 }
 
 export async function listVersions(token: string, kind = 'plant'): Promise<{ status: number; versions: ConfigVersionDto[] }> {
@@ -83,4 +83,108 @@ export async function listVersions(token: string, kind = 'plant'): Promise<{ sta
 export async function getVersion(configVersionId: string, token: string): Promise<{ status: number; version?: ConfigVersionDto & { payload?: unknown } }> {
   const result = await call<{ version: ConfigVersionDto & { payload?: unknown } }>(`/api/v1/config/versions/${encodeURIComponent(configVersionId)}`, { token })
   return { status: result.status, version: result.body.version }
+}
+
+
+/* ------------------------------------------------------------------ */
+/* P011 W2：受控发布（审批 / 生效 / 回滚 / 仿真 / 运行状态）           */
+/* ------------------------------------------------------------------ */
+
+export interface ConfigRuntimeDto {
+  source: string
+  configVersionId: string | null
+  version: string | null
+  contentDigest: string | null
+  approval: string
+  dataSource: { mode: string; fieldVerified: boolean; basis: string } | null
+  effectiveFromMs: number | null
+  effectiveToMs: number | null
+  appliedAtMs: number | null
+  pendingEffectiveAtMs: number | null
+  equipmentIds: string[]
+  collector: { status: string; artifactPath?: string | null; artifactDigest?: string | null; reloadCommand?: string | null; message?: string }
+  ruleVersions: { equipmentId: string; ruleVersion: string }[]
+}
+
+export async function describeRuntime(token: string): Promise<{ status: number; runtime?: ConfigRuntimeDto; error?: { message?: string } }> {
+  const result = await call<{ runtime: ConfigRuntimeDto }>('/api/v1/config/runtime', { token })
+  return { status: result.status, runtime: result.body.runtime, error: result.body.error }
+}
+
+export interface ReleaseResponse {
+  status: number
+  ok?: boolean
+  version?: ConfigVersionDto & { approvedBy?: string | null; approvedAtMs?: number | null; effectiveFromMs?: number | null; effectiveToMs?: number | null }
+  runtime?: { status: string; message: string; collector: { status: string; artifactPath?: string | null; reloadCommand?: string | null } }
+  warnings?: string[]
+  code?: string
+  error?: { message?: string }
+}
+
+export async function simulateVersion(input: {
+  configVersionId: string
+  fromMs: number
+  toMs: number
+  token: string
+}): Promise<{ status: number; simulation?: Record<string, unknown>; error?: { message?: string } }> {
+  const result = await call<{ simulation: Record<string, unknown> }>(
+    `/api/v1/config/versions/${encodeURIComponent(input.configVersionId)}/simulate`,
+    { method: 'POST', token: input.token, body: JSON.stringify({ fromMs: input.fromMs, toMs: input.toMs }) },
+  )
+  return { status: result.status, simulation: result.body.simulation, error: result.body.error }
+}
+
+export async function approveVersion(input: {
+  configVersionId: string
+  expectedContentDigest: string
+  effectiveFromMs: number
+  effectiveToMs: number | null
+  token: string
+}): Promise<ReleaseResponse> {
+  const result = await call<ReleaseResponse>(`/api/v1/config/versions/${encodeURIComponent(input.configVersionId)}/approve`, {
+    method: 'POST',
+    token: input.token,
+    body: JSON.stringify({
+      expectedContentDigest: input.expectedContentDigest,
+      effectiveFromMs: input.effectiveFromMs,
+      effectiveToMs: input.effectiveToMs,
+    }),
+  })
+  return { ...result.body, status: result.status }
+}
+
+export async function activateVersion(input: {
+  configVersionId: string
+  expectedContentDigest: string
+  expectedActiveConfigVersionId: string | null
+  effectiveFromMs?: number
+  token: string
+}): Promise<ReleaseResponse> {
+  const result = await call<ReleaseResponse>(`/api/v1/config/versions/${encodeURIComponent(input.configVersionId)}/activate`, {
+    method: 'POST',
+    token: input.token,
+    body: JSON.stringify({
+      expectedContentDigest: input.expectedContentDigest,
+      expectedActiveConfigVersionId: input.expectedActiveConfigVersionId,
+      ...(input.effectiveFromMs === undefined ? {} : { effectiveFromMs: input.effectiveFromMs }),
+    }),
+  })
+  return { ...result.body, status: result.status }
+}
+
+export async function rollbackToVersion(input: {
+  configVersionId: string
+  expectedContentDigest: string
+  expectedActiveConfigVersionId: string | null
+  token: string
+}): Promise<ReleaseResponse> {
+  const result = await call<ReleaseResponse>(`/api/v1/config/versions/${encodeURIComponent(input.configVersionId)}/rollback`, {
+    method: 'POST',
+    token: input.token,
+    body: JSON.stringify({
+      expectedContentDigest: input.expectedContentDigest,
+      expectedActiveConfigVersionId: input.expectedActiveConfigVersionId,
+    }),
+  })
+  return { ...result.body, status: result.status }
 }

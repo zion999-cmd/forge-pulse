@@ -24,6 +24,11 @@ import { MetricReplayService } from '../business/metricReplay'
 import { CapabilityGateway } from '../capabilities/gateway'
 import { BusinessFactEntryService } from '../business/factEntry'
 import { ConfigWorkbenchService } from '../config/workbench'
+import { ConfigReleaseService } from '../config/release'
+import { ConfigSimulationService } from '../config/simulate'
+import { PolicyReleaseService } from '../business/policyRelease'
+import { ConfigRuntimeController, writeCollectorRuntimeArtifact, type RuntimeHost } from '../config/runtime'
+import { compilePlant } from '../../../src/models/domain/plantConfig'
 
 /**
  * 后端服务入口。
@@ -55,7 +60,32 @@ const repo = new Repository(db)
  *      · PostgreSQL（正式运行）→ **拒绝启动**，除非显式声明演示模式 FORGEPULSE_DEMO=1。
  *    生产库自动加载 4 台演示设备会造成"假数据入库"，因此必须显式配置。
  */
-if (db.dialect === 'postgres' && !plantConfigPath && process.env.FORGEPULSE_DEMO !== '1') {
+/**
+ * P011 W2：**启动恢复优先看库内生效的配置版本**。
+ *
+ * 顺序：① 库内存在按显式时刻生效的 `plant` 配置版本 → 以它作为运行配置（重启后仍识别正确版本）；
+ *       ② 显式 `PLANT_CONFIG` 配置包（引导/测试用）；③ 演示/POC 路径（W1-R01 前置检查）。
+ */
+const restoredRow = await db.get<Record<string, unknown>>(
+  `SELECT config_version_id, version, payload, content_digest, approved_by, approved_at_ms, effective_from_ms, effective_to_ms, data_source_mode, field_verified
+     FROM config_version
+    WHERE kind = 'plant' AND status = 'active'
+      AND effective_from_ms IS NOT NULL AND effective_from_ms <= ?
+      AND (effective_to_ms IS NULL OR effective_to_ms > ?)
+    ORDER BY effective_from_ms DESC LIMIT 1`,
+  [Date.now(), Date.now()],
+)
+const pendingRow = restoredRow
+  ? undefined
+  : await db.get<Record<string, unknown>>(
+      `SELECT config_version_id, effective_from_ms FROM config_version
+        WHERE kind = 'plant' AND status = 'active' AND effective_from_ms IS NOT NULL AND effective_from_ms > ?
+        ORDER BY effective_from_ms ASC LIMIT 1`,
+      [Date.now()],
+    )
+const restoredPlant = restoredRow ? (JSON.parse(String(restoredRow.payload)) as import('../../../src/models/domain/plantConfig').PlantConfig) : null
+
+if (db.dialect === 'postgres' && !plantConfigPath && !restoredPlant && process.env.FORGEPULSE_DEMO !== '1') {
   console.error(
     '[forge-pulse] 拒绝启动：PostgreSQL 正式运行必须显式提供 PLANT_CONFIG（正式设备配置）。\n' +
       '  如确需在该库运行演示数据，请显式设置 FORGEPULSE_DEMO=1。',
@@ -70,7 +100,20 @@ let configs
 let timelines: Record<string, import('../../../src/models/domain/plantConfig').RuleTimelineEntry[]> = {}
 let replaySnapshot: ReturnType<typeof buildConfigSnapshot> = []
 let replayConfigVersionId: string | null = null
-if (plantConfigPath) {
+if (restoredPlant && restoredRow) {
+  const compiled = compilePlant(restoredPlant, { at: Date.now() }) as { equipment: import('../../../src/models/domain/plantConfig').CompiledEquipment[] }
+  await new PlantRepository(db).applyPlantConfig(restoredPlant, Date.now())
+  configs = compiled.equipment.map((entry) => entry.config)
+  timelines = Object.fromEntries(compiled.equipment.map((entry) => [entry.config.id, entry.ruleTimeline]))
+  replaySnapshot = buildConfigSnapshot(compiled.equipment)
+  replayConfigVersionId = String(restoredRow.config_version_id)
+  await repo.upsertEquipment(configs, Date.now())
+  console.log(
+    `[forge-pulse] 已从数据库恢复生效配置 ${String(restoredRow.version)}（${String(restoredRow.config_version_id)}）：` +
+      `设备 ${configs.length} 台；生效区间 [${String(restoredRow.effective_from_ms)}, ${restoredRow.effective_to_ms ?? '∞'})；` +
+      `审批 ${restoredRow.approved_by === null ? 'LEGACY_UNVERIFIED（历史行，无审批证据）' : String(restoredRow.approved_by)}`,
+  )
+} else if (plantConfigPath) {
   let loaded
   try {
     loaded = loadPlant(plantConfigPath, Date.now())
@@ -229,6 +272,50 @@ const metricService = new MetricEvaluationService({
   audit: businessAudit,
   digest: businessDigest,
 })
+/* ------------------------------------------------------------------ */
+/* P011 W2：受控发布的运行宿主（内存交换 + Collector 运行配置投影）    */
+/* ------------------------------------------------------------------ */
+const runtimeHost: RuntimeHost = {
+  swapRuntime(input) {
+    // 同一数组对象被 HTTP 层与 IngestionService 共享 → 原位替换即可整体生效（原子交换）
+    configs.splice(0, configs.length, ...input.configs)
+    service.setRuntimeConfig(configs, input.timelines)
+    replaySnapshot = input.replaySnapshot as ReturnType<typeof buildConfigSnapshot>
+    replayConfigVersionId = input.replayConfigVersionId
+  },
+  writeCollectorArtifact(input) {
+    return writeCollectorRuntimeArtifact(input.plant, {
+      configVersionId: input.configVersionId,
+      contentDigest: input.contentDigest,
+    })
+  },
+}
+const runtimeController = new ConfigRuntimeController({ host: runtimeHost })
+if (restoredRow) {
+  runtimeController.markRestored({
+    configVersionId: String(restoredRow.config_version_id),
+    version: String(restoredRow.version),
+    contentDigest: restoredRow.content_digest == null ? null : String(restoredRow.content_digest),
+    approval: restoredRow.approved_by === null ? 'LEGACY_UNVERIFIED' : 'SIGNED',
+    dataSource: restoredPlant
+      ? {
+          mode: (restoredRow.data_source_mode ?? restoredPlant.dataSource?.mode ?? 'SIMULATION') as 'SIMULATION' | 'FIELD',
+          fieldVerified: restoredRow.field_verified === true || Number(restoredRow.field_verified) === 1,
+          basis: restoredPlant.dataSource?.basis ?? 'P011 W2 从 config_version 恢复（库内生效版本）',
+        }
+      : null,
+    effectiveFromMs: restoredRow.effective_from_ms == null ? null : Number(restoredRow.effective_from_ms),
+    effectiveToMs: restoredRow.effective_to_ms == null ? null : Number(restoredRow.effective_to_ms),
+    configs,
+    collector: { status: 'NOT_APPLICABLE', message: '启动恢复：Collector 使用其启动参数中的配置（运行配置投影见 /api/v1/config/runtime）' },
+  })
+} else if (pendingRow) {
+  runtimeController.notePendingEffective(Number(pendingRow.effective_from_ms))
+  console.log(
+    `[forge-pulse] 存在尚未到生效时刻的配置版本 ${String(pendingRow.config_version_id)}（起点 ${String(pendingRow.effective_from_ms)}）：运行配置保持不变`,
+  )
+}
+
 const business = {
   db,
   identity: businessIdentity,
@@ -244,6 +331,10 @@ const business = {
   metrics: metricService,
   factEntry: new BusinessFactEntryService({ facts: businessFacts, identity: businessIdentity, audit: businessAudit, digest: businessDigest }),
   configWorkbench: new ConfigWorkbenchService({ identity: businessIdentity }),
+  configRelease: new ConfigReleaseService(runtimeController, { identity: businessIdentity }),
+  configSimulation: new ConfigSimulationService({ identity: businessIdentity }),
+  configRuntime: runtimeController,
+  policyRelease: new PolicyReleaseService({ identity: businessIdentity, audit: businessAudit, facts: businessFacts }),
   capabilityGateway: new CapabilityGateway({
     db,
     identity: businessIdentity,
@@ -288,7 +379,11 @@ console.log(`[forge-pulse] 写入接口：${ingestToken ? '已启用（Bearer To
 console.log('[forge-pulse] 业务能力：/api/v1/business/capabilities（只读视图需 fact.read，正式确认需 cycle.confirm，OEE 评价需 metric.persist）')
 console.log('[forge-pulse] AI-Ready 只读能力：GET /api/v1/capabilities 发现，POST /api/v1/capabilities/<id>:invoke 调用（READ_ONLY）')
 console.log('[forge-pulse] 业务录入：POST /api/v1/business/facts（DRAFT）、/facts/<id>/{revise,confirm,reject}、GET /equipment/<id>/facts')
-console.log('[forge-pulse] 配置工作台：POST /api/v1/config/validate、POST /api/v1/config/drafts、GET /api/v1/config/versions[/:id]（草稿不含 activate/rollback）')
+console.log('[forge-pulse] 配置工作台：POST /api/v1/config/validate、POST /api/v1/config/drafts、GET /api/v1/config/versions[/:id]')
+console.log(
+  '[forge-pulse] 配置受控发布（W2）：POST /api/v1/config/versions/<id>/{simulate,approve,activate,rollback}、GET /api/v1/config/runtime' +
+    `（当前运行配置来源=${runtimeController.describe().source}）`,
+)
 
 let shuttingDown = false
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {

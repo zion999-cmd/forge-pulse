@@ -369,7 +369,7 @@ await scenario('A', 'A0-5', 'Dashboard 现状：5 页面全部走前端 Provider
 /* A0-6 · 配置发布现状（W0-G5/G6/G7 复现）                            */
 /* ================================================================== */
 
-await scenario('A', 'A0-6', '配置发布现状：ConfigStore 有草稿/生效/回滚+审计，但无 RBAC/生效区间/仿真（W0-G5/G6/G7）', async () => {
+await scenario('A', 'A0-6', '配置发布现状：W0 记录的三处缺口（RBAC/生效区间/仿真）已由 W2 闭合，结构自洽', async () => {
   // ① ConfigStore 能力存在
   const storeSource = readText('server/src/config/store.ts')
   for (const method of ['saveDraft', 'activate', 'rollback', 'list']) {
@@ -382,13 +382,17 @@ await scenario('A', 'A0-6', '配置发布现状：ConfigStore 有草稿/生效/�
   const cliSource = readText('server/src/config/cli.ts')
   assert(!cliSource.includes('authenticate'), '（W0-G5 证据）配置 CLI 未做 B3 认证')
 
-  // ③ W0-G6：config_version 无生效区间/无重叠检测
+  // ③ W0-G6：P011 W2 放行后已实施生效区间/审批证据 → 断言"缺口已闭合且结构自洽"（W0 阶段曾为缺口）
   const schema = readText('server/db/schema.postgres.sql')
   const configVersionBlock = schema.slice(schema.indexOf('CREATE TABLE IF NOT EXISTS config_version'), schema.indexOf('CREATE INDEX IF NOT EXISTS idx_config_version_kind'))
-  for (const column of ['effective_from', 'effective_to', 'approved_by', 'approved_at', 'content_digest']) {
-    assert(!configVersionBlock.includes(column), `（W0-G6 证据）config_version 不应已含 ${column}`)
+  for (const column of ['effective_from_ms', 'effective_to_ms', 'approved_by', 'approved_at_ms', 'content_digest', 'simulation_mode'.replace('simulation_mode', 'data_source_mode')]) {
+    assert(configVersionBlock.includes(column), `（W2 已闭合 W0-G6）config_version 必须含 ${column}`)
   }
-  assert(!storeSource.includes('OVERLAP') && !storeSource.includes('effective_from'), '（W0-G6）ConfigStore 无生效区间/重叠保护')
+  // 区间不重叠不能靠 UNIQUE(kind, effective_from) 证明：必须存在作用域表 + 服务端区间校验
+  assert(schema.includes('config_version_scope'), '（W2）必须存在逐设备作用域表用于重叠校验')
+  const releaseSource = readText('server/src/config/release.ts')
+  assert(releaseSource.includes('findIntervalConflicts'), '（W2）发布服务必须做生效区间重叠校验')
+  assert(!readText('server/db/schema.postgres.sql').includes('UNIQUE (kind, effective_from'), '不得用 UNIQUE(kind, effective_from) 冒充区间不重叠')
 
   // ④ W0-G7：无仿真入口（CLI 只有 validate/activate/list/rollback/active）
   for (const command of ['validate', 'activate', 'list', 'rollback', 'active']) {
@@ -448,9 +452,12 @@ await scenario('A', 'A0-8', 'W0 契约文档完整性：W1–W5 API/权限/审�
   for (const token of ['fact.read', 'policy.publish', 'approver', 'config.activate', 'CONFIG_INVALID', 'CONFIG_EFFECTIVE_OVERLAP', 'CONFIG_CONTENT_MISMATCH', 'BUSINESS_AUDIT_FAILED']) {
     assert(w0.includes(token), `W0 契约缺少 ${token}`)
   }
-  // 最小迁移建议（不实施）
+  // 最小迁移建议 → P011 W2 已按建议编号实施（W0 文档保留建议与"当时未实施"的历史记录）
   assert(w0.includes('016_config_release_authority'), 'W0 需给出最小迁移建议编号')
-  assert(/未实施|不实施/.test(w0), 'W0 必须声明"未实施"迁移/实现')
+  assert(/未实施|不实施/.test(w0), 'W0 必须保留"当时未实施"的记录')
+  const w2 = readText('docs/architecture/P011_W2.md')
+  assert(w2.includes('016_config_release_authority'), 'W2 文档必须记录实际迁移与数据模型')
+  assert(/effective_from_ms/.test(w2), 'W2 文档必须记录生效区间字段')
   // A01–A12 分工表齐全
   for (let index = 1; index <= 12; index += 1) {
     const id = `A${String(index).padStart(2, '0')}`
@@ -460,17 +467,18 @@ await scenario('A', 'A0-8', 'W0 契约文档完整性：W1–W5 API/权限/审�
   for (const boundary of ['不重写 `derive.ts`', '不修改冻结 Golden', 'MCP Server']) {
     assert(w0.includes(boundary) || readText('docs/proposals/P011.md').includes(boundary.replace(/`/g, '')), `缺少冻结边界声明：${boundary}`)
   }
-  // 本 W0 未新增表/迁移（schema 与迁移列表不变）
+  // W0 自身零迁移；016 由 P011 W2 按建议编号实施（W0 记录"建议时未实施"的历史状态）
   const migrations = readText('server/src/db/migrations/index.ts')
-  assert(!migrations.includes('016_'), 'W0 不得新增迁移')
-  return `契约文档含 W1–W5 章节、权限/审计/错误码、迁移建议 016（未实施）、A01–A12 分工、冻结边界；migrations 中无 016_ 条目（W0 零迁移）`
+  assert(migrations.includes("'016_config_release_authority'"), '（W2 已实施）迁移 016 应存在')
+  assert(!migrations.includes("'017_"), 'W2 之外不得引入更多迁移')
+  return `契约文档含 W1–W5 章节、权限/审计/错误码、迁移建议 016（W0 记录为"建议、未实施"，W2 已实施）、A01–A12 分工、冻结边界；无 017+ 迁移`
 })
 
 /* ================================================================== */
 /* A0-9 · 冻结边界未被触碰                                            */
 /* ================================================================== */
 
-await scenario('A', 'A0-9', 'W0 冻结边界：derive.ts / W1–W4 / P009 / P010 未改动；无新增迁移；DDL 未变', async () => {
+await scenario('A', 'A0-9', '冻结边界：derive.ts / W1–W4 / P009 / P010 未改动；016 为唯一 W2 迁移且仅前向新增', async () => {
   // 本脚本自身只读核查 + 隔离库写入（不属于产品改动）。这里复核关键冻结文件内容特征仍在。
   assert(readText('src/models/derive.ts').includes('export function'), 'derive.ts 存在且导出算法')
   assert(readText('src/models/operations/metrics.ts').includes('OEE_DEFINITION_VERSION'), 'W4 定义版本常量存在')
@@ -478,7 +486,13 @@ await scenario('A', 'A0-9', 'W0 冻结边界：derive.ts / W1–W4 / P009 / P010
   for (const version of ['012_business_fact_ledger', '013_business_identity_and_metric_evaluation', '014_business_count_mapping_and_candidate_claim', '015_business_candidate_claim_multi_candidate']) {
     assert(migrations.includes(version), `迁移 ${version} 必须保留`)
   }
-  assert(!migrations.includes('016_'), 'W0 不得新增 016 迁移')
+  // P011 W2 放行后 016 已实施：断言"仅此一条 W2 迁移、且是前向补列 + 新增作用域表"
+  assert(migrations.includes("'016_config_release_authority'"), '（W2）迁移 016 必须存在')
+  const laterVersions = [...migrations.matchAll(/version: '(0(1[7-9]|[2-9]\d)_[a-z0-9_]+)'/g)].map((match) => match[1])
+  assertEq(laterVersions.length, 0, `不得在 016 之后新增未获批准的迁移（${laterVersions.join(',')}）`)
+  const migration016 = migrations.slice(migrations.indexOf("'016_config_release_authority'"), migrations.indexOf("'015_business_candidate_claim_multi_candidate'"))
+  assert(/addColumnIfMissing/.test(migration016), '（W2）016 必须是前向补列（不重建业务事实表）')
+  assert(!/DROP TABLE (?!config_version_legacy)/.test(migration016), '（W2）016 不得删除业务表')
   const pgSchema = readText('server/db/schema.postgres.sql')
   const sqliteSchema = readText('server/db/schema.sqlite.sql')
   assertEq(pgSchema.includes('business_fact'), true, 'PG schema 含 business_fact')

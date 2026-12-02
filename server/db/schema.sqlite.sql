@@ -501,13 +501,35 @@ CREATE TABLE IF NOT EXISTS config_version (
   config_version_id TEXT PRIMARY KEY,
   kind              TEXT NOT NULL,
   version           TEXT NOT NULL,
-  status            TEXT NOT NULL CHECK (status IN ('draft', 'active', 'archived', 'rejected')),
+  status            TEXT NOT NULL CHECK (status IN ('draft', 'approved', 'active', 'archived', 'rejected')),
   payload           TEXT NOT NULL,
   issues            TEXT NOT NULL DEFAULT '[]',
   created_at_ms     INTEGER NOT NULL,
   activated_at_ms   INTEGER,
-  note              TEXT NOT NULL DEFAULT ''
+  note              TEXT NOT NULL DEFAULT '',
+  submitted_by                   TEXT,
+  approved_by                    TEXT,
+  approved_at_ms                 INTEGER,
+  approved_digest                TEXT,
+  content_digest                 TEXT,
+  effective_from_ms              INTEGER,
+  effective_to_ms                INTEGER,
+  data_source_mode               TEXT,
+  field_verified                 INTEGER,
+  activated_by                   TEXT,
+  origin                         TEXT NOT NULL DEFAULT 'submit',
+  source_config_version_id       TEXT,
+  process_profile_json           TEXT
 );
+
+CREATE TABLE IF NOT EXISTS config_version_scope (
+  config_version_id TEXT NOT NULL,
+  equipment_id      TEXT NOT NULL,
+  PRIMARY KEY (config_version_id, equipment_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_config_version_scope_equipment
+  ON config_version_scope (equipment_id);
 
 CREATE INDEX IF NOT EXISTS idx_config_version_kind
   ON config_version (kind, status, created_at_ms DESC);

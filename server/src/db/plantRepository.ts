@@ -12,6 +12,20 @@ export class PlantRepository {
 
   async applyPlantConfig(plant: PlantConfig, now = Date.now()): Promise<void> {
     await this.db.transaction(async (tx) => {
+      await this.applyPlantConfigIn(tx, plant, now)
+    })
+  }
+
+  /**
+   * P011 W2：在**调用方事务**内应用配置投影（配置发布与状态变更必须同一事务）。
+   * 与 `applyPlantConfig` 完全同一份实现，只去掉内层事务边界。
+   */
+  async applyPlantConfigTx(tx: SqlDatabase, plant: PlantConfig, now = Date.now()): Promise<void> {
+    await this.applyPlantConfigIn(tx, plant, now)
+  }
+
+  private async applyPlantConfigIn(tx: SqlDatabase, plant: PlantConfig, now: number): Promise<void> {
+    {
       for (const f of plant.factories) {
         tx.run(
           `INSERT INTO factory (factory_id, code, name, status, timezone, metadata, created_at_ms, updated_at_ms)
@@ -207,10 +221,20 @@ export class PlantRepository {
         )
       }
       for (const rb of plant.roleBindings) {
+        // P011 W2：发布可能改变规则版本 → 同一角色绑定换了 binding_id 时，
+        // 主键冲突不会被 (equipment_id, rule_version_id, role) 的 ON CONFLICT 捕获。
+        // 先清掉同一 (设备, 规则版本, 角色) 的其它 binding_id 行，再按主键 upsert（幂等）。
+        tx.run('DELETE FROM signal_role_binding WHERE equipment_id = ? AND rule_version_id = ? AND role = ? AND binding_id <> ?', [
+          rb.equipmentId,
+          rb.ruleVersionId,
+          rb.role,
+          rb.bindingId,
+        ])
         tx.run(
           `INSERT INTO signal_role_binding (binding_id, equipment_id, rule_version_id, role, point_id)
            VALUES (?,?,?,?,?)
-           ON CONFLICT(equipment_id, rule_version_id, role) DO UPDATE SET point_id=excluded.point_id, binding_id=excluded.binding_id`,
+           ON CONFLICT(binding_id) DO UPDATE SET equipment_id=excluded.equipment_id,
+             rule_version_id=excluded.rule_version_id, role=excluded.role, point_id=excluded.point_id`,
           [rb.bindingId, rb.equipmentId, rb.ruleVersionId, rb.role, rb.pointId],
         )
       }
@@ -224,7 +248,7 @@ export class PlantRepository {
         )
       }
       if (plant.oee) await this.applyOee(tx, plant.oee, now)
-    })
+    }
   }
 
   private async applyOee(db: SqlDatabase, oee: NonNullable<PlantConfig['oee']>, now: number): Promise<void> {

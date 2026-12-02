@@ -27,6 +27,10 @@ import { MetricReplayService, type ReplayErrorCode } from '../business/metricRep
 import { CapabilityGateway, type GatewayErrorCode } from '../capabilities/gateway'
 import { BusinessFactEntryService, ENTRY_FACT_KINDS, type FactEntryErrorCode } from '../business/factEntry'
 import { ConfigWorkbenchService, type ConfigWorkbenchErrorCode } from '../config/workbench'
+import { ConfigReleaseService, type ConfigReleaseErrorCode } from '../config/release'
+import { ConfigSimulationService } from '../config/simulate'
+import { PolicyReleaseService } from '../business/policyRelease'
+import type { RuntimeConfigSink } from '../config/runtime'
 import type { CapabilityRegistry } from '../capabilities/registry'
 
 import { CONTRACT_VERSION } from '../../../src/models/contract'
@@ -308,8 +312,16 @@ export interface BusinessApiDeps {
   /** W6 只读能力 Gateway（未注入时按默认 Registry 构建） */
   capabilityGateway?: CapabilityGateway
   capabilityRegistry?: CapabilityRegistry
-  /** P011 W1 配置工作台（草稿/验证/查询；无 activate/rollback） */
+  /** P011 W1 配置工作台（草稿/验证/查询） */
   configWorkbench?: ConfigWorkbenchService
+  /** P011 W2 受控发布（审批/生效/回滚） */
+  configRelease?: ConfigReleaseService
+  /** P011 W2 历史仿真（只读、确定性） */
+  configSimulation?: ConfigSimulationService
+  /** P011 W2 运行配置状态（发布是否真正影响运行） */
+  configRuntime?: RuntimeConfigSink
+  /** P011 W2 D-C-1 既有业务策略最小受控发布 */
+  policyRelease?: PolicyReleaseService
   /** 服务端当前时刻（测试可注入；不得用于业务计算的时间语义） */
   now?: () => number
 }
@@ -483,6 +495,89 @@ export function configWorkbenchErrorStatus(code: ConfigWorkbenchErrorCode): { st
   }
 }
 
+/** P011 W2 配置发布错误码 → HTTP 状态 */
+export function configReleaseErrorStatus(code: ConfigReleaseErrorCode): { status: number; errorCode: ApiErrorCode } {
+  switch (code) {
+    case 'CONFIG_AUTH_FAILED':
+      return { status: 401, errorCode: 'unauthenticated' }
+    case 'CONFIG_SCOPE_INSUFFICIENT':
+    case 'CONFIG_DUTY_SEPARATION':
+      return { status: 403, errorCode: 'forbidden' }
+    case 'CONFIG_VERSION_NOT_FOUND':
+      return { status: 404, errorCode: 'not_found' }
+    case 'CONFIG_STATUS_INVALID':
+    case 'CONFIG_EFFECTIVE_INTERVAL_INVALID':
+      return { status: 400, errorCode: 'invalid_argument' }
+    case 'CONFIG_DIGEST_MISMATCH':
+    case 'CONFIG_APPROVAL_MISSING':
+    case 'CONFIG_EFFECTIVE_OVERLAP':
+    case 'CONFIG_RELEASE_STALE_BASE':
+    case 'CONFIG_RELEASE_CONFLICT':
+    case 'CONFIG_NOT_EFFECTIVE_YET':
+      return { status: 409, errorCode: 'business_conflict' }
+    case 'CONFIG_AUDIT_FAILED':
+      return { status: 503, errorCode: 'internal' }
+  }
+}
+
+/** 未注入运行宿主时的兜底（只读描述；`apply` 明确失败，绝不静默假装生效） */
+function unboundRuntime(): RuntimeConfigSink {
+  const state = {
+    status: 'SKIPPED' as const,
+    source: 'NONE' as const,
+    configVersionId: null,
+    message: '未装配运行宿主（仅 HTTP 层测试场景）',
+    collector: { status: 'NOT_APPLICABLE' as const },
+  }
+  return {
+    async apply() {
+      return { ...state, status: 'FAILED', message: '未装配运行宿主：拒绝声称配置已投入运行' }
+    },
+    describeOutcome: () => state,
+    describe: () => ({
+      source: 'NONE',
+      configVersionId: null,
+      version: null,
+      contentDigest: null,
+      approval: 'NONE',
+      dataSource: null,
+      effectiveFromMs: null,
+      effectiveToMs: null,
+      appliedAtMs: null,
+      pendingEffectiveAtMs: null,
+      equipmentIds: [],
+      collector: { status: 'NOT_APPLICABLE' },
+      ruleVersions: [],
+    }),
+  }
+}
+
+function finishRelease(
+  res: ServerResponse,
+  outcome: Awaited<ReturnType<ConfigReleaseService['activate']>>,
+  successStatus: number,
+  action: 'activate' | 'rollback' = 'activate',
+): true {
+  if (outcome.ok) {
+    sendOk(res, successStatus, {
+      capability: action === 'activate' ? 'config.version.activate' : 'config.version.rollback',
+      ok: true,
+      version: outcome.version,
+      runtime: outcome.runtime,
+      warnings: outcome.warnings,
+    })
+    return true
+  }
+  const mapped = configReleaseErrorStatus((outcome.code ?? 'CONFIG_AUDIT_FAILED') as ConfigReleaseErrorCode)
+  sendError(res, mapped.status, mapped.errorCode, outcome.issues[0]?.message ?? '配置发布被拒绝', {
+    businessCode: outcome.code,
+    codes: outcome.issues.map((issue) => issue.code),
+    paths: outcome.issues.map((issue) => issue.path ?? ''),
+    warnings: outcome.warnings,
+  })
+  return true
+}
+
 /** W7-R01 事实录入错误码 → HTTP 状态 */
 export function factEntryErrorStatus(code: FactEntryErrorCode): { status: number; errorCode: ApiErrorCode } {
   switch (code) {
@@ -584,6 +679,10 @@ interface HandlerDeps {
   replays: MetricReplayService
   factEntry: BusinessFactEntryService
   configWorkbench: ConfigWorkbenchService
+  configRelease: ConfigReleaseService
+  configSimulation: ConfigSimulationService
+  configRuntime: RuntimeConfigSink
+  policyRelease: PolicyReleaseService
   now: () => number
 }
 
@@ -670,6 +769,10 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     replays: deps.replays ?? new MetricReplayService({ identity }),
     factEntry: deps.factEntry ?? new BusinessFactEntryService({ identity }),
     configWorkbench: deps.configWorkbench ?? new ConfigWorkbenchService({ identity }),
+    configRelease: deps.configRelease ?? new ConfigReleaseService(unboundRuntime(), { identity }),
+    configSimulation: deps.configSimulation ?? new ConfigSimulationService({ identity }),
+    configRuntime: deps.configRuntime ?? unboundRuntime(),
+    policyRelease: deps.policyRelease ?? new PolicyReleaseService({ identity }),
     now,
   }
 
@@ -923,11 +1026,204 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     return true
   }
 
-  // 明确拒绝 W2 能力（防止 W1 阶段被误调用）
-  if (path.startsWith('/api/v1/config/') && req.method === 'POST' && /\/(activate|rollback|approve|simulate)$/.test(path)) {
-    sendError(res, 409, 'business_rejected', '该操作属于 P011 W2（审批/生效/回滚/仿真），W1 未实现：草稿 API 不得触发运行态变更', {
-      businessCode: 'CONFIG_W2_NOT_IMPLEMENTED',
+  // ---------------- P011 W2 · D-C-1：既有业务策略最小受控发布 ----------------
+  if (path === `${PREFIX}/policies/publish` && req.method === 'POST') {
+    const token = bearerToken(req)
+    if (token === null) {
+      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：策略发布必须经真实用户授权')
+      return true
+    }
+    const body = await readJson(req)
+    if (!body.ok) {
+      sendError(res, 400, 'invalid_argument', body.reason)
+      return true
+    }
+    const raw = (body.body ?? {}) as Record<string, unknown>
+    const at = raw.at === undefined ? handlers.now() : Number(raw.at)
+    if (!Number.isFinite(at)) {
+      sendError(res, 400, 'invalid_argument', 'at 必须是有限数值（epoch 毫秒）')
+      return true
+    }
+    const kind = typeof raw.kind === 'string' ? raw.kind : 'conflict_policy'
+    const result =
+      kind === 'approval_policy'
+        ? await handlers.policyRelease.publishApprovalPolicy(handlers.db, {
+            token,
+            at,
+            policy: raw as never,
+          })
+        : await handlers.policyRelease.publishConflictPolicy(handlers.db, { token, at, policy: raw as never })
+    if (!result.ok) {
+      const status = result.code === 'POLICY_AUTH_FAILED' ? 401 : result.code === 'POLICY_SCOPE_INSUFFICIENT' ? 403 : result.code === 'POLICY_VERSION_CONFLICT' ? 409 : 400
+      sendError(res, status, status === 409 ? 'business_conflict' : status === 403 ? 'forbidden' : status === 401 ? 'unauthenticated' : 'invalid_argument', result.issues[0]?.message ?? '策略发布被拒绝', {
+        businessCode: result.code,
+        codes: result.issues.map((issue) => issue.code),
+      })
+      return true
+    }
+    sendOk(res, result.idempotentReplay ? 200 : 201, { capability: 'business.policy.publish', ...result })
+    return true
+  }
+
+  if (path === `${PREFIX}/policies` && req.method === 'GET') {
+    const at = parseAt(url, handlers.now)
+    if (!at.ok) {
+      sendError(res, 400, 'invalid_argument', at.reason)
+      return true
+    }
+    const result = await handlers.policyRelease.list(handlers.db, {
+      token: bearerToken(req) ?? '',
+      at: at.value,
+      ...(url.searchParams.get('policyId') === null ? {} : { policyId: url.searchParams.get('policyId') as string }),
     })
+    if (!result.ok) {
+      sendError(res, 401, 'unauthenticated', '策略历史查询需要认证')
+      return true
+    }
+    sendOk(res, 200, { capability: 'business.policy.history', policies: result.policies }, { count: result.policies.length })
+    return true
+  }
+
+  // ---------------- P011 W2：运行配置状态（发布是否真正影响运行） ----------------
+  if (path === '/api/v1/config/runtime' && req.method === 'GET') {
+    const at = parseAt(url, handlers.now)
+    if (!at.ok) {
+      sendError(res, 400, 'invalid_argument', at.reason)
+      return true
+    }
+    const token = bearerToken(req)
+    const auth = await identity.authenticate(handlers.db, { token: token ?? '', at: at.value })
+    if (!auth.actor) {
+      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：运行配置状态需要认证')
+      return true
+    }
+    const state = handlers.configRuntime.describe()
+    // 读取权限：当前运行配置涉及每台设备的 fact.read
+    for (const equipmentId of state.equipmentIds) {
+      const decision = await identity.authorize(handlers.db, { actor: auth.actor, action: 'fact.read', equipmentId, at: at.value })
+      if (!decision.ok) {
+        sendError(res, 403, 'forbidden', `主体 ${auth.actor.subject} 无权读取设备 ${equipmentId} 的运行配置`)
+        return true
+      }
+    }
+    sendOk(res, 200, { capability: 'config.runtime.describe', runtime: state, at: at.value })
+    return true
+  }
+
+  // ---------------- P011 W2：受控发布（simulate / approve / activate / rollback） ----------------
+  const releaseMatch = /^\/api\/v1\/config\/versions\/([^/]+)\/(simulate|approve|activate|rollback)$/.exec(path)
+  if (releaseMatch && req.method === 'POST') {
+    const configVersionId = decodeURIComponent(releaseMatch[1])
+    const action = releaseMatch[2]
+    const token = bearerToken(req)
+    if (token === null) {
+      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：配置审批/生效/回滚/仿真必须经真实用户授权')
+      return true
+    }
+    if (action === 'simulate' && url.searchParams.get('fromMs') === null) {
+      const body = await readJson(req)
+      if (!body.ok) {
+        sendError(res, 400, 'invalid_argument', body.reason)
+        return true
+      }
+      const raw = (body.body ?? {}) as Record<string, unknown>
+      const fromMs = Number(raw.fromMs)
+      const toMs = Number(raw.toMs)
+      if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs) {
+        sendError(res, 400, 'invalid_argument', '仿真窗口非法：需要显式 fromMs < toMs')
+        return true
+      }
+      const version = await handlers.configRelease.getVersion(handlers.db, configVersionId)
+      if (!version) {
+        sendError(res, 404, 'not_found', `配置版本 ${configVersionId} 不存在`)
+        return true
+      }
+      const at = raw.at === undefined ? handlers.now() : Number(raw.at)
+      if (!Number.isFinite(at)) {
+        sendError(res, 400, 'invalid_argument', 'at 必须是有限数值（epoch 毫秒）')
+        return true
+      }
+      const result = await handlers.configSimulation.simulate(handlers.db, {
+        token,
+        at,
+        version,
+        fromMs,
+        toMs,
+        ...(raw.evaluationAt === undefined ? {} : { evaluationAt: Number(raw.evaluationAt) }),
+        ...(raw.watermarkMs === undefined ? {} : { watermarkMs: raw.watermarkMs === null ? null : Number(raw.watermarkMs) }),
+      })
+      if (!result.ok) {
+        const mapped = configReleaseErrorStatus((result.code ?? 'CONFIG_STATUS_INVALID') as ConfigReleaseErrorCode)
+        sendError(res, mapped.status, mapped.errorCode, result.issues[0]?.message ?? '仿真被拒绝', {
+          businessCode: result.code,
+          codes: result.issues.map((issue) => issue.code),
+        })
+        return true
+      }
+      sendOk(res, 200, { capability: 'config.version.simulate', simulation: result }, { persisted: false })
+      return true
+    }
+    const body = await readJson(req)
+    if (!body.ok) {
+      sendError(res, 400, 'invalid_argument', body.reason)
+      return true
+    }
+    const raw = (body.body ?? {}) as Record<string, unknown>
+    const at = raw.at === undefined ? handlers.now() : Number(raw.at)
+    if (!Number.isFinite(at)) {
+      sendError(res, 400, 'invalid_argument', 'at 必须是有限数值（epoch 毫秒）')
+      return true
+    }
+    if (action === 'approve') {
+      const expectedContentDigest = typeof raw.expectedContentDigest === 'string' ? raw.expectedContentDigest : ''
+      const effectiveFromMs = Number(raw.effectiveFromMs)
+      const effectiveToMs = raw.effectiveToMs === undefined || raw.effectiveToMs === null ? null : Number(raw.effectiveToMs)
+      if (expectedContentDigest.length === 0 || !Number.isFinite(effectiveFromMs)) {
+        sendError(res, 400, 'invalid_argument', '审批需要显式 expectedContentDigest 与 effectiveFromMs（半开区间起点）')
+        return true
+      }
+      const outcome = await handlers.configRelease.approve(handlers.db, {
+        token,
+        at,
+        configVersionId,
+        expectedContentDigest,
+        effectiveFromMs,
+        effectiveToMs,
+        ...(typeof raw.note === 'string' ? { note: raw.note } : {}),
+      })
+      return finishRelease(res, outcome, 200)
+    }
+    if (action === 'activate' || action === 'rollback') {
+      const expectedContentDigest = typeof raw.expectedContentDigest === 'string' ? raw.expectedContentDigest : ''
+      if (expectedContentDigest.length === 0) {
+        sendError(res, 400, 'invalid_argument', '发布需要显式 expectedContentDigest（防止审后改内容）')
+        return true
+      }
+      if (!('expectedActiveConfigVersionId' in raw)) {
+        sendError(res, 400, 'invalid_argument', '发布需要显式 expectedActiveConfigVersionId（并发基线；无生效版本传 null）')
+        return true
+      }
+      const expectedActiveConfigVersionId = raw.expectedActiveConfigVersionId === null ? null : String(raw.expectedActiveConfigVersionId)
+      const idempotencyKey = typeof raw.idempotencyKey === 'string' ? raw.idempotencyKey : (req.headers['idempotency-key'] as string | undefined)
+      const common = {
+        token,
+        at,
+        configVersionId,
+        expectedContentDigest,
+        expectedActiveConfigVersionId,
+        ...(raw.effectiveFromMs === undefined ? {} : { effectiveFromMs: Number(raw.effectiveFromMs) }),
+        ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+      }
+      const outcome =
+        action === 'activate'
+          ? await handlers.configRelease.activate(handlers.db, common)
+          : await handlers.configRelease.rollback(handlers.db, {
+              ...common,
+              targetConfigVersionId: configVersionId,
+            })
+      return finishRelease(res, outcome, 200, action)
+    }
+    sendError(res, 405, 'invalid_argument', '不支持的配置发布操作')
     return true
   }
 

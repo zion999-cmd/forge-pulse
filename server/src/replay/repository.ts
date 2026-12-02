@@ -198,6 +198,8 @@ export class ReplayRepository implements ReplayRepositoryContract {
 export type AuditOperation =
   | 'config.draft'
   | 'config.validate'
+  | 'config.approve'
+  | 'config.simulate'
   | 'config.activate'
   | 'config.rollback'
   | 'rule.version_switch'

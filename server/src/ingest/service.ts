@@ -56,7 +56,7 @@ export class IngestionService {
 
   constructor(
     private readonly repo: Repository,
-    private readonly configs: EquipmentConfig[],
+    private configs: EquipmentConfig[],
     private readonly options: {
       defaultCollectorId?: string
       /** 事件成功持久化后的回调（API 层用于 SSE 推送；失败不影响写入） */
@@ -76,6 +76,15 @@ export class IngestionService {
       }) => void | Promise<void>
     } = {},
   ) {}
+
+  /**
+   * P011 W2：受控发布后替换运行配置（配置版本生效的唯一内存入口）。
+   * 只在发布事务**提交成功后**调用；同时替换规则时间线，历史周期仍按其起点所在版本计算。
+   */
+  setRuntimeConfig(configs: EquipmentConfig[], timelines: Record<string, RuleTimelineEntry[]>): void {
+    this.configs = configs
+    this.options.timelines = timelines
+  }
 
   /** 写入一批事件（幂等），可选立即重算 */
   async ingest(events: EquipmentEvent[], opts: IngestOptions = {}): Promise<IngestResult> {

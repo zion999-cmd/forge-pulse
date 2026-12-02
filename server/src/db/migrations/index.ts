@@ -294,6 +294,36 @@ export async function runMigrations(
         },
       },
       {
+        version: '016_config_release_authority',
+        name: 'P011 W2：配置受控发布（审批/生效区间/摘要/作用域）——前向补列 + 作用域表 + 历史可验证回填',
+        up: async (d) => {
+          for (const table of ['config_version_scope']) {
+            await createTableIfMissing(d, table)
+          }
+          const big = d.dialect === 'postgres' ? 'BIGINT' : 'INTEGER'
+          const verified = d.dialect === 'postgres' ? 'BOOLEAN' : 'INTEGER'
+          for (const [column, ddl] of [
+            ['submitted_by', 'TEXT'],
+            ['approved_by', 'TEXT'],
+            ['approved_at_ms', big],
+            ['approved_digest', 'TEXT'],
+            ['content_digest', 'TEXT'],
+            ['effective_from_ms', big],
+            ['effective_to_ms', big],
+            ['data_source_mode', 'TEXT'],
+            ['field_verified', verified],
+            ['activated_by', 'TEXT'],
+            ['origin', "TEXT NOT NULL DEFAULT 'submit'"],
+            ['source_config_version_id', 'TEXT'],
+            ['process_profile_json', 'TEXT'],
+          ] as const) {
+            await addColumnIfMissing(d, 'config_version', column, ddl)
+          }
+          await ensureConfigVersionStatusDomain(d)
+          await backfillConfigReleaseEvidence(d)
+        },
+      },
+      {
         version: '015_business_candidate_claim_multi_candidate',
         name: 'P010 W5-B6 修复：claim 支持多候选共享单一产量事实（去 UNIQUE(fact_id)，保留候选身份唯一 + fact_id 普通索引）',
         up: async (d) => {
@@ -549,6 +579,118 @@ async function addColumnIfMissing(db: SqlDatabase, table: string, column: string
   const cols = await db.all<{ name: string }>(`PRAGMA table_info(${table})`)
   if (cols.some((c) => c.name === column)) return
   await db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`)
+}
+
+/**
+ * P011 W2（016）：`config_version` 需要新增状态 `approved`。
+ * SQLite 不支持修改 CHECK 约束 → **原位重建**（复制全部行 + 重建索引）；
+ * 无任何表以 FK 引用 `config_version`（已核查），因此重建不会破坏引用。
+ */
+async function ensureConfigVersionStatusDomain(db: SqlDatabase): Promise<void> {
+  if (db.dialect === 'postgres') {
+    // PG：直接替换 CHECK（约束名由 schema 自动生成）
+    const exists = await db.get<{ c: number }>(
+      `SELECT COUNT(*) AS c FROM information_schema.table_constraints
+        WHERE table_name = 'config_version' AND constraint_name = 'config_version_status_check'`,
+    )
+    if (Number(exists?.c ?? 0) > 0) {
+      await db.exec('ALTER TABLE config_version DROP CONSTRAINT config_version_status_check')
+    }
+    await db.exec(
+      "ALTER TABLE config_version ADD CONSTRAINT config_version_status_check CHECK (status IN ('draft','approved','active','archived','rejected'))",
+    )
+    return
+  }
+  const ddl = await db.get<{ sql: string }>(
+    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'config_version'",
+  )
+  if (ddl?.sql && ddl.sql.includes("'approved'")) return
+  const columns = [
+    'config_version_id', 'kind', 'version', 'status', 'payload', 'issues', 'created_at_ms', 'activated_at_ms', 'note',
+    'submitted_by', 'approved_by', 'approved_at_ms', 'approved_digest', 'content_digest', 'effective_from_ms',
+    'effective_to_ms', 'data_source_mode', 'field_verified', 'activated_by', 'origin', 'source_config_version_id',
+    'process_profile_json',
+  ]
+  await db.exec('ALTER TABLE config_version RENAME TO config_version_legacy_016')
+  await db.exec(`CREATE TABLE config_version (
+    config_version_id TEXT PRIMARY KEY,
+    kind              TEXT NOT NULL,
+    version           TEXT NOT NULL,
+    status            TEXT NOT NULL CHECK (status IN ('draft','approved','active','archived','rejected')),
+    payload           TEXT NOT NULL,
+    issues            TEXT NOT NULL DEFAULT '[]',
+    created_at_ms     INTEGER NOT NULL,
+    activated_at_ms   INTEGER,
+    note              TEXT NOT NULL DEFAULT '',
+    submitted_by                 TEXT,
+    approved_by                  TEXT,
+    approved_at_ms               INTEGER,
+    approved_digest              TEXT,
+    content_digest               TEXT,
+    effective_from_ms            INTEGER,
+    effective_to_ms              INTEGER,
+    data_source_mode             TEXT,
+    field_verified               INTEGER,
+    activated_by                 TEXT,
+    origin                       TEXT NOT NULL DEFAULT 'submit',
+    source_config_version_id     TEXT,
+    process_profile_json         TEXT
+  )`)
+  await db.exec(`INSERT INTO config_version (${columns.join(',')}) SELECT ${columns.join(',')} FROM config_version_legacy_016`)
+  await db.exec('DROP TABLE config_version_legacy_016')
+  await db.exec('CREATE INDEX IF NOT EXISTS idx_config_version_kind ON config_version (kind, status, created_at_ms DESC)')
+}
+
+/**
+ * P011 W2（016）：历史行的**可验证**前向迁移。
+ *
+ * 规则（不伪造）：
+ *  - `origin='legacy'` 标记迁移前写入的行；
+ *  - `content_digest` 由当时入库的 payload 现算（内容摘要本来就应由内容决定，属于可验证补全）；
+ *  - `approved_by/approved_at_ms/approved_digest` **保持 NULL**（历史行没有审批证据，绝不自动批准）；
+ *  - `effective_from_ms` 仅对**曾经真实生效**的行（active/archived 且有 activated_at_ms）用该时间回填，
+ *    不臆造未发生过的区间；
+ *  - 作用域（`config_version_scope`）由 payload 中的设备列表回填。
+ */
+async function backfillConfigReleaseEvidence(db: SqlDatabase): Promise<void> {
+  const { createHash } = await import('node:crypto')
+  const rows = await db.all<Record<string, unknown>>(
+    'SELECT config_version_id, payload, status, activated_at_ms, content_digest, origin FROM config_version',
+  )
+  for (const row of rows) {
+    const id = String(row.config_version_id)
+    let payload: unknown = null
+    try {
+      payload = JSON.parse(String(row.payload))
+    } catch {
+      payload = null
+    }
+    const canonical = await import('../../../../src/models/process/canonical')
+    const digest = payload === null ? null : createHash('sha256').update(canonical.canonicalStringify(payload)).digest('hex')
+    const effectiveFrom =
+      row.status === 'active' || row.status === 'archived'
+        ? (row.activated_at_ms == null ? null : Number(row.activated_at_ms))
+        : null
+    await db.run(
+      `UPDATE config_version SET
+         origin = COALESCE(NULLIF(origin, 'submit'), 'legacy'),
+         content_digest = COALESCE(content_digest, ?),
+         effective_from_ms = COALESCE(effective_from_ms, ?)
+       WHERE config_version_id = ?`,
+      [digest, effectiveFrom, id],
+    )
+    const equipmentIds = Array.isArray((payload as { equipment?: { equipmentId?: string }[] } | null)?.equipment)
+      ? ((payload as { equipment: { equipmentId?: string }[] }).equipment
+          .map((entry) => entry.equipmentId)
+          .filter((value): value is string => typeof value === 'string'))
+      : []
+    for (const equipmentId of equipmentIds) {
+      await db.run(
+        'INSERT INTO config_version_scope (config_version_id, equipment_id) VALUES (?,?) ON CONFLICT DO NOTHING',
+        [id, equipmentId],
+      )
+    }
+  }
 }
 
 /** 供启动自检：返回已应用版本列表 */

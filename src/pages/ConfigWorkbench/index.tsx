@@ -1,19 +1,32 @@
 /**
- * P011 W1 · 配置工作台（浏览器端）
+ * P011 W2 · 配置工作台（浏览器端）
  *
- * 能力边界（**只做 W1**）：
- *  - 浏览/编辑 PlantConfig JSON（工厂/产线/设备/点位/工艺模板/角色绑定都在同一个配置包内）；
- *  - 调用服务端**静态校验**（P004/P007 校验器，服务端执行）；
- *  - 保存**草稿**（带并发基线），查看版本历史与内容；
- *  - **没有**审批/生效/回滚/仿真按钮（属 W2；服务端对这些路径直接 409）。
+ * W1：浏览/编辑 PlantConfig JSON、静态校验、保存草稿（带并发基线）、版本历史与载入。
+ * W2：受控发布操作面板 —— 历史仿真、独立审批、生效、回滚，以及当前**运行配置状态**。
+ *    审批/生效/回滚的摘要比对、职责分离、生效区间重叠、并发基线与审计全部在服务端判定；
+ *    页面只做参数收集与结果展示，**不自造任何判定逻辑**。
  *
- * 重要：页面**不自行校验/计算**，也不写运行态配置；草稿保存不影响 Collector 或正式工艺执行。
+ * 重要：保存草稿不写运行态；只有"生效"（服务端事务 + 运行态应用）才改变运行配置，
+ * 且 Collector 为独立进程，页面会显示其"需重载"状态与重载命令，不虚报已生效。
  */
 
 import { useEffect, useMemo, useState } from 'react'
 import { Badge, Empty, Kpi, PageHeader, Panel } from '../../components/ui'
 import { Icon } from '../../components/Icon'
-import { getVersion, listVersions, saveDraft, validateConfig, type ConfigIssueDto, type ConfigVersionDto } from '../../services/configApi'
+import {
+  activateVersion,
+  approveVersion,
+  describeRuntime,
+  getVersion,
+  listVersions,
+  rollbackToVersion,
+  saveDraft,
+  simulateVersion,
+  validateConfig,
+  type ConfigIssueDto,
+  type ConfigRuntimeDto,
+  type ConfigVersionDto,
+} from '../../services/configApi'
 
 const DEMO_TOKEN_KEY = 'forgepulse.config.token'
 
@@ -27,6 +40,11 @@ export function ConfigWorkbenchPage() {
   const [message, setMessage] = useState<string | null>(null)
   const [dataSource, setDataSource] = useState<{ mode: string; fieldVerified: boolean; basis: string } | null>(null)
   const [busy, setBusy] = useState(false)
+  const [runtime, setRuntime] = useState<ConfigRuntimeDto | null>(null)
+  const [effectiveFrom, setEffectiveFrom] = useState<string>('')
+  const [windowFrom, setWindowFrom] = useState<string>('')
+  const [windowTo, setWindowTo] = useState<string>('')
+  const [simulation, setSimulation] = useState<Record<string, unknown> | null>(null)
 
   const parsed = useMemo(() => {
     try {
@@ -48,7 +66,95 @@ export function ConfigWorkbenchPage() {
     try {
       const listed = await listVersions(token)
       setVersions(listed.versions)
+      const described = await describeRuntime(token)
+      setRuntime(described.runtime ?? null)
       setMessage(listed.status === 200 ? null : `版本查询失败（HTTP ${listed.status}）`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const onSimulate = async (version: ConfigVersionDto) => {
+    const fromMs = Number(windowFrom)
+    const toMs = Number(windowTo)
+    if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs) {
+      setMessage('仿真需要显式窗口：fromMs < toMs（毫秒时间戳）')
+      return
+    }
+    setBusy(true)
+    try {
+      const result = await simulateVersion({ configVersionId: version.configVersionId, fromMs, toMs, token })
+      if (result.status === 200) {
+        setSimulation(result.simulation ?? null)
+        const divergences = Number(((result.simulation?.divergences as unknown[]) ?? []).length)
+        setMessage(`仿真完成：差异 ${divergences} 项（只读，不写正式结果）`)
+      } else {
+        setMessage(`仿真被拒绝（HTTP ${result.status}）：${result.error?.message ?? ''}`)
+      }
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const onApprove = async (version: ConfigVersionDto) => {
+    const fromMs = effectiveFrom.trim().length === 0 ? Date.now() : Number(effectiveFrom)
+    if (!Number.isFinite(fromMs)) {
+      setMessage('生效起点必须是毫秒时间戳（留空 = 现在）')
+      return
+    }
+    setBusy(true)
+    try {
+      const result = await approveVersion({
+        configVersionId: version.configVersionId,
+        expectedContentDigest: version.contentDigest,
+        effectiveFromMs: fromMs,
+        effectiveToMs: null,
+        token,
+      })
+      setMessage(result.status === 200 ? `已审批：${version.version}（审批人由服务端认证主体记录）` : `审批被拒绝（HTTP ${result.status}）：${result.error?.message ?? result.code ?? ''}`)
+      await refresh()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const onActivate = async (version: ConfigVersionDto) => {
+    const fromMs = effectiveFrom.trim().length === 0 ? undefined : Number(effectiveFrom)
+    setBusy(true)
+    try {
+      const result = await activateVersion({
+        configVersionId: version.configVersionId,
+        expectedContentDigest: version.contentDigest,
+        expectedActiveConfigVersionId: activeConfigVersionId,
+        ...(fromMs === undefined ? {} : { effectiveFromMs: fromMs }),
+        token,
+      })
+      setMessage(
+        result.status === 200
+          ? `已发布生效：${version.version}；运行态 ${result.runtime?.status ?? ''}（Collector：${result.runtime?.collector.status ?? ''}）`
+          : `发布被拒绝（HTTP ${result.status}）：${result.error?.message ?? result.code ?? ''}`,
+      )
+      await refresh()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const onRollback = async (version: ConfigVersionDto) => {
+    setBusy(true)
+    try {
+      const result = await rollbackToVersion({
+        configVersionId: version.configVersionId,
+        expectedContentDigest: version.contentDigest,
+        expectedActiveConfigVersionId: activeConfigVersionId,
+        token,
+      })
+      setMessage(
+        result.status === 200
+          ? `已回滚（生成新版本，历史不被改写）：${result.version?.configVersionId ?? ''}`
+          : `回滚被拒绝（HTTP ${result.status}）：${result.error?.message ?? result.code ?? ''}`,
+      )
+      await refresh()
     } finally {
       setBusy(false)
     }
@@ -114,7 +220,7 @@ export function ConfigWorkbenchPage() {
     <div className="mx-auto max-w-[1840px] px-5 py-5">
       <PageHeader
         title="配置工作台"
-        description="P011 W1：浏览/编辑配置包、静态校验并保存草稿（审批·生效·仿真属 W2，本页不提供入口）"
+        description="P011 W2：配置包编辑/校验/草稿 + 受控发布（历史仿真 · 独立审批 · 生效 · 回滚）"
         right={
           <div className="flex items-center gap-2">
             <Badge tone={dataSource?.mode === 'FIELD' ? 'ok' : 'warn'}>{sourceLabel}</Badge>
@@ -247,7 +353,127 @@ export function ConfigWorkbenchPage() {
             )}
           </div>
           <div className="mt-2 text-[11px] text-muted">
-            本页**不提供**审批/生效/回滚/仿真（W2）。草稿仅存 `config_version(status=draft)`，不修改运行中的已发布配置。
+            草稿仅存 `config_version(status=draft)`，不修改运行中的已发布配置；只有"生效"才改变运行配置。
+          </div>
+        </Panel>
+      </div>
+
+      <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-[0.9fr_1.1fr]">
+        <Panel title="受控发布（W2）：审批 · 生效 · 回滚">
+          <div className="grid grid-cols-2 gap-2">
+            <label className="text-[12px] text-muted">
+              生效起点（ms，留空=现在）
+              <input
+                className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[12px] text-slate-200"
+                value={effectiveFrom}
+                onChange={(event) => setEffectiveFrom(event.target.value)}
+                placeholder="例如 1767225600000"
+              />
+            </label>
+            <div className="text-[11px] text-muted">
+              发布需服务端判定：审批摘要一致、非提交者本人审批（职责分离）、生效区间不重叠、并发基线一致；
+              任一项不满足即拒绝，且审计与状态变更同事务。
+            </div>
+          </div>
+          <div className="mt-3 max-h-[300px] overflow-auto rounded-md border border-edge">
+            {versions.length === 0 ? (
+              <Empty>尚无版本</Empty>
+            ) : (
+              <ul className="divide-y divide-edge/60 text-[12px]">
+                {versions.map((version) => (
+                  <li key={`rel-${version.configVersionId}`} className="px-2 py-1.5">
+                    <div className="truncate text-slate-200">
+                      {version.version} <span className="text-muted">({version.status})</span>
+                    </div>
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                      <button
+                        className="rounded-md border border-edge px-2 py-0.5 text-[11px] text-slate-300 hover:bg-white/5 disabled:opacity-40"
+                        onClick={() => void onApprove(version)}
+                        disabled={busy || version.status !== 'draft'}
+                      >
+                        审批
+                      </button>
+                      <button
+                        className="rounded-md border border-edge px-2 py-0.5 text-[11px] text-slate-300 hover:bg-white/5 disabled:opacity-40"
+                        onClick={() => void onActivate(version)}
+                        disabled={busy || version.status !== 'approved'}
+                      >
+                        生效
+                      </button>
+                      <button
+                        className="rounded-md border border-edge px-2 py-0.5 text-[11px] text-slate-300 hover:bg-white/5 disabled:opacity-40"
+                        onClick={() => void onRollback(version)}
+                        disabled={busy || !['active', 'archived'].includes(version.status)}
+                      >
+                        回滚到此版本
+                      </button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+          <div className="mt-3 text-[11px] text-muted">
+            回滚 = 生成**新的**受控生效版本（内容取自历史版本，保留原审批证据），不改写历史配置与历史区间。
+          </div>
+        </Panel>
+
+        <Panel title="运行配置状态与历史仿真">
+          <div className="grid grid-cols-2 gap-2 text-[12px] text-slate-300">
+            <div>来源：{runtime?.source ?? '未知'}</div>
+            <div>版本：{runtime?.version ?? '—'}</div>
+            <div>审批：{runtime?.approval ?? '—'}</div>
+            <div>生效区间：[{runtime?.effectiveFromMs ?? '—'}, {runtime?.effectiveToMs ?? '∞'})</div>
+            <div className="col-span-2 break-all text-[11px] text-muted">摘要：{runtime?.contentDigest ?? '—'}</div>
+            <div className="col-span-2 text-[11px] text-muted">
+              Collector：{runtime?.collector.status ?? '—'} {runtime?.collector.reloadCommand ? `· ${runtime.collector.reloadCommand}` : ''}
+            </div>
+            {runtime?.pendingEffectiveAtMs ? (
+              <div className="col-span-2 text-[11px] text-amber-300">待生效：{runtime.pendingEffectiveAtMs}（在此之前运行行为不变）</div>
+            ) : null}
+          </div>
+          <div className="mt-3 grid grid-cols-2 gap-2">
+            <label className="text-[12px] text-muted">
+              仿真窗口起点（ms）
+              <input
+                className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[12px] text-slate-200"
+                value={windowFrom}
+                onChange={(event) => setWindowFrom(event.target.value)}
+              />
+            </label>
+            <label className="text-[12px] text-muted">
+              仿真窗口终点（ms）
+              <input
+                className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[12px] text-slate-200"
+                value={windowTo}
+                onChange={(event) => setWindowTo(event.target.value)}
+              />
+            </label>
+          </div>
+          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+            {versions.slice(0, 3).map((version) => (
+              <button
+                key={`sim-${version.configVersionId}`}
+                className="rounded-md border border-edge px-2 py-0.5 text-[11px] text-slate-300 hover:bg-white/5 disabled:opacity-40"
+                onClick={() => void onSimulate(version)}
+                disabled={busy}
+              >
+                仿真 {version.version}
+              </button>
+            ))}
+          </div>
+          {simulation !== null && (
+            <div className="mt-3 max-h-[240px] overflow-auto rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-300">
+              <div>证据：{String(((simulation.evidence as Record<string, unknown>) ?? {}).eventCount ?? '—')} 条事实 · 只读={String(((simulation.evidence as Record<string, unknown>) ?? {}).readOnly ?? '—')}</div>
+              <div>候选摘要：{String(((simulation.digests as Record<string, unknown>) ?? {}).candidate ?? '—').slice(0, 16)}…</div>
+              <div>未知区间：{((simulation.unknownIntervals as unknown[]) ?? []).length} · 差异：{((simulation.divergences as unknown[]) ?? []).length}</div>
+              <pre className="mt-1 max-h-[140px] overflow-auto whitespace-pre-wrap text-[10.5px] text-muted">
+                {JSON.stringify(simulation.divergences ?? [], null, 1)}
+              </pre>
+            </div>
+          )}
+          <div className="mt-2 text-[11px] text-muted">
+            仿真复用 P004 编译 + P002/P004 派生 + P009 版控执行（persist=false），在只读事务内运行：不写正式事实/派生/OEE。
           </div>
         </Panel>
       </div>

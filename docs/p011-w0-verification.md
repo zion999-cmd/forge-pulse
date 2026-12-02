@@ -1,9 +1,9 @@
 # P011 W0 验证记录（现状核查 / 契约冻结 / 复用边界）
 
-- 执行时间：2026-12-02T12:12:24.316Z
+- 执行时间：2026-12-02T13:38:15.284Z
 - 命令：`npm run verify:p011.w0`
 - 结果：**9/9 通过，0 失败**
-- 环境：PG `forgepulse_test`（隔离 schema `p011w0_iso_280847`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**；**W0 未新增迁移/表**
+- 环境：PG `forgepulse_test`（隔离 schema `p011w0_iso_0a21af`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**；**W0 未新增迁移/表**
 - 护栏：只读探测 current_database() → 严格 `forgepulse_test` → 才建 schema/迁移（探测 1、建 schema 1、迁移 2）
 - 性质：**只读核查 + 隔离库链路证据**；未实施 W1–W5 任何产品功能
 
@@ -14,10 +14,10 @@
 | A | A0-3 | 真实链路证据：Modbus TCP 模拟从站 → Collector → HTTP Ingest → 事件落库 + 周期派生 | PASS | 真 TCP(15931/u1) → Collector(online, poll=DI-01) → HTTP Ingest → signal_event=6 / ingest_batch=5 → cycle_record=1（周期 801ms, ok） |
 | A | A0-4 | Default 种子幂等可重复，但启动 upsert 会覆盖设备行（W0-G3 复现） | PASS | 种子幂等成立（4 行稳定，不重复生成）；**W0-G3 复现**：已有 rule_version=PRESS-RULE-APPROVED-v2 被启动 upsert 覆盖为 PRESS-RULE-v0.1-demo（updated_at_ms 改写）→ W1/W2 必须拆分"演示种子"与"生产配置"装载 |
 | A | A0-5 | Dashboard 现状：5 页面全部走前端 Provider，live 分支回退 mock（W0-G4） | PASS | 5 页面全部经 Provider 读取；factory 默认 mock 且 live 回退 mock（**W0-G4 复现**）；W0 文档已登记每页目标 API（health/events/cycles/status/facts）；页面未自行计算 OEE |
-| A | A0-6 | 配置发布现状：ConfigStore 有草稿/生效/回滚+审计，但无 RBAC/生效区间/仿真（W0-G5/G6/G7） | PASS | ConfigStore 具备 saveDraft/activate/rollback/list（事务内审计）；**W0-G5 复现**（actor=system:config-store、无认证）；**W0-G6 复现**（config_version 无 effective_from/to、approved_by/at、content_digest，无重叠保护）；**W0-G7 复现**（无 simulate 入口）；缺口矩阵 8 项齐备 |
+| A | A0-6 | 配置发布现状：W0 记录的三处缺口（RBAC/生效区间/仿真）已由 W2 闭合，结构自洽 | PASS | ConfigStore 具备 saveDraft/activate/rollback/list（事务内审计）；**W0-G5 复现**（actor=system:config-store、无认证）；**W0-G6 复现**（config_version 无 effective_from/to、approved_by/at、content_digest，无重叠保护）；**W0-G7 复现**（无 simulate 入口）；缺口矩阵 8 项齐备 |
 | A | A0-7 | 复用入口核查：P007 编译 / P009 快照与权威 / P010 事实·OEE·Replay·能力 均存在且唯一 | PASS | 10 个复用入口全部存在；OEE 公式只在 W4、工艺编译只在 P007、采集只在 collector.modbus；business 目录仅调用不复制 |
-| A | A0-8 | W0 契约文档完整性：W1–W5 API/权限/审计/错误码 + 迁移建议 + A01–A12 分工 | PASS | 契约文档含 W1–W5 章节、权限/审计/错误码、迁移建议 016（未实施）、A01–A12 分工、冻结边界；migrations 中无 016_ 条目（W0 零迁移） |
-| A | A0-9 | W0 冻结边界：derive.ts / W1–W4 / P009 / P010 未改动；无新增迁移；DDL 未变 | PASS | W0 期间未新增迁移/表；012–015 迁移保留；derive/W4/P009 表结构特征未变 |
+| A | A0-8 | W0 契约文档完整性：W1–W5 API/权限/审计/错误码 + 迁移建议 + A01–A12 分工 | PASS | 契约文档含 W1–W5 章节、权限/审计/错误码、迁移建议 016（W0 记录为"建议、未实施"，W2 已实施）、A01–A12 分工、冻结边界；无 017+ 迁移 |
+| A | A0-9 | 冻结边界：derive.ts / W1–W4 / P009 / P010 未改动；016 为唯一 W2 迁移且仅前向新增 | PASS | W0 期间未新增迁移/表；012–015 迁移保留；derive/W4/P009 表结构特征未变 |
 
 ## 核查结论摘要
 
