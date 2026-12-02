@@ -20,6 +20,7 @@ import { CycleConfirmationService, ProcessDerivedCycleCandidateSource } from '..
 import { SqlCountMappingSource } from '../business/countMapping'
 import { MetricEvaluationService } from '../business/metricEvaluation'
 import { MetricReplayService } from '../business/metricReplay'
+import { CapabilityGateway } from '../capabilities/gateway'
 
 /**
  * 后端服务入口。
@@ -214,6 +215,12 @@ const business = {
     digest: businessDigest,
   }),
   metrics: metricService,
+  capabilityGateway: new CapabilityGateway({
+    db,
+    identity: businessIdentity,
+    audit: businessAudit,
+    metrics: metricService,
+  }),
   replays: new MetricReplayService({
     facts: businessFacts,
     identity: businessIdentity,
@@ -250,6 +257,7 @@ logApi.info('lifecycle.started', 'API 已启动', {
 console.log(`[forge-pulse] API 已启动 http://${host}:${actual}  (db=${dbFile})`)
 console.log(`[forge-pulse] 写入接口：${ingestToken ? '已启用（Bearer Token）' : '已关闭（未设置 INGEST_TOKEN）'}`)
 console.log('[forge-pulse] 业务能力：/api/v1/business/capabilities（只读视图需 fact.read，正式确认需 cycle.confirm，OEE 评价需 metric.persist）')
+console.log('[forge-pulse] AI-Ready 只读能力：GET /api/v1/capabilities 发现，POST /api/v1/capabilities/<id>:invoke 调用（READ_ONLY）')
 
 let shuttingDown = false
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {

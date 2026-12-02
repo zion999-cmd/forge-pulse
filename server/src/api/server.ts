@@ -171,7 +171,7 @@ export function createApiServer(opts: ApiServerOptions) {
       }
 
       // ---------------- P010 W5-B7 业务能力 ----------------
-      if (path.startsWith('/api/v1/business')) {
+      if (path.startsWith('/api/v1/business') || path.startsWith('/api/v1/capabilities')) {
         if (!opts.business) {
           fail(res, 503, 'unsupported_query', '业务能力未启用（缺少业务服务挂载）')
           return

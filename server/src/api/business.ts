@@ -24,6 +24,8 @@ import { CycleConfirmationService, type CycleCandidateRef, type CycleConfirmatio
 import { MetricEvaluationService, type MetricEvaluationErrorCode, type OeeEvaluationRequest } from '../business/metricEvaluation'
 import type { EvaluationPolicyRefs } from '../business/evaluationInputs'
 import { MetricReplayService, type ReplayErrorCode } from '../business/metricReplay'
+import { CapabilityGateway, type GatewayErrorCode } from '../capabilities/gateway'
+import type { CapabilityRegistry } from '../capabilities/registry'
 
 import { CONTRACT_VERSION } from '../../../src/models/contract'
 import type { ApiErrorCode } from '../../../src/models/contract'
@@ -236,6 +238,9 @@ export interface BusinessApiDeps {
   cycles?: CycleConfirmationService
   metrics?: MetricEvaluationService
   replays?: MetricReplayService
+  /** W6 只读能力 Gateway（未注入时按默认 Registry 构建） */
+  capabilityGateway?: CapabilityGateway
+  capabilityRegistry?: CapabilityRegistry
   /** 服务端当前时刻（测试可注入；不得用于业务计算的时间语义） */
   now?: () => number
 }
@@ -390,6 +395,24 @@ export function replayErrorStatus(code: ReplayErrorCode): { status: number; erro
   }
 }
 
+/** W6 Gateway 错误码 → HTTP 状态 */
+export function capabilityErrorStatus(code: GatewayErrorCode): { status: number; errorCode: ApiErrorCode } {
+  switch (code) {
+    case 'CAPABILITY_NOT_FOUND':
+      return { status: 404, errorCode: 'not_found' }
+    case 'CAPABILITY_EFFECT_FORBIDDEN':
+      return { status: 403, errorCode: 'forbidden' }
+    case 'CAPABILITY_INPUT_INVALID':
+      return { status: 400, errorCode: 'invalid_argument' }
+    case 'CAPABILITY_AUTH_FAILED':
+      return { status: 401, errorCode: 'unauthenticated' }
+    case 'CAPABILITY_TARGET_NOT_FOUND':
+      return { status: 404, errorCode: 'not_found' }
+    case 'CAPABILITY_EXECUTION_FAILED':
+      return { status: 503, errorCode: 'internal' }
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* 参数解析                                                            */
 /* ------------------------------------------------------------------ */
@@ -524,7 +547,8 @@ function cycleConfirmationDto(result: Awaited<ReturnType<CycleConfirmationServic
 export async function handleBusinessRequest(req: IncomingMessage, res: ServerResponse, deps: BusinessApiDeps): Promise<boolean> {
   const url = new URL(req.url ?? '/', 'http://localhost')
   const path = url.pathname.replace(/\/+$/, '') || '/'
-  if (!path.startsWith(PREFIX)) return false
+  // W6 只读能力路径与 B7 业务路径共用同一处理器
+  if (!path.startsWith(PREFIX) && !path.startsWith('/api/v1/capabilities')) return false
 
   const identity = deps.identity ?? new IdentityRepository()
   const now = deps.now ?? (() => Date.now())
@@ -536,6 +560,62 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     metrics: deps.metrics ?? new MetricEvaluationService({ identity }),
     replays: deps.replays ?? new MetricReplayService({ identity }),
     now,
+  }
+
+  // ---------------- W6：只读能力发现（无需认证；不含业务数据） ----------------
+  const gateway = deps.capabilityGateway ?? new CapabilityGateway({ db: deps.db, identity })
+  if (path === '/api/v1/capabilities' && req.method === 'GET') {
+    const list = gateway.discover().map((capability) => ({
+      id: capability.id,
+      version: capability.version,
+      title: capability.title,
+      description: capability.description,
+      effect: capability.effect,
+      permission: capability.permission,
+      inputSchema: capability.inputSchema,
+      outputSchema: capability.outputSchema,
+      audit: capability.audit,
+      evidence: capability.evidence,
+    }))
+    sendOk(res, 200, { capabilities: list, effectPolicy: 'READ_ONLY_ONLY' }, { count: list.length })
+    return true
+  }
+
+  // ---------------- W6：统一只读调用（POST 固定 JSON） ----------------
+  if (path.startsWith('/api/v1/capabilities/') && path.endsWith(':invoke')) {
+    if (req.method !== 'POST') {
+      sendError(res, 405, 'invalid_argument', '能力调用仅支持 POST（固定 JSON 输入）')
+      return true
+    }
+    const capabilityId = decodeURIComponent(path.slice('/api/v1/capabilities/'.length, path.length - ':invoke'.length))
+    const body = await readJson(req)
+    if (!body.ok) {
+      sendError(res, 400, 'invalid_argument', body.reason)
+      return true
+    }
+    const raw = (body.body ?? {}) as Record<string, unknown>
+    const response = await gateway.invoke({ capabilityId, input: raw.input ?? null, token: bearerToken(req) ?? '' })
+    const headers: Record<string, string> = response.audit.auditDegraded ? { 'x-audit-degraded': '1' } : {}
+    if (response.ok && response.result !== null) {
+      sendOk(res, 200, { ...response.result, audit: response.audit }, { capability: response.result.capabilityId, effect: 'READ_ONLY' }, headers)
+      return true
+    }
+    const mapped = capabilityErrorStatus(response.code as GatewayErrorCode)
+    sendError(
+      res,
+      mapped.status,
+      mapped.errorCode,
+      response.issues[0]?.message ?? '能力调用被拒绝',
+      {
+        businessCode: response.code,
+        codes: response.issues.map((issue) => issue.code),
+        paths: response.issues.map((issue) => issue.path),
+        reasons: response.issues.map((issue) => issue.message),
+        audit: response.audit,
+      },
+      headers,
+    )
+    return true
   }
 
   // 能力清单（公开的自描述契约；不含业务数据）

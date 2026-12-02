@@ -505,7 +505,33 @@ export class MetricEvaluationService {
 
   /* ---------------- 计算 + 落库 ---------------- */
 
+  /**
+   * 正式评价（会落库）：写 `metric_evaluation` + 证据 + 成功审计（同一事务）。
+   */
   async evaluate(db: SqlDatabase, request: OeeEvaluationRequest): Promise<OeeEvaluationResult> {
+    return this.runEvaluation(db, request, 'persist')
+  }
+
+  /**
+   * **只读预览**（W6 `forgepulse.oee.evaluate`）：用与正式评价**完全相同**的权威输入加载与 W4 计算，
+   * 但**不写任何表**（不写 `metric_evaluation` / 证据 / 审计），也不要求 `metric.persist`（只需设备读权限）。
+   *
+   * 目的：只读能力不得通过"会落库的 HTTP POST"冒充，也不能因此产生正式评价记录。
+   */
+  async preview(
+    db: SqlDatabase,
+    request: OeeEvaluationRequest,
+    options: { preAuthorized?: AuthenticatedActor } = {},
+  ): Promise<OeeEvaluationResult> {
+    return this.runEvaluation(db, request, 'preview', options)
+  }
+
+  private async runEvaluation(
+    db: SqlDatabase,
+    request: OeeEvaluationRequest,
+    mode: 'persist' | 'preview',
+    options: { preAuthorized?: AuthenticatedActor } = {},
+  ): Promise<OeeEvaluationResult> {
     const base = (overrides: Partial<OeeEvaluationResult> & { ok: boolean; code: MetricEvaluationErrorCode | null; issues: readonly MetricEvaluationIssue[] }): OeeEvaluationResult => ({
       equipmentId: request.equipmentId,
       window: request.window,
@@ -544,17 +570,29 @@ export class MetricEvaluationService {
 
     let outcome: Outcome
     try {
-      outcome = await withFactTransaction(db, async (tx) => {
-        const exec = tx.db
-        await this.serialise(exec, request.equipmentId)
+      // 注意：不能用 `'db' in tx` 判定（SqliteDatabase 内部也有私有字段 db），因此显式传两个参数
+      const run = async (exec: SqlDatabase, tx?: FactTransaction): Promise<Outcome> => {
+        // 只读预览不参与写并发串行化（不写库，无需设备级锁）
+        if (mode === 'persist') await this.serialise(exec, request.equipmentId)
 
-        // ① 认证 + 授权（写正式评价需要 metric.persist：confirmer/approver + 设备 scope）
-        const auth = await this.identity.authenticate(exec, { token: request.token, at: request.evaluationAt, runtime: request.runtime })
+        // ① 认证 + 授权（正式评价需 `metric.persist`；只读预览只需设备读权限）
+        //    只读预览可由**已授权**的上层（W6 Gateway，已完成 B3 认证与对象级授权）传入 preAuthorized actor，
+        //    避免"已授权还要有凭据"的重复校验；actor 带 B3 私有 brand，无法被外部伪造。
+        const auth = options.preAuthorized !== undefined
+          ? { actor: options.preAuthorized, issues: [] as const }
+          : await this.identity.authenticate(exec, { token: request.token, at: request.evaluationAt, runtime: request.runtime })
         if (!auth.actor) {
           return { rejected: true as const, code: 'METRIC_AUTH_FAILED' as const, issues: auth.issues.map(toIssue) }
         }
         const actor: AuthenticatedActor = auth.actor
-        const decision = await this.identity.authorize(exec, { actor, action: 'metric.persist', equipmentId: request.equipmentId, at: request.evaluationAt })
+        const decision = options.preAuthorized !== undefined
+          ? { ok: true as const, issues: [] as const }
+          : await this.identity.authorize(exec, {
+              actor,
+              action: mode === 'persist' ? 'metric.persist' : 'fact.read',
+              equipmentId: request.equipmentId,
+              at: request.evaluationAt,
+            })
         if (!decision.ok) {
           return { rejected: true as const, code: 'METRIC_AUTH_FAILED' as const, issues: decision.issues.map(toIssue) }
         }
@@ -712,8 +750,22 @@ export class MetricEvaluationService {
           }
         }
 
+        // 只读预览：返回计算结果与证据，**不写库、不写审计**
+        if (mode === 'preview') {
+          return {
+            rejected: false as const,
+            computed,
+            factSet,
+            identity,
+            persisted: [],
+            idempotentReplay: false,
+            auditId: null,
+            auditDegraded: false,
+          }
+        }
+
         // ⑦ 持久化（幂等 / 追加 revision / 同身份异结果拒绝）
-        const persisted = await this.persist(tx, {
+        const persisted = await this.persist(tx as FactTransaction, {
           actor,
           request,
           computed,
@@ -756,7 +808,7 @@ export class MetricEvaluationService {
         const audit = persisted.idempotentReplay
           ? { auditId: await this.replayAuditId(exec, persistOperation, persisted.rows[0]?.evaluationId ?? ''), auditDegraded: false }
           : isCurrent
-            ? await this.audit.recordReEvaluation(tx, {
+            ? await this.audit.recordReEvaluation(tx as FactTransaction, {
                 operation: persistOperation,
                 targetKind: 'metric_evaluation',
                 targetId: persisted.rows.find((row) => row.metricKey === 'oee')?.evaluationId ?? persisted.rows[0]?.evaluationId ?? '',
@@ -766,7 +818,7 @@ export class MetricEvaluationService {
                 actor,
                 detail: auditDetail,
               })
-            : await this.audit.recordSuccessWrite(tx, {
+            : await this.audit.recordSuccessWrite(tx as FactTransaction, {
               operation: persistOperation,
               targetKind: 'metric_evaluation',
               targetId: persisted.rows.find((row) => row.metricKey === 'oee')?.evaluationId ?? persisted.rows[0]?.evaluationId ?? '',
@@ -787,7 +839,11 @@ export class MetricEvaluationService {
           auditId: audit.auditId,
           auditDegraded: audit.auditDegraded,
         }
-      })
+      }
+      outcome =
+        mode === 'persist'
+          ? await withFactTransaction(db, async (tx) => run(tx.db, tx))
+          : await db.readOnly(async (ro) => run(ro))
     } catch (err) {
       const auditFailed = (err as Error)?.name === 'BusinessAuditError' || (err as { code?: string })?.code === 'BUSINESS_AUDIT_FAILED'
       const code: MetricEvaluationErrorCode = auditFailed ? 'BUSINESS_AUDIT_FAILED' : 'METRIC_FACT_INTEGRITY_FAILED'

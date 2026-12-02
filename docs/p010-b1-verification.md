@@ -1,10 +1,10 @@
 # P010 W5-B1 验证记录（数据库迁移与结构验证）
 
-- 执行时间：2026-12-02T07:00:59.308Z
+- 执行时间：2026-12-02T07:37:40.786Z
 - 命令：`npm run verify:p010.db`
 - 结果：**28/28 通过，0 失败**
 - 范围：迁移 `012_business_fact_ledger` / `013_business_identity_and_metric_evaluation`
-- 数据库：PG `forgepulse_test`（共享 **只读断言 + 幂等重跑**）+ 本运行自建隔离 schema `b1_iso_up_t0arlo` / `b1_fresh_t0arlo` / `b1_rb_t0arlo`（结束销毁）+ 临时 SQLite；**未触碰生产库**
+- 数据库：PG `forgepulse_test`（共享 **只读断言 + 幂等重跑**）+ 本运行自建隔离 schema `b1_iso_up_tvipv6` / `b1_fresh_tvipv6` / `b1_rb_tvipv6`（结束销毁）+ 临时 SQLite；**未触碰生产库**
 
 ## 测试隔离机制（复审 F01）
 
@@ -46,7 +46,7 @@
 | B | B1-14 | 凭据与角色：token_bits>=128、枚举、外键引用主体 | PASS | token_bits/角色/scope 枚举与外键在双方言生效 |
 | B | B1-15 | JSON 行为差异登记：PG 强制合法 JSON，SQLite 不强制（B2 必须应用层校验） | PASS | PG JSONB 拒非法 JSON 且往返一致；SQLite TEXT 原样存取 → B2 统一写入入口必须严格校验 |
 | C | B1-16 | 重复迁移幂等：共享库与 SQLite 均 applied=0、版本数稳定 | PASS | 共享库与 SQLite 重复迁移 applied=0，版本数稳定 14（对本库无破坏性操作） |
-| C | B1-17 | PG 双连接并发迁移（隔离 schema，不删除共享库任何对象） | PASS | 隔离 schema 并发：合计应用 0+4=4 个版本（012/013/014/015），最终 14 个版本无重复（196ms，advisory lock 串行化） |
+| C | B1-17 | PG 双连接并发迁移（隔离 schema，不删除共享库任何对象） | PASS | 隔离 schema 并发：合计应用 0+4=4 个版本（012/013/014/015），最终 14 个版本无重复（218ms，advisory lock 串行化） |
 | C | B1-18 | 部分失败整事务回滚（隔离 schema：DDL+数据回滚、版本不推进） | PASS | 隔离 schema：DDL 与数据整体回滚、schema_migrations 未推进、无残留表 |
 | C | B1-19 | 真实前向升级：预置 P004/P009/审计历史 → 执行 012/013 → 历史行不变 | PASS | 13 张历史表（P004/P009/审计）行摘要逐一不变；config_audit 仅 +scope 列（旧行 NULL）；P009 摘要保持 |
 | C | B1-20 | 护栏：仅在 forgepulse_test 上执行；非测试库被拒 | PASS | 当前库 forgepulse_test；forgepulse_prod 会被护栏拒绝 |
