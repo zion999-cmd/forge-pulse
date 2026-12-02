@@ -66,6 +66,11 @@ export interface ConfigVersionRecordV2 {
   dataSource: DataSourceDeclaration | null
   origin: string
   sourceConfigVersionId: string | null
+  /** P011 W2-R01：未来发布计划登记时刻 / 执行尝试 / 失败诊断 / 被替代关系 */
+  scheduledAtMs: number | null
+  applyAttempts: number
+  applyFailure: { code: string; atMs: number; detail: string | null } | null
+  supersededByConfigVersionId: string | null
   equipmentIds: readonly string[]
   createdAtMs: number
   note: string
@@ -347,6 +352,26 @@ export class ConfigReleaseService {
       return { ...fail('CONFIG_DIGEST_MISMATCH', '配置内容未通过静态校验，不能发布'), issues: validation.issues, version: existing }
     }
 
+    /**
+     * P011 W2-R01：**未来发布（effective_from > at）不切换运行态**，只登记"已批准的未来发布计划"：
+     *  - 不改写 `equipment/signal_point/signal_binding/...` 运行投影（现在运行的仍是旧版）；
+     *  - 不归档旧 active（旧版在到期前保持运行资格），只把它的 `effective_to_ms` 记为计划起点
+     *    （区间可查询、无重叠、无空洞）；
+     *  - 计划本身保持 `approved` + `scheduled_at_ms`，由调度器/启动恢复在到期时执行切换。
+     */
+    if (from > input.at) {
+      return this.registerFuturePlan(db, {
+        actor,
+        at: input.at,
+        version: existing,
+        digest,
+        from,
+        to,
+        equipmentIds,
+        idempotencyKey: input.idempotencyKey ?? null,
+      })
+    }
+
     let closed: { configVersionId: string; version: string; effectiveToMs: number }[] = []
     try {
       closed = await db.transaction(async (tx) => {
@@ -368,6 +393,13 @@ export class ConfigReleaseService {
           const other = await tx.get<Row>('SELECT * FROM config_version WHERE config_version_id = ?', [String(row.config_version_id)])
           if (!other) continue
         }
+        // 立即生效接管时间线：同作用域内**未执行**的未来计划一律作废（不得事后由旧定时器覆盖）
+        await this.supersedePlans(tx, {
+          equipmentIds,
+          byConfigVersionId: input.configVersionId,
+          at: input.at,
+          reason: '被立即生效版本接管',
+        })
         const overlaps = await this.findIntervalConflicts(tx, {
           configVersionId: input.configVersionId,
           equipmentIds,
@@ -450,6 +482,407 @@ export class ConfigReleaseService {
     }
   }
 
+  /* ---------------- P011 W2-R01：未来发布计划 ---------------- */
+
+  /**
+   * 登记未来发布计划（**不切换运行态**）。
+   *
+   * 不变量：
+   *  1. 旧 active 保持 `status='active'`（到期前仍是运行版本），仅把 `effective_to_ms` 记为计划起点；
+   *  2. 不写任何运行投影（设备/点位/绑定/规则绑定）；
+   *  3. 同作用域只允许**一个待执行计划**：新计划取代更早的计划（旧计划标记
+   *     `superseded_by_config_version_id` 并留审计），因此旧定时器到点执行时会被拒绝；
+   *  4. 计划保持 `approved` + `scheduled_at_ms`，到期由 `applyDuePlans()` 切换。
+   */
+  private async registerFuturePlan(
+    db: SqlDatabase,
+    input: {
+      actor: AuthenticatedActor
+      at: number
+      version: ConfigVersionRecordV2
+      digest: string
+      from: number
+      to: number | null
+      equipmentIds: readonly string[]
+      idempotencyKey: string | null
+    },
+  ): Promise<ReleaseIssues> {
+    // 幂等：同一计划重复登记 → 直接返回（不重复审计）
+    if (input.version.scheduledAtMs !== null && input.version.scheduledAtMs !== undefined) {
+      return {
+        ok: true,
+        code: null,
+        issues: [],
+        version: input.version,
+        runtime: {
+          status: 'PENDING_EFFECTIVE',
+          source: 'CONFIG_VERSION',
+          configVersionId: input.version.configVersionId,
+          message: `该未来发布计划已登记（生效起点 ${String(input.version.effectiveFromMs)}），未重复登记`,
+          collector: { status: 'NOT_APPLICABLE' },
+        },
+        warnings: ['幂等重投：计划已存在，未重复登记/重复审计'],
+      }
+    }
+    let superseded: string[] = []
+    try {
+      superseded = await db.transaction(async (tx) => {
+        await this.lockForRelease(tx)
+        const current = await loadRow(tx, input.version.configVersionId)
+        if (!current) throw new ReleaseConflict('版本在事务内消失')
+        if (String(current.status) !== 'approved') throw new ReleaseConflict('版本状态在并发中被改变（计划未登记）')
+        // 计划起点必须仍然是未来（否则应走立即生效路径）
+        if (input.from <= input.at) throw new ReleaseConflict('计划起点已到期：请直接发布生效')
+        const conflicts = await this.findIntervalConflicts(tx, {
+          configVersionId: input.version.configVersionId,
+          equipmentIds: input.equipmentIds,
+          from: input.from,
+          to: input.to,
+        })
+        // 与"已生效版本"的非接替重叠仍然拒绝（未执行计划由 supersedePlans 处理）
+        if (conflicts.length > 0) {
+          throw new ReleaseOverlap(
+            `生效区间冲突：设备 ${conflicts[0].equipmentId} 的配置 ${conflicts[0].configVersionId} 已占用 ` +
+              `[${conflicts[0].effectiveFromMs}, ${conflicts[0].effectiveToMs ?? '∞'})，与计划 [${input.from}, ${input.to ?? '∞'}) 重叠`,
+          )
+        }
+        const replaced = await this.supersedePlans(tx, {
+          equipmentIds: input.equipmentIds,
+          excludeConfigVersionId: input.version.configVersionId,
+          byConfigVersionId: input.version.configVersionId,
+          at: input.at,
+          reason: '被更新的未来发布计划取代',
+        })
+        // 旧 active 保持运行资格，仅把区间终点记为计划起点（半开区间、无重叠、无空洞）
+        const activeRows = await tx.all<Row>(
+          "SELECT config_version_id, version, effective_from_ms, effective_to_ms FROM config_version WHERE kind = 'plant' AND status = 'active'",
+        )
+        for (const row of activeRows) {
+          const id = String(row.config_version_id)
+          const scopeRows = await tx.all<{ equipment_id: string }>(
+            'SELECT equipment_id FROM config_version_scope WHERE config_version_id = ?',
+            [id],
+          )
+          if (!scopeRows.some((entry) => input.equipmentIds.includes(entry.equipment_id))) continue
+          const otherFrom = row.effective_from_ms == null ? null : Number(row.effective_from_ms)
+          const otherTo = row.effective_to_ms == null ? null : Number(row.effective_to_ms)
+          if (otherFrom !== null && otherFrom > input.from) continue
+          if (otherTo !== null && otherTo <= input.from) continue
+          await tx.run('UPDATE config_version SET effective_to_ms = ? WHERE config_version_id = ? AND status = ?', [
+            input.from,
+            id,
+            'active',
+          ])
+        }
+        const claim = await tx.run(
+          "UPDATE config_version SET scheduled_at_ms = ?, apply_attempts = 0, apply_failure_code = NULL, apply_failure_at_ms = NULL, apply_failure_detail = NULL WHERE config_version_id = ? AND status = 'approved'",
+          [input.at, input.version.configVersionId],
+        )
+        if (Number(claim.changes) !== 1) throw new ReleaseConflict('计划登记失败（并发状态变更）')
+        await new ConfigAuditRepository(tx).record({
+          auditId: newId('audit'),
+          at: input.at,
+          operation: 'config.schedule',
+          targetKind: 'plant',
+          targetId: 'plant',
+          fromVersion: null,
+          toVersion: input.version.version,
+          actor: input.actor.subject,
+          result: 'success',
+          errorCode: null,
+          detail: {
+            configVersionId: input.version.configVersionId,
+            contentDigest: input.digest,
+            effectiveFromMs: input.from,
+            effectiveToMs: input.to,
+            scheduledAtMs: input.at,
+            supersededConfigVersionIds: replaced,
+            equipmentIds: [...input.equipmentIds],
+            idempotencyKey: input.idempotencyKey,
+            scopeEquipmentId: input.equipmentIds[0] ?? null,
+          },
+          requestId: null,
+          traceId: null,
+        })
+        return replaced
+      })
+    } catch (err) {
+      if (err instanceof ReleaseOverlap) return fail('CONFIG_EFFECTIVE_OVERLAP', err.message)
+      if (err instanceof ReleaseConflict) return fail('CONFIG_RELEASE_STALE_BASE', err.message)
+      if (/database is locked|busy|deadlock|could not serialize|lock timeout/i.test(messageOf(err))) {
+        return fail('CONFIG_RELEASE_CONFLICT', `并发登记冲突（事务已回滚）：${messageOf(err)}`)
+      }
+      return fail('CONFIG_AUDIT_FAILED', `计划登记失败（事务已回滚）：${messageOf(err)}`)
+    }
+    const plan = await this.getVersion(db, input.version.configVersionId)
+    // 只登记 + 建任务：运行配置与运行投影保持不变
+    this.runtime.registerPlan({
+      configVersionId: input.version.configVersionId,
+      version: input.version.version,
+      effectiveFromMs: input.from,
+    })
+    return {
+      ok: true,
+      code: null,
+      issues: [],
+      version: plan,
+      runtime: {
+        status: 'PENDING_EFFECTIVE',
+        source: 'CONFIG_VERSION',
+        configVersionId: input.version.configVersionId,
+        message: `已登记未来发布计划（生效起点 ${input.from}）；到期前运行配置保持 ${'当前生效版本'} 不变`,
+        collector: { status: 'NOT_APPLICABLE', message: '未到生效时刻，未生成新的采集运行配置' },
+      },
+      warnings: [
+        `未来发布计划已登记：${input.version.configVersionId} 于 ${input.from} 起生效；运行态未提前切换`,
+        ...superseded.map((id) => `已取代更早的未来计划 ${id}`),
+      ],
+    }
+  }
+
+  /** 待执行计划（同一作用域的最早未执行计划） */
+  async pendingPlans(
+    db: SqlDatabase,
+    at: number,
+  ): Promise<ConfigVersionRecordV2[]> {
+    const rows = await db.all<Row>(
+      `SELECT * FROM config_version
+        WHERE kind = 'plant' AND status = 'approved' AND scheduled_at_ms IS NOT NULL
+          AND effective_from_ms IS NOT NULL
+        ORDER BY effective_from_ms ASC, scheduled_at_ms ASC`,
+    )
+    const out: ConfigVersionRecordV2[] = []
+    for (const row of rows) out.push(await this.map(db, row))
+    void at
+    return out
+  }
+
+  /**
+   * 执行到期的未来计划（**幂等**、可由定时器/启动恢复调用）。
+   *
+   * 逐条在独立事务内：校验计划仍 approved、内容摘要与审批一致、基线 active 与登记时一致、
+   * 区间无重叠 → 写运行投影 + 计划置 active + 旧 active 归档 + 审计 `config.activate`
+   * （detail.scheduled=true，actor=system:config-scheduler，记录计划登记人与审批人）。
+   * 失败：记录 `apply_failure_code/detail`、plan 保持 approved（可重试），不虚报 APPLIED。
+   */
+  async applyDuePlans(
+    db: SqlDatabase,
+    input: { at: number; trigger: 'TIMER' | 'STARTUP' | 'MANUAL'; configVersionId?: string },
+  ): Promise<{ applied: ConfigVersionRecordV2[]; failed: { configVersionId: string; code: string; message: string }[]; pending: ConfigVersionRecordV2[] }> {
+    const applied: ConfigVersionRecordV2[] = []
+    const failed: { configVersionId: string; code: string; message: string }[] = []
+    const candidates = (await this.pendingPlans(db, input.at)).filter(
+      (plan) =>
+        (input.configVersionId === undefined || plan.configVersionId === input.configVersionId) &&
+        plan.effectiveFromMs !== null &&
+        plan.effectiveFromMs <= input.at,
+    )
+    for (const plan of candidates) {
+      const outcome = await this.applyPlan(db, plan, input)
+      if (outcome.ok && outcome.version) applied.push(outcome.version)
+      else failed.push({ configVersionId: plan.configVersionId, code: String(outcome.code), message: outcome.issues[0]?.message ?? '' })
+    }
+    return { applied, failed, pending: await this.pendingPlans(db, input.at) }
+  }
+
+  private async applyPlan(
+    db: SqlDatabase,
+    plan: ConfigVersionRecordV2,
+    input: { at: number; trigger: 'TIMER' | 'STARTUP' | 'MANUAL' },
+  ): Promise<ReleaseIssues> {
+    if (!plan.payload) return fail('CONFIG_STATUS_INVALID', '计划载荷不可解析', { version: plan })
+    const digest = this.contentDigestOf(plan.payload)
+    if (plan.approvedDigest !== null && plan.approvedDigest !== digest) {
+      return this.recordApplyFailure(db, plan, 'CONFIG_DIGEST_MISMATCH', `计划内容与其审批摘要不符（${digest.slice(0, 12)}…）`, input.at)
+    }
+    if (plan.effectiveFromMs === null) return this.recordApplyFailure(db, plan, 'CONFIG_STATUS_INVALID', '计划缺少生效起点', input.at)
+    const from = plan.effectiveFromMs
+    const to = plan.effectiveToMs
+    const equipmentIds = plan.equipmentIds.length > 0 ? [...plan.equipmentIds] : []
+    if (equipmentIds.length === 0) return this.recordApplyFailure(db, plan, 'CONFIG_STATUS_INVALID', '计划缺少设备作用域', input.at)
+    let closed: { configVersionId: string; version: string; effectiveToMs: number }[] = []
+    try {
+      closed = await db.transaction(async (tx) => {
+        await this.lockForRelease(tx)
+        const current = await loadRow(tx, plan.configVersionId)
+        if (!current) throw new ReleaseConflict('计划在事务内消失')
+        if (String(current.status) !== 'approved') throw new ReleaseConflict('计划已被取代或撤销（不再执行）')
+        if (current.scheduled_at_ms == null) throw new ReleaseConflict('计划缺少登记证据（不执行）')
+        if (current.superseded_by_config_version_id != null) throw new ReleaseConflict('计划已被更新的发布取代')
+        // 计划必须仍是同作用域的最早计划（旧定时器不得越过更新的决定）
+        const earlier = await tx.all<Row>(
+          `SELECT config_version_id FROM config_version
+            WHERE kind = 'plant' AND status = 'approved' AND scheduled_at_ms IS NOT NULL
+              AND effective_from_ms IS NOT NULL AND effective_from_ms <= ?
+            ORDER BY effective_from_ms ASC, scheduled_at_ms ASC`,
+          [input.at],
+        )
+        if (earlier.length > 0 && String(earlier[0].config_version_id) !== plan.configVersionId) {
+          throw new ReleaseConflict(`存在更早的待执行计划 ${String(earlier[0].config_version_id)}：本次不执行`)
+        }
+        const overlaps = await this.findIntervalConflicts(tx, { configVersionId: plan.configVersionId, equipmentIds, from, to })
+        if (overlaps.length > 0) {
+          throw new ReleaseOverlap(
+            `执行时区间冲突：设备 ${overlaps[0].equipmentId} 的 ${overlaps[0].configVersionId} 占用到 ${overlaps[0].effectiveToMs ?? '∞'}`,
+          )
+        }
+        const closedRows: { configVersionId: string; version: string; effectiveToMs: number }[] = []
+        for (const row of await tx.all<Row>("SELECT config_version_id, version FROM config_version WHERE kind = 'plant' AND status = 'active'")) {
+          const id = String(row.config_version_id)
+          const scopeRows = await tx.all<{ equipment_id: string }>('SELECT equipment_id FROM config_version_scope WHERE config_version_id = ?', [id])
+          if (!scopeRows.some((entry) => equipmentIds.includes(entry.equipment_id))) continue
+          await tx.run("UPDATE config_version SET status = 'archived' WHERE config_version_id = ? AND status = 'active'", [id])
+          if (!closedRows.some((entry) => entry.configVersionId === id)) {
+            closedRows.push({ configVersionId: id, version: String(row.version), effectiveToMs: from })
+          }
+        }
+        // 运行投影只在**真正生效时刻**写入
+        await new PlantRepository(tx).applyPlantConfigTx(tx, plan.payload as PlantConfig, input.at)
+        const claim = await tx.run(
+          `UPDATE config_version SET status = 'active', activated_at_ms = ?, activated_by = COALESCE(?, approved_by),
+             apply_attempts = apply_attempts + 1, apply_failure_code = NULL, apply_failure_at_ms = NULL, apply_failure_detail = NULL
+           WHERE config_version_id = ? AND status = 'approved'`,
+          [input.at, plan.approvedBy, plan.configVersionId],
+        )
+        if (Number(claim.changes) !== 1) throw new ReleaseConflict('计划状态在并发中被改变（未生效）')
+        await new ConfigAuditRepository(tx).record({
+          auditId: newId('audit'),
+          at: input.at,
+          operation: 'config.activate',
+          targetKind: 'plant',
+          targetId: 'plant',
+          fromVersion: closedRows[0]?.version ?? null,
+          toVersion: plan.version,
+          // 调度执行是系统动作：审计不伪装成人工操作，同时记录计划登记人与审批人
+          actor: 'system:config-scheduler',
+          result: 'success',
+          errorCode: null,
+          detail: {
+            configVersionId: plan.configVersionId,
+            contentDigest: digest,
+            scheduled: true,
+            trigger: input.trigger,
+            scheduledAtMs: plan.scheduledAtMs,
+            plannedBy: plan.submittedBy,
+            approvedBy: plan.approvedBy,
+            approvedAtMs: plan.approvedAtMs,
+            effectiveFromMs: from,
+            effectiveToMs: to,
+            closedConfigVersionIds: closedRows.map((entry) => entry.configVersionId),
+            equipmentIds,
+            scopeEquipmentId: equipmentIds[0] ?? null,
+          },
+          requestId: null,
+          traceId: null,
+        })
+        return closedRows
+      })
+    } catch (err) {
+      if (err instanceof ReleaseOverlap) {
+        return this.recordApplyFailure(db, plan, 'CONFIG_EFFECTIVE_OVERLAP', err.message, input.at)
+      }
+      if (err instanceof ReleaseConflict) {
+        return this.recordApplyFailure(db, plan, 'CONFIG_RELEASE_CONFLICT', err.message, input.at)
+      }
+      return this.recordApplyFailure(db, plan, 'CONFIG_APPLY_FAILED', messageOf(err), input.at)
+    }
+    const updated = await this.getVersion(db, plan.configVersionId)
+    const runtime = await this.applyRuntime(updated ?? plan, digest, from, to, input.at)
+    return {
+      ok: true,
+      code: null,
+      issues: [],
+      version: updated,
+      runtime,
+      warnings: closed.map((entry) => `已归档旧版本 ${entry.version}（生效终点 ${entry.effectiveToMs}）`),
+    }
+  }
+
+  /** 到期执行失败：写诊断列（可发现、可重试），plan 保持 approved，不虚报 APPLIED */
+  private async recordApplyFailure(
+    db: SqlDatabase,
+    plan: ConfigVersionRecordV2,
+    code: string,
+    message: string,
+    at: number,
+  ): Promise<ReleaseIssues> {
+    try {
+      await db.transaction(async (tx) => {
+        await tx.run(
+          `UPDATE config_version SET apply_attempts = apply_attempts + 1, apply_failure_code = ?, apply_failure_at_ms = ?, apply_failure_detail = ?
+            WHERE config_version_id = ? AND status = 'approved'`,
+          [code, at, message.slice(0, 500), plan.configVersionId],
+        )
+        await new ConfigAuditRepository(tx).record({
+          auditId: newId('audit'),
+          at,
+          operation: 'config.activate',
+          targetKind: 'plant',
+          targetId: 'plant',
+          fromVersion: null,
+          toVersion: plan.version,
+          actor: 'system:config-scheduler',
+          result: 'failure',
+          errorCode: code,
+          detail: { configVersionId: plan.configVersionId, scheduled: true, failure: message.slice(0, 300) },
+          requestId: null,
+          traceId: null,
+        })
+      })
+    } catch {
+      // 诊断写失败不得掩盖原始错误
+    }
+    return fail(
+      code as ConfigReleaseErrorCode,
+      `到期切换失败（计划保留、可重试）：${message}`,
+      { version: await this.getVersion(db, plan.configVersionId) },
+    )
+  }
+
+  /** 作废同作用域内**未执行**的未来计划（新决定优先；旧定时器到点会被拒绝） */
+  private async supersedePlans(
+    tx: SqlDatabase,
+    input: {
+      equipmentIds: readonly string[]
+      byConfigVersionId: string
+      at: number
+      reason: string
+      excludeConfigVersionId?: string
+    },
+  ): Promise<string[]> {
+    const rows = await tx.all<Row>(
+      "SELECT config_version_id, version FROM config_version WHERE kind = 'plant' AND status = 'approved' AND scheduled_at_ms IS NOT NULL",
+    )
+    const replaced: string[] = []
+    for (const row of rows) {
+      const id = String(row.config_version_id)
+      if (id === input.byConfigVersionId || id === input.excludeConfigVersionId) continue
+      const scopeRows = await tx.all<{ equipment_id: string }>('SELECT equipment_id FROM config_version_scope WHERE config_version_id = ?', [id])
+      if (!scopeRows.some((entry) => input.equipmentIds.includes(entry.equipment_id))) continue
+      await tx.run(
+        "UPDATE config_version SET status = 'archived', superseded_by_config_version_id = ? WHERE config_version_id = ? AND status = 'approved'",
+        [input.byConfigVersionId, id],
+      )
+      await new ConfigAuditRepository(tx).record({
+        auditId: newId('audit'),
+        at: input.at,
+        operation: 'config.schedule.superseded',
+        targetKind: 'plant',
+        targetId: 'plant',
+        fromVersion: String(row.version),
+        toVersion: null,
+        actor: 'system:config-scheduler',
+        result: 'success',
+        errorCode: null,
+        detail: { configVersionId: id, supersededByConfigVersionId: input.byConfigVersionId, reason: input.reason },
+        requestId: null,
+        traceId: null,
+      })
+      replaced.push(id)
+    }
+    return replaced
+  }
+
   /* ---------------- 回滚 ---------------- */
 
   async rollback(
@@ -514,6 +947,13 @@ export class ConfigReleaseService {
             `回滚基线已过期：当前生效版本为 ${actualActive ?? '(无)'}，请求基于 ${input.expectedActiveConfigVersionId ?? '(无)'}`,
           )
         }
+        // 回滚是新的有效决定：作废同作用域未执行的未来计划（避免旧定时器事后覆盖）
+        await this.supersedePlans(tx, {
+          equipmentIds,
+          byConfigVersionId: newIdValue,
+          at: input.at,
+          reason: '被回滚决定取代',
+        })
         const overlaps = await this.findIntervalConflicts(tx, { configVersionId: newIdValue, equipmentIds, from, to: null })
         if (overlaps.length > 0) {
           throw new ReleaseOverlap(
@@ -801,6 +1241,18 @@ export class ConfigReleaseService {
       dataSource: source,
       origin: String(row.origin ?? 'submit'),
       sourceConfigVersionId: row.source_config_version_id == null ? null : String(row.source_config_version_id),
+      scheduledAtMs: row.scheduled_at_ms == null ? null : Number(row.scheduled_at_ms),
+      applyAttempts: Number(row.apply_attempts ?? 0),
+      applyFailure:
+        row.apply_failure_code == null
+          ? null
+          : {
+              code: String(row.apply_failure_code),
+              atMs: row.apply_failure_at_ms == null ? 0 : Number(row.apply_failure_at_ms),
+              detail: row.apply_failure_detail == null ? null : String(row.apply_failure_detail),
+            },
+      supersededByConfigVersionId:
+        row.superseded_by_config_version_id == null ? null : String(row.superseded_by_config_version_id),
       equipmentIds,
       createdAtMs: Number(row.created_at_ms),
       note: String(row.note ?? ''),

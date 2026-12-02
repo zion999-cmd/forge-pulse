@@ -470,15 +470,21 @@ await scenario('A', 'A0-8', 'W0 契约文档完整性：W1–W5 API/权限/审�
   // W0 自身零迁移；016 由 P011 W2 按建议编号实施（W0 记录"建议时未实施"的历史状态）
   const migrations = readText('server/src/db/migrations/index.ts')
   assert(migrations.includes("'016_config_release_authority'"), '（W2 已实施）迁移 016 应存在')
-  assert(!migrations.includes("'017_"), 'W2 之外不得引入更多迁移')
-  return `契约文档含 W1–W5 章节、权限/审计/错误码、迁移建议 016（W0 记录为"建议、未实施"，W2 已实施）、A01–A12 分工、冻结边界；无 017+ 迁移`
+  // W2-R01 放行后 017 已实施：只允许 016/017 两条 W2 系迁移，且 017 仅补列
+  assert(migrations.includes("'017_config_release_schedule'"), '（W2-R01 已实施）迁移 017 应存在')
+  const later = [...migrations.matchAll(/version: '(0(1[89]|[2-9]\d)_[a-z0-9_]+)'/g)].map((match) => match[1])
+  assertEq(later.length, 0, `不得在 017 之后新增未获批准的迁移（${later.join(',')}）`)
+  const migration017 = migrations.slice(migrations.indexOf("'017_config_release_schedule'"), migrations.indexOf("'016_config_release_authority'"))
+  assert(/addColumnIfMissing/.test(migration017), '（W2-R01）017 必须是前向补列')
+  assert(!/CREATE TABLE/.test(migration017), '（W2-R01）017 不得新建平行发布体系表')
+  return `契约文档含 W1–W5 章节、权限/审计/错误码、迁移建议 016（W0 记录为"建议、未实施"，W2 已实施）、A01–A12 分工、冻结边界；仅 016/017 两条 W2 系迁移（017 为未来发布计划前向补列），无 018+`
 })
 
 /* ================================================================== */
 /* A0-9 · 冻结边界未被触碰                                            */
 /* ================================================================== */
 
-await scenario('A', 'A0-9', '冻结边界：derive.ts / W1–W4 / P009 / P010 未改动；016 为唯一 W2 迁移且仅前向新增', async () => {
+await scenario('A', 'A0-9', '冻结边界：derive.ts / W1–W4 / P009 / P010 未改动；016/017 为仅有的 W2 系迁移且仅前向新增', async () => {
   // 本脚本自身只读核查 + 隔离库写入（不属于产品改动）。这里复核关键冻结文件内容特征仍在。
   assert(readText('src/models/derive.ts').includes('export function'), 'derive.ts 存在且导出算法')
   assert(readText('src/models/operations/metrics.ts').includes('OEE_DEFINITION_VERSION'), 'W4 定义版本常量存在')
@@ -488,8 +494,13 @@ await scenario('A', 'A0-9', '冻结边界：derive.ts / W1–W4 / P009 / P010 �
   }
   // P011 W2 放行后 016 已实施：断言"仅此一条 W2 迁移、且是前向补列 + 新增作用域表"
   assert(migrations.includes("'016_config_release_authority'"), '（W2）迁移 016 必须存在')
-  const laterVersions = [...migrations.matchAll(/version: '(0(1[7-9]|[2-9]\d)_[a-z0-9_]+)'/g)].map((match) => match[1])
-  assertEq(laterVersions.length, 0, `不得在 016 之后新增未获批准的迁移（${laterVersions.join(',')}）`)
+  const laterVersions = [...migrations.matchAll(/version: '(0(1[89]|[2-9]\d)_[a-z0-9_]+)'/g)].map((match) => match[1])
+  assertEq(laterVersions.length, 0, `不得在 017 之后新增未获批准的迁移（${laterVersions.join(',')}）`)
+  // W2-R01：017 为未来发布计划的前向补列（登记时刻/执行尝试/失败诊断/被替代关系），不得建新表
+  assert(migrations.includes("'017_config_release_schedule'"), '（W2-R01）迁移 017 必须存在')
+  for (const column of ['scheduled_at_ms', 'apply_attempts', 'apply_failure_code', 'superseded_by_config_version_id']) {
+    assert(readText('server/db/schema.postgres.sql').includes(column), `（W2-R01）schema 必须含 ${column}`)
+  }
   const migration016 = migrations.slice(migrations.indexOf("'016_config_release_authority'"), migrations.indexOf("'015_business_candidate_claim_multi_candidate'"))
   assert(/addColumnIfMissing/.test(migration016), '（W2）016 必须是前向补列（不重建业务事实表）')
   assert(!/DROP TABLE (?!config_version_legacy)/.test(migration016), '（W2）016 不得删除业务表')

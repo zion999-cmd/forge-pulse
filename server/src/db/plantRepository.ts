@@ -27,7 +27,7 @@ export class PlantRepository {
   private async applyPlantConfigIn(tx: SqlDatabase, plant: PlantConfig, now: number): Promise<void> {
     {
       for (const f of plant.factories) {
-        tx.run(
+        await tx.run(
           `INSERT INTO factory (factory_id, code, name, status, timezone, metadata, created_at_ms, updated_at_ms)
            VALUES (?,?,?,?,?,?,?,?)
            ON CONFLICT(factory_id) DO UPDATE SET code=excluded.code, name=excluded.name, status=excluded.status,
@@ -36,7 +36,7 @@ export class PlantRepository {
         )
       }
       for (const w of plant.workshops) {
-        tx.run(
+        await tx.run(
           `INSERT INTO workshop (workshop_id, factory_id, code, name, status, created_at_ms, updated_at_ms)
            VALUES (?,?,?,?,?,?,?)
            ON CONFLICT(workshop_id) DO UPDATE SET factory_id=excluded.factory_id, code=excluded.code,
@@ -45,7 +45,7 @@ export class PlantRepository {
         )
       }
       for (const l of plant.lines) {
-        tx.run(
+        await tx.run(
           `INSERT INTO production_line (line_id, workshop_id, code, name, status, metadata, created_at_ms, updated_at_ms)
            VALUES (?,?,?,?,?,?,?,?)
            ON CONFLICT(line_id) DO UPDATE SET workshop_id=excluded.workshop_id, code=excluded.code,
@@ -54,7 +54,7 @@ export class PlantRepository {
         )
       }
       for (const t of plant.equipmentTypes) {
-        tx.run(
+        await tx.run(
           `INSERT INTO equipment_type (equipment_type_id, code, name, category, metadata, created_at_ms)
            VALUES (?,?,?,?,?,?)
            ON CONFLICT(equipment_type_id) DO UPDATE SET code=excluded.code, name=excluded.name,
@@ -63,7 +63,7 @@ export class PlantRepository {
         )
       }
       for (const e of plant.equipment) {
-        tx.run(
+        await tx.run(
           `INSERT INTO equipment (equipment_id, kind, code, name, line, rule_version, modbus_host, modbus_port,
              modbus_unit_id, poll_interval_ms, created_at_ms, updated_at_ms, equipment_type_id, status)
            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -89,7 +89,7 @@ export class PlantRepository {
         )
       }
       for (const a of plant.assignments) {
-        tx.run(
+        await tx.run(
           `INSERT INTO equipment_assignment (assignment_id, equipment_id, line_id, effective_from_ms, effective_to_ms, note)
            VALUES (?,?,?,?,?,?)
            ON CONFLICT(assignment_id) DO UPDATE SET line_id=excluded.line_id,
@@ -98,7 +98,7 @@ export class PlantRepository {
         )
       }
       for (const c of plant.collectors) {
-        tx.run(
+        await tx.run(
           `INSERT INTO collector (collector_id, name, status, config_version, metadata, created_at_ms, updated_at_ms)
            VALUES (?,?,?,?,?,?,?)
            ON CONFLICT(collector_id) DO UPDATE SET name=excluded.name, status=excluded.status,
@@ -107,7 +107,7 @@ export class PlantRepository {
         )
       }
       for (const ep of plant.endpoints) {
-        tx.run(
+        await tx.run(
           `INSERT INTO acquisition_endpoint (endpoint_id, collector_id, protocol, host, port, unit_id,
              poll_interval_ms, timeout_ms, status, note, updated_at_ms)
            VALUES (?,?,?,?,?,?,?,?,?,?,?)
@@ -131,7 +131,7 @@ export class PlantRepository {
         )
       }
       for (const ch of plant.channels) {
-        tx.run(
+        await tx.run(
           `INSERT INTO acquisition_channel (channel_id, endpoint_id, register_type, address, bit, data_type,
              active_level, debounce_ms, updated_at_ms)
            VALUES (?,?,?,?,?,?,?,?,?)
@@ -143,11 +143,11 @@ export class PlantRepository {
         )
       }
       for (const p of plant.points) {
-        tx.run(
+        await tx.run(
           `UPDATE signal_point SET code=?, signal_type=?, unit=?, verified=? WHERE point_id=?`,
           [p.code, p.signalType, p.unit ?? null, p.verified, p.pointId],
         )
-        tx.run(
+        await tx.run(
           `INSERT INTO signal_point (point_id, equipment_id, channel, name, sensor_name, register_type, address,
              active_level, trigger_edge, role, simulated, verified, created_at_ms, updated_at_ms, code, signal_type, unit, metadata)
            SELECT ?,?,?,?,?,COALESCE(c.register_type,'discrete-input'),COALESCE(c.address,0),
@@ -177,7 +177,7 @@ export class PlantRepository {
         )
       }
       for (const b of plant.bindings) {
-        tx.run(
+        await tx.run(
           `INSERT INTO signal_binding (binding_id, point_id, channel_id, effective_from_ms, effective_to_ms, config_version, note)
            VALUES (?,?,?,?,?,?,?)
            ON CONFLICT(binding_id) DO UPDATE SET channel_id=excluded.channel_id,
@@ -187,7 +187,7 @@ export class PlantRepository {
         )
       }
       for (const rd of plant.ruleDefinitions) {
-        tx.run(
+        await tx.run(
           `INSERT INTO rule_template (rule_id, name, equipment_type_id, implementation_key, description, created_at_ms)
            VALUES (?,?,?,?,?,?)
            ON CONFLICT(rule_id) DO UPDATE SET name=excluded.name, equipment_type_id=excluded.equipment_type_id,
@@ -199,12 +199,12 @@ export class PlantRepository {
         // 兼容表 rule_definition 供 cycle_record.rule_version 外键引用（历史周期可能需要旧版本）
         const template = plant.ruleDefinitions.find((rd) => rd.ruleId === rv.ruleId)
         const kind = plant.equipmentTypes.find((t) => t.equipmentTypeId === template?.equipmentTypeId)?.category
-        tx.run(
+        await tx.run(
           `INSERT INTO rule_definition (rule_version, equipment_kind, definition, verified, created_at_ms)
            VALUES (?,?,?,?,?) ON CONFLICT(rule_version) DO NOTHING`,
           [rv.ruleVersionId, kind === 'welder' ? 'welder' : 'press', JSON.stringify(rv.parameters), rv.verified, now],
         )
-        tx.run(
+        await tx.run(
           `INSERT INTO rule_version_def (rule_version_id, rule_id, version, schema_version, parameters, verified, created_at_ms)
            VALUES (?,?,?,?,?,?,?)
            ON CONFLICT(rule_version_id) DO UPDATE SET parameters=excluded.parameters, verified=excluded.verified`,
@@ -212,7 +212,7 @@ export class PlantRepository {
         )
       }
       for (const b of plant.equipmentRuleBindings) {
-        tx.run(
+        await tx.run(
           `INSERT INTO equipment_rule_binding (binding_id, equipment_id, rule_version_id, effective_from_ms, effective_to_ms, note)
            VALUES (?,?,?,?,?,?)
            ON CONFLICT(binding_id) DO UPDATE SET rule_version_id=excluded.rule_version_id,
@@ -224,13 +224,13 @@ export class PlantRepository {
         // P011 W2：发布可能改变规则版本 → 同一角色绑定换了 binding_id 时，
         // 主键冲突不会被 (equipment_id, rule_version_id, role) 的 ON CONFLICT 捕获。
         // 先清掉同一 (设备, 规则版本, 角色) 的其它 binding_id 行，再按主键 upsert（幂等）。
-        tx.run('DELETE FROM signal_role_binding WHERE equipment_id = ? AND rule_version_id = ? AND role = ? AND binding_id <> ?', [
+        await tx.run('DELETE FROM signal_role_binding WHERE equipment_id = ? AND rule_version_id = ? AND role = ? AND binding_id <> ?', [
           rb.equipmentId,
           rb.ruleVersionId,
           rb.role,
           rb.bindingId,
         ])
-        tx.run(
+        await tx.run(
           `INSERT INTO signal_role_binding (binding_id, equipment_id, rule_version_id, role, point_id)
            VALUES (?,?,?,?,?)
            ON CONFLICT(binding_id) DO UPDATE SET equipment_id=excluded.equipment_id,
@@ -239,7 +239,7 @@ export class PlantRepository {
         )
       }
       for (const ph of plant.phaseDefinitions) {
-        tx.run(
+        await tx.run(
           `INSERT INTO process_phase_definition (phase_key, name, description, measurement_type, metadata)
            VALUES (?,?,?,?,?)
            ON CONFLICT(phase_key) DO UPDATE SET name=excluded.name, description=excluded.description,

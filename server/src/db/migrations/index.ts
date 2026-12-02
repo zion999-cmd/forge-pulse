@@ -294,6 +294,23 @@ export async function runMigrations(
         },
       },
       {
+        version: '017_config_release_schedule',
+        name: 'P011 W2-R01：未来发布计划的前向列（登记时刻/执行尝试/失败诊断/被替代关系）——仅补列',
+        up: async (d) => {
+          const big = d.dialect === 'postgres' ? 'BIGINT' : 'INTEGER'
+          for (const [column, ddl] of [
+            ['scheduled_at_ms', big],
+            ['apply_attempts', 'INTEGER NOT NULL DEFAULT 0'],
+            ['apply_failure_code', 'TEXT'],
+            ['apply_failure_at_ms', big],
+            ['apply_failure_detail', 'TEXT'],
+            ['superseded_by_config_version_id', 'TEXT'],
+          ] as const) {
+            await addColumnIfMissing(d, 'config_version', column, ddl)
+          }
+        },
+      },
+      {
         version: '016_config_release_authority',
         name: 'P011 W2：配置受控发布（审批/生效区间/摘要/作用域）——前向补列 + 作用域表 + 历史可验证回填',
         up: async (d) => {

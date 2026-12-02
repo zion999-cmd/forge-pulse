@@ -51,6 +51,10 @@ export interface RuntimeConfigState {
   effectiveToMs: number | null
   appliedAtMs: number | null
   pendingEffectiveAtMs: number | null
+  /** 待执行的未来发布计划（到期前运行配置保持不变） */
+  pendingPlan: { configVersionId: string; version: string; effectiveFromMs: number } | null
+  /** 到期切换失败诊断（可发现、可重试；不得虚报 APPLIED） */
+  failure: { code: string; atMs: number; detail: string | null } | null
   equipmentIds: readonly string[]
   collector: CollectorRuntimeState
   /** 进程内已装载的规则版本（供证据比对） */
@@ -75,6 +79,8 @@ export interface RuntimeApplyInput {
 /** 发布服务依赖的运行时出口（唯一实现：`ConfigRuntimeController`） */
 export interface RuntimeConfigSink {
   apply(input: RuntimeApplyInput): Promise<RuntimeApplyOutcome>
+  /** 登记未来发布计划（仅登记 + 建任务，**不切换运行配置**） */
+  registerPlan(plan: { configVersionId: string; version: string; effectiveFromMs: number }): void
   describeOutcome(): RuntimeApplyOutcome
   describe(): RuntimeConfigState
 }
@@ -98,6 +104,11 @@ export interface ConfigRuntimeControllerOptions {
   now?: () => number
   /** 调度器（测试注入；默认 setTimeout） */
   schedule?: (at: number, fn: () => void) => void
+  /**
+   * 到点执行回调（由装配层提供：在数据库事务内完成切换 + 投影 + 审计，再调用 apply()）。
+   * 未提供时使用内存中的待生效输入直接应用（仅用于纯内存测试）。
+   */
+  onDue?: (at: number) => Promise<RuntimeApplyOutcome>
 }
 
 export class ConfigRuntimeController implements RuntimeConfigSink {
@@ -112,6 +123,8 @@ export class ConfigRuntimeController implements RuntimeConfigSink {
     effectiveToMs: null,
     appliedAtMs: null,
     pendingEffectiveAtMs: null,
+    pendingPlan: null,
+    failure: null,
     equipmentIds: [],
     collector: { status: 'NOT_APPLICABLE' },
     ruleVersions: [],
@@ -120,10 +133,12 @@ export class ConfigRuntimeController implements RuntimeConfigSink {
   private readonly host: RuntimeHost
   private readonly now: () => number
   private readonly schedule: (at: number, fn: () => void) => void
+  private readonly onDue: ((at: number) => Promise<RuntimeApplyOutcome>) | null
 
   constructor(options: ConfigRuntimeControllerOptions) {
     this.host = options.host
     this.now = options.now ?? (() => Date.now())
+    this.onDue = options.onDue ?? null
     this.schedule =
       options.schedule ??
       ((at, fn) => {
@@ -141,12 +156,27 @@ export class ConfigRuntimeController implements RuntimeConfigSink {
       this.state = {
         ...this.state,
         pendingEffectiveAtMs: input.effectiveFromMs,
+        pendingPlan: { configVersionId: input.configVersionId, version: input.version, effectiveFromMs: input.effectiveFromMs },
       }
       this.schedule(input.effectiveFromMs, () => {
         const pending = this.pending
         if (!pending) return
         this.pending = null
-        void this.apply({ ...pending.input, effectiveNow: true, activationAt: this.now() })
+        void (async () => {
+          if (this.onDue) {
+            // 装配层负责：重复校验计划身份/摘要 → 事务内切换投影与状态 → 再调用 apply()
+            const outcome = await this.onDue(this.now())
+            if (outcome.status !== 'APPLIED') {
+              this.state = {
+                ...this.state,
+                pendingEffectiveAtMs: null,
+                failure: { code: outcome.status === 'PENDING_EFFECTIVE' ? 'CONFIG_NOT_EFFECTIVE_YET' : 'CONFIG_APPLY_FAILED', atMs: this.now(), detail: outcome.message },
+              }
+            }
+            return
+          }
+          await this.apply({ ...pending.input, effectiveNow: true, activationAt: this.now() })
+        })()
       })
       return {
         status: 'PENDING_EFFECTIVE',
@@ -189,6 +219,8 @@ export class ConfigRuntimeController implements RuntimeConfigSink {
         effectiveToMs: input.effectiveToMs,
         appliedAtMs: this.now(),
         pendingEffectiveAtMs: null,
+        pendingPlan: null,
+        failure: null,
         equipmentIds: configs.map((config) => config.id),
         collector,
         ruleVersions: configs.map((config) => ({ equipmentId: config.id, ruleVersion: config.rule.version })),
@@ -225,6 +257,8 @@ export class ConfigRuntimeController implements RuntimeConfigSink {
       effectiveToMs: null,
       appliedAtMs: this.now(),
       pendingEffectiveAtMs: null,
+      pendingPlan: null,
+      failure: null,
       equipmentIds: input.configs.map((config) => config.id),
       collector: { status: 'NOT_APPLICABLE' },
       ruleVersions: input.configs.map((config) => ({ equipmentId: config.id, ruleVersion: config.rule.version })),
@@ -254,6 +288,8 @@ export class ConfigRuntimeController implements RuntimeConfigSink {
       effectiveToMs: input.effectiveToMs,
       appliedAtMs: this.now(),
       pendingEffectiveAtMs: null,
+      pendingPlan: null,
+      failure: null,
       equipmentIds: input.configs.map((config) => config.id),
       collector: input.collector ?? { status: 'NOT_APPLICABLE' },
       ruleVersions: input.configs.map((config) => ({ equipmentId: config.id, ruleVersion: config.rule.version })),
@@ -261,8 +297,37 @@ export class ConfigRuntimeController implements RuntimeConfigSink {
   }
 
   /** 启动时存在"尚未到生效时刻"的版本：登记待生效时间（不改变当前运行配置） */
-  notePendingEffective(at: number): void {
-    this.state = { ...this.state, pendingEffectiveAtMs: at }
+  notePendingEffective(at: number, plan?: { configVersionId: string; version: string; effectiveFromMs: number }): void {
+    this.state = { ...this.state, pendingEffectiveAtMs: at, ...(plan ? { pendingPlan: plan } : {}) }
+  }
+
+  /** 登记未来发布计划：只记录待生效状态并建立切换任务，不改变当前运行配置 */
+  registerPlan(plan: { configVersionId: string; version: string; effectiveFromMs: number }): void {
+    this.schedulePlan(plan)
+  }
+
+  /** 为已存在的未来计划**重新建立切换任务**（重启后恢复调度；不改变当前运行配置） */
+  schedulePlan(plan: { configVersionId: string; version: string; effectiveFromMs: number }): void {
+    this.state = { ...this.state, pendingEffectiveAtMs: plan.effectiveFromMs, pendingPlan: plan, failure: null }
+    this.pending = null
+    this.schedule(plan.effectiveFromMs, () => {
+      void (async () => {
+        if (!this.onDue) return
+        const outcome = await this.onDue(this.now())
+        if (outcome.status !== 'APPLIED') {
+          this.state = {
+            ...this.state,
+            pendingEffectiveAtMs: null,
+            failure: { code: 'CONFIG_APPLY_FAILED', atMs: this.now(), detail: outcome.message },
+          }
+        }
+      })()
+    })
+  }
+
+  /** 到期切换失败：保留诊断（不虚报 APPLIED，运行配置保持旧版） */
+  markApplyFailure(code: string, detail: string): void {
+    this.state = { ...this.state, pendingEffectiveAtMs: null, failure: { code, atMs: this.now(), detail } }
   }
 
   describe(): RuntimeConfigState {

@@ -27,7 +27,7 @@ import { ConfigWorkbenchService } from '../config/workbench'
 import { ConfigReleaseService } from '../config/release'
 import { ConfigSimulationService } from '../config/simulate'
 import { PolicyReleaseService } from '../business/policyRelease'
-import { ConfigRuntimeController, writeCollectorRuntimeArtifact, type RuntimeHost } from '../config/runtime'
+import { ConfigRuntimeController, writeCollectorRuntimeArtifact, type RuntimeConfigSink, type RuntimeConfigState, type RuntimeHost } from '../config/runtime'
 import { compilePlant } from '../../../src/models/domain/plantConfig'
 
 /**
@@ -61,11 +61,53 @@ const repo = new Repository(db)
  *    生产库自动加载 4 台演示设备会造成"假数据入库"，因此必须显式配置。
  */
 /**
- * P011 W2：**启动恢复优先看库内生效的配置版本**。
+ * P011 W2 / W2-R01：**启动恢复顺序**
  *
- * 顺序：① 库内存在按显式时刻生效的 `plant` 配置版本 → 以它作为运行配置（重启后仍识别正确版本）；
- *       ② 显式 `PLANT_CONFIG` 配置包（引导/测试用）；③ 演示/POC 路径（W1-R01 前置检查）。
+ *  ① 先执行**已到期的未来发布计划**（`applyDuePlans`，trigger=STARTUP）——真正切换投影与版本状态；
+ *  ② 再按"当前时刻覆盖的 active 版本"恢复运行配置（到期前重启 → 恢复旧版；到期后重启 → 恢复新版）；
+ *  ③ 若仍有未到期计划 → 以旧版运行并**重新建立切换任务**（`schedulePlan`）；
+ *  ④ 无库内版本时才回退到 `PLANT_CONFIG` / 演示路径。
  */
+const startupAt = Date.now()
+/**
+ * 启动阶段还没有内存运行宿主：到期计划只做**持久化切换**（投影/状态/审计），
+ * 运行内存随后统一从库内 active 版本加载，因此不需要也不允许在这里虚报"已应用"。
+ */
+const startupRuntimeSink: RuntimeConfigSink = {
+  async apply(input) {
+    return {
+      status: input.effectiveNow ? 'APPLIED' : 'PENDING_EFFECTIVE',
+      source: 'CONFIG_VERSION',
+      configVersionId: input.configVersionId,
+      message: `启动阶段持久化切换 ${input.configVersionId}`,
+      collector: { status: 'NOT_APPLICABLE', message: '启动阶段：Collector 由编排/重载命令处理' },
+    }
+  },
+  registerPlan() {
+    // 启动阶段：计划登记已在数据库完成，内存任务由 ConfigRuntimeController 建立
+  },
+  describeOutcome() {
+    return { status: 'SKIPPED', source: 'NONE', configVersionId: null, message: '启动阶段', collector: { status: 'NOT_APPLICABLE' } }
+  },
+  describe() {
+    return runtimeControllerRef.describe()
+  },
+}
+const runtimeControllerRef: { describe: () => RuntimeConfigState } = { describe: () => ({ source: 'NONE', configVersionId: null, version: null, contentDigest: null, approval: 'NONE', dataSource: null, effectiveFromMs: null, effectiveToMs: null, appliedAtMs: null, pendingEffectiveAtMs: null, pendingPlan: null, failure: null, equipmentIds: [], collector: { status: 'NOT_APPLICABLE' }, ruleVersions: [] }) }
+const startupRelease = new ConfigReleaseService(startupRuntimeSink, { identity: new IdentityRepository() })
+let startupPlanResult: Awaited<ReturnType<ConfigReleaseService['applyDuePlans']>> = { applied: [], failed: [], pending: [] }
+try {
+  startupPlanResult = await startupRelease.applyDuePlans(db, { at: startupAt, trigger: 'STARTUP' })
+  for (const plan of startupPlanResult.applied) {
+    console.log(`[forge-pulse] 启动时执行到期计划：${plan.configVersionId}（${plan.version}）已生效`)
+  }
+  for (const failure of startupPlanResult.failed) {
+    console.error(`[forge-pulse] 启动时执行到期计划失败：${failure.configVersionId} ${failure.code} ${failure.message}`)
+  }
+} catch (err) {
+  console.error(`[forge-pulse] 启动时执行到期计划异常（已隔离，不静默回退 Demo）：${String((err as Error)?.message ?? err)}`)
+}
+
 const restoredRow = await db.get<Record<string, unknown>>(
   `SELECT config_version_id, version, payload, content_digest, approved_by, approved_at_ms, effective_from_ms, effective_to_ms, data_source_mode, field_verified
      FROM config_version
@@ -73,17 +115,23 @@ const restoredRow = await db.get<Record<string, unknown>>(
       AND effective_from_ms IS NOT NULL AND effective_from_ms <= ?
       AND (effective_to_ms IS NULL OR effective_to_ms > ?)
     ORDER BY effective_from_ms DESC LIMIT 1`,
-  [Date.now(), Date.now()],
+  [startupAt, startupAt],
 )
-const pendingRow = restoredRow
+const fallbackActiveRow = restoredRow
   ? undefined
   : await db.get<Record<string, unknown>>(
-      `SELECT config_version_id, effective_from_ms FROM config_version
-        WHERE kind = 'plant' AND status = 'active' AND effective_from_ms IS NOT NULL AND effective_from_ms > ?
-        ORDER BY effective_from_ms ASC LIMIT 1`,
-      [Date.now()],
+      `SELECT config_version_id, version, payload, content_digest, approved_by, approved_at_ms, effective_from_ms, effective_to_ms, data_source_mode, field_verified
+         FROM config_version
+        WHERE kind = 'plant' AND status = 'active'
+        ORDER BY effective_from_ms DESC NULLS LAST, activated_at_ms DESC NULLS LAST LIMIT 1`,
     )
-const restoredPlant = restoredRow ? (JSON.parse(String(restoredRow.payload)) as import('../../../src/models/domain/plantConfig').PlantConfig) : null
+const effectiveRow = restoredRow ?? fallbackActiveRow
+const pendingRow = startupPlanResult.pending[0] ?? undefined
+const pendingInfo =
+  pendingRow && pendingRow.effectiveFromMs !== null
+    ? { configVersionId: pendingRow.configVersionId, version: pendingRow.version, effectiveFromMs: pendingRow.effectiveFromMs }
+    : undefined
+const restoredPlant = effectiveRow ? (JSON.parse(String(effectiveRow.payload)) as import('../../../src/models/domain/plantConfig').PlantConfig) : null
 
 if (db.dialect === 'postgres' && !plantConfigPath && !restoredPlant && process.env.FORGEPULSE_DEMO !== '1') {
   console.error(
@@ -100,18 +148,19 @@ let configs
 let timelines: Record<string, import('../../../src/models/domain/plantConfig').RuleTimelineEntry[]> = {}
 let replaySnapshot: ReturnType<typeof buildConfigSnapshot> = []
 let replayConfigVersionId: string | null = null
-if (restoredPlant && restoredRow) {
+if (restoredPlant && effectiveRow) {
   const compiled = compilePlant(restoredPlant, { at: Date.now() }) as { equipment: import('../../../src/models/domain/plantConfig').CompiledEquipment[] }
   await new PlantRepository(db).applyPlantConfig(restoredPlant, Date.now())
   configs = compiled.equipment.map((entry) => entry.config)
   timelines = Object.fromEntries(compiled.equipment.map((entry) => [entry.config.id, entry.ruleTimeline]))
   replaySnapshot = buildConfigSnapshot(compiled.equipment)
-  replayConfigVersionId = String(restoredRow.config_version_id)
+  replayConfigVersionId = String(effectiveRow.config_version_id)
   await repo.upsertEquipment(configs, Date.now())
   console.log(
-    `[forge-pulse] 已从数据库恢复生效配置 ${String(restoredRow.version)}（${String(restoredRow.config_version_id)}）：` +
-      `设备 ${configs.length} 台；生效区间 [${String(restoredRow.effective_from_ms)}, ${restoredRow.effective_to_ms ?? '∞'})；` +
-      `审批 ${restoredRow.approved_by === null ? 'LEGACY_UNVERIFIED（历史行，无审批证据）' : String(restoredRow.approved_by)}`,
+    `[forge-pulse] 已从数据库恢复生效配置 ${String(effectiveRow.version)}（${String(effectiveRow.config_version_id)}）：` +
+      `设备 ${configs.length} 台；生效区间 [${String(effectiveRow.effective_from_ms)}, ${effectiveRow.effective_to_ms ?? '∞'})；` +
+      `审批 ${effectiveRow.approved_by === null ? 'LEGACY_UNVERIFIED（历史行，无审批证据）' : String(effectiveRow.approved_by)}` +
+      (pendingRow ? `；已登记未来计划 ${pendingRow.configVersionId}（起点 ${pendingRow.effectiveFromMs}）` : ''),
   )
 } else if (plantConfigPath) {
   let loaded
@@ -290,29 +339,61 @@ const runtimeHost: RuntimeHost = {
     })
   },
 }
-const runtimeController = new ConfigRuntimeController({ host: runtimeHost })
-if (restoredRow) {
+let runtimeController: ConfigRuntimeController
+runtimeController = new ConfigRuntimeController({
+  host: runtimeHost,
+  onDue: async (at) => {
+    // 到期执行：事务内切换（投影 + 版本状态 + 审计），随后由 release.applyPlan 内部调用 apply()
+    const result = await startupRelease.applyDuePlans(db, { at, trigger: 'TIMER' })
+    if (result.applied.length > 0) {
+      const latest = result.applied[result.applied.length - 1]
+      return {
+        status: 'APPLIED',
+        source: 'CONFIG_VERSION',
+        configVersionId: latest.configVersionId,
+        message: `到期计划已生效：${latest.version}`,
+        collector: runtimeController.describe().collector,
+      }
+    }
+    const failure = result.failed[0]
+    if (failure) {
+      runtimeController.markApplyFailure(failure.code, failure.message)
+      return {
+        status: 'FAILED',
+        source: 'CONFIG_VERSION',
+        configVersionId: failure.configVersionId,
+        message: `${failure.code}: ${failure.message}`,
+        collector: { status: 'NOT_APPLICABLE' },
+      }
+    }
+    return { status: 'SKIPPED', source: 'CONFIG_VERSION', configVersionId: null, message: '无到期计划', collector: { status: 'NOT_APPLICABLE' } }
+  },
+})
+runtimeControllerRef.describe = () => runtimeController.describe()
+if (effectiveRow) {
   runtimeController.markRestored({
-    configVersionId: String(restoredRow.config_version_id),
-    version: String(restoredRow.version),
-    contentDigest: restoredRow.content_digest == null ? null : String(restoredRow.content_digest),
-    approval: restoredRow.approved_by === null ? 'LEGACY_UNVERIFIED' : 'SIGNED',
+    configVersionId: String(effectiveRow.config_version_id),
+    version: String(effectiveRow.version),
+    contentDigest: effectiveRow.content_digest == null ? null : String(effectiveRow.content_digest),
+    approval: effectiveRow.approved_by === null ? 'LEGACY_UNVERIFIED' : 'SIGNED',
     dataSource: restoredPlant
       ? {
-          mode: (restoredRow.data_source_mode ?? restoredPlant.dataSource?.mode ?? 'SIMULATION') as 'SIMULATION' | 'FIELD',
-          fieldVerified: restoredRow.field_verified === true || Number(restoredRow.field_verified) === 1,
+          mode: (effectiveRow.data_source_mode ?? restoredPlant.dataSource?.mode ?? 'SIMULATION') as 'SIMULATION' | 'FIELD',
+          fieldVerified: effectiveRow.field_verified === true || Number(effectiveRow.field_verified) === 1,
           basis: restoredPlant.dataSource?.basis ?? 'P011 W2 从 config_version 恢复（库内生效版本）',
         }
       : null,
-    effectiveFromMs: restoredRow.effective_from_ms == null ? null : Number(restoredRow.effective_from_ms),
-    effectiveToMs: restoredRow.effective_to_ms == null ? null : Number(restoredRow.effective_to_ms),
+    effectiveFromMs: effectiveRow.effective_from_ms == null ? null : Number(effectiveRow.effective_from_ms),
+    effectiveToMs: effectiveRow.effective_to_ms == null ? null : Number(effectiveRow.effective_to_ms),
     configs,
     collector: { status: 'NOT_APPLICABLE', message: '启动恢复：Collector 使用其启动参数中的配置（运行配置投影见 /api/v1/config/runtime）' },
   })
-} else if (pendingRow) {
-  runtimeController.notePendingEffective(Number(pendingRow.effective_from_ms))
+}
+if (pendingInfo && effectiveRow) {
+  // R01-B：到期前重启 → 以旧版运行，并**重新建立**未来切换任务（旧定时器已随进程消失）
+  runtimeController.schedulePlan(pendingInfo)
   console.log(
-    `[forge-pulse] 存在尚未到生效时刻的配置版本 ${String(pendingRow.config_version_id)}（起点 ${String(pendingRow.effective_from_ms)}）：运行配置保持不变`,
+    `[forge-pulse] 已重新建立未来切换任务：${pendingInfo.configVersionId}（起点 ${pendingInfo.effectiveFromMs}）；到期前运行配置保持 ${String(effectiveRow.version)}`,
   )
 }
 

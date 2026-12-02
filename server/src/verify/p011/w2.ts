@@ -121,6 +121,8 @@ interface RuntimeHarness {
   scheduled: { at: number; fn: () => void }[]
   clock: { value: number }
   artifacts: { plant: PlantConfig; configVersionId: string; contentDigest: string }[]
+  /** 到期执行回调（由用例注入：调用 release.applyDuePlans） */
+  due: { fn: ((at: number) => Promise<{ status: string; message: string; configVersionId: string | null }>) | null }
 }
 
 function makeRuntime(): RuntimeHarness {
@@ -146,12 +148,26 @@ function makeRuntime(): RuntimeHarness {
       }
     },
   }
+  const due: RuntimeHarness['due'] = { fn: null }
   const controller = new ConfigRuntimeController({
     host,
     now: () => clock.value,
     schedule: (at, fn) => scheduled.push({ at, fn }),
+    onDue: async (at) => {
+      if (!due.fn) {
+        return { status: 'SKIPPED', source: 'CONFIG_VERSION', configVersionId: null, message: '未注入到期执行', collector: { status: 'NOT_APPLICABLE' } }
+      }
+      const result = await due.fn(at)
+      return {
+        status: result.status as 'APPLIED' | 'FAILED' | 'SKIPPED',
+        source: 'CONFIG_VERSION',
+        configVersionId: result.configVersionId,
+        message: result.message,
+        collector: { status: 'NOT_APPLICABLE' },
+      }
+    },
   })
-  return { controller, swaps, scheduled, clock, artifacts }
+  return { controller, swaps, scheduled, clock, artifacts, due }
 }
 
 let runtime = makeRuntime()
@@ -415,14 +431,24 @@ await scenario('A', 'W2-2', '未到生效时刻运行行为保持不变；到点
     })
     assertEq(outcome.code, null, `${db.dialect}: 计划发布通过（${outcome.code}）`)
     assertEq(outcome.runtime?.status, 'PENDING_EFFECTIVE', `${db.dialect}: 未到生效时刻 → 待生效`)
+    // W2-R01：未来发布只登记计划 → 版本仍是 approved（不是 active），未归档/未改运行投影
+    assertEq(outcome.version?.status, 'approved', `${db.dialect}: 计划版本保持 approved（不得提前 active）`)
+    assertEq(outcome.version?.scheduledAtMs, T + 1_000, `${db.dialect}: 计划登记时刻`)
+    const activeRows = await db.all<{ c: number }>("SELECT COUNT(*) AS c FROM config_version WHERE status = 'active'")
+    assertEq(Number(activeRows[0]?.c ?? 0), 0, `${db.dialect}: 未到生效时刻不得产生 active 版本`)
     assertEq(runtime.swaps.length, 0, `${db.dialect}: 未到点不得交换运行配置`)
     assertEq(runtime.controller.describe().pendingEffectiveAtMs, T + 60_000, `${db.dialect}: 待生效时刻`)
-    // 到点（显式时钟 + 触发已登记的调度）
+    // 到点（显式时钟）：由调度器执行到期计划（事务内切换投影 + 状态 + 审计）
     runtime.clock.value = T + 60_000
     assertEq(runtime.scheduled.length, 1, `${db.dialect}: 已登记一次调度`)
+    const due = await release.applyDuePlans(db, { at: T + 60_000, trigger: 'TIMER' })
+    assertEq(due.applied.length, 1, `${db.dialect}: 到期计划应执行一次（${JSON.stringify(due.failed)}）`)
+    assertEq(runtime.swaps.length, 1, `${db.dialect}: 到点后应用一次运行配置`)
+    assertEq(due.applied[0].status, 'active', `${db.dialect}: 到期后版本 active`)
+    // 旧定时器再次触发：计划已执行 → 不得重复应用（幂等）
     runtime.scheduled[0].fn()
     await new Promise((r) => setTimeout(r, 20))
-    assertEq(runtime.swaps.length, 1, `${db.dialect}: 到点后应用一次`)
+    assertEq(runtime.swaps.length, 1, `${db.dialect}: 重复触发不得二次应用`)
     assertEq(runtime.controller.describe().pendingEffectiveAtMs, null, `${db.dialect}: 待生效标记清除`)
     details.push(`${db.dialect}:PENDING→APPLIED@${T + 60_000}`)
   }
@@ -618,8 +644,18 @@ await scenario('B', 'W2-5', '并发发布：多连接真并发下只形成一个
     try {
       await resetDb(setup)
       await seedIdentity(setup)
-      const a = await draftAndApprove(setup, { plant: withRuleVersion(loadPlant(), 'PRESS-RULE-W2-v2', 'v2'), from: T + 10_000 })
-      const b = await draftAndApprove(setup, { plant: withRuleVersion(loadPlant(), 'PRESS-RULE-W2-v2', 'v2'), from: T + 10_000, submitAt: T + 500, approveAt: T + 800 })
+      const a = await draftAndApprove(setup, {
+        plant: withRuleVersion(loadPlant(), 'PRESS-RULE-W2-v2', 'v2'),
+        from: T - 1_000,
+        submitAt: T - 3_000,
+        approveAt: T - 2_000,
+      })
+      const b = await draftAndApprove(setup, {
+        plant: withRuleVersion(loadPlant(), 'PRESS-RULE-W2-v2', 'v2'),
+        from: T - 1_000,
+        submitAt: T - 2_500,
+        approveAt: T - 2_200,
+      })
       assertEq(a.approveCode, null, `${dialect}: A 审批`)
       assertEq(b.approveCode, null, `${dialect}: B 审批`)
 

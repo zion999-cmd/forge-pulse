@@ -533,6 +533,7 @@ function unboundRuntime(): RuntimeConfigSink {
     async apply() {
       return { ...state, status: 'FAILED', message: '未装配运行宿主：拒绝声称配置已投入运行' }
     },
+    registerPlan: () => undefined,
     describeOutcome: () => state,
     describe: () => ({
       source: 'NONE',
@@ -545,6 +546,8 @@ function unboundRuntime(): RuntimeConfigSink {
       effectiveToMs: null,
       appliedAtMs: null,
       pendingEffectiveAtMs: null,
+      pendingPlan: null,
+      failure: null,
       equipmentIds: [],
       collector: { status: 'NOT_APPLICABLE' },
       ruleVersions: [],

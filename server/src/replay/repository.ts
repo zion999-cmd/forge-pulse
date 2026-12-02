@@ -200,6 +200,8 @@ export type AuditOperation =
   | 'config.validate'
   | 'config.approve'
   | 'config.simulate'
+  | 'config.schedule'
+  | 'config.schedule.superseded'
   | 'config.activate'
   | 'config.rollback'
   | 'rule.version_switch'

@@ -565,7 +565,14 @@ CREATE TABLE IF NOT EXISTS config_version (
   activated_by                   TEXT,
   origin                         TEXT NOT NULL DEFAULT 'submit',
   source_config_version_id       TEXT,
-  process_profile_json           TEXT
+  process_profile_json           TEXT,
+  -- P011 W2-R01（017）：未来发布计划（scheduled plan）的执行证据
+  scheduled_at_ms                BIGINT,
+  apply_attempts                 INTEGER NOT NULL DEFAULT 0,
+  apply_failure_code             TEXT,
+  apply_failure_at_ms            BIGINT,
+  apply_failure_detail           TEXT,
+  superseded_by_config_version_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_config_version_kind
