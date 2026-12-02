@@ -820,7 +820,21 @@ await scenario('E', 'B7-10', 'HTTP 层不复制业务规则：源码级边界与
     assert(text.length > 0, `${frozen} 可读`)
   }
   // 路由表与能力清单一一对应（避免文档与实现漂移）
-  assertEq(BUSINESS_CAPABILITIES.length, 7, '能力清单必须为 7 项（5 视图 + 聚合 + 确认）')
+  // B7 原始 7 项（5 视图 + 聚合 + 确认）必须始终存在；W5-C 追加 OEE 三项后总数随之增加
+  const names = BUSINESS_CAPABILITIES.map((cap) => cap.name)
+  for (const required of [
+    'equipment.operations.describeAll',
+    'equipment.operations.state',
+    'equipment.operations.downtime',
+    'equipment.operations.shifts',
+    'equipment.operations.context',
+    'equipment.operations.idealCycle',
+    'production.count.confirm',
+  ]) {
+    assert(names.includes(required), `能力清单缺少 B7 必需项 ${required}`)
+  }
+  assertEq(new Set(names).size, names.length, '能力名不得重复')
+  assertEq(names.filter((name) => name.startsWith('oee.evaluation.')).length, 3, 'W5-C 应提供 3 项 OEE 能力')
   return 'HTTP 层仅做适配（认证/参数/DTO/错误映射），无直接业务表写入、无算法复制；冻结文件未改；能力清单 7 项与路由一致'
 })
 
@@ -1036,7 +1050,7 @@ await scenario('F', 'B7-15', '生产服务入口已实际挂载业务能力（�
   try {
     const caps = await http(h.base, '/api/v1/business/capabilities')
     assertEq(caps.status, 200, '能力清单可访问')
-    assertEq((caps.body.data.capabilities as unknown[]).length, 7, '能力数量')
+    assertEq((caps.body.data.capabilities as unknown[]).length, BUSINESS_CAPABILITIES.length, '能力数量与清单同源')
   } finally {
     await h.close()
   }

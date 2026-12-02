@@ -18,6 +18,7 @@ import { BusinessAuditService } from '../business/audit'
 import { BusinessOperationsViewService } from '../business/operationsView'
 import { CycleConfirmationService, ProcessDerivedCycleCandidateSource } from '../business/cycleConfirmation'
 import { SqlCountMappingSource } from '../business/countMapping'
+import { MetricEvaluationService } from '../business/metricEvaluation'
 
 /**
  * 后端服务入口。
@@ -205,6 +206,7 @@ const business = {
     mappingSource: new SqlCountMappingSource({ digest: businessDigest }),
     digest: businessDigest,
   }),
+  metrics: new MetricEvaluationService({ facts: businessFacts, identity: businessIdentity, audit: businessAudit, digest: businessDigest }),
 }
 
 const lifecycle = { readyForTraffic: true as boolean }
@@ -233,7 +235,7 @@ logApi.info('lifecycle.started', 'API 已启动', {
 })
 console.log(`[forge-pulse] API 已启动 http://${host}:${actual}  (db=${dbFile})`)
 console.log(`[forge-pulse] 写入接口：${ingestToken ? '已启用（Bearer Token）' : '已关闭（未设置 INGEST_TOKEN）'}`)
-console.log('[forge-pulse] 业务能力：/api/v1/business/capabilities（只读视图需 fact.read，正式确认需 cycle.confirm）')
+console.log('[forge-pulse] 业务能力：/api/v1/business/capabilities（只读视图需 fact.read，正式确认需 cycle.confirm，OEE 评价需 metric.persist）')
 
 let shuttingDown = false
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {

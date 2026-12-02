@@ -38,7 +38,8 @@
     "verify:p010.b4": "tsx server/src/verify/p010/b4.ts",
     "verify:p010.b5": "tsx server/src/verify/p010/b5.ts",
     "verify:p010.b6": "tsx server/src/verify/p010/b6.ts",
-    "verify:p010.b7": "tsx server/src/verify/p010/b7.ts"
+    "verify:p010.b7": "tsx server/src/verify/p010/b7.ts",
+    "verify:p010.c": "tsx server/src/verify/p010/c.ts"
   },
   "dependencies": {
     "echarts": "^6.1.0",

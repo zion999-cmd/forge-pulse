@@ -21,6 +21,8 @@ import {
   type OperationsViewsBundle,
 } from '../business/operationsView'
 import { CycleConfirmationService, type CycleCandidateRef, type CycleConfirmationErrorCode } from '../business/cycleConfirmation'
+import { MetricEvaluationService, type MetricEvaluationErrorCode, type OeeEvaluationRequest } from '../business/metricEvaluation'
+import type { ShiftOccurrence, TimeGap, OeePolicies, OeeEstimationPolicy } from '../../../src/models/operations'
 import { CONTRACT_VERSION } from '../../../src/models/contract'
 import type { ApiErrorCode } from '../../../src/models/contract'
 
@@ -127,6 +129,50 @@ export const BUSINESS_CAPABILITIES: readonly BusinessCapability[] = [
     errorCodes: ['unauthenticated', 'forbidden', 'invalid_argument', 'not_found', 'integrity_failed'],
   },
   {
+    name: 'oee.evaluation.evaluate',
+    method: 'POST',
+    path: '/api/v1/business/oee-evaluations',
+    mutation: true,
+    permission: { action: 'metric.persist', scope: 'EQUIPMENT' },
+    input: [
+      { field: 'equipmentId', required: true, type: 'string', note: '评价设备（须与认证主体 scope 匹配）' },
+      { field: 'window.from / window.to', required: true, type: 'epochMs', note: '评价窗口 [from, to)' },
+      { field: 'evaluationAt', required: true, type: 'epochMs', note: '显式评价时刻（Replay 纪律：不接受当前时间默认值）' },
+      { field: 'occurrences[]', required: false, type: 'ShiftOccurrence[]', note: '已物化班次（缺省按 WINDOW 基评价）' },
+      { field: 'gaps[]', required: false, type: '{fromAt, toAt}[]', note: '采集缺口（影响不可验证区间）' },
+      { field: 'policies', required: false, type: 'OeePolicies', note: '冲突/批准策略（内容进入评价身份）' },
+      { field: 'estimationPolicy', required: false, type: 'OeeEstimationPolicy', note: '估算策略（ESTIMATED 时必需）' },
+    ],
+    output: ['metrics (A/P/Q/OEE readiness+value+reasons)', 'evaluatedFacts', 'identity', 'persisted[]', 'idempotentReplay', 'audit'],
+    errorCodes: ['unauthenticated', 'forbidden', 'invalid_argument', 'business_rejected', 'business_conflict', 'internal'],
+  },
+  {
+    name: 'oee.evaluation.latest',
+    method: 'GET',
+    path: '/api/v1/business/equipment/:equipmentId/oee-evaluations',
+    mutation: false,
+    permission: { action: 'fact.read', scope: 'EQUIPMENT' },
+    input: [
+      { field: 'from', required: true, type: 'epochMs', note: '窗口起点' },
+      { field: 'to', required: true, type: 'epochMs', note: '窗口终点' },
+    ],
+    output: ['metrics[] (每 metric 最新 revision)', 'identityDigest', 'factSetDigest', 'resultDigest'],
+    errorCodes: ['unauthenticated', 'forbidden', 'invalid_argument', 'not_found'],
+  },
+  {
+    name: 'oee.evaluation.history',
+    method: 'GET',
+    path: '/api/v1/business/equipment/:equipmentId/oee-evaluations/history',
+    mutation: false,
+    permission: { action: 'fact.read', scope: 'EQUIPMENT' },
+    input: [
+      { field: 'from', required: true, type: 'epochMs', note: '窗口起点' },
+      { field: 'to', required: true, type: 'epochMs', note: '窗口终点' },
+    ],
+    output: ['history[] (全部 revision，含 basisMode/replayability)'],
+    errorCodes: ['unauthenticated', 'forbidden', 'invalid_argument', 'not_found'],
+  },
+  {
     name: 'production.count.confirm',
     method: 'POST',
     path: '/api/v1/business/cycle-confirmations',
@@ -162,6 +208,7 @@ export interface BusinessApiDeps {
   identity?: IdentityRepository
   operations?: BusinessOperationsViewService
   cycles?: CycleConfirmationService
+  metrics?: MetricEvaluationService
   /** 服务端当前时刻（测试可注入；不得用于业务计算的时间语义） */
   now?: () => number
 }
@@ -271,6 +318,26 @@ export function businessErrorStatus(code: CycleConfirmationErrorCode): { status:
   }
 }
 
+/** OEE 评价错误码 → HTTP 状态（稳定映射） */
+export function metricErrorStatus(code: MetricEvaluationErrorCode): { status: number; errorCode: ApiErrorCode } {
+  switch (code) {
+    case 'METRIC_AUTH_FAILED':
+      return { status: 401, errorCode: 'unauthenticated' }
+    case 'METRIC_WINDOW_INVALID':
+      return { status: 400, errorCode: 'invalid_argument' }
+    case 'METRIC_EVALUATION_NOT_FOUND':
+      return { status: 404, errorCode: 'not_found' }
+    case 'METRIC_IDENTITY_RESULT_MISMATCH':
+      return { status: 409, errorCode: 'business_conflict' }
+    case 'METRIC_NOT_COMPUTABLE':
+    case 'METRIC_FACT_SET_INCOMPLETE':
+      return { status: 422, errorCode: 'business_rejected' }
+    case 'METRIC_FACT_INTEGRITY_FAILED':
+    case 'BUSINESS_AUDIT_FAILED':
+      return { status: 503, errorCode: 'internal' }
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* 参数解析                                                            */
 /* ------------------------------------------------------------------ */
@@ -331,6 +398,7 @@ interface HandlerDeps {
   identity: IdentityRepository
   operations: BusinessOperationsViewService
   cycles: CycleConfirmationService
+  metrics: MetricEvaluationService
   now: () => number
 }
 
@@ -412,6 +480,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     identity,
     operations: deps.operations ?? new BusinessOperationsViewService(),
     cycles: deps.cycles ?? new CycleConfirmationService({ identity }),
+    metrics: deps.metrics ?? new MetricEvaluationService({ identity }),
     now,
   }
 
@@ -553,6 +622,105 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     return true
   }
 
+  // ---------------- OEE 正式评价（写） ----------------
+  if (path === `${PREFIX}/oee-evaluations` && req.method === 'POST') {
+    const token = bearerToken(req)
+    if (token === null) {
+      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：正式 OEE 评价必须经真实用户授权')
+      return true
+    }
+    const body = await readJson(req)
+    if (!body.ok) {
+      sendError(res, 400, 'invalid_argument', body.reason)
+      return true
+    }
+    const shape = validateOeePayload((body.body ?? {}) as Record<string, unknown>)
+    if (!shape.ok) {
+      sendError(res, 400, 'invalid_argument', shape.reason)
+      return true
+    }
+    const result = await handlers.metrics.evaluate(handlers.db, { ...shape.value, token })
+    if (result.ok) {
+      sendOk(
+        res,
+        201,
+        {
+          capability: 'oee.evaluation.evaluate',
+          status: result.idempotentReplay ? 'IDEMPOTENT_REPLAY' : 'PERSISTED',
+          equipmentId: result.equipmentId,
+          window: result.window,
+          evaluationAt: result.evaluationAt,
+          metrics: result.metrics,
+          segments: result.segments,
+          diagnostics: result.diagnostics,
+          basis: result.basis,
+          evaluatedFacts: result.evaluatedFacts,
+          identity: result.identity,
+          snapshotDigest: result.snapshotDigest,
+          persisted: result.persisted,
+          idempotentReplay: result.idempotentReplay,
+          audit: result.audit,
+        },
+        { capability: 'oee.evaluation.evaluate', idempotentReplay: result.idempotentReplay },
+      )
+      return true
+    }
+    const mapped = metricErrorStatus(result.code as MetricEvaluationErrorCode)
+    sendError(res, mapped.status, mapped.errorCode, result.issues[0]?.message ?? 'OEE 评价被拒绝', {
+      businessCode: result.code,
+      codes: result.issues.map((issue) => issue.code),
+      paths: result.issues.map((issue) => issue.path),
+      reasons: result.issues.map((issue) => issue.message),
+      // 未落库也必须返回四态 readiness + 原因 + 证据（不得伪造数值）
+      metrics: result.metrics,
+      evaluatedFacts: result.evaluatedFacts,
+      snapshotDigest: result.snapshotDigest,
+      audit: result.audit,
+    })
+    return true
+  }
+
+  // ---------------- OEE 评价查询（只读） ----------------
+  if (path.startsWith(`${PREFIX}/equipment/`) && path.includes('/oee-evaluations') && req.method === 'GET') {
+    const isHistory = path.endsWith('/oee-evaluations/history')
+    const suffix = isHistory ? '/oee-evaluations/history' : '/oee-evaluations'
+    const equipmentId = path.slice(PREFIX.length + '/equipment/'.length, path.length - suffix.length)
+    if (equipmentId.length === 0 || equipmentId.includes('/')) {
+      sendError(res, 400, 'invalid_argument', '缺少设备 ID')
+      return true
+    }
+    const window = parseWindow(url)
+    if (!window.ok) {
+      sendError(res, 400, 'invalid_argument', window.reason)
+      return true
+    }
+    const at = parseAt(url, now)
+    if (!at.ok) {
+      sendError(res, 400, 'invalid_argument', at.reason)
+      return true
+    }
+    const result = isHistory
+      ? await handlers.metrics.history(handlers.db, { equipmentId, window: window.value, at: at.value, token: bearerToken(req) ?? '' })
+      : await handlers.metrics.latest(handlers.db, { equipmentId, window: window.value, at: at.value, token: bearerToken(req) ?? '' })
+    if (result.ok) {
+      sendOk(res, 200, {
+        capability: isHistory ? 'oee.evaluation.history' : 'oee.evaluation.latest',
+        equipmentId,
+        window: window.value,
+        metrics: result.metrics,
+        history: result.history,
+      })
+      return true
+    }
+    const mapped = metricErrorStatus(result.code as MetricEvaluationErrorCode)
+    sendError(res, mapped.status, mapped.errorCode, result.issues[0]?.message ?? '查询被拒绝', {
+      businessCode: result.code,
+      codes: result.issues.map((issue) => issue.code),
+      reasons: result.issues.map((issue) => issue.message),
+    })
+    return true
+  }
+
   sendError(res, 404, 'not_found', `未找到业务接口 ${req.method} ${path}`)
   return true
 }
@@ -568,6 +736,74 @@ interface ParsedConfirmation {
   candidateRefs: readonly CycleCandidateRef[]
   mappingRef: { mappingId: string; version: string; countSlotId: string }
   reason: string
+}
+
+type OeeShape = OeeEvaluationRequest extends infer T ? Omit<T, 'token'> : never
+
+export function validateOeePayload(payload: Record<string, unknown>): ParseResult<OeeShape> {
+  const equipmentId = payload.equipmentId
+  if (typeof equipmentId !== 'string' || equipmentId.trim().length === 0) return { ok: false, reason: 'equipmentId 必须是非空字符串' }
+  const window = payload.window as Record<string, unknown> | undefined
+  if (!window || typeof window !== 'object') return { ok: false, reason: 'window 必须是 {from, to}' }
+  const from = Number(window.from)
+  const to = Number(window.to)
+  if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) return { ok: false, reason: 'window 必须满足 to > from（半开区间 [from, to)）' }
+  // 评价时刻必须显式给出（Replay 纪律：不得用服务端当前时间）
+  const evaluationAt = Number(payload.evaluationAt)
+  if (!Number.isFinite(evaluationAt)) return { ok: false, reason: 'evaluationAt 必须显式提供（epoch 毫秒；不接受默认当前时间）' }
+
+  const occurrences: ShiftOccurrence[] = []
+  if (payload.occurrences !== undefined) {
+    if (!Array.isArray(payload.occurrences)) return { ok: false, reason: 'occurrences 必须是数组' }
+    for (const raw of payload.occurrences) {
+      const entry = raw as Record<string, unknown> | null
+      if (!entry || typeof entry !== 'object') return { ok: false, reason: 'occurrences[] 必须是对象' }
+      const startAt = Number(entry.startAt)
+      const endAt = Number(entry.endAt)
+      const occurrenceId = entry.occurrenceId
+      if (typeof occurrenceId !== 'string' || occurrenceId.length === 0) return { ok: false, reason: 'occurrences[].occurrenceId 必须是非空字符串' }
+      if (!Number.isFinite(startAt) || !Number.isFinite(endAt) || endAt <= startAt) return { ok: false, reason: 'occurrences[].startAt/endAt 非法' }
+      const breaks = Array.isArray(entry.breaks)
+        ? (entry.breaks as Record<string, unknown>[]).map((item) => ({ from: Number(item.from), to: Number(item.to), label: String(item.label ?? '') }))
+        : []
+      occurrences.push({
+        occurrenceId,
+        templateId: String(entry.templateId ?? ''),
+        scopeId: String(entry.scopeId ?? equipmentId),
+        startAt,
+        endAt,
+        breaks,
+        invalidBreaks: [],
+        crossesMidnight: entry.crossesMidnight === true,
+      })
+    }
+  }
+  const gaps: TimeGap[] = []
+  if (payload.gaps !== undefined) {
+    if (!Array.isArray(payload.gaps)) return { ok: false, reason: 'gaps 必须是数组' }
+    for (const raw of payload.gaps) {
+      const entry = raw as Record<string, unknown> | null
+      const fromAt = Number(entry?.fromAt)
+      const toAtRaw = entry?.toAt
+      const toAt = toAtRaw === null || toAtRaw === undefined ? null : Number(toAtRaw)
+      if (!Number.isFinite(fromAt) || (toAt !== null && !Number.isFinite(toAt))) return { ok: false, reason: 'gaps[] 的 fromAt/toAt 非法' }
+      gaps.push({ fromAt, toAt })
+    }
+  }
+  const policies = payload.policies === undefined ? {} : (payload.policies as OeePolicies)
+  if (payload.policies !== undefined && (typeof policies !== 'object' || policies === null)) {
+    return { ok: false, reason: 'policies 必须是对象' }
+  }
+  const estimationPolicy = payload.estimationPolicy === undefined ? null : (payload.estimationPolicy as OeeEstimationPolicy)
+  const contextRef = payload.contextRef === undefined || payload.contextRef === null ? null : String(payload.contextRef)
+  // 客户端不得声明指标数值/身份摘要（服务端计算）
+  for (const forbidden of ['value', 'readiness', 'identityDigest', 'resultDigest', 'factSetDigest', 'adoptedFacts']) {
+    if (payload[forbidden] !== undefined) return { ok: false, reason: `不得声明 ${forbidden}：指标数值与摘要只能由服务端计算` }
+  }
+  return {
+    ok: true,
+    value: { equipmentId, window: { from, to }, evaluationAt, occurrences, gaps, policies, estimationPolicy, contextRef },
+  }
 }
 
 export function validateConfirmationPayload(
