@@ -42,7 +42,8 @@
     "verify:p010.c": "tsx server/src/verify/p010/c.ts",
     "verify:p010.c-replay": "tsx server/src/verify/p010/cReplay.ts",
     "verify:p010.w6": "tsx server/src/verify/p010/w6.ts",
-    "verify:p010.w7": "tsx server/src/verify/p010/w7.ts"
+    "verify:p010.w7": "tsx server/src/verify/p010/w7.ts",
+    "verify:p011.w0": "tsx server/src/verify/p011/w0.ts"
   },
   "dependencies": {
     "echarts": "^6.1.0",

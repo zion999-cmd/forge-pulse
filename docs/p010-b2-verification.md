@@ -1,10 +1,10 @@
 # P010 W5-B2 验证记录（BusinessFact Repository 与真实数据库修订链）
 
-- 执行时间：2026-12-02T08:30:03.380Z
+- 执行时间：2026-12-02T09:19:18.399Z
 - 命令：`npm run verify:p010.b2`
 - 结果：**18/18 通过，0 失败**
 - 范围：`server/src/business/factRepository.ts`（提交/读取/修订链/幂等/CAS/分叉/完整性/事务边界）
-- 数据库：PG `forgepulse_test`（隔离 schema `b2_iso_007186` / `b2_conc_007186`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享测试库**
+- 数据库：PG `forgepulse_test`（隔离 schema `b2_iso_3fc75a` / `b2_conc_3fc75a`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享测试库**
 
 ## 入口护栏（沿用 B1-F02 契约）
 
