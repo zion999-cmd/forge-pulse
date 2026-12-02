@@ -1,0 +1,614 @@
+/**
+ * P010 W5-B7 · 设备运营业务 HTTP API
+ *
+ * 职责边界（**严格薄层**）：
+ *  - 只做 HTTP 适配：参数解析/校验、B3 认证与设备 scope 授权、DTO 组织、错误码→HTTP 状态映射；
+ *  - **不复制任何业务规则**：读走 `BusinessOperationsViewService`（B5），
+ *    写走 `CycleConfirmationService`（B6，V2 生产契约 + claim 唯一约束 + 同事务审计）；
+ *  - 不提供任何"绕过业务服务直写数据库"的入口；
+ *  - 响应携带业务原因（`issues`）、证据引用（`evidence`/`facts[].contentDigest`）与稳定 DTO，
+ *    供 Dashboard 与未来 AI Copilot 复用同一业务入口（能力清单见 `/api/v1/business/capabilities`）。
+ */
+
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { SqlDatabase } from '../db/database'
+import type { BusinessAction } from './../business/identity'
+import { IdentityRepository, type AuthenticatedActor } from '../business/identity'
+import {
+  BusinessOperationsViewService,
+  type OperationsQuery,
+  type OperationsViewBase,
+  type OperationsViewsBundle,
+} from '../business/operationsView'
+import { CycleConfirmationService, type CycleCandidateRef, type CycleConfirmationErrorCode } from '../business/cycleConfirmation'
+import { CONTRACT_VERSION } from '../../../src/models/contract'
+import type { ApiErrorCode } from '../../../src/models/contract'
+
+/* ------------------------------------------------------------------ */
+/* 能力清单（Dashboard / Copilot 共用的调用契约）                      */
+/* ------------------------------------------------------------------ */
+
+export interface BusinessCapability {
+  /** 稳定能力名（不得随实现改名） */
+  name: string
+  method: 'GET' | 'POST'
+  path: string
+  mutation: boolean
+  /** 所需 B3 动作与 scope 类型 */
+  permission: { action: BusinessAction; scope: 'EQUIPMENT' }
+  /** 输入契约（字段 + 必填 + 说明） */
+  input: readonly { field: string; required: boolean; type: string; note: string }[]
+  /** 输出契约（关键字段） */
+  output: readonly string[]
+  /** 可能返回的业务错误码（HTTP 状态由 `businessErrorStatus()` 映射） */
+  errorCodes: readonly string[]
+}
+
+export const BUSINESS_CAPABILITIES: readonly BusinessCapability[] = [
+  {
+    name: 'equipment.operations.describeAll',
+    method: 'GET',
+    path: '/api/v1/business/equipment/:equipmentId/operations',
+    mutation: false,
+    permission: { action: 'fact.read', scope: 'EQUIPMENT' },
+    input: [
+      { field: 'from', required: true, type: 'epochMs', note: '半开窗口起点 [from, to)' },
+      { field: 'to', required: true, type: 'epochMs', note: '半开窗口终点' },
+      { field: 'at', required: false, type: 'epochMs', note: '授权判定时刻（默认服务端当前时刻）' },
+    ],
+    output: ['views.operatingState', 'views.downtime', 'views.shifts', 'views.productionContext', 'views.idealCycle'],
+    errorCodes: ['unauthenticated', 'forbidden', 'invalid_argument', 'not_found', 'integrity_failed'],
+  },
+  {
+    name: 'equipment.operations.state',
+    method: 'GET',
+    path: '/api/v1/business/equipment/:equipmentId/operations/state',
+    mutation: false,
+    permission: { action: 'fact.read', scope: 'EQUIPMENT' },
+    input: [
+      { field: 'from', required: true, type: 'epochMs', note: '半开窗口起点' },
+      { field: 'to', required: true, type: 'epochMs', note: '半开窗口终点' },
+    ],
+    output: ['status', 'intervals', 'unresolved', 'verifiedRunningMs', 'unverifiedIntervals', 'facts', 'excluded'],
+    errorCodes: ['unauthenticated', 'forbidden', 'invalid_argument', 'not_found', 'integrity_failed'],
+  },
+  {
+    name: 'equipment.operations.downtime',
+    method: 'GET',
+    path: '/api/v1/business/equipment/:equipmentId/operations/downtime',
+    mutation: false,
+    permission: { action: 'fact.read', scope: 'EQUIPMENT' },
+    input: [
+      { field: 'from', required: true, type: 'epochMs', note: '半开窗口起点' },
+      { field: 'to', required: true, type: 'epochMs', note: '半开窗口终点' },
+    ],
+    output: ['status', 'candidates', 'confirmed', 'conflicts', 'unresolved', 'reasonIntegrity'],
+    errorCodes: ['unauthenticated', 'forbidden', 'invalid_argument', 'not_found', 'integrity_failed'],
+  },
+  {
+    name: 'equipment.operations.shifts',
+    method: 'GET',
+    path: '/api/v1/business/equipment/:equipmentId/operations/shifts',
+    mutation: false,
+    permission: { action: 'fact.read', scope: 'EQUIPMENT' },
+    input: [
+      { field: 'from', required: true, type: 'epochMs', note: '半开窗口起点' },
+      { field: 'to', required: true, type: 'epochMs', note: '半开窗口终点' },
+    ],
+    output: ['status', 'occurrences', 'plannedStops', 'plannedProduction', 'overlapDiagnostics'],
+    errorCodes: ['unauthenticated', 'forbidden', 'invalid_argument', 'not_found', 'integrity_failed'],
+  },
+  {
+    name: 'equipment.operations.context',
+    method: 'GET',
+    path: '/api/v1/business/equipment/:equipmentId/operations/context',
+    mutation: false,
+    permission: { action: 'fact.read', scope: 'EQUIPMENT' },
+    input: [
+      { field: 'from', required: true, type: 'epochMs', note: '半开窗口起点' },
+      { field: 'to', required: true, type: 'epochMs', note: '半开窗口终点' },
+    ],
+    output: ['status', 'segments', 'hasConflict'],
+    errorCodes: ['unauthenticated', 'forbidden', 'invalid_argument', 'not_found', 'integrity_failed'],
+  },
+  {
+    name: 'equipment.operations.idealCycle',
+    method: 'GET',
+    path: '/api/v1/business/equipment/:equipmentId/operations/ideal-cycle',
+    mutation: false,
+    permission: { action: 'fact.read', scope: 'EQUIPMENT' },
+    input: [
+      { field: 'from', required: true, type: 'epochMs', note: '半开窗口起点' },
+      { field: 'to', required: true, type: 'epochMs', note: '半开窗口终点' },
+      { field: 'approvalPolicyId', required: false, type: 'string', note: '标准节拍批准策略 ID（缺省则视为未批准）' },
+      { field: 'approvalPolicyVersion', required: false, type: 'string', note: '标准节拍批准策略版本' },
+    ],
+    output: ['status', 'segments', 'facts', 'excluded'],
+    errorCodes: ['unauthenticated', 'forbidden', 'invalid_argument', 'not_found', 'integrity_failed'],
+  },
+  {
+    name: 'production.count.confirm',
+    method: 'POST',
+    path: '/api/v1/business/cycle-confirmations',
+    mutation: true,
+    permission: { action: 'cycle.confirm', scope: 'EQUIPMENT' },
+    input: [
+      { field: 'equipmentId', required: true, type: 'string', note: '确认目标设备（须与认证主体 scope 匹配）' },
+      { field: 'window.from / window.to', required: true, type: 'epochMs', note: '确认窗口 [from, to)' },
+      { field: 'candidateRefs[]', required: true, type: '{derivedKey, revision}[]', note: '候选引用（服务端从 P009 持久化读取，不接受客户端数量）' },
+      { field: 'mappingRef', required: true, type: '{mappingId, version, countSlotId}', note: '已批准计数映射引用' },
+      { field: 'reason', required: true, type: 'string', note: '确认理由（写入事实与审计）' },
+      { field: 'at', required: false, type: 'epochMs', note: '确认时刻（默认服务端当前时刻）' },
+    ],
+    output: ['factId', 'quantity', 'idempotentReplay', 'candidateIds', 'evidence', 'identity', 'audit'],
+    errorCodes: [
+      'unauthenticated',
+      'forbidden',
+      'invalid_argument',
+      'not_found',
+      'business_conflict',
+      'business_rejected',
+      'internal',
+    ],
+  },
+]
+
+/* ------------------------------------------------------------------ */
+/* 依赖与挂载                                                          */
+/* ------------------------------------------------------------------ */
+
+export interface BusinessApiDeps {
+  db: SqlDatabase
+  identity?: IdentityRepository
+  operations?: BusinessOperationsViewService
+  cycles?: CycleConfirmationService
+  /** 服务端当前时刻（测试可注入；不得用于业务计算的时间语义） */
+  now?: () => number
+}
+
+const PREFIX = '/api/v1/business'
+
+function meta(extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return { contractVersion: CONTRACT_VERSION, generatedAt: new Date().toISOString(), ...extra }
+}
+
+function sendOk(res: ServerResponse, status: number, data: unknown, extra: Record<string, unknown> = {}): void {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+  res.end(JSON.stringify({ data, meta: meta(extra) }))
+}
+
+function sendError(
+  res: ServerResponse,
+  status: number,
+  code: ApiErrorCode,
+  message: string,
+  details?: Record<string, unknown>,
+  extraHeaders: Record<string, string> = {},
+): void {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...extraHeaders })
+  res.end(JSON.stringify({ error: { code, message, ...(details ? { details } : {}) }, meta: meta() }))
+}
+
+async function readJson(req: IncomingMessage, limit = 512 * 1024): Promise<{ ok: true; body: unknown } | { ok: false; reason: string }> {
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of req) {
+    size += (chunk as Buffer).length
+    if (size > limit) return { ok: false, reason: '请求体过大' }
+    chunks.push(chunk as Buffer)
+  }
+  const raw = Buffer.concat(chunks).toString('utf8')
+  if (raw.trim().length === 0) return { ok: true, body: {} }
+  try {
+    return { ok: true, body: JSON.parse(raw) }
+  } catch {
+    return { ok: false, reason: '请求体不是合法 JSON' }
+  }
+}
+
+function bearerToken(req: IncomingMessage): string | null {
+  const header = String(req.headers.authorization ?? '')
+  const match = /^Bearer\s+(.+)$/i.exec(header.trim())
+  return match ? match[1].trim() : null
+}
+
+/** 认证失败码 → HTTP 语义（凭据问题 401；权限/scope 问题 403） */
+function authStatus(issues: readonly { code: string }[]): 401 | 403 {
+  const unauthenticated = issues.some((issue) =>
+    ['AUTH_UNAUTHENTICATED', 'AUTH_CREDENTIAL_EXPIRED', 'AUTH_CREDENTIAL_REVOKED', 'AUTH_PRINCIPAL_DISABLED', 'AUTH_TEST_GATE_INVALID'].includes(
+      issue.code,
+    ),
+  )
+  return unauthenticated ? 401 : 403
+}
+
+/** 业务确认错误码 → HTTP 状态（稳定映射，供 Dashboard/Copilot 复用） */
+export function businessErrorStatus(code: CycleConfirmationErrorCode): { status: number; errorCode: ApiErrorCode } {
+  switch (code) {
+    case 'CYCLE_AUTH_FAILED':
+      return { status: 401, errorCode: 'unauthenticated' }
+    case 'CYCLE_WINDOW_INVALID':
+      return { status: 400, errorCode: 'invalid_argument' }
+    case 'CYCLE_CANDIDATE_NOT_FOUND':
+    case 'CYCLE_MAPPING_NOT_FOUND':
+      return { status: 404, errorCode: 'not_found' }
+    case 'CYCLE_CANDIDATE_INVALID':
+    case 'CYCLE_CANDIDATE_OUT_OF_WINDOW':
+    case 'CYCLE_CANDIDATE_DIGEST_MISSING':
+    case 'CYCLE_CANDIDATE_DIGEST_MALFORMED':
+    case 'CYCLE_CANDIDATE_DIGEST_MISMATCH':
+    case 'CYCLE_CANDIDATE_PAYLOAD_UNREADABLE':
+    case 'CYCLE_CANDIDATE_IDENTITY_MISMATCH':
+    case 'CYCLE_CANDIDATE_STALE_REVISION':
+    case 'CYCLE_MAPPING_NOT_APPROVED':
+    case 'CYCLE_MAPPING_INVALID':
+    case 'CYCLE_MAPPING_NOT_APPLICABLE':
+    case 'CYCLE_MAPPING_CONTENT_MISMATCH':
+    case 'CYCLE_CONFIRMATION_REJECTED':
+      return { status: 422, errorCode: 'business_rejected' }
+    case 'CYCLE_CANDIDATE_ALREADY_CONFIRMED':
+    case 'CYCLE_CORRECTION_REQUIRED':
+    case 'CYCLE_WRITE_CONFLICT':
+    case 'CYCLE_DUTY_SEPARATION':
+      return { status: 409, errorCode: 'business_conflict' }
+    case 'CYCLE_MAPPING_SOURCE_UNAVAILABLE':
+    case 'BUSINESS_AUDIT_FAILED':
+      return { status: 503, errorCode: 'internal' }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* 参数解析                                                            */
+/* ------------------------------------------------------------------ */
+
+type ParseResult<T> = { ok: true; value: T } | { ok: false; reason: string }
+
+function parseWindow(url: URL): ParseResult<{ from: number; to: number }> {
+  const fromRaw = url.searchParams.get('from')
+  const toRaw = url.searchParams.get('to')
+  if (fromRaw === null || toRaw === null) return { ok: false, reason: '必须提供 from 与 to（epoch 毫秒）' }
+  const from = Number(fromRaw)
+  const to = Number(toRaw)
+  if (!Number.isFinite(from) || !Number.isFinite(to)) return { ok: false, reason: 'from/to 必须是有限数值（epoch 毫秒）' }
+  if (to <= from) return { ok: false, reason: '窗口必须满足 to > from（半开区间 [from, to)）' }
+  return { ok: true, value: { from, to } }
+}
+
+function parseAt(url: URL, now: () => number): ParseResult<number> {
+  const raw = url.searchParams.get('at')
+  if (raw === null) return { ok: true, value: now() }
+  const at = Number(raw)
+  return Number.isFinite(at) ? { ok: true, value: at } : { ok: false, reason: 'at 必须是有限数值（epoch 毫秒）' }
+}
+
+/** 运营视图的稳定 DTO：保留业务语义 + 显式证据引用，不做语义裁剪 */
+function viewDto(capability: string, view: OperationsViewBase & Record<string, unknown>): Record<string, unknown> {
+  return {
+    capability,
+    equipmentId: view.equipmentId,
+    window: view.window,
+    status: view.status,
+    issues: view.issues,
+    readConsistency: view.readConsistency,
+    readStatementCount: view.readStatementCount,
+    facts: view.facts,
+    excluded: view.excluded,
+    ...Object.fromEntries(Object.entries(view).filter(([key]) => !['equipmentId', 'window', 'status', 'issues', 'readConsistency', 'readStatementCount', 'facts', 'excluded'].includes(key))),
+  }
+}
+
+function bundleDto(bundle: OperationsViewsBundle): Record<string, unknown> {
+  const views = {
+    operatingState: viewDto(BUSINESS_CAPABILITIES[1].name, bundle.operatingState as never),
+    downtime: viewDto(BUSINESS_CAPABILITIES[2].name, bundle.downtime as never),
+    shifts: viewDto(BUSINESS_CAPABILITIES[3].name, bundle.shifts as never),
+    productionContext: viewDto(BUSINESS_CAPABILITIES[4].name, bundle.productionContext as never),
+    idealCycle: viewDto(BUSINESS_CAPABILITIES[5].name, bundle.idealCycle as never),
+  }
+  return { views, readConsistency: bundle.readConsistency, readStatementCount: bundle.readStatementCount }
+}
+
+/* ------------------------------------------------------------------ */
+/* 处理器                                                              */
+/* ------------------------------------------------------------------ */
+
+interface HandlerDeps {
+  db: SqlDatabase
+  identity: IdentityRepository
+  operations: BusinessOperationsViewService
+  cycles: CycleConfirmationService
+  now: () => number
+}
+
+async function authorizeRead(
+  deps: HandlerDeps,
+  input: { req: IncomingMessage; equipmentId: string; at: number },
+): Promise<{ ok: true; actor: AuthenticatedActor } | { ok: false; status: 401 | 403; issues: readonly { code: string; path: string; message: string }[] }> {
+  const token = bearerToken(input.req)
+  if (token === null) {
+    return { ok: false, status: 401, issues: [{ code: 'AUTH_UNAUTHENTICATED', path: 'authorization', message: '缺少 Bearer Token' }] }
+  }
+  const auth = await deps.identity.authenticate(deps.db, { token, at: input.at })
+  if (!auth.actor) return { ok: false, status: authStatus(auth.issues), issues: auth.issues }
+  const decision = await deps.identity.authorize(deps.db, {
+    actor: auth.actor,
+    action: 'fact.read',
+    equipmentId: input.equipmentId,
+    at: input.at,
+  })
+  if (!decision.ok) return { ok: false, status: authStatus(decision.issues), issues: decision.issues }
+  return { ok: true, actor: auth.actor }
+}
+
+const READ_ROUTES: readonly { suffix: string; capability: (typeof BUSINESS_CAPABILITIES)[number]; run: (deps: HandlerDeps, query: OperationsQuery) => Promise<Record<string, unknown>> }[] = [
+  {
+    suffix: '/operations/state',
+    capability: BUSINESS_CAPABILITIES[1],
+    run: async (deps, query) => viewDto(BUSINESS_CAPABILITIES[1].name, (await deps.operations.operatingState(deps.db, query)) as never),
+  },
+  {
+    suffix: '/operations/downtime',
+    capability: BUSINESS_CAPABILITIES[2],
+    run: async (deps, query) => viewDto(BUSINESS_CAPABILITIES[2].name, (await deps.operations.downtime(deps.db, query)) as never),
+  },
+  {
+    suffix: '/operations/shifts',
+    capability: BUSINESS_CAPABILITIES[3],
+    run: async (deps, query) => viewDto(BUSINESS_CAPABILITIES[3].name, (await deps.operations.shifts(deps.db, query)) as never),
+  },
+  {
+    suffix: '/operations/context',
+    capability: BUSINESS_CAPABILITIES[4],
+    run: async (deps, query) => viewDto(BUSINESS_CAPABILITIES[4].name, (await deps.operations.productionContext(deps.db, query)) as never),
+  },
+  {
+    suffix: '/operations/ideal-cycle',
+    capability: BUSINESS_CAPABILITIES[5],
+    run: async (deps, query) => viewDto(BUSINESS_CAPABILITIES[5].name, (await deps.operations.idealCycle(deps.db, query)) as never),
+  },
+]
+
+function cycleConfirmationDto(result: Awaited<ReturnType<CycleConfirmationService['confirm']>>): Record<string, unknown> {
+  return {
+    capability: 'production.count.confirm',
+    status: result.ok ? (result.idempotentReplay ? 'IDEMPOTENT_REPLAY' : 'CONFIRMED') : 'REJECTED',
+    factId: result.factId,
+    quantity: result.quantity,
+    idempotentReplay: result.idempotentReplay,
+    candidateIds: result.candidateIds,
+    identity: result.identity,
+    evidence: result.evidence,
+    audit: result.audit,
+    issues: result.issues,
+  }
+}
+
+/**
+ * 业务路由入口。返回 `true` 表示已处理（含错误响应），`false` 表示非业务路由。
+ */
+export async function handleBusinessRequest(req: IncomingMessage, res: ServerResponse, deps: BusinessApiDeps): Promise<boolean> {
+  const url = new URL(req.url ?? '/', 'http://localhost')
+  const path = url.pathname.replace(/\/+$/, '') || '/'
+  if (!path.startsWith(PREFIX)) return false
+
+  const identity = deps.identity ?? new IdentityRepository()
+  const now = deps.now ?? (() => Date.now())
+  const handlers: HandlerDeps = {
+    db: deps.db,
+    identity,
+    operations: deps.operations ?? new BusinessOperationsViewService(),
+    cycles: deps.cycles ?? new CycleConfirmationService({ identity }),
+    now,
+  }
+
+  // 能力清单（公开的自描述契约；不含业务数据）
+  if (path === `${PREFIX}/capabilities` && req.method === 'GET') {
+    sendOk(res, 200, { capabilities: BUSINESS_CAPABILITIES }, { count: BUSINESS_CAPABILITIES.length })
+    return true
+  }
+
+  // ---------------- 只读：五类运营视图 ----------------
+  for (const route of READ_ROUTES) {
+    if (!path.endsWith(route.suffix) || req.method !== 'GET') continue
+    const equipmentId = path.slice(PREFIX.length + '/equipment/'.length, path.length - route.suffix.length)
+    if (equipmentId.length === 0 || equipmentId.includes('/')) {
+      sendError(res, 400, 'invalid_argument', '缺少设备 ID')
+      return true
+    }
+    const window = parseWindow(url)
+    if (!window.ok) {
+      sendError(res, 400, 'invalid_argument', window.reason)
+      return true
+    }
+    const at = parseAt(url, now)
+    if (!at.ok) {
+      sendError(res, 400, 'invalid_argument', at.reason)
+      return true
+    }
+    const auth = await authorizeRead(handlers, { req, equipmentId, at: at.value })
+    if (!auth.ok) {
+      sendError(res, auth.status, auth.status === 401 ? 'unauthenticated' : 'forbidden', '认证或授权失败（read 需 fact.read 权限与设备 scope）', {
+        codes: auth.issues.map((issue) => issue.code),
+        paths: auth.issues.map((issue) => issue.path),
+        reasons: auth.issues.map((issue) => issue.message),
+      })
+      return true
+    }
+    const query: OperationsQuery = { equipmentId, window: window.value }
+    if (route.capability.name === 'equipment.operations.idealCycle') {
+      const policyId = url.searchParams.get('approvalPolicyId')
+      const policyVersion = url.searchParams.get('approvalPolicyVersion')
+      if (policyId !== null && policyVersion !== null) {
+        query.cycleApprovalPolicy = {
+          policyId,
+          version: policyVersion,
+          status: 'APPROVED',
+          approvedBy: null,
+          approvedAt: null,
+          bindings: [],
+        }
+      }
+    }
+    const data = await route.run(handlers, query)
+    sendOk(res, 200, data, { capability: route.capability.name })
+    return true
+  }
+
+  // 聚合（describeAll）
+  if (path.startsWith(`${PREFIX}/equipment/`) && path.endsWith('/operations') && req.method === 'GET') {
+    const equipmentId = path.slice(PREFIX.length + '/equipment/'.length, path.length - '/operations'.length)
+    if (equipmentId.length === 0 || equipmentId.includes('/')) {
+      sendError(res, 400, 'invalid_argument', '缺少设备 ID')
+      return true
+    }
+    const window = parseWindow(url)
+    if (!window.ok) {
+      sendError(res, 400, 'invalid_argument', window.reason)
+      return true
+    }
+    const at = parseAt(url, now)
+    if (!at.ok) {
+      sendError(res, 400, 'invalid_argument', at.reason)
+      return true
+    }
+    const auth = await authorizeRead(handlers, { req, equipmentId, at: at.value })
+    if (!auth.ok) {
+      sendError(res, auth.status, auth.status === 401 ? 'unauthenticated' : 'forbidden', '认证或授权失败（read 需 fact.read 权限与设备 scope）', {
+        codes: auth.issues.map((issue) => issue.code),
+      })
+      return true
+    }
+    const bundle = await handlers.operations.describeAll(handlers.db, { equipmentId, window: window.value })
+    sendOk(res, 200, { capability: BUSINESS_CAPABILITIES[0].name, equipmentId, window: window.value, ...bundleDto(bundle) }, {
+      capability: BUSINESS_CAPABILITIES[0].name,
+    })
+    return true
+  }
+
+  // ---------------- 写：正式生产计数确认（V2） ----------------
+  if (path === `${PREFIX}/cycle-confirmations` && req.method === 'POST') {
+    const token = bearerToken(req)
+    if (token === null) {
+      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：正式产量必须经真实用户授权')
+      return true
+    }
+    const body = await readJson(req)
+    if (!body.ok) {
+      sendError(res, 400, 'invalid_argument', body.reason)
+      return true
+    }
+    const payload = (body.body ?? {}) as Record<string, unknown>
+    const shape = validateConfirmationPayload(payload, now)
+    if (!shape.ok) {
+      sendError(res, 400, 'invalid_argument', shape.reason)
+      return true
+    }
+    const result = await handlers.cycles.confirm(handlers.db, { ...shape.value, token })
+    const extraHeaders: Record<string, string> = result.audit.auditDegraded ? { 'x-audit-degraded': '1' } : {}
+    if (result.ok) {
+      sendOk(res, result.idempotentReplay ? 200 : 201, cycleConfirmationDto(result), {
+        capability: 'production.count.confirm',
+        idempotentReplay: result.idempotentReplay,
+        auditDegraded: result.audit.auditDegraded,
+      })
+      if (Object.keys(extraHeaders).length > 0) res.setHeader('x-audit-degraded', '1')
+      return true
+    }
+    const mapped = businessErrorStatus(result.code as CycleConfirmationErrorCode)
+    sendError(
+      res,
+      mapped.status,
+      mapped.errorCode,
+      result.issues[0]?.message ?? '周期确认被拒绝',
+      {
+        businessCode: result.code,
+        codes: result.issues.map((issue) => issue.code),
+        paths: result.issues.map((issue) => issue.path),
+        reasons: result.issues.map((issue) => issue.message),
+        evidence: result.evidence,
+        audit: result.audit,
+      },
+      extraHeaders,
+    )
+    return true
+  }
+
+  sendError(res, 404, 'not_found', `未找到业务接口 ${req.method} ${path}`)
+  return true
+}
+
+/* ------------------------------------------------------------------ */
+/* 请求体校验（shape 层；不做业务判定）                                */
+/* ------------------------------------------------------------------ */
+
+interface ParsedConfirmation {
+  equipmentId: string
+  at: number
+  window: { from: number; to: number }
+  candidateRefs: readonly CycleCandidateRef[]
+  mappingRef: { mappingId: string; version: string; countSlotId: string }
+  reason: string
+}
+
+export function validateConfirmationPayload(
+  payload: Record<string, unknown>,
+  now: () => number,
+): ParseResult<ParsedConfirmation> {
+  const equipmentId = payload.equipmentId
+  if (typeof equipmentId !== 'string' || equipmentId.trim().length === 0) return { ok: false, reason: 'equipmentId 必须是非空字符串' }
+  const window = payload.window as Record<string, unknown> | undefined
+  if (!window || typeof window !== 'object') return { ok: false, reason: 'window 必须是 {from, to}' }
+  const from = Number(window.from)
+  const to = Number(window.to)
+  if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) {
+    return { ok: false, reason: 'window 必须满足 to > from（半开区间 [from, to)）' }
+  }
+  const refs = payload.candidateRefs
+  if (!Array.isArray(refs) || refs.length === 0) return { ok: false, reason: 'candidateRefs 必须是非空数组' }
+  const candidateRefs: CycleCandidateRef[] = []
+  for (const raw of refs) {
+    const entry = raw as Record<string, unknown> | null
+    if (!entry || typeof entry !== 'object') return { ok: false, reason: 'candidateRefs 每项必须是 {derivedKey, revision}' }
+    const derivedKey = entry.derivedKey
+    const revision = Number(entry.revision)
+    if (typeof derivedKey !== 'string' || derivedKey.trim().length === 0) {
+      return { ok: false, reason: 'candidateRefs[].derivedKey 必须是非空字符串' }
+    }
+    if (!Number.isInteger(revision) || revision < 1) return { ok: false, reason: 'candidateRefs[].revision 必须是 ≥1 的整数' }
+    if (entry.countCandidate !== undefined || entry.quantity !== undefined || entry.instanceId !== undefined) {
+      // 客户端不得声明数量/身份：候选内容只能来自 P009 持久化数据
+      return { ok: false, reason: 'candidateRefs 不得携带 countCandidate/quantity/instanceId（服务端只接受持久化候选引用）' }
+    }
+    candidateRefs.push({ derivedKey, revision })
+  }
+  const mapping = payload.mappingRef as Record<string, unknown> | undefined
+  if (!mapping || typeof mapping !== 'object') return { ok: false, reason: 'mappingRef 必须是 {mappingId, version, countSlotId}' }
+  for (const field of ['mappingId', 'version', 'countSlotId'] as const) {
+    if (typeof mapping[field] !== 'string' || (mapping[field] as string).trim().length === 0) {
+      return { ok: false, reason: `mappingRef.${field} 必须是非空字符串` }
+    }
+  }
+  const reason = payload.reason
+  if (typeof reason !== 'string' || reason.trim().length === 0) return { ok: false, reason: 'reason 必须是非空字符串' }
+  const atRaw = payload.at
+  const at = atRaw === undefined ? now() : Number(atRaw)
+  if (!Number.isFinite(at)) return { ok: false, reason: 'at 必须是有限数值（epoch 毫秒）' }
+  if (payload.approvedBy !== undefined || payload.approvedAt !== undefined || payload.quantity !== undefined) {
+    return { ok: false, reason: '不得声明 approvedBy/approvedAt/quantity：批准证据与数量只能来自持久化映射与 W4 契约' }
+  }
+  return {
+    ok: true,
+    value: {
+      equipmentId,
+      at,
+      window: { from, to },
+      candidateRefs,
+      mappingRef: {
+        mappingId: mapping.mappingId as string,
+        version: mapping.version as string,
+        countSlotId: mapping.countSlotId as string,
+      },
+      reason,
+    },
+  }
+}

@@ -20,6 +20,7 @@ import { ReplayRepository } from '../replay/repository'
 import { ConfigAuditRepository } from '../replay/repository'
 import type { SqlDatabase } from '../db/database'
 import { encodeEventCursor, type EventHub, type HubMessage } from './hub'
+import { handleBusinessRequest, type BusinessApiDeps } from './business'
 
 const MAX_RANGE_MS = 7 * 24 * 60 * 60 * 1000
 const DEFAULT_LIMIT = 200
@@ -42,6 +43,8 @@ interface Ctx {
   replaySnapshotFactory?: () => { configSnapshot: ReturnType<typeof buildConfigSnapshot>; configVersionId: string | null }
   /** 生命周期：停机中置 false，readiness 立刻反映 */
   readyForTraffic?: boolean
+  /** P010 W5-B7：业务能力（只读运营视图 + 正式生产计数确认）HTTP 挂载点 */
+  business?: BusinessApiDeps
 }
 
 export interface ApiServerOptions extends Ctx {
@@ -165,6 +168,16 @@ export function createApiServer(opts: ApiServerOptions) {
           faults: opts.faults,
         })
         return
+      }
+
+      // ---------------- P010 W5-B7 业务能力 ----------------
+      if (path.startsWith('/api/v1/business')) {
+        if (!opts.business) {
+          fail(res, 503, 'unsupported_query', '业务能力未启用（缺少业务服务挂载）')
+          return
+        }
+        const handled = await handleBusinessRequest(req, res, opts.business)
+        if (handled) return
       }
 
       // ---------------- health ----------------

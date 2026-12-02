@@ -236,6 +236,12 @@ export type ApiErrorCode =
   | 'range_too_large'
   | 'unsupported_query'
   | 'internal'
+  // P010 W5-B7：业务能力（只读运营视图 / 正式生产计数确认）的稳定错误码
+  | 'unauthenticated'
+  | 'forbidden'
+  | 'business_conflict'
+  | 'business_rejected'
+  | 'integrity_failed'
 
 /** 时间传输格式：毫秒时间戳（数值，无时区歧义）+ ISO-8601 UTC 字符串（人读） */
 export interface TimePair {
