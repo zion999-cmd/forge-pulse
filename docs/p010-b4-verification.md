@@ -1,10 +1,10 @@
 # P010 W5-B4 验证记录（业务审计服务 / 受控审计事务 / 对账）
 
-- 执行时间：2026-12-02T06:20:21.167Z
+- 执行时间：2026-12-02T06:30:33.104Z
 - 命令：`npm run verify:p010.b4`
 - 结果：**25/25 通过，0 失败**
 - 范围：`server/src/business/audit.ts`（复用 config_audit；四类审计语义；脱敏；对账；补记）
-- 数据库：PG `forgepulse_test`（隔离 schema `b4_iso_e2be51`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享 public**
+- 数据库：PG `forgepulse_test`（隔离 schema `b4_iso_0e3ac8`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享 public**
 - 入口护栏：只读探测 current_database() → 严格 `forgepulse_test` → 才建 schema/迁移（探测 1、建 schema 1、迁移 2）
 
 ## 审计分类与事务拓扑

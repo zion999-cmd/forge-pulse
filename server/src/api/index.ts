@@ -19,6 +19,7 @@ import { BusinessOperationsViewService } from '../business/operationsView'
 import { CycleConfirmationService, ProcessDerivedCycleCandidateSource } from '../business/cycleConfirmation'
 import { SqlCountMappingSource } from '../business/countMapping'
 import { MetricEvaluationService } from '../business/metricEvaluation'
+import { MetricReplayService } from '../business/metricReplay'
 
 /**
  * 后端服务入口。
@@ -194,6 +195,12 @@ const businessDigest = createNodeDigestProvider()
 const businessFacts = new BusinessFactRepository(businessDigest)
 const businessIdentity = new IdentityRepository({ facts: businessFacts })
 const businessAudit = new BusinessAuditService()
+const metricService = new MetricEvaluationService({
+  facts: businessFacts,
+  identity: businessIdentity,
+  audit: businessAudit,
+  digest: businessDigest,
+})
 const business = {
   db,
   identity: businessIdentity,
@@ -206,7 +213,14 @@ const business = {
     mappingSource: new SqlCountMappingSource({ digest: businessDigest }),
     digest: businessDigest,
   }),
-  metrics: new MetricEvaluationService({ facts: businessFacts, identity: businessIdentity, audit: businessAudit, digest: businessDigest }),
+  metrics: metricService,
+  replays: new MetricReplayService({
+    facts: businessFacts,
+    identity: businessIdentity,
+    audit: businessAudit,
+    metrics: metricService,
+    digest: businessDigest,
+  }),
 }
 
 const lifecycle = { readyForTraffic: true as boolean }

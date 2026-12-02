@@ -174,6 +174,13 @@ export interface OeeEvaluationRequest {
   policyRefs?: EvaluationPolicyRefs
   /** 是否请求使用估算（只能在存在持久化估算策略时才可能成立 → 目前恒拒绝） */
   requestEstimation?: boolean
+  /**
+   * 评价基准模式（§2.5a / D-10）：
+   *  - `ORIGINAL`（默认）：首次正式评价；
+   *  - `CURRENT`：**当前重评**（R-C2），新 revision 标记 `basis_mode=CURRENT`，
+   *    绝不冒充原始复核（身份相同时幂等、不新增 revision）。
+   */
+  basisMode?: 'ORIGINAL' | 'CURRENT'
   contextRef?: string | null
   runtime?: TestGateRuntimeConfig
 }
@@ -728,31 +735,46 @@ export class MetricEvaluationService {
         }
 
         // ⑧ 成功审计（同一事务；失败抛 BusinessAuditError → 整体回滚）
+        const isCurrent = request.basisMode === 'CURRENT'
+        const persistOperation = isCurrent ? 'business.metric.re_evaluate' : METRIC_PERSIST_OPERATION
+        const auditDetail = {
+          equipmentId: request.equipmentId,
+          window: request.window,
+          evaluationAt: request.evaluationAt,
+          identityDigest: identity.digest,
+          factSetDigest: factSet.setDigest,
+          snapshotDigest: computed.snapshotDigest,
+          basisMode: isCurrent ? 'CURRENT' : 'ORIGINAL',
+          metrics: METRIC_KEYS.map((key) => ({
+            metricKey: key,
+            value: computed.metrics[key].value,
+            readiness: computed.metrics[key].readiness,
+            resultDigest: computed.metrics[key].resultDigest,
+          })),
+          evaluatedFacts: factSet.counts,
+        }
         const audit = persisted.idempotentReplay
-          ? { auditId: await this.replayAuditId(exec, persisted.rows[0]?.evaluationId ?? ''), auditDegraded: false }
-          : await this.audit.recordSuccessWrite(tx, {
-              operation: METRIC_PERSIST_OPERATION,
+          ? { auditId: await this.replayAuditId(exec, persistOperation, persisted.rows[0]?.evaluationId ?? ''), auditDegraded: false }
+          : isCurrent
+            ? await this.audit.recordReEvaluation(tx, {
+                operation: persistOperation,
+                targetKind: 'metric_evaluation',
+                targetId: persisted.rows.find((row) => row.metricKey === 'oee')?.evaluationId ?? persisted.rows[0]?.evaluationId ?? '',
+                fromVersion: persisted.rows[0]?.revision === undefined ? null : `r${Math.max(1, (persisted.rows[0]?.revision ?? 1) - 1)}`,
+                toVersion: `r${persisted.rows[0]?.revision ?? 1}`,
+                scopeEquipmentId: request.equipmentId,
+                actor,
+                detail: auditDetail,
+              })
+            : await this.audit.recordSuccessWrite(tx, {
+              operation: persistOperation,
               targetKind: 'metric_evaluation',
               targetId: persisted.rows.find((row) => row.metricKey === 'oee')?.evaluationId ?? persisted.rows[0]?.evaluationId ?? '',
               fromVersion: null,
               toVersion: `r${persisted.rows[0]?.revision ?? 1}`,
               scopeEquipmentId: request.equipmentId,
               actor,
-              detail: {
-                equipmentId: request.equipmentId,
-                window: request.window,
-                evaluationAt: request.evaluationAt,
-                identityDigest: identity.digest,
-                factSetDigest: factSet.setDigest,
-                snapshotDigest: computed.snapshotDigest,
-                metrics: METRIC_KEYS.map((key) => ({
-                  metricKey: key,
-                  value: computed.metrics[key].value,
-                  readiness: computed.metrics[key].readiness,
-                  resultDigest: computed.metrics[key].resultDigest,
-                })),
-                evaluatedFacts: factSet.counts,
-              },
+              detail: auditDetail,
             })
 
         return {
@@ -760,7 +782,7 @@ export class MetricEvaluationService {
           computed,
           factSet,
           identity,
-          persisted: persisted.rows.map(toDto(computed, identity)),
+          persisted: persisted.rows.map(toDto(computed, identity, request.basisMode === 'CURRENT' ? 'CURRENT' : 'ORIGINAL')),
           idempotentReplay: persisted.idempotentReplay,
           auditId: audit.auditId,
           auditDegraded: audit.auditDegraded,
@@ -802,15 +824,15 @@ export class MetricEvaluationService {
       snapshotDigest: outcome.computed.snapshotDigest,
       persisted: outcome.persisted,
       idempotentReplay: outcome.idempotentReplay,
-      audit: { operation: METRIC_PERSIST_OPERATION, auditId: outcome.auditId, auditDegraded: outcome.auditDegraded },
+      audit: { operation: request.basisMode === 'CURRENT' ? 'business.metric.re_evaluate' : METRIC_PERSIST_OPERATION, auditId: outcome.auditId, auditDegraded: outcome.auditDegraded },
     })
   }
 
   /** 重放审计（同目标已有成功审计 → 复用，避免无限堆积） */
-  private async replayAuditId(exec: SqlDatabase, evaluationId: string): Promise<string | null> {
+  private async replayAuditId(exec: SqlDatabase, operation: string, evaluationId: string): Promise<string | null> {
     const row = await exec.get<{ audit_id: string }>(
       `SELECT audit_id FROM config_audit WHERE target_kind = 'metric_evaluation' AND target_id = ? AND operation = ? AND result = 'success' ORDER BY audit_id ASC LIMIT 1`,
-      [evaluationId, METRIC_PERSIST_OPERATION],
+      [evaluationId, operation],
     )
     return row?.audit_id ?? null
   }
@@ -932,7 +954,7 @@ export class MetricEvaluationService {
           sha(this.digest, JSON.parse(replayInput)),
           // R-C1 原始恢复能力：受检集合每条都带 contentDigest → COMPLETE
           'COMPLETE',
-          'ORIGINAL',
+          request.basisMode === 'CURRENT' ? 'CURRENT' : 'ORIGINAL',
           request.evaluationAt,
           request.evaluationAt,
           actor.subject,
@@ -1098,7 +1120,7 @@ function metricsOf(computed: OeeEvaluation): Pick<OeeEvaluationResult, 'metrics'
   }
 }
 
-function toDto(computed: OeeEvaluation, identity: EvaluationIdentity): (row: PersistRow) => MetricEvaluationDto {
+function toDto(computed: OeeEvaluation, identity: EvaluationIdentity, basisMode: 'ORIGINAL' | 'CURRENT'): (row: PersistRow) => MetricEvaluationDto {
   return (row) => {
     const metric = computed.metrics[row.metricKey]
     return {
@@ -1117,7 +1139,7 @@ function toDto(computed: OeeEvaluation, identity: EvaluationIdentity): (row: Per
       evaluationAt: computed.evaluationAt,
       snapshotDigest: computed.snapshotDigest,
       replayability: 'COMPLETE',
-      basisMode: 'ORIGINAL',
+      basisMode,
     }
   }
 }

@@ -23,6 +23,7 @@ import {
 import { CycleConfirmationService, type CycleCandidateRef, type CycleConfirmationErrorCode } from '../business/cycleConfirmation'
 import { MetricEvaluationService, type MetricEvaluationErrorCode, type OeeEvaluationRequest } from '../business/metricEvaluation'
 import type { EvaluationPolicyRefs } from '../business/evaluationInputs'
+import { MetricReplayService, type ReplayErrorCode } from '../business/metricReplay'
 
 import { CONTRACT_VERSION } from '../../../src/models/contract'
 import type { ApiErrorCode } from '../../../src/models/contract'
@@ -173,6 +174,31 @@ export const BUSINESS_CAPABILITIES: readonly BusinessCapability[] = [
     errorCodes: ['unauthenticated', 'forbidden', 'invalid_argument', 'not_found'],
   },
   {
+    name: 'oee.evaluation.replay',
+    method: 'POST',
+    path: '/api/v1/business/oee-evaluations/:evaluationId/replay',
+    mutation: false,
+    permission: { action: 'fact.read', scope: 'EQUIPMENT' },
+    input: [{ field: 'evaluationId', required: true, type: 'string', note: '历史评价 ID（按版本精确恢复受检集合）' }],
+    output: ['verdict (REPRODUCED/DIVERGED/IRRECOVERABLE)', 'metrics[] (expected vs actual)', 'differing[]', 'unrecoverable[]', 'restored', 'audit'],
+    errorCodes: ['unauthenticated', 'forbidden', 'not_found', 'business_conflict', 'internal'],
+  },
+  {
+    name: 'oee.evaluation.re-evaluate',
+    method: 'POST',
+    path: '/api/v1/business/oee-evaluations/re-evaluate',
+    mutation: true,
+    permission: { action: 'metric.persist', scope: 'EQUIPMENT' },
+    input: [
+      { field: 'equipmentId', required: true, type: 'string', note: '评价设备' },
+      { field: 'window.from / window.to', required: true, type: 'epochMs', note: '评价窗口' },
+      { field: 'evaluationAt', required: true, type: 'epochMs', note: '显式评价时刻' },
+      { field: 'policyRefs', required: false, type: '{policyId, version} 引用', note: '同正式评价：只接受引用' },
+    ],
+    output: ['persisted[] (新 revision，basisMode=CURRENT)', 'previous (原始评价 revision/结果)', 'idempotentReplay', 'audit'],
+    errorCodes: ['unauthenticated', 'forbidden', 'invalid_argument', 'business_rejected', 'business_conflict', 'internal'],
+  },
+  {
     name: 'production.count.confirm',
     method: 'POST',
     path: '/api/v1/business/cycle-confirmations',
@@ -209,6 +235,7 @@ export interface BusinessApiDeps {
   operations?: BusinessOperationsViewService
   cycles?: CycleConfirmationService
   metrics?: MetricEvaluationService
+  replays?: MetricReplayService
   /** 服务端当前时刻（测试可注入；不得用于业务计算的时间语义） */
   now?: () => number
 }
@@ -345,6 +372,24 @@ export function metricErrorStatus(code: MetricEvaluationErrorCode): { status: nu
   }
 }
 
+/** Replay 错误码 → HTTP 状态（稳定映射） */
+export function replayErrorStatus(code: ReplayErrorCode): { status: number; errorCode: ApiErrorCode } {
+  switch (code) {
+    case 'METRIC_AUTH_FAILED':
+      return { status: 401, errorCode: 'unauthenticated' }
+    case 'METRIC_EVALUATION_NOT_FOUND':
+      return { status: 404, errorCode: 'not_found' }
+    case 'METRIC_REPLAY_INPUT_UNAVAILABLE':
+    case 'METRIC_REPLAY_VERSION_INCOMPATIBLE':
+    case 'METRIC_COMPARE_MISMATCH':
+    case 'METRIC_NOT_COMPUTABLE':
+    case 'METRIC_IDENTITY_RESULT_MISMATCH':
+      return { status: 409, errorCode: 'business_conflict' }
+    case 'BUSINESS_AUDIT_FAILED':
+      return { status: 503, errorCode: 'internal' }
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* 参数解析                                                            */
 /* ------------------------------------------------------------------ */
@@ -406,6 +451,7 @@ interface HandlerDeps {
   operations: BusinessOperationsViewService
   cycles: CycleConfirmationService
   metrics: MetricEvaluationService
+  replays: MetricReplayService
   now: () => number
 }
 
@@ -488,6 +534,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     operations: deps.operations ?? new BusinessOperationsViewService(),
     cycles: deps.cycles ?? new CycleConfirmationService({ identity }),
     metrics: deps.metrics ?? new MetricEvaluationService({ identity }),
+    replays: deps.replays ?? new MetricReplayService({ identity }),
     now,
   }
 
@@ -724,6 +771,116 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       businessCode: result.code,
       codes: result.issues.map((issue) => issue.code),
       reasons: result.issues.map((issue) => issue.message),
+    })
+    return true
+  }
+
+  // ---------------- OEE 原始重放（R-C1，只读计算） ----------------
+  if (path.startsWith(`${PREFIX}/oee-evaluations/`) && path.endsWith('/replay') && req.method === 'POST') {
+    const evaluationId = decodeURIComponent(path.slice(`${PREFIX}/oee-evaluations/`.length, path.length - '/replay'.length))
+    if (evaluationId.length === 0 || evaluationId.includes('/')) {
+      sendError(res, 400, 'invalid_argument', '缺少 evaluationId')
+      return true
+    }
+    const token = bearerToken(req)
+    if (token === null) {
+      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：重放需真实身份与设备 scope 授权')
+      return true
+    }
+    const at = parseAt(url, now)
+    if (!at.ok) {
+      sendError(res, 400, 'invalid_argument', at.reason)
+      return true
+    }
+    const result = await handlers.replays.replayOriginal(handlers.db, { evaluationId, token, at: at.value })
+    const payload = {
+      capability: 'oee.evaluation.replay',
+      evaluationId: result.evaluationId,
+      equipmentId: result.equipmentId,
+      metricKey: result.metricKey,
+      revision: result.revision,
+      evaluationAt: result.evaluationAt,
+      verdict: result.verdict,
+      reproduced: result.verdict === 'REPRODUCED',
+      metrics: result.metrics,
+      differing: result.differing,
+      unrecoverable: result.unrecoverable,
+      restored: result.restored,
+      audit: result.audit,
+    }
+    const headers: Record<string, string> = result.audit.auditDegraded ? { 'x-audit-degraded': '1' } : {}
+    if (result.verdict === 'IRRECOVERABLE') {
+      const mapped = replayErrorStatus((result.code ?? 'METRIC_REPLAY_INPUT_UNAVAILABLE') as ReplayErrorCode)
+      sendError(
+        res,
+        mapped.status,
+        mapped.errorCode,
+        result.issues[0]?.message ?? '原始重放不可恢复',
+        {
+          businessCode: result.code,
+          verdict: result.verdict,
+          codes: result.issues.map((issue) => issue.code),
+          reasons: result.issues.map((issue) => issue.message),
+          unrecoverable: result.unrecoverable,
+          reproduced: false,
+          audit: result.audit,
+        },
+        headers,
+      )
+      return true
+    }
+    // REPRODUCED / DIVERGED 都属于"重放已完成"：差异通过 differing 表达（DIVERGED 用 409 更明确）
+    const status = result.verdict === 'DIVERGED' ? 409 : 200
+    sendOk(res, status, payload, { capability: 'oee.evaluation.replay', verdict: result.verdict, auditDegraded: result.audit.auditDegraded }, headers)
+    return true
+  }
+
+  // ---------------- OEE 当前重评（R-C2，追加 revision） ----------------
+  if (path === `${PREFIX}/oee-evaluations/re-evaluate` && req.method === 'POST') {
+    const token = bearerToken(req)
+    if (token === null) {
+      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：当前重评必须经真实用户授权')
+      return true
+    }
+    const body = await readJson(req)
+    if (!body.ok) {
+      sendError(res, 400, 'invalid_argument', body.reason)
+      return true
+    }
+    const shape = validateOeePayload((body.body ?? {}) as Record<string, unknown>)
+    if (!shape.ok) {
+      sendError(res, 400, 'invalid_argument', shape.reason)
+      return true
+    }
+    const result = await handlers.replays.reEvaluateCurrent(handlers.db, {
+      equipmentId: shape.value.equipmentId,
+      window: shape.value.window,
+      evaluationAt: shape.value.evaluationAt,
+      token,
+      policyRefs: shape.value.policyRefs as never,
+      contextRef: shape.value.contextRef ?? null,
+    })
+    if (result.ok) {
+      sendOk(res, 201, {
+        capability: 'oee.evaluation.re-evaluate',
+        status: 'RE_EVALUATED',
+        basisMode: result.basisMode,
+        equipmentId: result.equipmentId,
+        window: result.window,
+        previous: result.previous,
+        persisted: result.persisted,
+        idempotentReplay: result.idempotentReplay,
+        audit: result.audit,
+      }, { capability: 'oee.evaluation.re-evaluate', basisMode: 'CURRENT' })
+      return true
+    }
+    const mapped = metricErrorStatus(result.code as MetricEvaluationErrorCode)
+    sendError(res, mapped.status, mapped.errorCode, result.issues[0]?.message ?? '当前重评被拒绝', {
+      businessCode: result.code,
+      basisMode: 'CURRENT',
+      codes: result.issues.map((issue) => issue.code),
+      reasons: result.issues.map((issue) => issue.message),
+      previous: result.previous,
     })
     return true
   }

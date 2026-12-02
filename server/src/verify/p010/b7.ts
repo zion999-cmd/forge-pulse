@@ -456,8 +456,12 @@ await scenario('A', 'B7-2', '能力清单（Dashboard/Copilot 共用契约）', 
     assert(write?.errorCodes.includes('business_conflict'), '写能力应声明业务冲突错误码')
     for (const cap of caps) {
       assert(cap.errorCodes.length > 0, `${cap.name} 必须声明错误码`)
-      assertEq(cap.method === 'POST', cap.mutation, `${cap.name}: mutation 与 method 一致`)
+      // mutation=true 必须是 POST（POST 也可能是只读计算，如 Replay，故不做双向等价）
+      if (cap.mutation) assertEq(cap.method, 'POST', `${cap.name}: 变更能力必须用 POST`)
     }
+    // 只读计算类 POST 能力必须显式标记 mutation=false（Replay 只读，不得被当成写能力）
+    const replay = caps.find((cap) => cap.name === 'oee.evaluation.replay')
+    assert(replay !== undefined && replay.mutation === false, 'oee.evaluation.replay 必须是 mutation=false（只读计算）')
   } finally {
     await h.close()
   }
@@ -834,7 +838,11 @@ await scenario('E', 'B7-10', 'HTTP 层不复制业务规则：源码级边界与
     assert(names.includes(required), `能力清单缺少 B7 必需项 ${required}`)
   }
   assertEq(new Set(names).size, names.length, '能力名不得重复')
-  assertEq(names.filter((name) => name.startsWith('oee.evaluation.')).length, 3, 'W5-C 应提供 3 项 OEE 能力')
+  const oeeNames = names.filter((name) => name.startsWith('oee.evaluation.'))
+  assert(oeeNames.length >= 3, 'W5-C 至少提供 3 项 OEE 能力')
+  for (const required of ['oee.evaluation.evaluate', 'oee.evaluation.latest', 'oee.evaluation.history']) {
+    assert(oeeNames.includes(required), `OEE 能力缺少 ${required}`)
+  }
   return 'HTTP 层仅做适配（认证/参数/DTO/错误映射），无直接业务表写入、无算法复制；冻结文件未改；能力清单 7 项与路由一致'
 })
 

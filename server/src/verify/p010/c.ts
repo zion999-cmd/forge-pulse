@@ -819,7 +819,11 @@ await scenario('E', 'C-13', 'HTTP 能力：评价 201 / 重放 200 / 不足 422 
     for (const expected of ['oee.evaluation.evaluate', 'oee.evaluation.latest', 'oee.evaluation.history']) {
       assert(names.includes(expected), `能力清单缺少 ${expected}`)
     }
-    assertEq(BUSINESS_CAPABILITIES.length, 10, '能力总数 10（6 只读视图类 + 确认 + OEE 三项）')
+    // 能力总数与实现同源（W5-C Replay 追加 replay / re-evaluate 后为 12）
+    assertEq(BUSINESS_CAPABILITIES.length, 12, '能力总数 12（5 视图 + 聚合 + 确认 + OEE 五项）')
+    for (const required of ['oee.evaluation.evaluate', 'oee.evaluation.latest', 'oee.evaluation.history']) {
+      assert(names.includes(required), `能力清单缺少 ${required}`)
+    }
     // 未评价 → 404
     const notFound = await call(`/api/v1/business/equipment/${EQ}/oee-evaluations?from=${T}&to=${T + HOUR}`, { token: tokens.get(READER) as string })
     assertEq(notFound.status, 404, '未评价查询 404')

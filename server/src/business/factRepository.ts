@@ -583,6 +583,32 @@ export class BusinessFactRepository {
   /* ---------------- 确认目标解析（F03/F04，供 B3 确认/拒绝使用） ---------------- */
 
   /**
+   * **只读单版本读取（W5-C Replay）**：按 `(factId, revision)` 精确读取并做完整性校验。
+   *
+   * 用途：R-C1 原始重放必须按**历史版本**恢复受检集合（不得用链尾冒充），
+   * 因此不能用"链尾解析"接口。读取为单条 SQL，不写库。
+   */
+  async readRevision(
+    db: SqlDatabase,
+    input: { factId: string; revision: number },
+  ): Promise<{ ok: boolean; fact: BusinessFactEnvelope | null; contentDigest: string | null; issues: readonly FactStoreIssue[] }> {
+    const row = await db.get<FactRow>(`${FACT_SELECT} WHERE fact_id = ? AND revision = ?`, [input.factId, input.revision])
+    if (!row) {
+      return {
+        ok: false,
+        fact: null,
+        contentDigest: null,
+        issues: [{ code: 'FACT_NOT_FOUND', path: 'factId', message: `事实 ${input.factId}@r${input.revision} 不存在` }],
+      }
+    }
+    const verified = await this.verifyRow(db, row)
+    if (!verified.ok || verified.fact === null) {
+      return { ok: false, fact: null, contentDigest: null, issues: verified.issues }
+    }
+    return { ok: true, fact: verified.fact, contentDigest: verified.contentDigest, issues: [] }
+  }
+
+  /**
    * **只读窗口加载（B5 / RP-01-F02）**：**单条 `LEFT JOIN` 语句**取回与窗口相交的全部事实
    * （含历史 revision）**与其次序元数据（supersession）**，逐条做 Envelope + 内容摘要校验。
    *
