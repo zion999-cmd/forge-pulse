@@ -113,6 +113,7 @@ const SUBJECTS: Record<string, string> = { mes: 'test:w4-mes', qms: 'test:w4-qms
 const CONFIRMER = 'test:w4-confirmer'
 const READER = 'test:w4-reader'
 const tokens = new Map<string, string>()
+let apiDb: SqlDatabase | null = null
 
 async function resetDb(db: SqlDatabase): Promise<void> {
   for (const table of [
@@ -135,30 +136,47 @@ async function seedIdentity(db: SqlDatabase): Promise<void> {
   await db.run("INSERT INTO factory (factory_id, code, name, status, timezone, metadata, created_at_ms, updated_at_ms) VALUES ('w4-fac','W4','W4','active','UTC','{}',0,0)")
   await db.run("INSERT INTO workshop (workshop_id, factory_id, code, name, status, created_at_ms, updated_at_ms) VALUES ('w4-ws','w4-fac','W4','W4','active',0,0)")
   await db.run("INSERT INTO production_line (line_id, workshop_id, code, name, status, created_at_ms, updated_at_ms) VALUES ('w4-line','w4-ws','W4-L','W4-L','active',0,0)")
-  for (const equipmentId of ['press01', 'press02', 'press03', 'welder01']) {
+  await db.run("INSERT INTO production_line (line_id, workshop_id, code, name, status, created_at_ms, updated_at_ms) VALUES ('w4-line-b','w4-ws','W4-LB','W4-LB','active',0,0)")
+  for (const equipmentId of ['press01', 'press02', 'press03', 'welder01', 'press-limited']) {
     await db.run(
       `INSERT INTO equipment (equipment_id, kind, code, name, line, rule_version, modbus_host, modbus_port, modbus_unit_id, poll_interval_ms, created_at_ms, updated_at_ms)
        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-      [equipmentId, equipmentId === 'welder01' ? 'welder' : 'press', equipmentId.toUpperCase(), equipmentId, 'w4-line', 'RULE-W4', '127.0.0.1', 15021, 1, 100, 0, 0],
+      [
+        equipmentId,
+        equipmentId === 'welder01' ? 'welder' : 'press',
+        equipmentId.toUpperCase(),
+        equipmentId,
+        equipmentId === 'press-limited' ? 'w4-line-b' : 'w4-line',
+        'RULE-W4',
+        '127.0.0.1',
+        15021,
+        1,
+        100,
+        0,
+        0,
+      ],
     )
     await db.run(
       'INSERT INTO equipment_assignment (assignment_id, equipment_id, line_id, effective_from_ms, effective_to_ms, note) VALUES (?,?,?,?,?,?)',
-      [`w4-asg-${equipmentId}`, equipmentId, 'w4-line', 0, null, 'W4'],
+      [`w4-asg-${equipmentId}`, equipmentId, equipmentId === 'press-limited' ? 'w4-line-b' : 'w4-line', 0, null, 'W4'],
     )
   }
-  const grants: [string, 'recorder' | 'confirmer' | 'reader', string][] = [
-    [SUBJECTS.mes, 'recorder', 'w4-line'],
-    [SUBJECTS.qms, 'recorder', 'w4-line'],
-    [SUBJECTS.erpnext, 'recorder', 'w4-line'],
-    [CONFIRMER, 'confirmer', 'w4-line'],
-    [READER, 'reader', 'w4-line'],
+  const grants: [string, 'recorder' | 'confirmer' | 'reader', string, string][] = [
+    [SUBJECTS.mes, 'recorder', 'w4-line', 'a'],
+    [SUBJECTS.mes, 'recorder', 'w4-line-b', 'b'],
+    [SUBJECTS.qms, 'recorder', 'w4-line', 'a'],
+    [SUBJECTS.erpnext, 'recorder', 'w4-line', 'a'],
+    [CONFIRMER, 'confirmer', 'w4-line', 'a'],
+    [READER, 'reader', 'w4-line', 'a'],
+    // W4-R01：受限来源主体——只读 line B（press-limited）
+    ['test:w4-mes-limited', 'reader', 'w4-line-b', 'limited'],
   ]
-  for (const [subject, role, scope] of grants) {
-    await identity.createPrincipal(db, { subject, kind: 'SERVICE', createdAt: 0 })
-    const issued = await identity.createCredential(db, { credentialId: `cred-${subject}`, subject, createdAt: 0 })
+  for (const [subject, role, scope, variant] of grants) {
+    await identity.createPrincipal(db, { subject, kind: 'SERVICE', createdAt: 0 }).catch(() => undefined)
+    const issued = await identity.createCredential(db, { credentialId: `cred-${subject}-${variant}`, subject, createdAt: 0 })
     assert(issued.ok && issued.issued !== null, `凭据签发失败：${subject}`)
-    tokens.set(subject, issued.issued.token)
-    const granted = await identity.grantRole(db, { grantId: `g-${subject}`, subject, role, scopeKind: 'LINE', scopeId: scope, grantedBy: 'test:admin', grantedAt: 0 })
+    if (variant !== 'b') tokens.set(subject, issued.issued.token)
+    const granted = await identity.grantRole(db, { grantId: `g-${subject}-${variant}`, subject, role, scopeKind: 'LINE', scopeId: scope, grantedBy: 'test:admin', grantedAt: 0 })
     assert(granted.ok, `授权失败：${subject}`)
   }
 }
@@ -527,6 +545,259 @@ await scenario('B', 'W4-7', '来源未授权 / 设备越权 / 未映射来源 �
 })
 
 /* ================================================================== */
+/* R01 · 对账对象级授权与摘要口径                                     */
+/* ================================================================== */
+
+/** 准备两台设备各一条已导入事实（press01 在 line A，press-limited 在 line B） */
+async function seedTwoDeviceFacts(db: SqlDatabase, now: number): Promise<{ press01: string | null; limited: string | null }> {
+  const mock = await startMockExternal({ source: 'mes', port: 0 })
+  try {
+    const pulled = await pullExternalRecords({ url: mock.url, at: now })
+    assert(pulled.ok, '拉取 MES 记录')
+    if (!pulled.ok) return { press01: null, limited: null }
+    const recordA: MockRecord = { ...pulled.records[0], equipmentId: 'press01' }
+    const recordB: MockRecord = {
+      ...pulled.records[0],
+      externalId: 'MES-LIMITED-1',
+      equipmentId: 'press-limited',
+      effectiveFrom: new Date(now - 1_800_000).toISOString(),
+      effectiveTo: new Date(now - 60_000).toISOString(),
+      payload: { workOrderId: 'WO-LIM-1', productId: 'PROD-LIM', plannedQuantity: 500 },
+    }
+    const imported = await integration.ingest(db, {
+      source: 'mes',
+      token: tokens.get(SUBJECTS.mes) as string,
+      at: now,
+      records: [recordA, recordB],
+      subjects: SUBJECTS,
+    })
+    assert(imported.results.every((entry) => entry.result === 'IMPORTED'), `两设备导入（${JSON.stringify(imported.results.map((r) => [r.externalId, r.result, r.errorCode]))}）`)
+    return {
+      press01: imported.results.find((entry) => entry.externalId === recordA.externalId)?.factId ?? null,
+      limited: imported.results.find((entry) => entry.externalId === 'MES-LIMITED-1')?.factId ?? null,
+    }
+  } finally {
+    await mock.close()
+  }
+}
+
+await scenario('R01', 'W4-14', '对账对象级授权：受限主体只看到有权设备的条目（含空清单与伪造声明）', async () => {
+  const details: string[] = []
+  for (const db of [pgDb, liteDb] as const) {
+    await resetDb(db)
+    await seedIdentity(db)
+    const seeded = await seedTwoDeviceFacts(db, T)
+    assert(seeded.press01 !== null && seeded.limited !== null, `${db.dialect}: 两设备事实就绪`)
+    const limited = 'test:w4-mes-limited'
+    const limitedToken = (await db.get<{ credential_id: string }>("SELECT credential_id FROM business_credential WHERE subject = ? LIMIT 1", [limited]))?.credential_id
+    void limitedToken
+    // 需要为该主体签发凭据（seedIdentity 每个主体一条凭据；受限主体只读 line B）
+    const issued = await identity.createCredential(db, { credentialId: 'cred-limited-read', subject: limited, createdAt: 0 })
+    assert(issued.ok && issued.issued !== null, `${db.dialect}: 受限主体凭据`)
+    const limitedCredential = issued.issued.token
+
+    // ① 空外部清单：不得列出越权 INTERNAL_ONLY，但授权范围内仍要报告
+    const empty = await integration.reconcile(db, { source: 'mes', token: limitedCredential, at: T + 100, subjects: SUBJECTS, records: [], persist: false })
+    assertEq(empty.ok, true, `${db.dialect}: 空清单对账应成功（${empty.code}）`)
+    const emptyJson = JSON.stringify(empty.report)
+    assert(!emptyJson.includes('press01'), `${db.dialect}: 不得泄露未授权设备 press01（实际 ${emptyJson.slice(0, 240)}）`)
+    assert(!emptyJson.includes(seeded.press01 as string), `${db.dialect}: 不得泄露未授权事实 ID`)
+    assert((empty.report?.excludedUnauthorized ?? 0) >= 1, `${db.dialect}: 越权条目必须被安全排除并计数`)
+    const limitedItems = (empty.report?.items ?? []).filter((item) => item.internalFactId !== null)
+    assert(limitedItems.length >= 1, `${db.dialect}: 授权范围内的 INTERNAL_ONLY 仍要报告`)
+    assert(limitedItems.every((item) => item.equipmentId === 'press-limited'), `${db.dialect}: 授权范围内条目只属于 press-limited（${JSON.stringify(limitedItems.map((i) => i.equipmentId))}）`)
+    assert((empty.report?.counts.INTERNAL_ONLY ?? 0) >= 1, `${db.dialect}: 授权范围内 INTERNAL_ONLY 计数`)
+
+    // ② 声明未授权设备 → 请求级拒绝
+    const declared = await integration.reconcile(db, {
+      source: 'mes',
+      token: limitedCredential,
+      at: T + 200,
+      subjects: SUBJECTS,
+      persist: false,
+      records: [{ externalId: 'MES-WO-1001', externalVersion: 'v1', equipmentId: 'press01' }],
+    })
+    assertEq(declared.code, 'INTEGRATION_SCOPE_INSUFFICIENT', `${db.dialect}: 声明越权设备必须拒绝（${declared.code}）`)
+
+    // ③ 声明授权设备、实际内部事实属于未授权设备 → 不得绕过
+    const disguised = await integration.reconcile(db, {
+      source: 'mes',
+      token: limitedCredential,
+      at: T + 300,
+      subjects: SUBJECTS,
+      persist: false,
+      records: [{ externalId: 'MES-WO-1001', externalVersion: 'v1', equipmentId: 'press-limited' }],
+    })
+    assertEq(disguised.ok, true, `${db.dialect}: 伪造声明不得导致 500（${disguised.code}）`)
+    const disguisedJson = JSON.stringify(disguised.report)
+    assert(!disguisedJson.includes(seeded.press01 as string), `${db.dialect}: 伪造声明不得泄露 press01 事实`)
+    assert(!disguisedJson.includes('press01'), `${db.dialect}: 伪造声明不得泄露设备 press01`)
+    assert((disguised.report?.excludedUnauthorized ?? 0) >= 1, `${db.dialect}: 实际设备越权必须被排除`)
+    const disguisedItems = disguised.report?.items ?? []
+    assert(disguisedItems.every((item) => item.equipmentId !== 'press01' && item.internalFactId !== seeded.press01), `${db.dialect}: 报告中不得出现越权条目`)
+    details.push(`${db.dialect}:excluded=${disguised.report?.excludedUnauthorized}`)
+  }
+  return `双方言：受限主体（仅 line B）对账只返回 press-limited 条目；空清单不列 press01（安全排除计数≥1）但保留授权范围 INTERNAL_ONLY；声明越权设备 403；声明合法设备但实际事实属越权设备时被排除、报告与摘要均不含 press01 证据（${details.join(' / ')}）`
+})
+
+await scenario('R01', 'W4-15', '摘要口径一致：同内容=一致、异内容=差异、缺字段=不可比较、非法摘要=输入错误', async () => {
+  const details: string[] = []
+  for (const db of [pgDb, liteDb] as const) {
+    await resetDb(db)
+    await seedIdentity(db)
+    const mock = await startMockExternal({ source: 'qms', port: 0 })
+    try {
+      const pulled = await pullExternalRecords({ url: mock.url, at: T })
+      assert(pulled.ok, '拉取 QMS 记录')
+      if (!pulled.ok) continue
+      const record = pulled.records[0]
+      const imported = await integration.ingest(db, { source: 'qms', token: tokens.get(SUBJECTS.qms) as string, at: T, records: [record], subjects: SUBJECTS })
+      const receiptDigest = imported.results[0].contentDigest as string
+      assert(receiptDigest.length === 64, `${db.dialect}: 导入摘要`)
+
+      // ① 完整归一化内容（payload 形式）→ 与导入摘要一致 → 不得判为 CONTENT_MISMATCH
+      const same = await integration.reconcile(db, {
+        source: 'qms',
+        token: tokens.get(SUBJECTS.qms) as string,
+        at: T + 100,
+        subjects: SUBJECTS,
+        persist: false,
+        records: [
+          {
+            externalId: record.externalId,
+            externalVersion: record.externalVersion,
+            externalKind: record.externalKind,
+            equipmentId: record.equipmentId,
+            effectiveFrom: record.effectiveFrom,
+            effectiveTo: record.effectiveTo ?? null,
+            unit: record.unit,
+            payload: record.payload,
+          },
+        ],
+      })
+      assertEq(same.ok, true, `${db.dialect}: 同内容对账成功`)
+      const sameItem = same.report?.items[0]
+      assert(sameItem?.reasonCode !== 'CONTENT_MISMATCH', `${db.dialect}: 同内容不得判定为内容不一致（${JSON.stringify(sameItem?.reasonCode)}）`)
+      assertEq(sameItem?.externalDigest, receiptDigest, `${db.dialect}: 归一化摘要必须与导入摘要逐字一致`)
+      assertEq(sameItem?.internalDigest, receiptDigest, `${db.dialect}: 内部摘要取自导入收据`)
+
+      // ② 同身份不同内容 → CONTENT_MISMATCH
+      const different = await integration.reconcile(db, {
+        source: 'qms',
+        token: tokens.get(SUBJECTS.qms) as string,
+        at: T + 200,
+        subjects: SUBJECTS,
+        persist: false,
+        records: [
+          {
+            externalId: record.externalId,
+            externalVersion: record.externalVersion,
+            externalKind: record.externalKind,
+            equipmentId: record.equipmentId,
+            effectiveFrom: record.effectiveFrom,
+            effectiveTo: record.effectiveTo ?? null,
+            unit: record.unit,
+            payload: { ...record.payload, good: 1 },
+          },
+        ],
+      })
+      assertEq(different.report?.items[0]?.reasonCode, 'CONTENT_MISMATCH', `${db.dialect}: 异内容必须判为 CONTENT_MISMATCH`)
+      assert(different.report?.items[0]?.externalDigest !== receiptDigest, `${db.dialect}: 异内容摘要不同`)
+
+      // ③ 缺字段 → UNCOMPARABLE（不得误判为差异）
+      const incomplete = await integration.reconcile(db, {
+        source: 'qms',
+        token: tokens.get(SUBJECTS.qms) as string,
+        at: T + 300,
+        subjects: SUBJECTS,
+        persist: false,
+        records: [{ externalId: record.externalId, externalVersion: record.externalVersion, payload: record.payload }],
+      })
+      assertEq(incomplete.ok, true, `${db.dialect}: 缺字段仍返回报告（不报错）`)
+      assertEq(incomplete.report?.items[0]?.reasonCode, 'UNCOMPARABLE', `${db.dialect}: 缺字段必须 UNCOMPARABLE（${incomplete.report?.items[0]?.reasonCode}）`)
+      assertEq(incomplete.report?.items[0]?.externalDigest, null, `${db.dialect}: 不可比较时不得伪造外部摘要`)
+
+      // ④ 非法摘要格式 / 不支持的契约 → 输入错误（非"不一致"）
+      const badFormat = await integration.reconcile(db, {
+        source: 'qms',
+        token: tokens.get(SUBJECTS.qms) as string,
+        at: T + 400,
+        subjects: SUBJECTS,
+        persist: false,
+        records: [{ externalId: record.externalId, externalVersion: record.externalVersion, contentDigest: 'deadbeef' }],
+      })
+      assertEq(badFormat.ok, false, `${db.dialect}: 非法摘要必须拒绝`)
+      assert(badFormat.issues.some((issue) => issue.code === 'INTEGRATION_DIGEST_INVALID'), `${db.dialect}: 非法摘要错误码（${JSON.stringify(badFormat.issues.map((i) => i.code))}）`)
+      const badContract = await integration.reconcile(db, {
+        source: 'qms',
+        token: tokens.get(SUBJECTS.qms) as string,
+        at: T + 500,
+        subjects: SUBJECTS,
+        persist: false,
+        records: [{ externalId: record.externalId, externalVersion: record.externalVersion, contentDigest: receiptDigest, contentDigestContract: 'external-adapter@0' }],
+      })
+      assertEq(badContract.ok, false, `${db.dialect}: 不支持契约必须拒绝`)
+      assert(badContract.issues.some((issue) => issue.code === 'INTEGRATION_DIGEST_CONTRACT_UNSUPPORTED'), `${db.dialect}: 契约错误码`)
+      details.push(`${db.dialect}:一致/差异/不可比较/输入错误`)
+    } finally {
+      await mock.close()
+    }
+  }
+  return `双方言：完整归一化内容摘要与导入收据逐字一致（不误判差异）；异内容 → CONTENT_MISMATCH；缺字段 → UNCOMPARABLE 且不伪造摘要；非法摘要/不支持契约 → 输入错误（${details.join(' / ')}）`
+})
+
+await scenario('R01', 'W4-16', '真实 HTTP 对账：401/403/200 与响应体无敏感泄露（收据/事实/设备）', async () => {
+  const mock = await startMockExternal({ source: 'mes', port: 0 })
+  try {
+    await startApi()
+    apiDb = await openDatabase(apiDbPath, { migrate: false })
+    await resetDb(apiDb)
+    await seedIdentity(apiDb)
+    const seeded = await seedTwoDeviceFacts(apiDb, Date.now())
+    assert(seeded.press01 !== null && seeded.limited !== null, '两设备事实就绪')
+    const issued = await identity.createCredential(apiDb, { credentialId: 'cred-limited-http', subject: 'test:w4-mes-limited', createdAt: 0 })
+    assert(issued.ok && issued.issued !== null, '受限主体凭据')
+    const limitedToken = issued.issued.token
+
+    // ① 未认证 → 401
+    const noAuth = await httpJson(`${apiBase}/api/v1/integrations/reconcile`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ source: 'mes', at: Date.now(), records: [] }),
+    })
+    assertEq(noAuth.status, 401, `未认证对账必须 401（实际 ${noAuth.status}）`)
+    // ② 声明越权设备 → 403（请求级）
+    const declared = await httpJson(`${apiBase}/api/v1/integrations/reconcile`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${limitedToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ source: 'mes', at: Date.now(), records: [{ externalId: 'MES-WO-1001', externalVersion: 'v1', equipmentId: 'press01' }] }),
+    })
+    assertEq(declared.status, 403, `声明越权设备必须 403（实际 ${declared.status}）`)
+    assert(!JSON.stringify(declared.body).includes('press01'), '403 响应不得泄露设备信息')
+    // ③ 空清单 → 200 且响应体不含越权事实/设备
+    const empty = await httpJson(`${apiBase}/api/v1/integrations/reconcile`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${limitedToken}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ source: 'mes', at: Date.now(), records: [] }),
+    })
+    assertEq(empty.status, 200, `空清单对账 200（实际 ${empty.status} ${JSON.stringify(empty.body).slice(0, 200)}）`)
+    const bodyText = JSON.stringify(empty.body)
+    assert(!bodyText.includes('press01'), '对账响应体不得包含未授权设备 press01')
+    assert(!bodyText.includes(seeded.press01 as string), '对账响应体不得包含未授权事实 ID')
+    assert(!bodyText.includes('MES-WO-1001'), '对账响应体不得包含未授权外部身份')
+    const report = (empty.body.data as { report: { excludedUnauthorized: number; items: { equipmentId: string | null }[] } }).report
+    assert(report.excludedUnauthorized >= 1, '必须报告安全排除计数（不含细节）')
+    assert(report.items.every((item) => item.equipmentId === null || item.equipmentId === 'press-limited'), '报告条目只允许授权设备')
+    return `真实 HTTP：未认证 401；声明越权设备 403 且响应不含设备信息；空清单 200 且响应体不含 press01/MES-WO-1001，excludedUnauthorized=${report.excludedUnauthorized}，条目仅限授权设备 press-limited`
+  } finally {
+    await apiDb?.close()
+    apiDb = null
+    await stopApi()
+    await mock.close()
+  }
+})
+
+/* ================================================================== */
 /* C · 确认 / 评价 / 对账                                             */
 /* ================================================================== */
 
@@ -653,7 +924,7 @@ await scenario('C', 'W4-10', '对账报告：缺失/待确认/已确认/内部�
           // 外部有、内部缺
           { externalId: 'QMS-LOT-9999', externalVersion: 'v1', equipmentId: 'press01' },
           // 内容不一致
-          { externalId: 'QMS-LOT-9001', externalVersion: pulled.records[0].externalVersion, equipmentId: 'press01', contentDigest: 'deadbeef' },
+          { externalId: 'QMS-LOT-9001', externalVersion: pulled.records[0].externalVersion, equipmentId: 'press01', contentDigest: 'f'.repeat(64) },
           // 无法匹配（缺设备映射）
           { externalId: 'QMS-LOT-9998', externalVersion: 'v1' },
         ],
@@ -671,7 +942,7 @@ await scenario('C', 'W4-10', '对账报告：缺失/待确认/已确认/内部�
       const pending = items.find((item) => item.reasonCode === 'PENDING_CONFIRMATION')
       assertEq(pending?.internalFactId, factId, `${db.dialect}: 待确认项必须引用具体事实`)
       const mismatch = items.find((item) => item.reasonCode === 'CONTENT_MISMATCH')
-      assert(mismatch?.internalDigest !== null && mismatch?.externalDigest === 'deadbeef', `${db.dialect}: 内容不一致必须同时给出内外摘要`)
+      assert(mismatch?.internalDigest !== null && mismatch?.externalDigest === 'f'.repeat(64), `${db.dialect}: 内容不一致必须同时给出内外摘要`)
       // 内部有、外部缺（本次清单漏掉 9002 的另一种身份）
       const internalOnly = await integration.reconcile(db, {
         source: 'qms',
@@ -763,7 +1034,6 @@ await scenario('D', 'W4-12', '事务与审计契约：成功审计与事实同�
   return `双方言：审计表不可写时集成导入失败且事实零残留（事实 + 成功审计同事务）（${details.join(' / ')}）`
 })
 
-let apiDb: SqlDatabase | null = null
 await scenario('D', 'W4-13', '真实 HTTP 集成入口：health / events / reconcile（含 401/403/404/409 与收据）', async () => {
   const mock = await startMockExternal({ source: 'mes', port: 0 })
   try {

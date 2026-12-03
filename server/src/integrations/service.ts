@@ -24,7 +24,9 @@ import {
   CONTRACT_ERRORS,
   SOURCE_PROFILES,
   factSourceOf,
+  externalContentDigestOf,
   normalizeExternalRecord,
+  validateProvidedDigest,
   sha256Hex,
   identityKeyOf,
   type ExternalRecordInput,
@@ -81,6 +83,7 @@ export interface ReconcileClassification {
     | 'EXTERNAL_ONLY'
     | 'INTERNAL_ONLY'
     | 'CONTENT_MISMATCH'
+    | 'UNCOMPARABLE'
     | 'UNMATCHED'
   externalId: string
   externalVersion: string
@@ -500,7 +503,19 @@ export class IntegrationService {
       source: string
       token: string
       at: number
-      records: readonly { externalId: string; externalVersion: string; equipmentId?: string; externalKind?: string; contentDigest?: string; payload?: Record<string, unknown> }[]
+      records: readonly {
+        externalId: string
+        externalVersion: string
+        equipmentId?: string
+        externalKind?: string
+        effectiveFrom?: string | number
+        effectiveTo?: string | number | null
+        unit?: string
+        contentDigest?: string
+        /** 声明摘要契约（缺省 = external-adapter@1） */
+        contentDigestContract?: string
+        payload?: Record<string, unknown>
+      }[]
       runtime?: TestGateRuntimeConfig
       subjects?: Record<string, string>
       persist?: boolean
@@ -515,6 +530,8 @@ export class IntegrationService {
       runId: string | null
       externalCount: number
       counts: Record<string, number>
+      /** 因对象级授权被安全排除的条数（只计数，不泄露设备/身份/证据） */
+      excludedUnauthorized: number
       items: readonly ReconcileClassification[]
       summaryDigest: string
     } | null
@@ -527,16 +544,13 @@ export class IntegrationService {
     if (!auth.actor) {
       return { ok: false, code: 'INTEGRATION_AUTH_FAILED', issues: auth.issues.map((issue) => ({ code: issue.code, path: issue.path, message: issue.message })), report: null }
     }
-    const subjects = input.subjects ?? IntegrationService.sourceSubjects()
-    const expectedSubject = subjects[input.source]
-    if (!expectedSubject || expectedSubject !== auth.actor.subject) {
-      return {
-        ok: false,
-        code: expectedSubject ? 'INTEGRATION_SOURCE_FORBIDDEN' : 'INTEGRATION_SOURCE_DISABLED',
-        issues: [{ code: expectedSubject ? 'INTEGRATION_SOURCE_FORBIDDEN' : 'INTEGRATION_SOURCE_DISABLED', path: 'source', message: `来源 ${input.source} 无权对账（主体 ${auth.actor.subject}）` }],
-        report: null,
-      }
-    }
+    /**
+     * 对账的授权模型（W4-R01）：
+     *  - 需要**已认证主体**；
+     *  - 不要求主体必须是该来源登记的服务主体（来源主体可只拥有部分设备读权限）；
+     *  - 每条内部事实/收据/证据都必须通过 B3 `fact.read` 的对象级校验，
+     *    越权条目被安全排除（只保留计数），因此不会泄露未授权设备信息。
+     */
     for (const record of input.records) {
       if (record.equipmentId === undefined) continue
       const decision = await this.identity.authorize(db, { actor: auth.actor, action: 'fact.read', equipmentId: record.equipmentId, at: input.at })
@@ -544,10 +558,30 @@ export class IntegrationService {
         return {
           ok: false,
           code: 'INTEGRATION_SCOPE_INSUFFICIENT',
-          issues: [{ code: 'INTEGRATION_SCOPE_INSUFFICIENT', path: record.externalId, message: `主体无权读取设备 ${record.equipmentId}` }],
+          issues: [
+            {
+              code: 'INTEGRATION_SCOPE_INSUFFICIENT',
+              path: record.externalId,
+              message: `主体无权读取该外部记录对应的设备（${record.externalId}@${record.externalVersion}）`,
+            },
+          ],
           report: null,
         }
       }
+    }
+    /**
+     * **对象级读取授权**（W4-R01）：请求里的 `equipmentId` 只是声明，
+     * 真正的边界是"数据库里实际匹配到的事实属于哪台设备"。
+     * 任何无法确认授权的内部事实/收据/证据都不得出现在报告里（安全排除，只保留计数）。
+     */
+    const authorized = new Map<string, boolean>()
+    const isEquipmentReadable = async (equipmentId: string | null): Promise<boolean> => {
+      if (equipmentId === null || equipmentId.length === 0) return false
+      const cached = authorized.get(equipmentId)
+      if (cached !== undefined) return cached
+      const decision = await this.identity.authorize(db, { actor: auth.actor as AuthenticatedActor, action: 'fact.read', equipmentId, at: input.at })
+      authorized.set(equipmentId, decision.ok)
+      return decision.ok
     }
 
     const facts = await db.all<{
@@ -585,12 +619,44 @@ export class IntegrationService {
 
     const items: ReconcileClassification[] = []
     const seenIdentities = new Set<string>()
+    let excludedUnauthorized = 0
     for (const record of input.records) {
       const identityKey = identityKeyOf({ source: input.source, externalId: record.externalId, externalVersion: record.externalVersion })
       seenIdentities.add(identityKey)
       const matched = byIdentity.get(identityKey) ?? []
       const head = matched[matched.length - 1]
-      const externalDigest = record.contentDigest ?? (record.payload ? sha256Hex(canonicalStringify({ source: input.source, externalId: record.externalId, externalVersion: record.externalVersion, payload: record.payload })) : null)
+      /**
+       * 摘要口径（W4-R01）：与导入同一 Adapter 归一化 + canonical
+       *  - 显式 `contentDigest`：先校验格式与契约，再作为"外部声明摘要"；
+       *  - 仅 payload：按 Adapter 归一化计算；字段不足 → 不可比较（不误判为差异）。
+       */
+      let externalDigest: string | null = null
+      let digestUncomparable: string | null = null
+      if (record.contentDigest !== undefined) {
+        const valid = validateProvidedDigest(record.contentDigest, record.contentDigestContract)
+        if (!valid.ok) {
+          return {
+            ok: false,
+            code: 'INTEGRATION_FIELD_INVALID',
+            issues: [{ code: valid.code, path: `${record.externalId}.contentDigest`, message: valid.message }],
+            report: null,
+          }
+        }
+        externalDigest = record.contentDigest.toLowerCase()
+      } else if (record.payload !== undefined) {
+        const computed = externalContentDigestOf(input.source, {
+          externalId: record.externalId,
+          externalVersion: record.externalVersion,
+          ...(record.externalKind === undefined ? {} : { externalKind: record.externalKind }),
+          ...(record.equipmentId === undefined ? {} : { equipmentId: record.equipmentId }),
+          ...(record.effectiveFrom === undefined ? {} : { effectiveFrom: record.effectiveFrom }),
+          ...(record.effectiveTo === undefined ? {} : { effectiveTo: record.effectiveTo }),
+          ...(record.unit === undefined ? {} : { unit: record.unit }),
+          payload: record.payload,
+        })
+        if (computed.ok) externalDigest = computed.digest
+        else digestUncomparable = computed.message
+      }
       if (!head) {
         items.push({
           reasonCode: 'EXTERNAL_ONLY',
@@ -619,6 +685,12 @@ export class IntegrationService {
             : head.status === 'REJECTED'
               ? 'REJECTED'
               : 'CONFIRMED'
+      // 内部事实所属设备必须可读；不可读 → 安全排除（不泄露身份/设备/摘要/证据）
+      if (!(await isEquipmentReadable(head.equipment_id))) {
+        excludedUnauthorized += 1
+        seenIdentities.add(identityKey)
+        continue
+      }
       const receipt = receiptByIdentity.get(identityKey)
       const internalDigest = receipt?.content_digest ?? null
       if (externalDigest !== null && internalDigest !== null && internalDigest !== externalDigest) {
@@ -639,6 +711,23 @@ export class IntegrationService {
             `identity:${identityKey}`,
           ],
           message: `同身份内容不一致（内部导入摘要 ${internalDigest.slice(0, 12)}… / 外部 ${externalDigest.slice(0, 12)}…）：需人工核对，系统不自动覆盖`,
+        })
+        continue
+      }
+      if (digestUncomparable !== null) {
+        items.push({
+          reasonCode: 'UNCOMPARABLE',
+          externalId: record.externalId,
+          externalVersion: record.externalVersion,
+          identityKey,
+          equipmentId: head.equipment_id,
+          internalFactId: head.fact_id,
+          internalRevision: Number(head.revision),
+          internalStatus: head.status,
+          internalDigest,
+          externalDigest: null,
+          evidenceRefs: [`fact:${head.fact_id}`],
+          message: `内容不可比较（${digestUncomparable}）：未计算摘要差异，需补充字段后重试`,
         })
         continue
       }
@@ -668,6 +757,10 @@ export class IntegrationService {
     for (const [identityKey, list] of byIdentity.entries()) {
       if (seenIdentities.has(identityKey)) continue
       const head = list[list.length - 1]
+      if (!(await isEquipmentReadable(head.equipment_id))) {
+        excludedUnauthorized += 1
+        continue
+      }
       items.push({
         reasonCode: 'INTERNAL_ONLY',
         externalId: identityKey.split(':')[2]?.split('@')[0] ?? '',
@@ -706,21 +799,38 @@ export class IntegrationService {
 
     const counts: Record<string, number> = {}
     for (const item of items) counts[item.reasonCode] = (counts[item.reasonCode] ?? 0) + 1
-    const summaryDigest = sha256Hex(canonicalStringify({ source: input.source, at: input.at, counts, items: items.map((item) => [item.identityKey, item.reasonCode, item.internalDigest, item.externalDigest]) }))
+    const summaryDigest = sha256Hex(
+      canonicalStringify({
+        source: input.source,
+        at: input.at,
+        counts,
+        excludedUnauthorized,
+        items: items.map((item) => [item.identityKey, item.reasonCode, item.internalDigest, item.externalDigest]),
+      }),
+    )
     let runId: string | null = null
     if (input.persist !== false) {
       runId = newId('recon')
       await db.run(
         `INSERT INTO integration_reconcile_run (run_id, source, at_ms, external_count, summary_json, summary_digest, actor)
          VALUES (?,?,?,?,?,?,?)`,
-        [runId, input.source, input.at, input.records.length, JSON.stringify({ counts, items }), summaryDigest, auth.actor.subject],
+        [runId, input.source, input.at, input.records.length, JSON.stringify({ counts, excludedUnauthorized, items }), summaryDigest, auth.actor.subject],
       )
     }
     return {
       ok: true,
       code: null,
       issues: [],
-      report: { source: input.source, at: input.at, runId, externalCount: input.records.length, counts, items, summaryDigest },
+      report: {
+        source: input.source,
+        at: input.at,
+        runId,
+        externalCount: input.records.length,
+        counts,
+        excludedUnauthorized,
+        items,
+        summaryDigest,
+      },
     }
   }
 

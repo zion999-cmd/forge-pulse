@@ -293,6 +293,72 @@ export function normalizeExternalRecord(
   }
 }
 
+/**
+ * 外部内容摘要（与导入**同一口径**）：只有字段齐备时才可计算，
+ * 否则返回错误 → 对账侧分类为 `UNCOMPARABLE`（绝不把"不可比较"误判成"内容不一致"）。
+ */
+export function externalContentDigestOf(
+  source: string,
+  input: {
+    externalId: string
+    externalVersion: string
+    externalKind?: string
+    equipmentId?: string
+    effectiveFrom?: string | number
+    effectiveTo?: string | number | null
+    unit?: string
+    payload?: Record<string, unknown>
+  },
+): { ok: true; digest: string } | { ok: false; code: string; message: string } {
+  if (input.externalKind === undefined || input.equipmentId === undefined || input.effectiveFrom === undefined || input.payload === undefined) {
+    return {
+      ok: false,
+      code: 'INTEGRATION_DIGEST_UNCOMPARABLE',
+      message: '缺少可比较字段（externalKind/equipmentId/effectiveFrom/payload）：无法按 Adapter 口径计算摘要',
+    }
+  }
+  const normalized = normalizeExternalRecord(source, {
+    externalId: input.externalId,
+    externalVersion: input.externalVersion,
+    externalKind: input.externalKind,
+    equipmentId: input.equipmentId,
+    effectiveFrom: input.effectiveFrom,
+    effectiveTo: input.effectiveTo ?? null,
+    ...(input.unit === undefined ? {} : { unit: input.unit }),
+    payload: input.payload,
+  })
+  if (!normalized.ok) {
+    return {
+      ok: false,
+      code: normalized.issues[0]?.code ?? 'INTEGRATION_DIGEST_UNCOMPARABLE',
+      message: normalized.issues[0]?.message ?? '内容无法归一化',
+    }
+  }
+  return { ok: true, digest: normalized.record.contentDigest }
+}
+
+/** 校验客户端声明的摘要：格式（64 hex）与契约版本必须一致 */
+export function validateProvidedDigest(
+  digest: string,
+  contract?: string,
+): { ok: true } | { ok: false; code: string; message: string } {
+  if (!/^[0-9a-f]{64}$/i.test(digest)) {
+    return {
+      ok: false,
+      code: 'INTEGRATION_DIGEST_INVALID',
+      message: `contentDigest 必须是 64 位十六进制 SHA-256（收到 ${String(digest).slice(0, 16)}…）`,
+    }
+  }
+  if (contract !== undefined && contract !== ADAPTER_CONTRACT_VERSION) {
+    return {
+      ok: false,
+      code: 'INTEGRATION_DIGEST_CONTRACT_UNSUPPORTED',
+      message: `不支持的摘要契约 ${contract}（当前支持 ${ADAPTER_CONTRACT_VERSION}）`,
+    }
+  }
+  return { ok: true }
+}
+
 /** 事实来源枚举（B2 契约） */
 export function factSourceOf(source: IntegrationSourceId): BusinessFactEnvelope['source'] {
   return source === 'qms' ? 'QMS' : source === 'erpnext' ? 'OTHER_SYSTEM' : 'MES'
