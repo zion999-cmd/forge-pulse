@@ -27,6 +27,7 @@ import { ConfigWorkbenchService } from '../config/workbench'
 import { ConfigReleaseService } from '../config/release'
 import { ConfigSimulationService } from '../config/simulate'
 import { PolicyReleaseService } from '../business/policyRelease'
+import { IntegrationService } from '../integrations/service'
 import {
   ConfigRuntimeController,
   describeDueOutcome,
@@ -443,6 +444,7 @@ const business = {
   configSimulation: new ConfigSimulationService({ identity: businessIdentity }),
   configRuntime: runtimeController,
   policyRelease: new PolicyReleaseService({ identity: businessIdentity, audit: businessAudit, facts: businessFacts }),
+  integration: new IntegrationService({ identity: businessIdentity, facts: new BusinessFactEntryService({ identity: businessIdentity, audit: businessAudit, facts: businessFacts }) }),
   capabilityGateway: new CapabilityGateway({
     db,
     identity: businessIdentity,

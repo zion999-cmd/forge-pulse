@@ -914,6 +914,51 @@ CREATE TABLE IF NOT EXISTS business_approval_policy (
   )
 );
 
+-- P011 W4（018）· 外部集成：导入收据（幂等/重试/失败诊断）与对账运行摘要
+-- 说明：这里只记录**外部身份 ↔ 业务事实**的对应与处理收据，事实本身仍只存在于 business_fact（不建第二套账本）。
+CREATE TABLE IF NOT EXISTS integration_ingest_receipt (
+  receipt_id        TEXT PRIMARY KEY,
+  source            TEXT NOT NULL,
+  adapter_version   TEXT NOT NULL,
+  external_id       TEXT NOT NULL,
+  external_version  TEXT NOT NULL,
+  external_kind     TEXT NOT NULL,
+  equipment_id      TEXT NOT NULL,
+  content_digest    TEXT NOT NULL,
+  identity_key      TEXT NOT NULL,
+  result            TEXT NOT NULL CHECK (result IN ('IMPORTED','IDEMPOTENT_REPLAY','CONFLICT','REJECTED','FAILED')),
+  error_code        TEXT,
+  error_message     TEXT,
+  fact_id           TEXT,
+  root_fact_id      TEXT,
+  revision          INTEGER,
+  reason_code       TEXT,
+  evidence_refs     TEXT NOT NULL DEFAULT '[]',
+  attempts          INTEGER NOT NULL DEFAULT 0,
+  correlation_id    TEXT,
+  at_ms             BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_integration_receipt_identity
+  ON integration_ingest_receipt (source, external_id, external_version, at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_integration_receipt_source_time
+  ON integration_ingest_receipt (source, at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_integration_receipt_identity_key
+  ON integration_ingest_receipt (identity_key);
+
+CREATE TABLE IF NOT EXISTS integration_reconcile_run (
+  run_id            TEXT PRIMARY KEY,
+  source            TEXT NOT NULL,
+  at_ms             BIGINT NOT NULL,
+  external_count    INTEGER NOT NULL,
+  summary_json      JSONB NOT NULL,
+  summary_digest    TEXT NOT NULL,
+  actor             TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_integration_reconcile_source_time
+  ON integration_reconcile_run (source, at_ms DESC);
+
 -- 013 · 主体 / 凭据 / 角色（D-06；凭据只存摘要，熵 >= 128 位）
 CREATE TABLE IF NOT EXISTS business_principal (
   subject        TEXT   PRIMARY KEY,

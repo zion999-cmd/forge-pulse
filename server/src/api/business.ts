@@ -30,6 +30,7 @@ import { ConfigWorkbenchService, type ConfigWorkbenchErrorCode } from '../config
 import { ConfigReleaseService, type ConfigReleaseErrorCode } from '../config/release'
 import { ConfigSimulationService } from '../config/simulate'
 import { PolicyReleaseService } from '../business/policyRelease'
+import { IntegrationService } from '../integrations/service'
 import type { RuntimeConfigSink } from '../config/runtime'
 import type { CapabilityRegistry } from '../capabilities/registry'
 
@@ -322,6 +323,8 @@ export interface BusinessApiDeps {
   configRuntime?: RuntimeConfigSink
   /** P011 W2 D-C-1 既有业务策略最小受控发布 */
   policyRelease?: PolicyReleaseService
+  /** P011 W4 外部集成（MES/QMS/ERPNext 来源中立 Adapter） */
+  integration?: IntegrationService
   /** 服务端当前时刻（测试可注入；不得用于业务计算的时间语义） */
   now?: () => number
 }
@@ -687,6 +690,7 @@ interface HandlerDeps {
   configSimulation: ConfigSimulationService
   configRuntime: RuntimeConfigSink
   policyRelease: PolicyReleaseService
+  integration: IntegrationService
   now: () => number
 }
 
@@ -760,7 +764,14 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
   const url = new URL(req.url ?? '/', 'http://localhost')
   const path = url.pathname.replace(/\/+$/, '') || '/'
   // W6 只读能力路径与 B7 业务路径共用同一处理器
-  if (!path.startsWith(PREFIX) && !path.startsWith('/api/v1/capabilities') && !path.startsWith('/api/v1/config')) return false
+  if (
+    !path.startsWith(PREFIX) &&
+    !path.startsWith('/api/v1/capabilities') &&
+    !path.startsWith('/api/v1/config') &&
+    !path.startsWith('/api/v1/integrations')
+  ) {
+    return false
+  }
 
   const identity = deps.identity ?? new IdentityRepository()
   const now = deps.now ?? (() => Date.now())
@@ -777,6 +788,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     configSimulation: deps.configSimulation ?? new ConfigSimulationService({ identity }),
     configRuntime: deps.configRuntime ?? unboundRuntime(),
     policyRelease: deps.policyRelease ?? new PolicyReleaseService({ identity }),
+    integration: deps.integration ?? new IntegrationService({ identity }),
     now,
   }
 
@@ -1027,6 +1039,128 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       return true
     }
     sendOk(res, 200, { capability: 'config.version.get', version: outcome.version })
+    return true
+  }
+
+  // ---------------- P011 W4：外部集成（来源中立 Adapter；不绕过 B3/B4/确认） ----------------
+  const integrationMatch = /^\/api\/v1\/integrations\/([^/]+)\/(health|events)$/.exec(path)
+  if (integrationMatch) {
+    const source = decodeURIComponent(integrationMatch[1])
+    const action = integrationMatch[2]
+    const token = bearerToken(req)
+    if (token === null) {
+      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：外部集成必须使用已注册的来源主体凭据')
+      return true
+    }
+    const at = parseAt(url, handlers.now)
+    if (!at.ok) {
+      sendError(res, 400, 'invalid_argument', at.reason)
+      return true
+    }
+    if (action === 'health' && req.method === 'GET') {
+      const outcome = await handlers.integration.health(handlers.db, { source, token, at: at.value })
+      if (!outcome.ok || outcome.health === null) {
+        const status = outcome.code === 'INTEGRATION_AUTH_FAILED' ? 401 : outcome.code === 'INTEGRATION_SOURCE_UNKNOWN' ? 404 : 403
+        sendError(res, status, status === 401 ? 'unauthenticated' : status === 404 ? 'not_found' : 'forbidden', outcome.issues[0]?.message ?? '来源不可用', {
+          businessCode: outcome.code,
+          codes: outcome.issues.map((issue) => issue.code),
+        })
+        return true
+      }
+      sendOk(res, 200, { capability: 'integration.health', health: outcome.health })
+      return true
+    }
+    if (action === 'events' && req.method === 'POST') {
+      const body = await readJson(req)
+      if (!body.ok) {
+        sendError(res, 400, 'invalid_argument', body.reason)
+        return true
+      }
+      const raw = (body.body ?? {}) as Record<string, unknown>
+      const records = Array.isArray(raw.records) ? (raw.records as Record<string, unknown>[]) : null
+      if (records === null || records.length === 0) {
+        sendError(res, 400, 'invalid_argument', 'records 必须是非空数组（每条外部记录）')
+        return true
+      }
+      if (records.length > 500) {
+        sendError(res, 400, 'invalid_argument', '单次推送不得超过 500 条外部记录')
+        return true
+      }
+      const outcome = await handlers.integration.ingest(handlers.db, {
+        source,
+        token,
+        at: at.value,
+        records: records as never,
+        ...(typeof raw.correlationId === 'string' ? { correlationId: raw.correlationId } : {}),
+        ...(Number.isFinite(Number(raw.attempts)) ? { attempts: Number(raw.attempts) } : {}),
+      })
+      const allRejected = outcome.results.length > 0 && outcome.results.every((entry) => entry.result === 'REJECTED' || entry.result === 'FAILED')
+      if (!outcome.ok && (outcome.code === 'INTEGRATION_AUTH_FAILED' || outcome.code === 'INTEGRATION_SOURCE_FORBIDDEN' || outcome.code === 'INTEGRATION_SOURCE_DISABLED')) {
+        const status = outcome.code === 'INTEGRATION_AUTH_FAILED' ? 401 : 403
+        sendError(res, status, status === 401 ? 'unauthenticated' : 'forbidden', outcome.issues[0]?.message ?? '集成被拒绝', {
+          businessCode: outcome.code,
+          codes: outcome.issues.map((issue) => issue.code),
+        })
+        return true
+      }
+      const hasConflict = outcome.results.some((entry) => entry.result === 'CONFLICT')
+      const status = allRejected ? 400 : hasConflict ? 409 : 200
+      sendOk(
+        res,
+        status,
+        {
+          capability: 'integration.ingest',
+          source,
+          correlationId: outcome.correlationId,
+          results: outcome.results,
+          receiptIds: outcome.receiptIds,
+          ok: outcome.ok,
+          issues: outcome.issues,
+        },
+        { ingested: outcome.results.filter((entry) => entry.result === 'IMPORTED').length },
+      )
+      if (status !== 200) res.statusCode = status
+      return true
+    }
+    sendError(res, 405, 'invalid_argument', '外部集成仅支持 GET /health 与 POST /events')
+    return true
+  }
+
+  if (path === '/api/v1/integrations/reconcile' && req.method === 'POST') {
+    const token = bearerToken(req)
+    if (token === null) {
+      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：对账需来源主体凭据')
+      return true
+    }
+    const body = await readJson(req)
+    if (!body.ok) {
+      sendError(res, 400, 'invalid_argument', body.reason)
+      return true
+    }
+    const raw = (body.body ?? {}) as Record<string, unknown>
+    const source = typeof raw.source === 'string' ? raw.source : ''
+    const records = Array.isArray(raw.records) ? (raw.records as Record<string, unknown>[]) : []
+    const at = raw.at === undefined ? handlers.now() : Number(raw.at)
+    if (source.length === 0 || !Number.isFinite(at)) {
+      sendError(res, 400, 'invalid_argument', '对账需要显式 source 与 at（epoch 毫秒）')
+      return true
+    }
+    const outcome = await handlers.integration.reconcile(handlers.db, {
+      source,
+      token,
+      at,
+      records: records as never,
+      persist: raw.persist === false ? false : true,
+    })
+    if (!outcome.ok || outcome.report === null) {
+      const status = outcome.code === 'INTEGRATION_AUTH_FAILED' ? 401 : outcome.code === 'INTEGRATION_SOURCE_UNKNOWN' ? 404 : 403
+      sendError(res, status, status === 401 ? 'unauthenticated' : status === 404 ? 'not_found' : 'forbidden', outcome.issues[0]?.message ?? '对账被拒绝', {
+        businessCode: outcome.code,
+        codes: outcome.issues.map((issue) => issue.code),
+      })
+      return true
+    }
+    sendOk(res, 200, { capability: 'integration.reconcile', report: outcome.report })
     return true
   }
 

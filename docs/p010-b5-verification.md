@@ -1,10 +1,10 @@
 # P010 W5-B5 验证记录（只读设备运营视图服务 · RP-01 整改后）
 
-- 执行时间：2026-12-03T16:30:19.755Z
+- 执行时间：2026-12-03T17:10:38.442Z
 - 命令：`npm run verify:p010.b5`
 - 结果：**18/18 通过，0 失败**
 - 范围：`server/src/business/operationsView.ts`（`BusinessOperationsViewService`：五类只读视图 + 聚合入口 `describeAll()`）、`server/src/business/factRepository.ts`（`loadWindow()`）
-- 数据库：PG `forgepulse_test`（隔离 schema `b5_iso_24dbb0`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享 public**
+- 数据库：PG `forgepulse_test`（隔离 schema `b5_iso_313250`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享 public**
 - 入口护栏：只读探测 current_database() → 严格 `forgepulse_test` → 才建 schema/迁移（探测 1、建 schema 1、迁移 2）
 
 ## RP-01 整改要点（本次新增 B5-15 ～ B5-18）

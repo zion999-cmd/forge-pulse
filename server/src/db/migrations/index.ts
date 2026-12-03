@@ -294,6 +294,15 @@ export async function runMigrations(
         },
       },
       {
+        version: '018_integration_receipts',
+        name: 'P011 W4：外部集成导入收据 + 对账运行摘要（幂等/重试/诊断；不建第二套事实账本）',
+        up: async (d) => {
+          for (const table of ['integration_ingest_receipt', 'integration_reconcile_run']) {
+            await createTableIfMissing(d, table)
+          }
+        },
+      },
+      {
         version: '017_config_release_schedule',
         name: 'P011 W2-R01：未来发布计划的前向列（登记时刻/执行尝试/失败诊断/被替代关系）——仅补列',
         up: async (d) => {
