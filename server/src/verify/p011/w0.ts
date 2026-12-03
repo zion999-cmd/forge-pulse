@@ -337,11 +337,13 @@ await scenario('A', 'A0-4', 'Default 种子幂等可重复，但启动 upsert �
 /* A0-5 · Dashboard 数据来源现状（W0-G4 复现）                         */
 /* ================================================================== */
 
-await scenario('A', 'A0-5', 'Dashboard 现状：5 页面全部走前端 Provider，live 分支回退 mock（W0-G4）', async () => {
+await scenario('A', 'A0-5', 'Dashboard 数据来源：W0 记录的"live 回退 mock"缺口已由 W3 闭合（默认 live、无回退）', async () => {
   const providerIndex = readText('src/providers/index.ts')
-  assert(/DEFAULT_KIND\s*=\s*.*'mock'/.test(providerIndex), '默认数据源仍为 mock')
-  assert(/console\.warn\(.*live.*回退/.test(providerIndex) || providerIndex.includes('回退到 MockEquipmentProvider'), 'live 分支必须显式回退 mock（W0-G4 证据）')
-  assertEq((providerIndex.match(/new MockEquipmentProvider\(\)/g) ?? []).length, 2, 'factory 的 live 与 mock 分支都返回 MockEquipmentProvider')
+  // W3 已实施：默认 live，且不存在任何 live→mock 回退
+  assert(/=== 'mock' \? 'mock' : 'live'/.test(providerIndex), '默认数据源必须是 live（仅显式 mock 才进入演示）')
+  assert(providerIndex.includes("from './LiveEquipmentProvider'"), '工厂必须登记 LiveEquipmentProvider')
+  assert(!/回退到 MockEquipmentProvider|console\.warn\(.*回退/.test(providerIndex), '不得存在 live→mock 回退（W0-G4 已闭合）')
+  assertEq((providerIndex.match(/new MockEquipmentProvider\(\)/g) ?? []).length, 1, 'Mock 只能在显式 mock 分支构造一次')
 
   const pages = ['Overview', 'PressDetail', 'WelderDetail', 'History', 'Diagnostics']
   const store = readText('src/app/store.ts')

@@ -1,5 +1,7 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useSnapshot } from '../../app/store'
+import { OeePanel, SourceBadges } from '../../components/business/BusinessPanels'
+import { getConfigRuntime } from '../../services/liveApi'
 import { useNow } from '../../hooks/useNow'
 import { DeviceCard } from '../../components/DeviceCard'
 import { phaseToneOf } from '../../services/tones'
@@ -13,6 +15,13 @@ import type { TimelineEntry } from '../../models/types'
 
 export function OverviewPage() {
   const snapshot = useSnapshot()
+  const equipmentIds = snapshot.equipment.map((entry) => entry.config.id)
+  const [runtime, setRuntime] = useState<Awaited<ReturnType<typeof getConfigRuntime>>['data'] extends infer T ? (T extends { runtime: infer R } ? R : null) : null>(null)
+  useEffect(() => {
+    const token = localStorage.getItem('forgepulse.business.token') ?? ''
+    if (!token) return
+    void getConfigRuntime(token).then((result) => { if (result.ok) setRuntime(result.data?.runtime ?? null) })
+  }, [])
   const now = useNow(500)
   const [feedFilter, setFeedFilter] = useState<'all' | 'anomaly'>('all')
 
@@ -236,6 +245,12 @@ export function OverviewPage() {
             </table>
           </div>
         </Panel>
+      </div>
+      <div className="mt-4">
+        <SourceBadges runtime={runtime} providerKind={snapshot.mode === 'live' ? 'live' : 'mock'} />
+      </div>
+      <div className="mt-4">
+        <OeePanel equipmentIds={equipmentIds.length > 0 ? equipmentIds : ['press01']} />
       </div>
     </div>
   )

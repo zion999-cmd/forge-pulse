@@ -1,5 +1,6 @@
 import { useMemo, useState } from 'react'
 import { useAppStore, useSnapshot } from '../../app/store'
+import { ConfigRuntimeStatus, DeliveryDiagnosticsPanel } from '../../components/business/BusinessPanels'
 import { useNow } from '../../hooks/useNow'
 import { Badge, DemoHint, Dot, Empty, KeyValue, PageHeader, Panel } from '../../components/ui'
 import { Icon } from '../../components/Icon'
@@ -518,6 +519,10 @@ export function DiagnosticsPage() {
           {message.text}
         </div>
       )}
+      <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-2">
+        <DeliveryDiagnosticsPanel equipmentIds={snapshot.equipment.map((entry) => entry.config.id)} />
+        <ConfigRuntimeStatus />
+      </div>
     </div>
   )
 }

@@ -1,5 +1,5 @@
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
-import { useAppStore, useDemo, useSnapshot } from '../app/store'
+import { useAppStore, useDemo, useLiveState, useProviderKind, useSnapshot } from '../app/store'
 import { Icon } from './Icon'
 import { Badge, Dot } from './ui'
 import { DemoConsole } from './DemoConsole'
@@ -17,6 +17,8 @@ const NAV = [
 
 export function AppShell() {
   const snapshot = useSnapshot()
+  const liveState = useLiveState()
+  const providerKind = useProviderKind()
   const demo = useDemo()
   const setDemoPanelOpen = useAppStore((s) => s.setDemoPanelOpen)
   const location = useLocation()
@@ -96,7 +98,12 @@ export function AppShell() {
           <div className="mx-auto flex h-[27px] max-w-[1840px] items-center gap-4 px-5 text-[10.5px] text-muted">
             <span className="flex items-center gap-1.5">
               <Icon name="cpu" size={11} className="opacity-60" />
-              数据源：MockEquipmentProvider（可替换为真实采集服务）
+              数据源：{providerKind === 'live' ? '正式 API（Collector → Ingest → 业务层）' : 'Mock 演示（非产品运行）'}
+              {providerKind === 'live' && liveState ? (
+                <Badge tone={liveState.status === 'online' ? 'ok' : liveState.status === 'degraded' ? 'warn' : 'danger'}>
+                  {liveState.status === 'online' ? '实时通道已连接' : liveState.status === 'degraded' ? '降级（轮询）' : '离线'}
+                </Badge>
+              ) : null}
             </span>
             <span className="h-3 w-px bg-edge" />
             <span className="flex items-center gap-1.5">
@@ -122,6 +129,12 @@ export function AppShell() {
         </div>
       </header>
 
+      {providerKind === 'live' && liveState && liveState.status !== 'online' ? (
+        <div className="border-b border-amber-500/30 bg-amber-500/10 px-5 py-1.5 text-[11.5px] text-amber-200">
+          正式数据源{liveState.status === 'offline' ? '离线' : '降级'}：{liveState.lastError ?? '未连接实时通道'}——页面不显示 Mock
+          数据；请检查后端 /api/v1 服务与网络。
+        </div>
+      ) : null}
       <main className="mx-auto w-full max-w-[1840px] flex-1 px-5 py-5">
         <Outlet />
       </main>

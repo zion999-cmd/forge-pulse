@@ -1,5 +1,6 @@
 import { Link, useParams } from 'react-router-dom'
 import { useSnapshot } from '../../app/store'
+import { FactPanel } from '../../components/business/BusinessPanels'
 import { useNow } from '../../hooks/useNow'
 import { Badge, DemoHint, Dot, Empty, PageHeader, Panel, type Tone } from '../../components/ui'
 import { Chart } from '../../charts/Chart'
@@ -29,6 +30,7 @@ const phaseTone: Record<string, Tone> = {
 export function PressDetailPage() {
   const { id } = useParams<{ id: string }>()
   const snapshot = useSnapshot()
+  const selectedId = snapshot.equipment.find((entry) => entry.config.kind === 'press')?.config.id
   const now = useNow(250)
 
   const runtime = snapshot.equipment.find((e) => e.config.id === id && e.config.kind === 'press')
@@ -235,6 +237,9 @@ export function PressDetailPage() {
           设备详情复用同一组件（PressDetailPage），由路由参数 {config.id} 与配置数据驱动
         </span>
         <span>规则版本 {rule.version} · 通信规划 Modbus TCP</span>
+      </div>
+      <div className="mt-4">
+        <FactPanel equipmentId={selectedId ?? 'press01'} />
       </div>
     </div>
   )

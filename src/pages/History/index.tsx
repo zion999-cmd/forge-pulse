@@ -1,5 +1,6 @@
 import { useMemo, useState, type ReactNode } from 'react'
 import { useSnapshot } from '../../app/store'
+import { FactPanel, OeePanel } from '../../components/business/BusinessPanels'
 import { useNow } from '../../hooks/useNow'
 import { Badge, Empty, Kpi, PageHeader, Panel, type Tone } from '../../components/ui'
 import { Icon } from '../../components/Icon'
@@ -589,6 +590,10 @@ export function HistoryPage() {
         <span>数据质量：正常 = 采集链路与信号均有效；存疑 = 抖动 / 延迟升高；异常 = 通信中断或信号冲突。</span>
         <span>导出的 CSV 含 UTF-8 BOM，可直接用 Excel 打开。</span>
         <span className="ml-auto">当前演示时间 {formatTime(now)}</span>
+      </div>
+      <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-2">
+        <FactPanel equipmentId="press01" />
+        <OeePanel equipmentIds={['press01', 'press02', 'press03', 'welder01']} windowMs={24 * 3_600_000} />
       </div>
     </div>
   )

@@ -1,6 +1,6 @@
 import { create } from 'zustand'
-import { createDataProvider, MockEquipmentProvider } from '../providers'
-import type { DemoControlAPI, EquipmentDataProvider } from '../providers'
+import { createDataProvider, LiveEquipmentProvider, MockEquipmentProvider } from '../providers'
+import type { DemoControlAPI, EquipmentDataProvider, LiveProviderState } from '../providers'
 import type { ProviderSnapshot } from '../models/types'
 
 /** 数据源工厂：未来接入真实采集服务时，仅需在此替换 Provider 实现 */
@@ -17,6 +17,8 @@ interface AppState {
   demo: DemoControlAPI
   demoPanelOpen: boolean
   setDemoPanelOpen: (open: boolean) => void
+  /** 正式数据源状态（live 时展示真实错误/离线，不回退 Mock） */
+  liveState: LiveProviderState | null
 }
 
 export const useAppStore = create<AppState>()((set) => {
@@ -27,6 +29,7 @@ export const useAppStore = create<AppState>()((set) => {
     demo: demoApi as DemoControlAPI,
     demoPanelOpen: false,
     setDemoPanelOpen: (open) => set({ demoPanelOpen: open }),
+    liveState: dataProvider instanceof LiveEquipmentProvider ? dataProvider.getState() : null,
   }
 })
 
@@ -40,4 +43,6 @@ if (import.meta.env.DEV) {
 }
 
 export const useSnapshot = () => useAppStore((s) => s.snapshot)
+export const useLiveState = () => useAppStore((s) => s.liveState)
+export const useProviderKind = () => (dataProvider instanceof LiveEquipmentProvider ? 'live' : 'mock')
 export const useDemo = () => useAppStore((s) => s.demo)

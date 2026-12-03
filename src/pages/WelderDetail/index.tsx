@@ -1,5 +1,6 @@
 import { Link, useParams } from 'react-router-dom'
 import { useSnapshot } from '../../app/store'
+import { FactPanel } from '../../components/business/BusinessPanels'
 import { useNow } from '../../hooks/useNow'
 import { Badge, DemoHint, PageHeader, Panel, type Tone } from '../../components/ui'
 import { Icon } from '../../components/Icon'
@@ -21,6 +22,7 @@ import { CYCLE_STATUS_LABEL } from '../../services/stats'
 export function WelderDetailPage() {
   const { id } = useParams<{ id: string }>()
   const snapshot = useSnapshot()
+  const selectedId = snapshot.equipment.find((entry) => entry.config.kind === 'welder')?.config.id
   const now = useNow(250)
 
   const runtime = snapshot.equipment.find((e) => e.config.id === id && e.config.kind === 'welder')
@@ -235,6 +237,9 @@ export function WelderDetailPage() {
             <span>焊弧持续时间仅代表焊接过程本身，不能直接换算为设备生产周期或产量。</span>
           </div>
         </Panel>
+      </div>
+      <div className="mt-4">
+        <FactPanel equipmentId={selectedId ?? 'welder01'} />
       </div>
     </div>
   )
