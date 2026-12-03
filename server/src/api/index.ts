@@ -27,7 +27,14 @@ import { ConfigWorkbenchService } from '../config/workbench'
 import { ConfigReleaseService } from '../config/release'
 import { ConfigSimulationService } from '../config/simulate'
 import { PolicyReleaseService } from '../business/policyRelease'
-import { ConfigRuntimeController, writeCollectorRuntimeArtifact, type RuntimeConfigSink, type RuntimeConfigState, type RuntimeHost } from '../config/runtime'
+import {
+  ConfigRuntimeController,
+  describeDueOutcome,
+  writeCollectorRuntimeArtifact,
+  type RuntimeConfigSink,
+  type RuntimeConfigState,
+  type RuntimeHost,
+} from '../config/runtime'
 import { compilePlant } from '../../../src/models/domain/plantConfig'
 
 /**
@@ -85,6 +92,9 @@ const startupRuntimeSink: RuntimeConfigSink = {
   },
   registerPlan() {
     // 启动阶段：计划登记已在数据库完成，内存任务由 ConfigRuntimeController 建立
+  },
+  markApplyFailure() {
+    // 启动阶段的持久化切换不持有内存运行态；失败由启动日志与诊断列呈现
   },
   describeOutcome() {
     return { status: 'SKIPPED', source: 'NONE', configVersionId: null, message: '启动阶段', collector: { status: 'NOT_APPLICABLE' } }
@@ -340,20 +350,37 @@ const runtimeHost: RuntimeHost = {
   },
 }
 let runtimeController: ConfigRuntimeController
+/**
+ * P011 W2-R02：**运行期调度必须使用绑定正式运行宿主的发布服务**。
+ *
+ * 之前 `onDue` 调用 `startupRelease`（其 sink 是启动阶段专用、只写数据库不碰内存），
+ * 导致"数据库已 active、但 API 内存仍在跑旧规则"。现在：
+ *  - 启动阶段（`startupRelease`）只负责持久化恢复；
+ *  - 运行期定时到期走 `runtimeRelease` → `runtimeController.apply()`（内存交换 + Replay 快照 + Collector 运行配置）。
+ */
+const runtimeIdentity = new IdentityRepository()
+// 惰性 sink：run 期发布服务始终代理到**已建立**的 ConfigRuntimeController（内存交换/诊断）
+const lazyRuntimeSink: RuntimeConfigSink = {
+  apply: (input) => runtimeController.apply(input),
+  registerPlan: (plan) => runtimeController.registerPlan(plan),
+  markApplyFailure: (code, detail) => runtimeController.markApplyFailure(code, detail),
+  describeOutcome: () => runtimeController.describeOutcome(),
+  describe: () => runtimeController.describe(),
+}
+const runtimeRelease = new ConfigReleaseService(lazyRuntimeSink, { identity: runtimeIdentity })
 runtimeController = new ConfigRuntimeController({
   host: runtimeHost,
   onDue: async (at) => {
-    // 到期执行：事务内切换（投影 + 版本状态 + 审计），随后由 release.applyPlan 内部调用 apply()
-    const result = await startupRelease.applyDuePlans(db, { at, trigger: 'TIMER' })
-    if (result.applied.length > 0) {
-      const latest = result.applied[result.applied.length - 1]
-      return {
-        status: 'APPLIED',
-        source: 'CONFIG_VERSION',
-        configVersionId: latest.configVersionId,
-        message: `到期计划已生效：${latest.version}`,
-        collector: runtimeController.describe().collector,
-      }
+    // 到期执行：数据库事务（投影/状态/审计）+ 内存运行配置切换（同一发布服务）
+    const result = await runtimeRelease.applyDuePlans(db, { at, trigger: 'TIMER' })
+    const applied = result.applied[result.applied.length - 1]
+    if (applied) {
+      // 唯一判定实现：数据库状态 + 内存运行配置必须同时成立（不得只看 active）
+      return describeDueOutcome({
+        appliedConfigVersionId: applied.configVersionId,
+        appliedVersion: applied.version,
+        state: runtimeController.describe(),
+      })
     }
     const failure = result.failed[0]
     if (failure) {
@@ -412,7 +439,7 @@ const business = {
   metrics: metricService,
   factEntry: new BusinessFactEntryService({ facts: businessFacts, identity: businessIdentity, audit: businessAudit, digest: businessDigest }),
   configWorkbench: new ConfigWorkbenchService({ identity: businessIdentity }),
-  configRelease: new ConfigReleaseService(runtimeController, { identity: businessIdentity }),
+  configRelease: runtimeRelease,
   configSimulation: new ConfigSimulationService({ identity: businessIdentity }),
   configRuntime: runtimeController,
   policyRelease: new PolicyReleaseService({ identity: businessIdentity, audit: businessAudit, facts: businessFacts }),

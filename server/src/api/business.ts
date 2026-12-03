@@ -534,6 +534,7 @@ function unboundRuntime(): RuntimeConfigSink {
       return { ...state, status: 'FAILED', message: '未装配运行宿主：拒绝声称配置已投入运行' }
     },
     registerPlan: () => undefined,
+    markApplyFailure: () => undefined,
     describeOutcome: () => state,
     describe: () => ({
       source: 'NONE',

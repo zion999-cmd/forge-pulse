@@ -1,9 +1,9 @@
 # P010 W7 验证记录（全链路独立验证与阶段交付）
 
-- 执行时间：2026-12-02T15:36:36.498Z
+- 执行时间：2026-12-03T04:49:21.558Z
 - 命令：`npm run verify:p010.w7`
 - 结果：**15/15 通过，0 失败**
-- 环境：PG `forgepulse_test`（隔离 schema `w7_iso_2283a2`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**；**无新增迁移**
+- 环境：PG `forgepulse_test`（隔离 schema `w7_iso_107f4a`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**；**无新增迁移**
 - 入口：真实 `createApiServer`（HTTP `/api/v1/ingest`、`/api/v1/business/*`、`/api/v1/capabilities/*`）+ 生产装配的服务对象
 - 护栏：只读探测 current_database() → 严格 `forgepulse_test` → 才建 schema/迁移（探测 1、建 schema 1、迁移 2）
 

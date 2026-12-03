@@ -1,10 +1,10 @@
 # P010 W5-B1 验证记录（数据库迁移与结构验证）
 
-- 执行时间：2026-12-02T15:36:52.346Z
+- 执行时间：2026-12-03T04:49:57.947Z
 - 命令：`npm run verify:p010.db`
 - 结果：**28/28 通过，0 失败**
 - 范围：迁移 `012_business_fact_ledger` / `013_business_identity_and_metric_evaluation`
-- 数据库：PG `forgepulse_test`（共享 **只读断言 + 幂等重跑**）+ 本运行自建隔离 schema `b1_iso_up_e8j9tt` / `b1_fresh_e8j9tt` / `b1_rb_e8j9tt`（结束销毁）+ 临时 SQLite；**未触碰生产库**
+- 数据库：PG `forgepulse_test`（共享 **只读断言 + 幂等重跑**）+ 本运行自建隔离 schema `b1_iso_up_v5k7fd` / `b1_fresh_v5k7fd` / `b1_rb_v5k7fd`（结束销毁）+ 临时 SQLite；**未触碰生产库**
 
 ## 测试隔离机制（复审 F01）
 

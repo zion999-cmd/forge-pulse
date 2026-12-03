@@ -87,6 +87,8 @@ export interface ReleaseIssues {
   version: ConfigVersionRecordV2 | null
   runtime: RuntimeApplyOutcome | null
   warnings: readonly string[]
+  /** 数据库已切换但内存运行配置应用失败（不得报告 APPLIED） */
+  runtimeFailure: { code: string; message: string } | null
 }
 
 const fail = (
@@ -100,6 +102,7 @@ const fail = (
   version: null,
   runtime: null,
   warnings: [],
+  runtimeFailure: null,
   ...extra,
 })
 
@@ -286,7 +289,7 @@ export class ConfigReleaseService {
       return fail('CONFIG_AUDIT_FAILED', `审批失败（事务已回滚）：${messageOf(err)}`)
     }
     const approved = await this.getVersion(db, input.configVersionId)
-    return { ok: true, code: null, issues: [], version: approved, runtime: null, warnings: [] }
+    return { ok: true, code: null, issues: [], version: approved, runtime: null, warnings: [], runtimeFailure: null }
   }
 
   /* ---------------- 生效 ---------------- */
@@ -314,7 +317,15 @@ export class ConfigReleaseService {
 
     // 幂等：已经是当前 active 且摘要一致 → 直接返回，不重复审计
     if (existing.status === 'active' && existing.contentDigest === input.expectedContentDigest) {
-      return { ok: true, code: null, issues: [], version: existing, runtime: this.runtime.describeOutcome(), warnings: ['幂等重投：该版本已生效，未重复发布/重复审计'] }
+      return {
+        ok: true,
+        code: null,
+        issues: [],
+        version: existing,
+        runtime: this.runtime.describeOutcome(),
+        warnings: ['幂等重投：该版本已生效，未重复发布/重复审计'],
+        runtimeFailure: null,
+      }
     }
     if (existing.status !== 'approved') {
       return fail('CONFIG_STATUS_INVALID', `只有 approved 版本可以生效（当前 ${existing.status}）`, { version: existing })
@@ -472,6 +483,9 @@ export class ConfigReleaseService {
 
     const activated = await this.getVersion(db, input.configVersionId)
     const runtime = await this.applyRuntime(existing, digest, from, to, input.at)
+    if (runtime.status !== 'APPLIED') {
+      this.runtime.markApplyFailure('CONFIG_RUNTIME_APPLY_FAILED', runtime.message)
+    }
     return {
       ok: true,
       code: null,
@@ -479,6 +493,7 @@ export class ConfigReleaseService {
       version: activated,
       runtime,
       warnings: closed.map((entry) => `已归档旧版本 ${entry.version}（生效终点 ${entry.effectiveToMs}）`),
+      runtimeFailure: runtime.status === 'APPLIED' ? null : { code: 'CONFIG_RUNTIME_APPLY_FAILED', message: runtime.message },
     }
   }
 
@@ -522,6 +537,7 @@ export class ConfigReleaseService {
           collector: { status: 'NOT_APPLICABLE' },
         },
         warnings: ['幂等重投：计划已存在，未重复登记/重复审计'],
+        runtimeFailure: null,
       }
     }
     let superseded: string[] = []
@@ -637,6 +653,7 @@ export class ConfigReleaseService {
         `未来发布计划已登记：${input.version.configVersionId} 于 ${input.from} 起生效；运行态未提前切换`,
         ...superseded.map((id) => `已取代更早的未来计划 ${id}`),
       ],
+      runtimeFailure: null,
     }
   }
 
@@ -788,6 +805,10 @@ export class ConfigReleaseService {
     }
     const updated = await this.getVersion(db, plan.configVersionId)
     const runtime = await this.applyRuntime(updated ?? plan, digest, from, to, input.at)
+    if (runtime.status !== 'APPLIED') {
+      // 数据库已切换但内存运行配置未生效：保留诊断（运行态仍为旧版），不虚报 APPLIED
+      this.runtime.markApplyFailure('CONFIG_RUNTIME_APPLY_FAILED', runtime.message)
+    }
     return {
       ok: true,
       code: null,
@@ -795,6 +816,7 @@ export class ConfigReleaseService {
       version: updated,
       runtime,
       warnings: closed.map((entry) => `已归档旧版本 ${entry.version}（生效终点 ${entry.effectiveToMs}）`),
+      runtimeFailure: runtime.status === 'APPLIED' ? null : { code: 'CONFIG_RUNTIME_APPLY_FAILED', message: runtime.message },
     }
   }
 
@@ -1061,6 +1083,7 @@ export class ConfigReleaseService {
         `回滚生成新版本 ${newIdValue}（内容取自 ${source.configVersionId}）；历史版本与历史区间未被改写`,
         ...closed.map((entry) => `已归档 ${entry.version}（生效终点 ${entry.effectiveToMs}）`),
       ],
+      runtimeFailure: runtime.status === 'APPLIED' ? null : { code: 'CONFIG_RUNTIME_APPLY_FAILED', message: runtime.message },
     }
   }
 

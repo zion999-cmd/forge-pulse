@@ -81,6 +81,8 @@ export interface RuntimeConfigSink {
   apply(input: RuntimeApplyInput): Promise<RuntimeApplyOutcome>
   /** 登记未来发布计划（仅登记 + 建任务，**不切换运行配置**） */
   registerPlan(plan: { configVersionId: string; version: string; effectiveFromMs: number }): void
+  /** 记录运行态失败诊断（数据库已切换但内存应用失败时必须显式可见） */
+  markApplyFailure(code: string, detail: string): void
   describeOutcome(): RuntimeApplyOutcome
   describe(): RuntimeConfigState
 }
@@ -166,12 +168,20 @@ export class ConfigRuntimeController implements RuntimeConfigSink {
           if (this.onDue) {
             // 装配层负责：重复校验计划身份/摘要 → 事务内切换投影与状态 → 再调用 apply()
             const outcome = await this.onDue(this.now())
-            if (outcome.status !== 'APPLIED') {
-              this.state = {
-                ...this.state,
-                pendingEffectiveAtMs: null,
-                failure: { code: outcome.status === 'PENDING_EFFECTIVE' ? 'CONFIG_NOT_EFFECTIVE_YET' : 'CONFIG_APPLY_FAILED', atMs: this.now(), detail: outcome.message },
-              }
+            if (outcome.status === 'APPLIED') return
+            if (outcome.status === 'SKIPPED' && this.now() < pending.applyAt) {
+              // 长延时定时器提前触发：重新排期，不得误报失败
+              this.schedulePlan({ configVersionId: pending.input.configVersionId, version: pending.input.version, effectiveFromMs: pending.applyAt })
+              return
+            }
+            this.state = {
+              ...this.state,
+              pendingEffectiveAtMs: null,
+              failure: {
+                code: outcome.status === 'PENDING_EFFECTIVE' ? 'CONFIG_NOT_EFFECTIVE_YET' : 'CONFIG_APPLY_FAILED',
+                atMs: this.now(),
+                detail: outcome.message,
+              },
             }
             return
           }
@@ -234,6 +244,11 @@ export class ConfigRuntimeController implements RuntimeConfigSink {
       }
     } catch (err) {
       const message = `运行配置应用失败：${err instanceof Error ? err.message : String(err)}`
+      this.state = {
+        ...this.state,
+        pendingEffectiveAtMs: null,
+        failure: { code: 'CONFIG_RUNTIME_APPLY_FAILED', atMs: this.now(), detail: message },
+      }
       return { status: 'FAILED', source: 'CONFIG_VERSION', configVersionId: input.configVersionId, message, collector: { status: 'NOT_APPLICABLE' } }
     }
   }
@@ -314,12 +329,20 @@ export class ConfigRuntimeController implements RuntimeConfigSink {
       void (async () => {
         if (!this.onDue) return
         const outcome = await this.onDue(this.now())
-        if (outcome.status !== 'APPLIED') {
-          this.state = {
-            ...this.state,
-            pendingEffectiveAtMs: null,
-            failure: { code: 'CONFIG_APPLY_FAILED', atMs: this.now(), detail: outcome.message },
-          }
+        if (outcome.status === 'APPLIED') return
+        if (outcome.status === 'SKIPPED' && this.now() < plan.effectiveFromMs) {
+          // 提前触发（定时器上限）：重新排期，不回退也不误报失败
+          this.schedulePlan(plan)
+          return
+        }
+        this.state = {
+          ...this.state,
+          pendingEffectiveAtMs: null,
+          failure: {
+            code: outcome.status === 'SKIPPED' ? 'CONFIG_SCHEDULE_MISSED' : 'CONFIG_APPLY_FAILED',
+            atMs: this.now(),
+            detail: outcome.message,
+          },
         }
       })()
     })
@@ -345,6 +368,30 @@ export class ConfigRuntimeController implements RuntimeConfigSink {
           : `当前运行配置来源 ${this.state.source}`,
       collector: this.state.collector,
     }
+  }
+}
+
+/**
+ * P011 W2-R02：**到期执行的运行态判定**（唯一的判定实现，供装配层调用）。
+ *
+ * 不得仅依据数据库 `active` 状态宣称 APPLIED：必须确认内存运行配置确实已指向该版本且无失败诊断。
+ */
+export function describeDueOutcome(input: {
+  appliedConfigVersionId: string
+  appliedVersion: string
+  state: RuntimeConfigState
+}): RuntimeApplyOutcome {
+  const appliedToMemory =
+    input.state.configVersionId === input.appliedConfigVersionId && input.state.failure === null
+  return {
+    status: appliedToMemory ? 'APPLIED' : 'FAILED',
+    source: 'CONFIG_VERSION',
+    configVersionId: input.appliedConfigVersionId,
+    message: appliedToMemory
+      ? `到期计划已生效并装入运行配置：${input.appliedVersion}`
+      : `数据库已切换 ${input.appliedConfigVersionId}，但内存运行配置未生效：` +
+        `${input.state.failure?.detail ?? input.state.failure?.code ?? '运行配置未指向该版本'}`,
+    collector: input.state.collector,
   }
 }
 

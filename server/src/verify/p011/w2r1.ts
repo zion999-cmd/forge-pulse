@@ -25,7 +25,7 @@ import { openDatabase, type SqlDatabase } from '../../db/database'
 import { runMigrations } from '../../db/migrations'
 import { ConfigWorkbenchService } from '../../config/workbench'
 import { ConfigReleaseService } from '../../config/release'
-import { ConfigRuntimeController, type RuntimeHost } from '../../config/runtime'
+import { ConfigRuntimeController, describeDueOutcome, type RuntimeHost } from '../../config/runtime'
 import { IdentityRepository } from '../../business/identity'
 import { BusinessFactRepository, createNodeDigestProvider } from '../../business/factRepository'
 import type { PlantConfig } from '../../../../src/models/domain/plantConfig'
@@ -47,11 +47,14 @@ function assert(cond: unknown, message: string): asserts cond {
 function assertEq<T>(actual: T, expected: T, label: string): void {
   assert(actual === expected, `${label}：期望 ${String(expected)}，实际 ${String(actual)}`)
 }
+/** 调试辅助：FORGEPULSE_VERIFY_ONLY=W2R1-9 只跑指定用例（不写报告） */
+const ONLY = process.env.FORGEPULSE_VERIFY_ONLY?.split(',').map((entry) => entry.trim()).filter((entry) => entry.length > 0) ?? []
 async function scenario(group: string, id: string, name: string, fn: () => Promise<string> | string): Promise<void> {
+  if (ONLY.length > 0 && !ONLY.includes(id)) return
   try {
     record(id, group, name, true, (await fn()) ?? '')
   } catch (err) {
-    record(id, group, name, false, String(err instanceof Error ? err.message : err).slice(0, 340))
+    record(id, group, name, false, String(err instanceof Error ? err.message : err).slice(0, 1600))
   }
 }
 
@@ -946,6 +949,296 @@ await scenario('D', 'W2R1-8', '真 Modbus TCP → Collector → Ingest → 周�
     rmSync(`${dbPath}-wal`, { force: true })
     rmSync(`${dbPath}-shm`, { force: true })
   }
+})
+
+/* ================================================================== */
+/* E · W2-R02：同一 API 进程内到期切换（不重启）                       */
+/* ================================================================== */
+
+await scenario('E', 'W2R1-9', '同一 API 进程：不重启的情况下未来版到期后真实摄入按新版规则派生（W2-R02）', async () => {
+  const port = 18340
+  const dbPath = join(liteDir, `w2r2-live-${Date.now()}.sqlite`)
+  const db = await openDatabase(dbPath, { migrate: false })
+  await runMigrations(db)
+  await resetDb(db)
+  await seedIdentity(db)
+  let child: ReturnType<typeof spawn> | null = null
+  const base = port
+  const api = `http://127.0.0.1:${base}`
+  const submitter = tokens.get(SUBMITTER) as string
+  const approver = tokens.get(APPROVER) as string
+  const reader = tokens.get(READER) as string
+  // 一次完整动作（start→bottom→release）在指定设备上产生一个新周期
+  const ingestOn = (equipmentId: string, batchId: string, receivedAt: number, tag: string, baseTs: number) =>
+    httpJson(`${api}/api/v1/ingest`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer w2r2', 'content-type': 'application/json' },
+      body: JSON.stringify({
+        batchId,
+        collectorId: 'collector-01',
+        receivedAt,
+        events: [
+          { id: `${tag}-1`, equipmentId, kind: 'signal', pointId: `${equipmentId}.di01`, channel: 'DI-01', level: 1, edge: 'rising', ts: baseTs, quality: 'good', source: 'SIMULATION' },
+          { id: `${tag}-2`, equipmentId, kind: 'signal', pointId: `${equipmentId}.di02`, channel: 'DI-02', level: 1, edge: 'rising', ts: baseTs + 300, quality: 'good', source: 'SIMULATION' },
+          { id: `${tag}-3`, equipmentId, kind: 'signal', pointId: `${equipmentId}.di01`, channel: 'DI-01', level: 0, edge: 'falling', ts: baseTs + 1_200, quality: 'good', source: 'SIMULATION' },
+          { id: `${tag}-4`, equipmentId, kind: 'signal', pointId: `${equipmentId}.di02`, channel: 'DI-02', level: 0, edge: 'falling', ts: baseTs + 1_400, quality: 'good', source: 'SIMULATION' },
+        ],
+      }),
+    })
+  try {
+    const R = Date.now() - 120_000
+    // ① 先发布 v1（平台外准备，保证 API 启动时可从库恢复）
+    const prepareRuntime = makeRuntime()
+    prepareRuntime.clock.value = R
+    const prepareRelease = new ConfigReleaseService(prepareRuntime.controller, { identity })
+    const v1 = await draftApprove(db, { plant: withRuleVersion(loadPlant(), 'PRESS-RULE-R2-v1', 'v1'), from: R - 10_000, submitAt: R - 20_000, approveAt: R - 15_000, release: prepareRelease })
+    const v1Activated = await prepareRelease.activate(db, {
+      token: approver,
+      at: R - 5_000,
+      configVersionId: v1.configVersionId,
+      expectedContentDigest: v1.contentDigest,
+      expectedActiveConfigVersionId: null,
+    })
+    assertEq(v1Activated.code, null, `v1 发布：${v1Activated.code}`)
+
+    child = spawn(process.execPath, ['--import', 'tsx', 'server/src/api/index.ts'], {
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        PORT: String(base),
+        INGEST_TOKEN: 'w2r2',
+        P002_DB: dbPath,
+        FORGEPULSE_ALLOW_TEST_SUBJECTS: '1',
+        PLANT_CONFIG: undefined as unknown as string,
+        DATABASE_URL: undefined as unknown as string,
+      } as NodeJS.ProcessEnv,
+    })
+    let output = ''
+    child.stdout?.on('data', (chunk: Buffer) => (output += String(chunk)))
+    child.stderr?.on('data', (chunk: Buffer) => (output += String(chunk)))
+    await waitFor(() => /API 已启动/.test(output), 40_000, 'API 启动')
+
+    // ② v1 运行中摄入 → 周期归属 v1
+    const t1 = Date.now() - 40_000
+    const ingest1 = await ingestOn('press01', 'r2-before-1', t1 + 5_000, 'r2a', t1)
+    assertEq(ingest1.status, 200, `v1 摄入：${JSON.stringify(ingest1.body).slice(0, 160)}`)
+    await waitFor(async () => {
+      const rows = await db.all<{ c: number }>("SELECT COUNT(*) AS c FROM cycle_record WHERE rule_version = 'PRESS-RULE-R2-v1'")
+      return Number(rows[0]?.c ?? 0) > 0
+    }, 20_000, 'v1 周期派生')
+    const v1Cycles = Number((await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM cycle_record WHERE rule_version = 'PRESS-RULE-R2-v1'"))?.c ?? 0)
+    assert(v1Cycles > 0, `v1 周期必须存在（实际 ${v1Cycles}）`)
+
+    // ③ 通过真实 HTTP 登记未来 v2（起点 = 现在 + 8s）
+    const versions = await httpJson(`${api}/api/v1/config/versions`, { headers: { authorization: `Bearer ${reader}` } })
+    const activeV1 = (versions.body.data as { versions: { configVersionId: string; status: string }[] }).versions.find((entry) => entry.status === 'active')
+    assertEq(activeV1?.configVersionId, v1.configVersionId, 'HTTP 版本列表应显示 v1 生效')
+    const v2Plant = withRuleVersion(loadPlant(), 'PRESS-RULE-R2-v2', 'v2')
+    const draft2 = await httpJson(`${api}/api/v1/config/drafts`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${submitter}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ config: v2Plant, note: 'W2-R02 v2', baseActiveConfigVersionId: v1.configVersionId }),
+    })
+    assertEq(draft2.status, 201, `v2 草稿：${draft2.status} ${JSON.stringify(draft2.body).slice(0, 200)}`)
+    const v2Id = String((draft2.body.data as { configVersionId: string }).configVersionId)
+    const v2Digest = String((draft2.body.data as { contentDigest: string }).contentDigest)
+    const dueFrom = Date.now() + 12_000
+    const approve2 = await httpJson(`${api}/api/v1/config/versions/${encodeURIComponent(v2Id)}/approve`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${approver}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ expectedContentDigest: v2Digest, effectiveFromMs: dueFrom, effectiveToMs: null }),
+    })
+    assertEq(approve2.status, 200, `v2 审批：${approve2.status} ${JSON.stringify(approve2.body).slice(0, 200)}`)
+    const activate2 = await httpJson(`${api}/api/v1/config/versions/${encodeURIComponent(v2Id)}/activate`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${approver}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ expectedContentDigest: v2Digest, expectedActiveConfigVersionId: v1.configVersionId }),
+    })
+    assertEq(activate2.status, 200, `v2 计划登记：${activate2.status} ${JSON.stringify(activate2.body).slice(0, 200)}`)
+    const plannedRuntime = (activate2.body.data as { runtime: { status: string } }).runtime
+    assertEq(plannedRuntime.status, 'PENDING_EFFECTIVE', '登记后应为待生效（运行态未切换）')
+
+    // ④ 生效前继续摄入 → 仍归属 v1（检查新增周期的时间窗口）
+    const t2 = Date.now() - 1_000
+    const ingest2 = await ingestOn('press03', 'r2-before-2', t2 + 3_000, 'r2b', t2)
+    assertEq(ingest2.status, 200, `生效前摄入：${JSON.stringify(ingest2.body).slice(0, 160)}`)
+    const preDue = await db.all<{ rule_version: string; c: number }>(
+      'SELECT rule_version, COUNT(*) AS c FROM cycle_record GROUP BY rule_version ORDER BY rule_version',
+    )
+    assert(!preDue.some((row) => row.rule_version === 'PRESS-RULE-R2-v2'), `生效前不得出现 v2 周期（${JSON.stringify(preDue)}）`)
+    const describedBefore = await httpJson(`${api}/api/v1/config/runtime`, { headers: { authorization: `Bearer ${reader}` } })
+    const stateBefore = (describedBefore.body.data as { runtime: Record<string, unknown> }).runtime
+    assertEq(stateBefore.configVersionId, v1.configVersionId, '生效前运行配置=v1')
+    assertEq((stateBefore.pendingPlan as { configVersionId?: string } | null)?.configVersionId, v2Id, '生效前待执行计划=v2')
+
+    // ⑤ 不重启，等待定时触发（同进程内 onDue → 正式运行宿主）
+    await new Promise((r) => setTimeout(r, Math.max(0, dueFrom - Date.now()) + 3_000))
+    await waitFor(async () => {
+      const described = await httpJson(`${api}/api/v1/config/runtime`, { headers: { authorization: `Bearer ${reader}` } })
+      const state = (described.body.data as { runtime: Record<string, unknown> }).runtime
+      return state.configVersionId === v2Id
+    }, 30_000, `定时到期后运行配置切换为 v2（API 输出尾部：${output.slice(-600)}）`)
+
+    const describedAfter = await httpJson(`${api}/api/v1/config/runtime`, { headers: { authorization: `Bearer ${reader}` } })
+    const stateAfter = (describedAfter.body.data as { runtime: Record<string, unknown> }).runtime
+    assertEq(stateAfter.configVersionId, v2Id, '到期后运行配置=v2')
+    assertEq(stateAfter.pendingPlan, null, '到期后无残留计划')
+    assertEq(stateAfter.failure, null, '到期成功不得留下失败诊断')
+    const pressRules = (stateAfter.ruleVersions as { equipmentId: string; ruleVersion: string }[]).filter((entry) => entry.equipmentId.startsWith('press'))
+    assert(pressRules.every((entry) => entry.ruleVersion === 'PRESS-RULE-R2-v2'), `运行内核规则必须为 v2（${JSON.stringify(pressRules)}）`)
+    assertEq((stateAfter.collector as { status: string }).status, 'RELOAD_REQUIRED', 'Collector 仍必须报告 RELOAD_REQUIRED')
+
+    // 数据库侧一致性
+    const dbRows = await db.all<{ config_version_id: string; status: string }>(
+      "SELECT config_version_id, status FROM config_version WHERE kind = 'plant' ORDER BY effective_from_ms",
+    )
+    const v1Row = dbRows.find((row) => row.config_version_id === v1.configVersionId)
+    const v2Row = dbRows.find((row) => row.config_version_id === v2Id)
+    assertEq(v2Row?.status, 'active', '数据库：v2 active')
+    assertEq(v1Row?.status, 'archived', '数据库：v1 archived')
+    const projected = await db.all<{ rule_version: string }>("SELECT rule_version FROM rule_definition WHERE rule_version LIKE 'PRESS-RULE-R2%' ORDER BY rule_version")
+    assert(projected.some((row) => row.rule_version === 'PRESS-RULE-R2-v2'), `数据库投影必须含 v2 规则（${JSON.stringify(projected)}）`)
+
+    // ⑥ 到期后再次真实摄入（全新设备 press02）→ 新周期必须归属 v2
+    // 注意：事件时间必须早于接收时刻（未来时间戳不会参与派生）
+    const t3 = Date.now() - 5_000
+    const ingest3 = await ingestOn('press02', 'r2-after', Date.now(), 'r2c', t3)
+    assertEq(ingest3.status, 200, `到期后摄入：${JSON.stringify(ingest3.body).slice(0, 160)}`)
+    await waitFor(async () => {
+      const rows = await db.all<{ c: number }>(
+        "SELECT COUNT(*) AS c FROM cycle_record WHERE equipment_id = 'press02' AND rule_version = 'PRESS-RULE-R2-v2'",
+      )
+      return Number(rows[0]?.c ?? 0) > 0
+    }, 25_000, 'press02 按 v2 派生周期')
+    const newCycles = await db.all<{ rule_version: string; c: number }>(
+      "SELECT rule_version, COUNT(*) AS c FROM cycle_record WHERE equipment_id = 'press02' GROUP BY rule_version",
+    )
+    assertEq(newCycles.length, 1, `press02 只应有一个规则版本（${JSON.stringify(newCycles)}）`)
+    assertEq(newCycles[0].rule_version, 'PRESS-RULE-R2-v2', `到期后新周期必须归属 v2（${JSON.stringify(newCycles)}）`)
+    const press02Rows = await db.all<{ started_at_ms: number }>("SELECT started_at_ms FROM cycle_record WHERE equipment_id = 'press02'")
+    assert(
+      press02Rows.every((row) => Number(row.started_at_ms) >= t3 - 1_000),
+      `press02 周期必须落在到期后的动作窗口（t3=${t3}，实际 ${JSON.stringify(press02Rows)}）`,
+    )
+    // 到期后同一设备（press01）再次动作：允许派生数量为 0，但出现的新周期不得是 v1
+    const t4 = Date.now() - 1_000
+    const ingest4 = await ingestOn('press01', 'r2-after-2', Date.now() + 2_000, 'r2d', t4)
+    assertEq(ingest4.status, 200, `到期后 press01 摄入：${JSON.stringify(ingest4.body).slice(0, 160)}`)
+    const press01Late = await db.all<{ rule_version: string; started_at_ms: number }>(
+      'SELECT rule_version, started_at_ms FROM cycle_record WHERE equipment_id = ? AND started_at_ms >= ?',
+      ['press01', t3 - 1_000],
+    )
+    assert(
+      press01Late.every((row) => row.rule_version === 'PRESS-RULE-R2-v2'),
+      `到期后 press01 的新周期不得是 v1（${JSON.stringify(press01Late)}）`,
+    )
+
+
+    // ⑦ 旧定时器不得覆盖更新的计划：再登记 v3（更晚），运行仍为 v2 且 v3 处于等待
+    const v3Plant = withRuleVersion(loadPlant(), 'PRESS-RULE-R2-v3', 'v3')
+    const draft3 = await httpJson(`${api}/api/v1/config/drafts`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${submitter}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ config: v3Plant, note: 'W2-R02 v3', baseActiveConfigVersionId: v2Id }),
+    })
+    assertEq(draft3.status, 201, `v3 草稿：${draft3.status}`)
+    const v3Id = String((draft3.body.data as { configVersionId: string }).configVersionId)
+    const v3Digest = String((draft3.body.data as { contentDigest: string }).contentDigest)
+    const approve3 = await httpJson(`${api}/api/v1/config/versions/${encodeURIComponent(v3Id)}/approve`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${approver}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ expectedContentDigest: v3Digest, effectiveFromMs: Date.now() + 3_600_000, effectiveToMs: null }),
+    })
+    assertEq(approve3.status, 200, `v3 审批：${approve3.status}`)
+    const activate3 = await httpJson(`${api}/api/v1/config/versions/${encodeURIComponent(v3Id)}/activate`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${approver}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ expectedContentDigest: v3Digest, expectedActiveConfigVersionId: v2Id }),
+    })
+    assertEq(activate3.status, 200, `v3 计划登记：${activate3.status} ${JSON.stringify(activate3.body).slice(0, 160)}`)
+    // 已执行过的 v2 定时器不得因再次触发而回退（重复调用到期执行路径无副作用）
+    const describedFinal = await httpJson(`${api}/api/v1/config/runtime`, { headers: { authorization: `Bearer ${reader}` } })
+    const stateFinal = (describedFinal.body.data as { runtime: Record<string, unknown> }).runtime
+    assertEq(stateFinal.configVersionId, v2Id, '登记更晚计划后运行版本仍为 v2（不回退）')
+    assertEq((stateFinal.pendingPlan as { configVersionId?: string } | null)?.configVersionId, v3Id, '待执行计划应更新为 v3')
+    const v2StillActive = await db.get<{ status: string }>('SELECT status FROM config_version WHERE config_version_id = ?', [v2Id])
+    assertEq(v2StillActive?.status, 'active', '数据库：v2 仍 active')
+    return `同一 API 进程：v1 运行期摄入→v1 周期；HTTP 登记 v2（起点 +8s）→ 生效前摄入仍 v1；不重启等待到期 → 运行配置/内核规则/DB 投影均切到 v2、collector=RELOAD_REQUIRED、无失败诊断；到期后真实摄入的新周期（started_at_ms>=${t3 - 1_000}）全部 rule_version=v2；再登记 v3 后运行仍为 v2 且 v3 待执行`
+  } finally {
+    if (child) {
+      child.kill('SIGTERM')
+      await new Promise((r) => setTimeout(r, 500))
+    }
+    await db.close()
+    rmSync(dbPath, { force: true })
+    rmSync(`${dbPath}-wal`, { force: true })
+    rmSync(`${dbPath}-shm`, { force: true })
+  }
+})
+
+await scenario('E', 'W2R1-10', '运行态应用失败：不得报告 APPLIED，保留诊断并可恢复（W2-R02 §2）', async () => {
+  const details: string[] = []
+  for (const db of [pgDb, liteDb] as const) {
+    await resetDb(db)
+    await seedIdentity(db)
+    // 先发布 v1（正常宿主）
+    const okRuntime = makeRuntime()
+    const okRelease = new ConfigReleaseService(okRuntime.controller, { identity })
+    const base = await activateNow(db, withRuleVersion(loadPlant(), 'PRESS-RULE-R2-v1', 'v1'), { from: T - 10_000, at: T - 5_000, release: okRelease })
+    const future = await draftApprove(db, { plant: withRuleVersion(loadPlant(), 'PRESS-RULE-R2-v2', 'v2'), from: T + 30_000, release: okRelease })
+    // 再登记计划，但到期执行时用一个"内存应用必然失败"的宿主
+    const failingRuntime = makeRuntime()
+    failingRuntime.clock.value = T + 1_000
+    const failingSink = {
+      async apply() {
+        return {
+          status: 'FAILED' as const,
+          source: 'CONFIG_VERSION' as const,
+          configVersionId: null,
+          message: '注入：内存运行配置应用失败',
+          collector: { status: 'NOT_APPLICABLE' as const },
+        }
+      },
+      registerPlan: () => undefined,
+      markApplyFailure: (code: string, detail: string) => failingRuntime.controller.markApplyFailure(code, detail),
+      describeOutcome: () => failingRuntime.controller.describeOutcome(),
+      describe: () => failingRuntime.controller.describe(),
+    }
+    const failingRelease = new ConfigReleaseService(failingSink, { identity })
+    const planned = await failingRelease.activate(db, {
+      token: tokens.get(APPROVER) as string,
+      at: T + 1_000,
+      configVersionId: future.configVersionId,
+      expectedContentDigest: future.contentDigest,
+      expectedActiveConfigVersionId: base.configVersionId,
+    })
+    assertEq(planned.code, null, `${db.dialect}: 计划登记`)
+    failingRuntime.clock.value = T + 30_000
+    const due = await failingRelease.applyDuePlans(db, { at: T + 30_000, trigger: 'TIMER' })
+    assertEq(due.applied.length, 1, `${db.dialect}: 数据库侧执行成功（DB 已切换）`)
+    const appliedOutcome = await failingRelease.getVersion(db, future.configVersionId)
+    assertEq(appliedOutcome?.status, 'active', `${db.dialect}: 数据库状态 active（真实）`)
+    // 关键：运行态不得被报告为 APPLIED
+    const described = failingRuntime.controller.describe()
+    assertEq(described.failure?.code, 'CONFIG_RUNTIME_APPLY_FAILED', `${db.dialect}: 必须留下运行态失败诊断（${JSON.stringify(described.failure)}）`)
+    assert(described.configVersionId !== future.configVersionId, `${db.dialect}: 不得把未装入的版本报告为运行版本`)
+    assertEq(failingRuntime.swaps.length, 0, `${db.dialect}: 内存未交换（不虚报）`)
+    // 判定实现本身：内存未指向该版本 → 必须判定 FAILED（不得只看数据库 active）
+    const outcomeWhenNotApplied = describeDueOutcome({
+      appliedConfigVersionId: future.configVersionId,
+      appliedVersion: 'v2',
+      state: failingRuntime.controller.describe(),
+    })
+    assertEq(outcomeWhenNotApplied.status, 'FAILED', `${db.dialect}: 判定必须为 FAILED（不得只凭数据库状态）`)
+    const outcomeWhenApplied = describeDueOutcome({
+      appliedConfigVersionId: 'cv-x',
+      appliedVersion: 'x',
+      state: { ...failingRuntime.controller.describe(), configVersionId: 'cv-x', failure: null },
+    })
+    assertEq(outcomeWhenApplied.status, 'APPLIED', `${db.dialect}: 内存确实指向该版本时判定 APPLIED`)
+    details.push(`${db.dialect}:DB active + 运行态 FAILED 诊断 + 判定函数双向`)
+  }
+  return `双方言：数据库执行成功（active）但内存应用失败 → 运行态保留 CONFIG_RUNTIME_APPLY_FAILED 诊断、未交换内存、不报告 APPLIED（恢复路径：重启由启动恢复重新装载该版本）（${details.join(' / ')}）`
 })
 
 /* ================================================================== */
