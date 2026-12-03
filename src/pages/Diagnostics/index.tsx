@@ -29,27 +29,31 @@ const INTERFACES = [
 export function DiagnosticsPage() {
   const snapshot = useSnapshot()
   const demo = useAppStore((s) => s.demo)
+  /** Live 模式无演示控制器：Mock 专属操作一律不渲染、不调用 */
+  const canDemo = demo !== null
   const now = useNow(500)
 
-  const [selectedId, setSelectedId] = useState(snapshot.equipment[0].config.id)
+  // 零设备/异步加载/已选设备被移除：一律安全退化（不发散到首元素空引用）
+  const [selectedId, setSelectedId] = useState<string>(() => snapshot.equipment[0]?.config.id ?? '')
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editingName, setEditingName] = useState('')
   const [newChannel, setNewChannel] = useState('')
   const [newName, setNewName] = useState('')
   const [message, setMessage] = useState<{ text: string; tone: 'ok' | 'warn' } | null>(null)
 
-  const runtime = snapshot.equipment.find((e) => e.config.id === selectedId) ?? snapshot.equipment[0]
+  const runtime = snapshot.equipment.find((e) => e.config.id === selectedId) ?? snapshot.equipment[0] ?? null
 
+  const runtimeId = runtime?.config.id ?? ''
   const signalEvents = useMemo(
-    () => [...filterEvents(snapshot.events, { equipmentIds: [runtime.config.id], kinds: ['signal'], limit: 60 })].reverse(),
-    [snapshot, runtime.config.id],
+    () => (runtimeId === '' ? [] : [...filterEvents(snapshot.events, { equipmentIds: [runtimeId], kinds: ['signal'], limit: 60 })].reverse()),
+    [snapshot, runtimeId],
   )
   const commEvents = useMemo(
-    () => [...filterEvents(snapshot.events, { equipmentIds: [runtime.config.id], kinds: ['comm'], limit: 30 })].reverse(),
-    [snapshot, runtime.config.id],
+    () => (runtimeId === '' ? [] : [...filterEvents(snapshot.events, { equipmentIds: [runtimeId], kinds: ['comm'], limit: 30 })].reverse()),
+    [snapshot, runtimeId],
   )
 
-  const pointName = (id: string) => runtime.points.find((p) => p.id === id)?.name ?? id
+  const pointName = (id: string) => runtime?.points.find((p) => p.id === id)?.name ?? id
 
   const notify = (text: string, tone: 'ok' | 'warn' = 'ok') => {
     setMessage({ text, tone })
@@ -68,6 +72,7 @@ export function DiagnosticsPage() {
       notify('点位名称不能为空', 'warn')
       return
     }
+    if (!demo) return
     demo.renamePoint(runtime.config.id, editingId, next)
     notify(`点位名称已更新为「${next}」（仅演示配置）`)
     setEditingId(null)
@@ -79,6 +84,7 @@ export function DiagnosticsPage() {
       notify(`通道 ${channel} 已存在，请更换通道号`, 'warn')
       return
     }
+    if (!demo) return
     demo.addPoint(runtime.config.id, { channel, name: newName })
     notify(`已新增模拟采集点 ${channel}，仅存在于演示配置`)
     setNewChannel('')
@@ -87,11 +93,29 @@ export function DiagnosticsPage() {
 
   const online = snapshot.equipment.filter((e) => e.state.commStatus !== 'offline').length
 
+  // 零设备（API 离线 / 空清单 / 异步加载中）→ 明确空状态，不进入依赖 runtime 的渲染
+  if (runtime === null) {
+    return (
+      <div className="space-y-4">
+        <PageHeader title="采集诊断与点位配置" description="当前没有可用设备：请检查正式后端 /api/v1 与 Collector 状态。" />
+        <div className="panel p-6">
+          <Empty>暂无设备数据（OFFLINE / 空清单）。无需刷新页面：后端恢复后会自动重新接入。</Empty>
+        </div>
+        <DeliveryDiagnosticsPanel equipmentIds={[]} />
+        <ConfigRuntimeStatus />
+      </div>
+    )
+  }
+
   return (
     <div className="space-y-4">
       <PageHeader
         title="采集诊断与点位配置"
-        description="查看 Modbus TCP 通道、轮询参数、点位映射与信号变化，并在演示配置中新增 / 重命名采集点。"
+        description={
+        canDemo
+          ? '查看 Modbus TCP 通道、轮询参数、点位映射与信号变化，并在演示配置中新增 / 重命名采集点。'
+          : '查看 Modbus TCP 通道、轮询参数、点位映射与信号变化；点位修改请在配置工作台完成（Live 模式不提供演示操作）。'
+      }
         badge={<Badge tone="warn" dot>演示配置</Badge>}
         right={
           <div className="flex items-center gap-2">
@@ -206,13 +230,15 @@ export function DiagnosticsPage() {
                     </td>
                     <td className="table-cell">
                       <div className="flex gap-1">
-                        <button
-                          type="button"
-                          className="btn h-[24px] !px-1.5 text-[10px]"
-                          onClick={() => demo.setComm(rt.config.id, offline ? 'online' : 'offline')}
-                        >
-                          {offline ? '恢复' : '模拟中断'}
-                        </button>
+                        {canDemo ? (
+                          <button
+                            type="button"
+                            className="btn h-[24px] !px-1.5 text-[10px]"
+                            onClick={() => demo?.setComm(rt.config.id, offline ? 'online' : 'offline')}
+                          >
+                            {offline ? '恢复' : '模拟中断'}
+                          </button>
+                        ) : null}
                         <button type="button" className="btn h-[24px] !px-1.5 text-[10px]" onClick={() => setSelectedId(rt.config.id)}>
                           配置
                         </button>
@@ -234,18 +260,20 @@ export function DiagnosticsPage() {
             right={
               <div className="flex items-center gap-2">
                 <Badge tone="muted">{runtime.points.length} 路</Badge>
-                <button
-                  type="button"
-                  data-testid="restore-points"
-                  className="btn h-[26px] text-[11px]"
-                  onClick={() => {
-                    demo.restorePoints(runtime.config.id)
-                    notify('已恢复该设备的默认定点配置')
-                  }}
-                >
-                  <Icon name="refresh" size={11} />
-                  恢复默认
-                </button>
+                {canDemo ? (
+                  <button
+                    type="button"
+                    data-testid="restore-points"
+                    className="btn h-[26px] text-[11px]"
+                    onClick={() => {
+                      demo?.restorePoints(runtime.config.id)
+                      notify('已恢复该设备的默认定点配置')
+                    }}
+                  >
+                    <Icon name="refresh" size={11} />
+                    恢复默认
+                  </button>
+                ) : null}
               </div>
             }
             noBodyPad
@@ -320,22 +348,26 @@ export function DiagnosticsPage() {
                         </td>
                         <td className="table-cell">
                           <div className="flex gap-1">
-                            <button type="button" className="btn h-[24px] w-[24px] !px-0" title="重命名" onClick={() => startEdit(p)}>
-                              <Icon name="edit" size={11} />
-                            </button>
-                            {p.simulated && (
-                              <button
-                                type="button"
-                                className="btn h-[24px] w-[24px] !px-0 hover:border-red-500/40 hover:text-red-300"
-                                title="删除演示点位"
-                                onClick={() => {
-                                  demo.removePoint(runtime.config.id, p.id)
-                                  notify(`已删除模拟点位 ${p.channel}`)
-                                }}
-                              >
-                                <Icon name="trash" size={11} />
-                              </button>
-                            )}
+                            {canDemo ? (
+                              <>
+                                <button type="button" className="btn h-[24px] w-[24px] !px-0" title="重命名" onClick={() => startEdit(p)}>
+                                  <Icon name="edit" size={11} />
+                                </button>
+                                {p.simulated && (
+                                  <button
+                                    type="button"
+                                    className="btn h-[24px] w-[24px] !px-0 hover:border-red-500/40 hover:text-red-300"
+                                    title="删除演示点位"
+                                    onClick={() => {
+                                      demo?.removePoint(runtime.config.id, p.id)
+                                      notify(`已删除模拟点位 ${p.channel}`)
+                                    }}
+                                  >
+                                    <Icon name="trash" size={11} />
+                                  </button>
+                                )}
+                              </>
+                            ) : null}
                           </div>
                         </td>
                       </tr>
@@ -367,10 +399,12 @@ export function DiagnosticsPage() {
                   onKeyDown={(e) => e.key === 'Enter' && addPoint()}
                 />
               </div>
-              <button type="button" data-testid="add-point" className="btn btn-primary h-8" onClick={addPoint}>
-                <Icon name="plus" size={12} />
-                新增模拟点位
-              </button>
+              {canDemo ? (
+                <button type="button" data-testid="add-point" className="btn btn-primary h-8" onClick={addPoint}>
+                  <Icon name="plus" size={12} />
+                  新增模拟点位
+                </button>
+              ) : null}
               <span className="text-[10px] text-muted">
                 新增点位仅用于演示配置验证，不会产生真实信号，也不会影响其他设备。
               </span>

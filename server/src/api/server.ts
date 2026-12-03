@@ -730,6 +730,15 @@ export function createApiServer(opts: ApiServerOptions) {
     const traceId = String(req.headers['x-trace-id'] ?? '') || requestId
     res.setHeader('x-request-id', requestId)
     res.setHeader('x-trace-id', traceId)
+    /**
+     * P011 W3-R01：Dashboard（Vite dev / 独立静态站点）与 API 不同源时必须可读。
+     * 只读业务数据 + Bearer 鉴权；不使用 cookie 凭证模式，因此 `*` 不构成凭证泄露。
+     */
+    if (!res.hasHeader('access-control-allow-origin')) {
+      res.setHeader('access-control-allow-origin', '*')
+      res.setHeader('access-control-allow-headers', 'authorization, content-type, x-request-id, x-trace-id, last-event-id')
+      res.setHeader('access-control-expose-headers', 'x-request-id, x-trace-id')
+    }
     const startedAt = Date.now()
     const url = new URL(req.url ?? '/', 'http://localhost')
     void runWithContext({ requestId, traceId }, () => handleRequest(req, res)).finally(() => {

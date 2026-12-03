@@ -50,6 +50,12 @@ export interface LiveProviderState {
 const POLL_INTERVAL_MS = 2_000
 const CYCLE_REFRESH_MS = 5_000
 const EVENT_BUFFER_LIMIT = 4_000
+/** 首次连接/设备清单获取的有界重试（指数退避，上限 30s） */
+const RETRY_BASE_MS = 1_000
+const RETRY_MAX_MS = 30_000
+/** SSE 断线重连（指数退避，上限 15s） */
+const STREAM_RETRY_BASE_MS = 1_000
+const STREAM_RETRY_MAX_MS = 15_000
 
 /** 把后端 CycleDto 映射为前端 CycleRecord（仅字段映射，不参与计算） */
 function toCycleRecord(dto: CycleDto, seq: number): CycleRecord {
@@ -109,8 +115,8 @@ function toRuleConfig(dto: EquipmentDto): RuleConfig {
       arcPointId: startPointId,
       arcStartEdge: 'rising',
       arcEndEdge: 'falling',
-      arcOnMinMs: 200,
-      arcOnMaxMs: 5_000,
+      minArcMs: 200,
+      maxArcMs: 5_000,
       staleSignalMs: 45_000,
       debounceMs: 40,
       verified: false,
@@ -177,6 +183,12 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
   private listeners = new Set<() => void>()
   private timers: ReturnType<typeof setInterval>[] = []
   private stream: StreamHandle | null = null
+  private retryTimer: ReturnType<typeof setTimeout> | null = null
+  private streamRetryTimer: ReturnType<typeof setTimeout> | null = null
+  private bootstrapAttempts = 0
+  private streamAttempts = 0
+  private stopped = false
+  private lastEventId: string | null = null
   private startedAt = Date.now()
   private revision = 0
   /** 预留：业务查询（需认证）由页面通过 liveApi 携带 token；Provider 只做只读采集面 */
@@ -207,6 +219,7 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
 
   start(): void {
     if (this.timers.length > 0) return
+    this.stopped = false
     void this.bootstrap()
     this.timers.push(setInterval(() => void this.refreshStates(), POLL_INTERVAL_MS))
     this.timers.push(setInterval(() => void this.refreshCycles(), CYCLE_REFRESH_MS))
@@ -214,11 +227,17 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
   }
 
   stop(): void {
+    this.stopped = true
     for (const timer of this.timers) clearInterval(timer)
     this.timers = []
+    if (this.retryTimer !== null) clearTimeout(this.retryTimer)
+    if (this.streamRetryTimer !== null) clearTimeout(this.streamRetryTimer)
+    this.retryTimer = null
+    this.streamRetryTimer = null
     this.stream?.close()
     this.stream = null
     this.sseConnected = false
+    this.listeners.clear()
   }
 
   subscribe(listener: () => void): () => void {
@@ -227,7 +246,16 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
   }
 
   getSnapshot(): ProviderSnapshot {
-    const runtime = this.configs.map((config) => this.toRuntime(config))
+    const runtime = this.configs
+      .map((config) => {
+        try {
+          return this.toRuntime(config)
+        } catch {
+          // 单台设备映射失败不得让整页白屏（其余设备照常展示）
+          return null
+        }
+      })
+      .filter((entry): entry is EquipmentRuntime => entry !== null)
     return {
       revision: this.revision,
       generatedAt: Date.now(),
@@ -300,17 +328,37 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
     this.notify()
   }
 
+  private scheduleBootstrapRetry(): void {
+    if (this.stopped) return
+    this.bootstrapAttempts += 1
+    const delay = Math.min(RETRY_BASE_MS * 2 ** (this.bootstrapAttempts - 1), RETRY_MAX_MS)
+    if (this.retryTimer !== null) clearTimeout(this.retryTimer)
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null
+      void this.bootstrap()
+    }, delay)
+    const timer = this.retryTimer as unknown as { unref?: () => void }
+    timer.unref?.()
+  }
+
   private async bootstrap(): Promise<void> {
+    if (this.stopped) return
     const health = await getHealth()
     if (!health.ok) {
       this.markFailure(health.error?.message ?? '无法读取正式后端健康状态', health.network)
+      this.scheduleBootstrapRetry()
       return
     }
     const equipment = await getEquipmentList()
     if (!equipment.ok || equipment.data === null) {
       this.markFailure(equipment.error?.message ?? '无法读取设备清单', equipment.network)
+      this.scheduleBootstrapRetry()
       return
     }
+    // 首次/恢复成功：复位重试与 SSE 退避，并重建实时通道（可能此前未连上）
+    this.bootstrapAttempts = 0
+    this.streamAttempts = 0
+    if (!this.sseConnected) this.openStream()
     this.configs = equipment.data.map((dto) => this.toConfig(dto))
     for (const dto of equipment.data) {
       this.points.set(dto.equipmentId, dto.points.map((point) => toPointConfig(point)))
@@ -329,6 +377,8 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
       kind: dto.kind,
       code: dto.code,
       name: dto.name,
+      shortName: dto.name,
+      description: `${dto.name}（正式 API 配置）`,
       line: dto.line,
       modbus: {
         host: dto.modbus.host,
@@ -342,7 +392,13 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
   }
 
   private async refreshStates(): Promise<void> {
-    if (this.configs.length === 0) return
+    if (this.configs.length === 0) {
+      // 首次 bootstrap 失败（离线/空清单）后：轮询周期内继续有界重试，恢复后无需刷新页面
+      if (this.retryTimer === null) {
+        await this.bootstrap()
+      }
+      return
+    }
     const at = Date.now()
     const results = await Promise.all(this.configs.map((config) => getEquipmentState(config.id, at)))
     const failed = results.filter((result) => !result.ok)
@@ -394,17 +450,26 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
   }
 
   private openStream(): void {
+    if (this.stopped) return
     this.stream?.close()
+    const knownIds = new Set(this.events.map((event) => event.id))
     this.stream = openEventStream({
+      ...(this.lastEventId === null ? {} : { since: this.lastEventId }),
       onEvent: (dto) => {
         const event = toEvent(dto)
-        if (this.events.some((existing) => existing.id === event.id)) return
+        // 断线重连可能重放事件：按 eventId 去重（不重复、不伪造）
+        if (knownIds.has(event.id)) return
+        knownIds.add(event.id)
+        this.lastEventId = event.id
         this.events = [...this.events, event].sort((a, b) => (a.observedAt ?? a.ts) - (b.observedAt ?? b.ts)).slice(-EVENT_BUFFER_LIMIT)
         this.notify()
       },
       onOpen: () => {
         this.sseConnected = true
+        this.streamAttempts = 0
         this.markSuccess()
+        // 断线期间的缺口：重新拉取一次事件（同 eventId 去重），不用 Mock/随机数据填补
+        void this.resyncEvents(knownIds)
         this.notify()
       },
       onError: (message) => {
@@ -412,8 +477,38 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
         this.lastError = message
         this.status = this.lastSuccessAt === null ? 'offline' : 'degraded'
         this.notify()
+        this.scheduleStreamReconnect()
       },
     })
+  }
+
+  /** SSE 断线重连（指数退避，上限 15s）；stop() 后不再重连 */
+  private scheduleStreamReconnect(): void {
+    if (this.stopped) return
+    this.streamAttempts += 1
+    const delay = Math.min(STREAM_RETRY_BASE_MS * 2 ** (this.streamAttempts - 1), STREAM_RETRY_MAX_MS)
+    if (this.streamRetryTimer !== null) clearTimeout(this.streamRetryTimer)
+    this.streamRetryTimer = setTimeout(() => {
+      this.streamRetryTimer = null
+      if (!this.stopped && !this.sseConnected) this.openStream()
+    }, delay)
+    ;(this.streamRetryTimer as unknown as { unref?: () => void }).unref?.()
+  }
+
+  /** 断线恢复后补齐事件（只追加未知 eventId；缺口不填造数据） */
+  private async resyncEvents(knownIds: Set<string>): Promise<void> {
+    const result = await getEvents({ limit: 1_000 })
+    if (!result.ok || result.data === null) return
+    const merged = [...this.events]
+    for (const dto of result.data) {
+      if (knownIds.has(dto.eventId)) continue
+      knownIds.add(dto.eventId)
+      merged.push(toEvent(dto))
+    }
+    this.events = merged.sort((a, b) => (a.observedAt ?? a.ts) - (b.observedAt ?? b.ts)).slice(-EVENT_BUFFER_LIMIT)
+    const latest = this.events.at(-1)
+    if (latest) this.lastEventId = latest.id
+    this.notify()
   }
 
   private toRuntime(config: EquipmentConfig): EquipmentRuntime {

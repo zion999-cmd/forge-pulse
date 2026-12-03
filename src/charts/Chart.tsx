@@ -51,7 +51,12 @@ export function Chart({ option, height = 240, className }: ChartProps) {
   }, [])
 
   useEffect(() => {
-    instance.current?.setOption(option, true)
+    // 图表选项来自后端数据；个别空/退化数据不应让整页崩溃（记录并降级展示）
+    try {
+      instance.current?.setOption(option, true)
+    } catch (err) {
+      console.warn('[chart] setOption failed（已降级，不影响页面其他区域）', err)
+    }
   }, [option])
 
   return <div ref={holder} className={className} style={{ height, width: '100%' }} />

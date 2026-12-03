@@ -72,7 +72,10 @@ export function HistoryPage() {
   const [tab, setTab] = useState<Tab>('events')
   const [page, setPage] = useState(0)
 
-  const windowStart = Math.min(...snapshot.equipment.map((e) => e.stats.windowStart))
+  const windowStart =
+    snapshot.equipment.length === 0
+      ? Date.now() - 3_600_000
+      : Math.min(...snapshot.equipment.map((e) => e.stats.windowStart))
   const anchor = snapshot.generatedAt
 
   const { from, to } = useMemo(() => {

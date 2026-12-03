@@ -1,10 +1,10 @@
 # P010 W5-C 验证记录（OEE 正式评价闭环）
 
-- 执行时间：2026-12-03T09:07:22.014Z
+- 执行时间：2026-12-03T16:30:02.454Z
 - 命令：`npm run verify:p010.c`
 - 结果：**17/17 通过，0 失败**
 - 范围：`server/src/business/metricEvaluation.ts`（`MetricEvaluationService` + `buildEvaluatedFactSet()` + `buildEvaluationIdentity()`）、`server/src/business/evaluationInputs.ts`（**R01**：策略/班次/缺口的权威来源加载与核验）、`server/src/api/business.ts`（OEE 三项能力，仅接受引用）、`server/src/api/index.ts`（生产装配）
-- 数据库：PG `forgepulse_test`（隔离 schema `c_iso_ac7cd0`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**；**无新增迁移**（013 的 `metric_evaluation`/`metric_evaluation_evidence` 已满足冻结契约）
+- 数据库：PG `forgepulse_test`（隔离 schema `c_iso_8a8ba6`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**；**无新增迁移**（013 的 `metric_evaluation`/`metric_evaluation_evidence` 已满足冻结契约）
 - 入口护栏：只读探测 current_database() → 严格 `forgepulse_test` → 才建 schema/迁移（探测 1、建 schema 1、迁移 2）
 
 ## W5-C-R01 输入可信性（权威来源）

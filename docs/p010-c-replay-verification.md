@@ -1,10 +1,10 @@
 # P010 W5-C Replay 验证记录（ORIGINAL 原始重放 / CURRENT 当前重评）
 
-- 执行时间：2026-12-03T09:08:22.680Z
+- 执行时间：2026-12-03T16:31:46.321Z
 - 命令：`npm run verify:p010.c-replay`
 - 结果：**11/11 通过，0 失败**
 - 范围：`server/src/business/metricReplay.ts`（`MetricReplayService`）、`server/src/business/metricEvaluation.ts`（`basisMode` / 重评审计）、`server/src/business/factRepository.ts`（`readRevision()` 按版本精确读取）、`server/src/api/business.ts`（replay / re-evaluate 能力）
-- 数据库：PG `forgepulse_test`（隔离 schema `cr_iso_988b5a`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**；**无新增迁移**
+- 数据库：PG `forgepulse_test`（隔离 schema `cr_iso_94284a`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**；**无新增迁移**
 - 入口护栏：只读探测 current_database() → 严格 `forgepulse_test` → 才建 schema/迁移（探测 1、建 schema 1、迁移 2）
 
 | 组 | 编号 | 内容 | 结果 | 说明 |

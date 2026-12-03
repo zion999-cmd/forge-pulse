@@ -26,7 +26,8 @@ export function DemoConsole() {
     return () => window.removeEventListener('keydown', onKey)
   }, [open, setOpen])
 
-  if (!open) return null
+  // Live 模式无演示控制器 / 未打开面板 → 不渲染任何 Mock 专属操作
+  if (!open || demo === null) return null
 
   return (
     <div className="fixed inset-0 z-50">
@@ -61,7 +62,7 @@ export function DemoConsole() {
                     key={s.id}
                     type="button"
                     data-testid={`scenario-${s.id}`}
-                    onClick={() => demo.setScenario(s.id)}
+                    onClick={() => demo?.setScenario(s.id)}
                     className={`rounded-lg border p-2.5 text-left transition ${
                       active ? toneRing[s.tone] : 'border-edge bg-base-800/60 hover:border-edge-strong'
                     }`}
@@ -102,7 +103,7 @@ export function DemoConsole() {
                       className="btn h-[26px] !px-2 text-[11px]"
                       disabled={offline || paused}
                       data-testid={`trigger-${rt.config.id}`}
-                      onClick={() => demo.triggerAction(rt.config.id)}
+                      onClick={() => demo?.triggerAction(rt.config.id)}
                     >
                       <Icon name="play" size={10} />
                       触发
@@ -139,7 +140,7 @@ export function DemoConsole() {
                             : 'border-edge text-muted hover:text-slate-300'
                         }`}
                         data-testid={`comm-online-${rt.config.id}`}
-                        onClick={() => demo.setComm(rt.config.id, 'online')}
+                        onClick={() => demo?.setComm(rt.config.id, 'online')}
                       >
                         正常
                       </button>
@@ -151,7 +152,7 @@ export function DemoConsole() {
                             : 'border-edge text-muted hover:text-slate-300'
                         }`}
                         data-testid={`comm-offline-${rt.config.id}`}
-                        onClick={() => demo.setComm(rt.config.id, 'offline')}
+                        onClick={() => demo?.setComm(rt.config.id, 'offline')}
                       >
                         中断
                       </button>
@@ -170,7 +171,7 @@ export function DemoConsole() {
                   key={rt.config.id}
                   type="button"
                   data-testid={`inject-${rt.config.id}`}
-                  onClick={() => demo.injectAnomaly(rt.config.id)}
+                  onClick={() => demo?.injectAnomaly(rt.config.id)}
                   className="flex w-full items-center justify-between rounded-lg border border-amber-500/20 bg-amber-500/[0.04] px-2.5 py-1.5 text-left transition hover:border-amber-500/40"
                 >
                   <span className="text-[11.5px] text-slate-300">
@@ -215,7 +216,7 @@ export function DemoConsole() {
             type="button"
             className="btn w-full border-red-500/30 bg-red-500/10 text-red-300 hover:bg-red-500/20"
             data-testid="reset-demo"
-            onClick={() => demo.resetDemo()}
+            onClick={() => demo?.resetDemo()}
           >
             <Icon name="refresh" size={13} />
             重置演示数据（重新生成 60 分钟历史）

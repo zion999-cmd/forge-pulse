@@ -3,6 +3,7 @@ import { useAppStore, useDemo, useLiveState, useProviderKind, useSnapshot } from
 import { Icon } from './Icon'
 import { Badge, Dot } from './ui'
 import { DemoConsole } from './DemoConsole'
+import { PageErrorBoundary } from './ErrorBoundary'
 import { useNow } from '../hooks/useNow'
 import { formatClockSpan, formatTime } from '../services/format'
 
@@ -72,9 +73,15 @@ export function AppShell() {
           </nav>
 
           <div className="ml-auto flex items-center gap-2.5">
-            <Badge tone="warn" dot className="px-2 py-1">
-              演示模式 · Mock 数据
-            </Badge>
+            {providerKind === 'mock' ? (
+              <Badge tone="warn" dot className="px-2 py-1">
+                演示模式 · Mock 数据
+              </Badge>
+            ) : (
+              <Badge tone="ok" dot className="px-2 py-1">
+                正式 API · 模拟设备输入 · 未经现场验证
+              </Badge>
+            )}
             <div className="hidden h-6 w-px bg-edge lg:block" />
             <div className="hidden items-center gap-2 lg:flex">
               <Dot tone={online === total ? 'ok' : online > 0 ? 'warn' : 'danger'} pulse />
@@ -83,14 +90,16 @@ export function AppShell() {
               </span>
             </div>
             <div className="mono hidden text-[12px] text-slate-300 xl:block">{formatTime(now)}</div>
-            <button
-              type="button"
-              className="btn btn-primary h-[30px]"
-              onClick={() => setDemoPanelOpen(true)}
-            >
-              <Icon name="play" size={12} />
-              演示控制
-            </button>
+            {providerKind === 'mock' && demo !== null ? (
+              <button
+                type="button"
+                className="btn btn-primary h-[30px]"
+                onClick={() => setDemoPanelOpen(true)}
+              >
+                <Icon name="play" size={12} />
+                演示控制
+              </button>
+            ) : null}
           </div>
         </div>
 
@@ -136,7 +145,9 @@ export function AppShell() {
         </div>
       ) : null}
       <main className="mx-auto w-full max-w-[1840px] flex-1 px-5 py-5">
-        <Outlet />
+        <PageErrorBoundary resetKey={location.pathname}>
+          <Outlet />
+        </PageErrorBoundary>
       </main>
 
       <footer className="mx-auto w-full max-w-[1840px] px-5 pb-4 pt-1">
@@ -149,9 +160,15 @@ export function AppShell() {
             <span className="h-2.5 w-px bg-edge" />
             <span>未接入真实 PLC / 采集模块</span>
             <span className="h-2.5 w-px bg-edge" />
-            <button type="button" className="text-slate-400 transition hover:text-slate-200" onClick={() => demo.resetDemo()}>
-              重置演示数据
-            </button>
+            {providerKind === 'mock' && demo !== null ? (
+              <button
+                type="button"
+                className="text-slate-400 transition hover:text-slate-200"
+                onClick={() => demo?.resetDemo()}
+              >
+                重置演示数据
+              </button>
+            ) : null}
           </span>
         </div>
       </footer>

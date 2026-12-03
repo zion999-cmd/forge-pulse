@@ -1,10 +1,10 @@
 # P010 W6 验证记录（AI-Ready 只读 Capability Foundation）
 
-- 执行时间：2026-12-03T09:07:34.396Z
+- 执行时间：2026-12-03T16:29:53.596Z
 - 命令：`npm run verify:p010.w6`
 - 结果：**12/12 通过，0 失败**
 - 范围：`server/src/capabilities/registry.ts`（能力目录 + Schema 校验）、`server/src/capabilities/gateway.ts`（统一调用 Gateway）、`server/src/api/business.ts`（`GET /api/v1/capabilities`、`POST /api/v1/capabilities/<id>:invoke`）、`server/src/api/index.ts`（生产装配）
-- 数据库：PG `forgepulse_test`（隔离 schema `w6_iso_1fb5d5`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**；**无新增迁移**
+- 数据库：PG `forgepulse_test`（隔离 schema `w6_iso_ce9490`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**；**无新增迁移**
 - 入口护栏：只读探测 current_database() → 严格 `forgepulse_test` → 才建 schema/迁移（探测 1、建 schema 1、迁移 2）
 
 ## 能力目录（四项只读能力）

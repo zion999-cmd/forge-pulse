@@ -188,7 +188,9 @@ export function Sparkline({
 
 export function Meter({ value, tone = 'info' }: { value: number; tone?: Tone }) {
   const t = TONE[tone]
-  const pct = Math.max(0, Math.min(1, value)) * 100
+  // 非有限值（NaN/Infinity）一律按 0 处理：避免把 NaN 写进 style 属性（React 会报错/页面异常）
+  const safe = Number.isFinite(value) ? value : 0
+  const pct = Math.max(0, Math.min(1, safe)) * 100
   return (
     <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/[0.06]">
       <div className={`h-full rounded-full ${t.solid} transition-[width] duration-500`} style={{ width: `${pct}%` }} />
