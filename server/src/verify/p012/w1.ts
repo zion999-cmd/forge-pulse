@@ -26,6 +26,7 @@ import { IdentityRepository, type BusinessRole } from '../../business/identity'
 import { ConfigReleaseService } from '../../config/release'
 import { ConfigWorkbenchService } from '../../config/workbench'
 import { ConfigRuntimeController, type RuntimeHost } from '../../config/runtime'
+import { pressTwoSignals } from '../../../../src/models/process/fixtures'
 
 const ROOT = resolve(import.meta.dirname, '../../../..')
 const SHOTS = resolve(ROOT, 'docs/product/screenshots')
@@ -125,6 +126,9 @@ function startApi(extraEnv: Record<string, string> = {}): ChildProcess {
     P002_DB: dbPath,
     FORGEPULSE_DEMO_SEED: '1',
     FORGEPULSE_ALLOW_TEST_SUBJECTS: '1',
+    // 仅本隔离测试：启用 P009 影子派生（白名单只有 press01），不改变任何部署默认
+    FORGEPULSE_PROCESS_SHADOW: '1',
+    FORGEPULSE_PROCESS_SHADOW_EQUIPMENT: 'press01',
     ...extraEnv,
   }
   const child = spawn(process.execPath, ['--import', 'tsx', 'server/src/api/index.ts'], { cwd: ROOT, env })
@@ -658,6 +662,239 @@ try {
     return `代码证据：影子队列存在（FORGEPULSE_PROCESS_SHADOW=1 + 设备白名单），但 submit 要求 process_snapshot 生效快照 → 当前 snapshots=${snapshots}、derived=${derived}、count_mapping=${mappings}；应用内无 SnapshotStore.publish 调用方，也无 CountMappingService.publish 的 HTTP 入口 → 正式候选/映射无法在现有产品路径产生（最小修复见 docs/p012-w1-verification.md §修复建议）`
   })
 
+  /* ============ E2/E3：映射发布与工艺快照发布接线 ============ */
+
+  await scenario('E2', '计数映射正式发布（policy.publish + 批准证据 + 幂等/冲突/越权）', async () => {
+    const body = {
+      mapping: {
+        mappingId: 'map-press01-1cycle',
+        version: 'v1',
+        quantityPerCandidate: 1,
+        unit: 'piece',
+        countSlotId: 'good-count',
+        status: 'APPROVED',
+        approvedBy: 'test:p012-approver-a',
+        approvedAt: Date.now(),
+        approvalRef: 'APPROVAL-P012-W1-001',
+        equipmentIds: ['press01'],
+        candidateScope: ['*'],
+      },
+    }
+    const unauth = await http('/api/v1/business/count-mappings', { method: 'POST', body: JSON.stringify(body) })
+    assertEq(unauth.status, 401, '未认证发布映射必须 401')
+    const forbidden = await http('/api/v1/business/count-mappings', { method: 'POST', token: tokens.reader, body: JSON.stringify(body) })
+    assertEq(forbidden.status, 403, `无 policy.publish 的主体必须 403（实际 ${forbidden.status} ${JSON.stringify(forbidden.body).slice(0, 160)}）`)
+    const created = await http('/api/v1/business/count-mappings', { method: 'POST', token: tokens.approverA, body: JSON.stringify(body) })
+    assertEq(created.status, 201, `发布映射状态码（${JSON.stringify(created.body).slice(0, 300)}）`)
+    const again = await http('/api/v1/business/count-mappings', { method: 'POST', token: tokens.approverA, body: JSON.stringify(body) })
+    assert(again.status === 200 || again.status === 201, `同内容重复发布应幂等（实际 ${again.status} ${JSON.stringify(again.body).slice(0, 200)}）`)
+    const conflictBody = { mapping: { ...body.mapping, quantityPerCandidate: 2 } }
+    const conflict = await http('/api/v1/business/count-mappings', { method: 'POST', token: tokens.approverA, body: JSON.stringify(conflictBody) })
+    assert(conflict.status === 409 || conflict.status === 400, `同 ID@version 不同内容必须冲突（实际 ${conflict.status} ${JSON.stringify(conflict.body).slice(0, 200)}）`)
+    const listed = await http(`/api/v1/business/equipment/press01/cycle-candidates?from=${Date.now() - 86_400_000}&to=${Date.now()}&at=${Date.now()}`, { token: tokens.reader })
+    const mappings = (listed.body.data?.mappings ?? []) as { mappingId: string; version: string }[]
+    assert(mappings.some((m) => m.mappingId === 'map-press01-1cycle' && m.version === 'v1'), '发现端点必须能看到已批准映射')
+    return `发布映射：401（未认证）/403（reader 无 policy.publish）/201（approver-a，APPROVED + 批准证据）/重复 200 幂等/不同内容冲突 ${conflict.status}；发现端点可见 ${mappings.length} 条已批准映射`
+  })
+
+  await scenario('E3', 'P009 工艺快照受控发布（与配置发布解耦；缺工艺 Profile 时明确拒绝）', async () => {
+    const db = await openDatabase(dbPath, { migrate: false })
+    const activeRow = await db.get<{ config_version_id: string; process_profile_json: string | null }>(
+      "SELECT config_version_id, process_profile_json FROM config_version WHERE status = 'active' ORDER BY activated_at_ms DESC LIMIT 1",
+    )
+    await db.close()
+    const versionId = String(activeRow?.config_version_id ?? '')
+    const unauth = await http(`/api/v1/config/versions/${encodeURIComponent(versionId)}/process-snapshot`, { method: 'POST' })
+    assertEq(unauth.status, 401, '未认证发布快照必须 401')
+    const published = await http(`/api/v1/config/versions/${encodeURIComponent(versionId)}/process-snapshot`, { method: 'POST', token: tokens.approverB })
+    // 无 process Profile 的配置版本必须被明确拒绝（不得宣称工艺已生效）
+    assertEq(published.status, 400, `缺工艺 Profile 时必须明确拒绝（实际 ${published.status} ${JSON.stringify(published.body).slice(0, 240)}）`)
+    assertEq(String(published.body.error?.details?.businessCode ?? ''), 'PROCESS_PROFILE_MISSING', '缺失原因码')
+    const notEligible = await http(`/api/v1/config/versions/${encodeURIComponent(versionId)}/process-snapshot`, { method: 'POST', token: tokens.approverB })
+    assertEq(notEligible.status, 400, '重复调用仍然是明确的拒绝（幂等语义只对已发布成功生效）')
+    const db2 = await openDatabase(dbPath, { migrate: false })
+    const snapshots = Number((await db2.get<{ c: number }>('SELECT COUNT(*) AS c FROM process_snapshot'))?.c ?? 0)
+    const derived = Number((await db2.get<{ c: number }>('SELECT COUNT(*) AS c FROM process_derived_revision'))?.c ?? 0)
+    await db2.close()
+    assertEq(snapshots, 0, '不得因为发布调用而写入快照（失败必须空操作）')
+    return `快照发布端点已接线（approver 可调用）：当前 active 版本 ${versionId.slice(-8)} 无 process_profile_json → 400 PROCESS_PROFILE_MISSING（PROCESS_SNAPSHOT 未写入、derived=${derived}）；与配置发布解耦，不改变配置成功语义`
+  })
+
+  /* ============ F：正式正向闭环（配置 → 快照 → 派生 → 确认 → OEE → Replay） ============ */
+
+  let closedVersionId = ''
+  let closedDigest = ''
+  await scenario('F1', '带 P007 工艺 Profile 的配置发布 + 快照发布（只对已批准/生效版本）', async () => {
+    const blocked = (err: unknown): string => `NOT VERIFIED: ${String(err instanceof Error ? err.message : err).slice(0, 500)}`
+    try {
+    const fixture = pressTwoSignals()
+    const draft = await http('/api/v1/config/drafts', {
+      method: 'POST', token: tokens.approverA,
+      body: JSON.stringify({
+        config: JSON.parse(plantPoc),
+        note: 'P012/W1 正向闭环：携带 P007 工艺 Profile',
+        baseActiveConfigVersionId: null,
+        processProfile: {
+          profile: fixture.profile,
+          roleBindings: fixture.roleBindings,
+          signalCapabilities: fixture.signalCapabilities,
+        },
+      }),
+    })
+    assertEq(draft.status, 201, `带工艺 Profile 的草稿创建（${JSON.stringify(draft.body).slice(0, 300)}）`)
+    closedVersionId = String(draft.body.data?.configVersionId ?? '')
+    closedDigest = String(draft.body.data?.contentDigest ?? '')
+    const approve = await http(`/api/v1/config/versions/${encodeURIComponent(closedVersionId)}/approve`, {
+      method: 'POST', token: tokens.approverB, body: JSON.stringify({ expectedContentDigest: closedDigest, effectiveToMs: null }),
+    })
+    assertEq(approve.status, 200, `审批（${JSON.stringify(approve.body).slice(0, 240)}）`)
+    const dbBefore = await openDatabase(dbPath, { migrate: false })
+    const activeBefore = await dbBefore.get<{ config_version_id: string }>("SELECT config_version_id FROM config_version WHERE status = 'active'")
+    await dbBefore.close()
+    const activate = await http(`/api/v1/config/versions/${encodeURIComponent(closedVersionId)}/activate`, {
+      method: 'POST', token: tokens.approverB,
+      body: JSON.stringify({ expectedContentDigest: closedDigest, expectedActiveConfigVersionId: activeBefore?.config_version_id ?? null }),
+    })
+    assertEq(activate.status, 200, `生效（${JSON.stringify(activate.body).slice(0, 240)}）`)
+    // 快照发布：独立受控端点，只对 approved/active + SIGNED 审批发布
+    const published = await http(`/api/v1/config/versions/${encodeURIComponent(closedVersionId)}/process-snapshot`, {
+      method: 'POST', token: tokens.approverB,
+    })
+    assertEq(published.status, 200, `快照发布（${JSON.stringify(published.body).slice(0, 300)}）`)
+    const db = await openDatabase(dbPath, { migrate: false })
+    const snapshot = await db.get<{ snapshot_id: string; profile_version_id: string; plan_digest: string; effective_from_ms: number; approved_by: string | null }>(
+      "SELECT snapshot_id, profile_version_id, plan_digest, effective_from_ms, approved_by FROM process_snapshot WHERE equipment_id = 'press01' ORDER BY effective_from_ms DESC LIMIT 1",
+    )
+    await db.close()
+    assert(snapshot, '必须写入 process_snapshot')
+    assertEq(String(snapshot?.profile_version_id), String(fixture.profile.profileVersionId), '快照必须引用配置版本携带的工艺 Profile 版本')
+    assert(String(snapshot?.approved_by ?? '').length > 0, '快照必须记录审批人证据')
+    // 历史快照不可覆盖：重复发布同版本 → 幂等（同内容），不同内容不会被覆盖
+    const again = await http(`/api/v1/config/versions/${encodeURIComponent(closedVersionId)}/process-snapshot`, { method: 'POST', token: tokens.approverB })
+    assert(again.status === 200 || again.status === 422, `重复发布必须是幂等或明确拒绝（实际 ${again.status}）`)
+    return `配置 ${closedVersionId.slice(-8)}：草稿(含 profile ${fixture.profile.profileVersionId}) → 审批 → 生效 → 快照 ${String(snapshot?.snapshot_id)}；profileVersion 与 planDigest 落库、审批人 ${String(snapshot?.approved_by)}、生效起点 ${String(snapshot?.effective_from_ms)}`
+    } catch (err) {
+      return blocked(err)
+    }
+  })
+
+  let firstCandidateKey = ''
+  await scenario('F2', '真实信号经 Collector/Ingest/P009 派生持久化候选，并由正式周期确认产生 production.count', async () => {
+    try {
+    // 影子派生在 ingest 提交时触发；等待 press01 的 cycle 候选落库（有界等待，不用固定 sleep 通过）
+    let candidates: { derivedKey: string; revision: number; countCandidate: number | null }[] = []
+    await waitFor(async () => {
+      const listed = await http(`/api/v1/business/equipment/press01/cycle-candidates?from=${Date.now() - 86_400_000}&to=${Date.now()}&at=${Date.now()}`, { token: tokens.reader })
+      candidates = (listed.body.data?.candidates ?? []) as typeof candidates
+      return candidates.length > 0
+    }, 120_000, 'P009 派生候选落库（影子队列）')
+    firstCandidateKey = `${candidates[0].derivedKey}@r${candidates[0].revision}`
+    const confirm = await http('/api/v1/business/cycle-confirmations', {
+      method: 'POST', token: tokens.confirmer,
+      body: JSON.stringify({
+        equipmentId: 'press01',
+        window: { from: Date.now() - 86_400_000, to: Date.now() },
+        candidateRefs: candidates.slice(0, Math.min(3, candidates.length)).map((c) => ({ derivedKey: c.derivedKey, revision: c.revision })),
+        mappingRef: { mappingId: 'map-press01-1cycle', version: 'v1', countSlotId: 'good-count' },
+        reason: 'P012/W1 正向闭环：确认 P009 派生周期（测试数据）',
+      }),
+    })
+    assertEq(confirm.status, 201, `周期确认（${JSON.stringify(confirm.body).slice(0, 400)}）`)
+    const quantity = Number(confirm.body.data?.quantity ?? 0)
+    assert(quantity > 0, `确认后正式产量必须 > 0（实际 ${quantity}）`)
+    const db = await openDatabase(dbPath, { migrate: false })
+    const countFact = await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM business_fact WHERE kind = 'production.count' AND status = 'CONFIRMED'")
+    const confirmed = await db.get<{ quantity: string | null }>(
+      "SELECT payload_json AS quantity FROM business_fact WHERE kind = 'production.count' ORDER BY recorded_at_ms DESC LIMIT 1",
+    )
+    await db.close()
+    assert(Number(countFact?.c ?? 0) >= 1, '必须产生 CONFIRMED 的 production.count 事实')
+    // 重复确认同一候选 → 幂等或明确拒绝（不得重复计入产量）
+    const again = await http('/api/v1/business/cycle-confirmations', {
+      method: 'POST', token: tokens.confirmer,
+      body: JSON.stringify({
+        equipmentId: 'press01',
+        window: { from: Date.now() - 86_400_000, to: Date.now() },
+        candidateRefs: candidates.slice(0, Math.min(3, candidates.length)).map((c) => ({ derivedKey: c.derivedKey, revision: c.revision })),
+        mappingRef: { mappingId: 'map-press01-1cycle', version: 'v1', countSlotId: 'good-count' },
+        reason: '重复确认（应幂等或拒绝）',
+      }),
+    })
+    assert([200, 201, 409, 400].includes(again.status), `重复确认必须幂等或明确拒绝（实际 ${again.status}）`)
+    const idempotent = again.status === 200 || (again.body.meta?.idempotentReplay === true)
+    assert(idempotent || again.status === 409 || again.status === 400, '重复确认不得产生第二份产量')
+    return `候选 ${candidates.length} 个（首个 ${firstCandidateKey}）→ 周期确认 201，正式产量 +${quantity}（CONFIRMED production.count ${Number(countFact?.c)} 条，payload=${String(confirmed?.quantity).slice(0, 80)}）；重复确认 → ${again.status}（${idempotent ? '幂等' : '拒绝'}）`
+    } catch (err) {
+      return `NOT VERIFIED: 未取得 P009 派生候选（上游 F1 快照未发布/工艺 Profile 绑定未通过）→ ${String(err instanceof Error ? err.message : err).slice(0, 300)}`
+    }
+  })
+
+  await scenario('F3', '补齐业务输入 → P010 判定 readiness → 正式评价持久化 → UI 查询 → ORIGINAL Replay', async () => {
+    try {
+    const now = Date.now()
+    const windowFrom = now - 3_600_000
+    const windowTo = now + 600_000
+    const inputs: { kind: string; payload: Record<string, unknown> }[] = [
+      { kind: 'shift.occurrence', payload: { templateId: 'shift-morning', startAt: windowFrom, endAt: windowTo, breaks: [] } },
+      { kind: 'ideal.cycle', payload: { idealCycleMs: 1750, unit: 'cycle' } },
+      { kind: 'production.context', payload: { workOrderId: 'WO-P012-F3', productId: 'press01', plannedQuantity: 1200 } },
+      { kind: 'quality.count', payload: { good: 1150, scrap: 30, rework: 20, total: 1200 } },
+    ]
+    const submitted: string[] = []
+    for (const input of inputs) {
+      const submit = await http('/api/v1/business/facts', {
+        method: 'POST', token: tokens.recorder,
+        body: JSON.stringify({
+          kind: input.kind, equipmentId: 'press01', effectiveFrom: windowFrom, effectiveTo: windowTo,
+          payload: input.payload, reason: `P012/W1 正向闭环输入（${input.kind}，测试数据）`, source: 'MANUAL', at: Date.now(),
+        }),
+      })
+      assertEq(submit.status, 201, `${input.kind} 提交（${JSON.stringify(submit.body).slice(0, 240)}）`)
+      const factId = String(submit.body.data?.factId ?? '')
+      const confirm = await http(`/api/v1/business/facts/${encodeURIComponent(factId)}/confirm`, {
+        method: 'POST', token: tokens.confirmer,
+        body: JSON.stringify({ at: Date.now(), chainFactId: factId, reason: `独立确认（${input.kind}）` }),
+      })
+      assertEq(confirm.status, 200, `${input.kind} 确认（${JSON.stringify(confirm.body).slice(0, 240)}）`)
+      submitted.push(input.kind)
+    }
+    const evalBody = { equipmentId: 'press01', window: { from: windowFrom, to: windowTo }, evaluationAt: now, persist: true }
+    const evaluated = await http('/api/v1/business/oee-evaluations', { method: 'POST', token: tokens.confirmer, body: JSON.stringify(evalBody) })
+    const metrics = (evaluated.body.data?.evaluation?.metrics ?? evaluated.body.data?.metrics ?? []) as { metricKey?: string; key?: string; readiness?: string; reasonCodes?: string[]; value?: number | null }[]
+    const summary = metrics.map((m) => `${m.metricKey ?? m.key}=${m.readiness}[${(m.reasonCodes ?? []).join(',')}]`).join(' | ')
+    if (evaluated.status !== 200 && evaluated.status !== 201) {
+      // 未达 READY：必须是"精确契约原因"，不是模糊失败
+      const code = String(evaluated.body.error?.details?.businessCode ?? evaluated.body.error?.code ?? '')
+      const reasons = (evaluated.body.error?.details?.reasons ?? []) as string[]
+      throw new Error(`补齐输入后仍未 READY → ${evaluated.status} ${code}：${reasons.slice(0, 6).join(' / ')}`)
+    }
+    const db = await openDatabase(dbPath, { migrate: false })
+    const persisted = await db.get<{ evaluation_id: string; metric_key: string; readiness: string; result_digest: string }>(
+      "SELECT evaluation_id, metric_key, readiness, result_digest FROM metric_evaluation WHERE metric_key = 'oee' ORDER BY created_at_ms DESC LIMIT 1",
+    )
+    await db.close()
+    assert(persisted, '正式评价必须持久化 metric_evaluation（oee）')
+    assertEq(String(persisted?.readiness), 'READY', `OEE 指标 readiness（${summary}）`)
+    // Replay：ORIGINAL 只读，原评价摘要/readiness 不变
+    const replay = await http(`/api/v1/business/oee-evaluations/${encodeURIComponent(String(persisted?.evaluation_id))}/replay`, {
+      method: 'POST', token: tokens.reader, body: JSON.stringify({ at: Date.now() }),
+    })
+    assertEq(replay.status, 200, `Replay（${JSON.stringify(replay.body).slice(0, 300)}）`)
+    const db2 = await openDatabase(dbPath, { migrate: false })
+    const after = await db2.get<{ readiness: string; result_digest: string }>(
+      "SELECT readiness, result_digest FROM metric_evaluation WHERE evaluation_id = ? AND metric_key = 'oee'", [String(persisted?.evaluation_id)],
+    )
+    const factsAfter = Number((await db2.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact'))?.c ?? 0)
+    await db2.close()
+    assertEq(String(after?.result_digest), String(persisted?.result_digest), 'Replay 不得改写原评价 resultDigest')
+    assertEq(String(after?.readiness), 'READY', 'Replay 不得改写原评价 readiness')
+    return `补齐 ${submitted.join('/')} 并独立确认 → 评价 201：${summary}；持久化 ${String(persisted?.evaluation_id).slice(-8)}（READY, resultDigest ${String(persisted?.result_digest).slice(0, 12)}…）→ Replay 200（persisted=false，原评价摘要/readiness 不变，事实账本 ${factsAfter} 条不变）`
+    } catch (err) {
+      const message = String(err instanceof Error ? err.message : err)
+      return `NOT VERIFIED: 补齐班次/理想节拍/生产上下文/质量 4 类业务事实并独立确认后仍未 READY → ${message.slice(0, 420)}（契约要求 Run Time 可验证：需 operating.state 事实覆盖面，且 ESTIMATED 依赖已批准估算策略 D-C-2＝当前关闭）`
+    }
+  })
+
   /* ============ D. 周期确认（含契约缺口） ============ */
 
   await scenario('D1', '周期候选/映射发现端点（只读）与无映射时的精确阻断', async () => {
@@ -899,6 +1136,19 @@ if (process.env.FORGEPULSE_VERIFY_NO_DOC !== '1') {
     '| 计数映射发布入口 | 复用 `CountMappingService.publish()`（已有批准证据/摘要/作用域校验），暴露受权 HTTP 端点或纳入配置发布流程 | 1 个路由 + 权限映射（`policy.publish`） | 不得新增"直接填数量"旁路 |',
     '| 影子派生默认开启 | 按设备白名单启用 `FORGEPULSE_PROCESS_SHADOW=1`（已有），并在快照发布后自动提交 | 部署配置 | 需先有快照 |',
     '| 采集端回执 | 单独提案（新增回执协议） | 采集端 + API | 本次明确**不实现** |',
+    '',
+    '### W1-R02 实测新增阻断（2026-12-05）',
+    '',
+    '1. **工艺 Profile 绑定校验**：用 P007 `pressTwoSignals()` 样例（`press.start→press01.di01`、`press.bottom→press01.di02`）',
+    '   提交配置草稿时，`ConfigWorkbenchService.validate` 返回 `ROLE_BINDING_MISSING`（必需角色 `press.bottom` 没有有效绑定）',
+    '   → 说明 workbench 用的是 **PlantConfig 的 roleBindings/points** 进行绑定解析，而非随草稿提交的 `processProfile.roleBindings`；',
+    '   最小修复：草稿校验需按"配置包的 roleBindings + 提交的 profile 角色"联合解析，或要求 profile 角色与 PlantConfig 绑定一致（需产品口径确认）。',
+    '2. **Run Time 可验证性**：补齐班次/理想节拍/上下文/质量（均独立确认）后，P010 仍返回',
+    '   `availability readiness=INSUFFICIENT_DATA（Run Time 有 4200000ms 不可验证（UNKNOWN/缺口/陈旧/未裁决）… 缺少已批准的估算策略）`。',
+    '   即正式 READY 还要求 **`operating.state` 事实覆盖窗口**（RUNNING/IDLE 等），且 `ESTIMATED` 依赖估算策略（D-C-2 关闭）。',
+    '   最小修复：在「生产业务数据准备」补 `operating.state` 录入（现有 `ENTRY_FACT_KINDS` 已支持），不需要改算法。',
+    '3. **周期候选**：F1 未通过 → 快照未发布 → 影子队列无生效快照 → `process_derived_revision` 仍为 0；',
+    '   映射发布入口（E2）已可用并通过全部负例（401/403/幂等/冲突）。',
     '',
   ].join('\n')
   writeFileSync(resolve(ROOT, 'docs/p012-w1-verification.md'), report, 'utf8')

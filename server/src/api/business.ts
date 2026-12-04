@@ -33,6 +33,8 @@ import { ConfigSimulationService } from '../config/simulate'
 import { PolicyReleaseService } from '../business/policyRelease'
 import { IntegrationService } from '../integrations/service'
 import type { RuntimeConfigSink } from '../config/runtime'
+import { CountMappingPublisher } from '../business/countMapping'
+import { SnapshotStore, type PublishSnapshotInput } from '../process/store'
 import type { CapabilityRegistry } from '../capabilities/registry'
 
 import { CONTRACT_VERSION } from '../../../src/models/contract'
@@ -326,6 +328,13 @@ export interface BusinessApiDeps {
   policyRelease?: PolicyReleaseService
   /** P011 W4 外部集成（MES/QMS/ERPNext 来源中立 Adapter） */
   integration?: IntegrationService
+  /** P012/W1 计数映射正式发布（复用 CountMappingPublisher；仅发布） */
+  countMappings?: CountMappingPublisher
+  /** P012/W1 P009 工艺快照受控发布（复用 SnapshotStore；与配置发布解耦） */
+  processSnapshots?: {
+    publish: (db: SqlDatabase, input: PublishSnapshotInput) => Promise<{ ok: boolean; errorCode?: string; message?: string; snapshot?: { snapshotId?: string; contentDigest?: string } | null }>
+    effectiveAt: (db: SqlDatabase, equipmentId: string, at: number) => Promise<unknown | null>
+  }
   /** 服务端当前时刻（测试可注入；不得用于业务计算的时间语义） */
   now?: () => number
 }
@@ -692,6 +701,13 @@ interface HandlerDeps {
   configRuntime: RuntimeConfigSink
   policyRelease: PolicyReleaseService
   integration: IntegrationService
+  /** P012/W1：计数映射正式发布（复用既有 CountMappingService，不新建策略后台） */
+  countMappings: { publish: (db: SqlDatabase, input: never) => Promise<{ ok: boolean; code?: string | null; mapping?: unknown; idempotentReplay?: boolean; issues?: readonly { code: string; path: string; message: string }[]; auditId?: string | null; auditDegraded?: boolean }> }
+  /** P012/W1：P009 工艺快照受控发布（复用既有 SnapshotStore.publish） */
+  processSnapshots: {
+    publish: (db: SqlDatabase, input: PublishSnapshotInput) => Promise<{ ok: boolean; errorCode?: string; message?: string; snapshot?: { snapshotId?: string; contentDigest?: string } | null }>
+    effectiveAt: (db: SqlDatabase, equipmentId: string, at: number) => Promise<unknown | null>
+  }
   now: () => number
 }
 
@@ -790,6 +806,13 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     configRuntime: deps.configRuntime ?? unboundRuntime(),
     policyRelease: deps.policyRelease ?? new PolicyReleaseService({ identity }),
     integration: deps.integration ?? new IntegrationService({ identity }),
+    countMappings: deps.countMappings ?? new CountMappingPublisher({ identity, digest: { sha256: () => '' } as never }),
+    processSnapshots:
+      deps.processSnapshots ??
+      {
+        publish: (db: SqlDatabase, input: Parameters<SnapshotStore['publish']>[0]) => new SnapshotStore(db).publish(input),
+        effectiveAt: (db: SqlDatabase, equipmentId: string, at: number) => new SnapshotStore(db).effectiveAt(equipmentId, at),
+      },
     now,
   }
 
@@ -915,6 +938,95 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       return true
     }
     sendOk(res, 200, { capability: 'business.fact.query', equipmentId, window: window.value, facts: result.facts }, { count: result.facts.length })
+    return true
+  }
+
+  /**
+   * P012/W1：**P009 工艺快照受控发布**（最小接线，复用既有 `SnapshotStore.publish()`）。
+   *
+   * 与配置发布**解耦**（独立端点、独立事务）：配置生效成功 ≠ 工艺快照已发布，
+   * 因此这里显式返回发布结果，失败时不得被解释为"工艺已生效"。
+   *
+   * 约束：
+   *  - 只允许对 `approved` / `active` 且审批证据为 `SIGNED` 的配置版本发布；
+   *  - 生效区间取自**版本自身**（不信任客户端），保证与配置生效区间一致；
+   *  - 版本必须携带已编译的 process profile（`process_profile_json`），否则明确拒绝；
+   *  - 幂等：snapshotId = `snap-<equipmentId>-<configVersionId>`（同 ID 同内容幂等、不同内容拒绝覆盖）。
+   */
+  const snapshotMatch = /^\/api\/v1\/config\/versions\/([^/]+)\/process-snapshot$/.exec(path)
+  if (snapshotMatch && req.method === 'POST') {
+    const configVersionId = decodeURIComponent(snapshotMatch[1])
+    const token = bearerToken(req)
+    if (token === null) {
+      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：工艺快照发布必须经真实用户授权')
+      return true
+    }
+    const at = handlers.now()
+    const version = await handlers.configRelease.getVersion(handlers.db, configVersionId)
+    if (!version) {
+      sendError(res, 404, 'not_found', `配置版本 ${configVersionId} 不存在`)
+      return true
+    }
+    if (version.status !== 'approved' && version.status !== 'active') {
+      sendError(res, 400, 'invalid_argument', `只有 approved/active 版本可以发布工艺快照（当前 ${version.status}）`, {
+        businessCode: 'PROCESS_SNAPSHOT_VERSION_NOT_ELIGIBLE',
+      })
+      return true
+    }
+    if (version.approval !== 'SIGNED') {
+      sendError(res, 400, 'invalid_argument', '该版本缺少可验证的审批证据（SIGNED），不得发布工艺快照', {
+        businessCode: 'PROCESS_SNAPSHOT_APPROVAL_MISSING',
+      })
+      return true
+    }
+    const profile = version.processProfile as Record<string, unknown> | null
+    if (!profile || typeof profile !== 'object') {
+      sendError(res, 400, 'invalid_argument', '该配置版本未携带 P007 工艺 Profile（process_profile_json 为空），无法发布工艺快照', {
+        businessCode: 'PROCESS_PROFILE_MISSING',
+      })
+      return true
+    }
+    const auth = await handlers.identity.authenticate(handlers.db, { token, at })
+    if (!auth.actor) {
+      sendError(res, 401, 'unauthenticated', '认证失败：主体无效或已禁用')
+      return true
+    }
+    const equipmentIds = (profile.equipmentIds as string[] | undefined) ?? (version.equipmentIds as string[] | undefined) ?? []
+    const results: { equipmentId: string; ok: boolean; snapshotId: string; errorCode?: string; message?: string }[] = []
+    for (const equipmentId of equipmentIds) {
+      const decision = await handlers.identity.authorize(handlers.db, { actor: auth.actor, action: 'policy.publish', equipmentId, at })
+      if (!decision.ok) {
+        results.push({ equipmentId, ok: false, snapshotId: '', errorCode: 'PROCESS_SNAPSHOT_SCOPE_FORBIDDEN', message: `主体 ${auth.actor.subject} 无权发布设备 ${equipmentId} 的工艺快照` })
+        continue
+      }
+      const snapshotId = `snap-${equipmentId}-${configVersionId}`
+      const published = await handlers.processSnapshots.publish(handlers.db, {
+        equipmentId,
+        approvedBy: version.approvedBy ?? null,
+        effectiveFrom: Number(version.effectiveFromMs ?? at),
+        effectiveTo: version.effectiveToMs ?? null,
+        profile: (profile.profile ?? profile) as never,
+        roleBindings: (profile.roleBindings ?? []) as never,
+        signalCapabilities: (profile.signalCapabilities ?? []) as never,
+        policy: (profile.policy ?? { policyVersion: 'process-exec@1', allowedLatenessMs: 0, staleAfterMs: 3_600_000, timestampPolicy: 'raw-observed' }) as never,
+        snapshotId,
+        publishedAt: at,
+      })
+      results.push({
+        equipmentId,
+        ok: published.ok,
+        snapshotId,
+        ...(published.errorCode === undefined ? {} : { errorCode: published.errorCode }),
+        ...(published.message === undefined ? {} : { message: published.message }),
+      })
+    }
+    const allOk = results.length > 0 && results.every((entry) => entry.ok)
+    sendOk(
+      res,
+      allOk ? 200 : 422,
+      { capability: 'process.snapshot.publish', configVersionId, published: results, allPublished: allOk },
+      { persisted: allOk },
+    )
     return true
   }
 
@@ -1650,6 +1762,73 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       { capability: 'business.cycle.candidates', equipmentId, window: windowParsed.value, candidates, mappings, rejected },
       { count: candidates.length, mappingCount: mappings.length },
     )
+    return true
+  }
+
+  /**
+   * P012/W1：**计数映射正式发布**（最小入口，复用既有 `CountMappingService.publish()`）。
+   *
+   * 纪律：
+   *  - 授权沿用 `policy.publish` + 设备作用域（服务内判定，不在 HTTP 层复制）；
+   *  - 批准证据（approvedBy/approvedAt/approvalRef）与内容摘要由服务端校验并固化；
+   *  - `status` 必须是 `APPROVED` 才可用于正式产量；`DRAFT`/`RETIRED` 会被拒绝使用；
+   *  - 重复发布同一 `mappingId@version` 且内容一致 → 幂等；内容不同 → 冲突。
+   * 不实现策略管理后台（列表/编辑/删除），仅发布。
+   */
+  if (path === `${PREFIX}/count-mappings` && req.method === 'POST') {
+    const token = bearerToken(req)
+    if (token === null) {
+      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：计数映射发布必须经真实用户授权')
+      return true
+    }
+    const body = await readJson(req)
+    if (!body.ok) {
+      sendError(res, 400, 'invalid_argument', body.reason)
+      return true
+    }
+    const raw = (body.body ?? {}) as Record<string, unknown>
+    const mapping = raw.mapping as Record<string, unknown> | undefined
+    if (!mapping || typeof mapping !== 'object') {
+      sendError(res, 400, 'invalid_argument', 'mapping 必须是对象（mappingId/version/quantityPerCandidate/unit/countSlotId/status/approvedBy/approvedAt/approvalRef/equipmentIds）')
+      return true
+    }
+    const at = handlers.now()
+    const result = await handlers.countMappings.publish(handlers.db, {
+      token,
+      at,
+      mapping: {
+        mappingId: String(mapping.mappingId ?? ''),
+        version: String(mapping.version ?? ''),
+        quantityPerCandidate: mapping.quantityPerCandidate as never,
+        unit: String(mapping.unit ?? ''),
+        countSlotId: String(mapping.countSlotId ?? ''),
+        status: String(mapping.status ?? '') as never,
+        approvedBy: (mapping.approvedBy ?? null) as string | null,
+        approvedAt: (mapping.approvedAt ?? null) as number | null,
+        approvalRef: (mapping.approvalRef ?? null) as string | null,
+        equipmentIds: Array.isArray(mapping.equipmentIds) ? (mapping.equipmentIds as string[]).map(String) : [],
+        candidateScope: Array.isArray(mapping.candidateScope) ? (mapping.candidateScope as string[]).map(String) : ['*'],
+      },
+    } as never)
+    if (result.ok) {
+      const status = result.idempotentReplay === true ? 200 : 201
+      sendOk(
+        res,
+        status,
+        { capability: 'production.count.mapping.publish', mapping: result.mapping, idempotentReplay: result.idempotentReplay === true },
+        { auditId: result.auditId ?? null, auditDegraded: result.auditDegraded === true },
+      )
+      return true
+    }
+    const code = String(result.code ?? 'COUNT_MAPPING_INVALID')
+    const forbiddenCodes = new Set(['COUNT_MAPPING_AUTH_FAILED', 'COUNT_MAPPING_SCOPE_FORBIDDEN', 'AUTH_FORBIDDEN'])
+    const conflictCodes = new Set(['COUNT_MAPPING_CONFLICT', 'COUNT_MAPPING_IMMUTABLE', 'COUNT_MAPPING_DIGEST_MISMATCH'])
+    const httpStatus = forbiddenCodes.has(code) ? 403 : conflictCodes.has(code) ? 409 : 400
+    sendError(res, httpStatus, httpStatus === 403 ? 'forbidden' : httpStatus === 409 ? 'business_conflict' : 'invalid_argument', result.issues?.[0]?.message ?? '计数映射发布被拒绝', {
+      businessCode: code,
+      codes: (result.issues ?? []).map((issue) => issue.code),
+      reasons: (result.issues ?? []).map((issue) => issue.message),
+    })
     return true
   }
 

@@ -18,7 +18,9 @@ import { IdentityRepository } from '../business/identity'
 import { BusinessAuditService } from '../business/audit'
 import { BusinessOperationsViewService } from '../business/operationsView'
 import { CycleConfirmationService, ProcessDerivedCycleCandidateSource } from '../business/cycleConfirmation'
-import { SqlCountMappingSource } from '../business/countMapping'
+import { SqlCountMappingSource, CountMappingPublisher } from '../business/countMapping'
+import { SnapshotStore } from '../process/store'
+import type { SqlDatabase } from '../db/database'
 import { MetricEvaluationService } from '../business/metricEvaluation'
 import { MetricReplayService } from '../business/metricReplay'
 import { CapabilityGateway } from '../capabilities/gateway'
@@ -464,6 +466,15 @@ const business = {
   configSimulation: new ConfigSimulationService({ identity: businessIdentity }),
   configRuntime: runtimeController,
   policyRelease: new PolicyReleaseService({ identity: businessIdentity, audit: businessAudit, facts: businessFacts }),
+  // P012/W1：计数映射发布（复用既有 CountMappingService；仅发布，不做策略管理后台）
+  countMappings: new CountMappingPublisher({ identity: businessIdentity, audit: businessAudit, digest: businessDigest }),
+  // P012/W1：P009 工艺快照受控发布（复用既有 SnapshotStore；与配置发布解耦）
+  processSnapshots: {
+    publish: (snapshotDb: SqlDatabase, input: Parameters<SnapshotStore['publish']>[0]) =>
+      new SnapshotStore(snapshotDb).publish(input),
+    effectiveAt: (snapshotDb: SqlDatabase, equipmentId: string, at: number) =>
+      new SnapshotStore(snapshotDb).effectiveAt(equipmentId, at),
+  },
   integration: new IntegrationService({ identity: businessIdentity, facts: new BusinessFactEntryService({ identity: businessIdentity, audit: businessAudit, facts: businessFacts }) }),
   capabilityGateway: new CapabilityGateway({
     db,

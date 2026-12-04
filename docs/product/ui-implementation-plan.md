@@ -82,7 +82,7 @@
 | 1.7 生产数据准备 | ✅ 已实施 | E1（页面区块 + 真实提交结果） |
 | 1.8 周期确认 | 🟡 部分（缺 P009 候选 + 已批准映射；已给出代码证据与最小修复范围） | P0（`SHADOW_DISABLED`/`MISSING_SNAPSHOT` 实测 + 无 `SnapshotStore.publish`/映射路由调用方）/ D1 / D2 |
 | 1.9 OEE 就绪 | 🟡 部分（READY 不可达） | C1 / C1b（fail-closed `METRIC_NOT_COMPUTABLE`） |
-| 1.10 Replay | ⛔ 未验证 | C2（无持久化评价） |
+| 1.10 Replay | ⛔ 未验证（链路阻断见 §3.4） | C2 / F1 / F2 / F3（无持久化评价） |
 | 1.11 演示点位误导 | ✅ 已实施 | E1（诊断页"仅前端演示"标注） |
 
 **未完成原因（不是断言放宽，已附代码证据）**：
@@ -92,9 +92,18 @@
    周期确认必然 `CYCLE_MAPPING_NOT_FOUND`（数量只能来自已批准映射）。
 3. 由此正式产量无法产生 → OEE 输入不全 → `persist` fail-closed（422 `METRIC_NOT_COMPUTABLE`）→ Replay 无对象可验。
 
-**最小修复范围**（不改冻结内核）：① 配置生效成功后调用既有 `SnapshotStore.publish()`（或受控管理动作）；
-② 复用 `CountMappingService.publish()`（已有批准证据/摘要/作用域校验）暴露受权端点或纳入发布流程；
-③ 保持 `FORGEPULSE_PROCESS_SHADOW=1` + 设备白名单启用派生。采集端回执协议单独立项（本次不实现）。
+**W1-R02 已实现的接线（`9a5ce65` 之后）**：
+- `POST /api/v1/business/count-mappings`：复用 `CountMappingPublisher.publish()`（`policy.publish` + 设备作用域 + 批准证据 + 内容摘要），
+  实测 401/403/201/幂等 200/内容冲突拒绝；发现端点可见已批准映射（E2 PASS）。
+- `POST /api/v1/config/versions/:id/process-snapshot`：复用 `SnapshotStore.publish()`，只允许 `approved|active` + `SIGNED` 审批，
+  生效区间取自版本自身、幂等 snapshotId、历史不可覆盖，与配置发布**解耦**（失败不得宣称工艺已生效）；E3 实测缺 profile → 400 `PROCESS_PROFILE_MISSING`。
+
+**仍未完成（NOT VERIFIED，附实测阻断）**：
+1. 工艺 Profile 绑定：`pressTwoSignals()` 样例提交后 workbench 报 `ROLE_BINDING_MISSING`（校验用的是 PlantConfig 绑定，不是提交的 profile.roleBindings）
+   → 需确认产品口径（联合解析 or 要求一致），属最小修复；
+2. Run Time 可验证性：补齐班次/节拍/上下文/质量后仍 `INSUFFICIENT_DATA`（"Run Time 有 4200000ms 不可验证"），
+   需补 `operating.state` 事实覆盖窗口（`ENTRY_FACT_KINDS` 已支持，属数据准备入口扩展，不改算法）；
+3. 由 1/2 → 无候选/无正式评价 → Replay 仍 NOT VERIFIED。
 
 ## 3.5 验收纪律（防止把未实现能力写进验收）
 
