@@ -777,7 +777,8 @@ function toIssue(issue: { code: string; path: string; message: string }): FactEn
 function entryToDto(entry: FactHistoryEntry): FactQueryResult['facts'][number] {
   return {
     factId: entry.fact.factId,
-    rootFactId: entry.fact.replacesFactId !== null ? entry.fact.factId : entry.fact.factId,
+    /** 真实链根（此前恒等于 factId，导致修订链无法聚合——P012/W1-R01 修复） */
+    rootFactId: entry.rootFactId,
     revision: entry.fact.revision,
     kind: entry.fact.kind,
     status: entry.fact.status,

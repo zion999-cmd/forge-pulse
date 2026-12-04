@@ -80,14 +80,21 @@
 | 1.5 事实展示字段 | ✅ 已实施 | B1（DTO 字段完整、payload 原值保留） |
 | 1.6 拒绝原因 + 审计 | ✅ 已实施 | B3（空原因 400；审计 success） |
 | 1.7 生产数据准备 | ✅ 已实施 | E1（页面区块 + 真实提交结果） |
-| 1.8 周期确认 | 🟡 部分（缺 P009 候选 + 已批准映射） | D1（NOT VERIFIED + 精确原因）/ D2（越权 401） |
+| 1.8 周期确认 | 🟡 部分（缺 P009 候选 + 已批准映射；已给出代码证据与最小修复范围） | P0（`SHADOW_DISABLED`/`MISSING_SNAPSHOT` 实测 + 无 `SnapshotStore.publish`/映射路由调用方）/ D1 / D2 |
 | 1.9 OEE 就绪 | 🟡 部分（READY 不可达） | C1 / C1b（fail-closed `METRIC_NOT_COMPUTABLE`） |
 | 1.10 Replay | ⛔ 未验证 | C2（无持久化评价） |
 | 1.11 演示点位误导 | ✅ 已实施 | E1（诊断页"仅前端演示"标注） |
 
-**未完成原因（不是断言放宽）**：演示库无 `process_derived_revision`（cycle）与 `business_count_mapping`（APPROVED），
-且 OEE 正式落库对非 `READY` 结果 fail-closed；因此"完整输入 → READY → 持久化评价 → Replay"链路在演示环境不可达。
-补齐需要 P009 派生落库与映射发布入口（第二批），不得用示例数据或跳过确认来凑 READY。
+**未完成原因（不是断言放宽，已附代码证据）**：
+1. P009 派生：`ShadowQueue.submit()` 在无生效快照时返回 `MISSING_SNAPSHOT`，而 `SnapshotStore.publish()` **应用内无调用方**
+   → 运行中不会产生 `process_derived_revision`（cycle 候选）。
+2. 计数映射：`CountMappingService.publish()` 已实现但**无 HTTP 路由** → `business_count_mapping` 为空，
+   周期确认必然 `CYCLE_MAPPING_NOT_FOUND`（数量只能来自已批准映射）。
+3. 由此正式产量无法产生 → OEE 输入不全 → `persist` fail-closed（422 `METRIC_NOT_COMPUTABLE`）→ Replay 无对象可验。
+
+**最小修复范围**（不改冻结内核）：① 配置生效成功后调用既有 `SnapshotStore.publish()`（或受控管理动作）；
+② 复用 `CountMappingService.publish()`（已有批准证据/摘要/作用域校验）暴露受权端点或纳入发布流程；
+③ 保持 `FORGEPULSE_PROCESS_SHADOW=1` + 设备白名单启用派生。采集端回执协议单独立项（本次不实现）。
 
 ## 3.5 验收纪律（防止把未实现能力写进验收）
 

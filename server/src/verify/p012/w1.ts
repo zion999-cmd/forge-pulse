@@ -99,6 +99,16 @@ async function http(path: string, init: RequestInit & { token?: string } = {}): 
   try { return { status: res.status, body: JSON.parse(text) } } catch { return { status: res.status, body: { raw: text } } }
 }
 
+async function httpLen(url: string): Promise<number> {
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(2_000) })
+    await res.text().catch(() => undefined)
+    return res.status
+  } catch {
+    return 0
+  }
+}
+
 const children: ChildProcess[] = []
 let apiChild: ChildProcess | null = null
 let simChild: ChildProcess | null = null
@@ -429,6 +439,25 @@ try {
     return `未来计划 ${v3}：runtime=PENDING_EFFECTIVE、DB 仍 active=${activeNow}、计划 status=approved + scheduled_at_ms=${String(scheduled?.scheduled_at_ms)}、pendingPlan 已登记`
   })
 
+  await scenario('A7', '发布类请求声明 at 被拒绝（不得伪造请求时刻绕过区间约束）', async () => {
+    const db = await openDatabase(dbPath, { migrate: false })
+    const activeRow = await db.get<{ config_version_id: string; content_digest: string }>(
+      "SELECT config_version_id, content_digest FROM config_version WHERE status = 'active'",
+    )
+    await db.close()
+    const spoof = await http(`/api/v1/config/versions/${encodeURIComponent(String(activeRow?.config_version_id))}/rollback`, {
+      method: 'POST', token: tokens.approverB,
+      body: JSON.stringify({
+        expectedContentDigest: String(activeRow?.content_digest),
+        expectedActiveConfigVersionId: String(activeRow?.config_version_id),
+        at: Date.now() + 86_400_000, // 伪造"未来请求时刻"
+      }),
+    })
+    assertEq(spoof.status, 400, `声明 at 必须被拒绝（实际 ${spoof.status} ${JSON.stringify(spoof.body).slice(0, 160)}）`)
+    assertEq(String(spoof.body.error?.details?.businessCode ?? ''), 'CONFIG_TIME_CLIENT_DECLARED', '拒绝原因码')
+    return `发布请求带伪造 at → 400 CONFIG_TIME_CLIENT_DECLARED（时间基准只能由服务端 handlers.now 提供；测试时钟走服务端注入）`
+  })
+
   /* ============ B. 业务事实 ============ */
 
   let draftFactId = ''
@@ -525,6 +554,22 @@ try {
     return `无原因拒绝 → 400；带原因拒绝 → 200 且审计记录 ${String(audit?.c)} 条（最近审计：${auditRows.slice(0, 3).map((r) => `${r.operation}/${r.result}`).join(', ')}）`
   })
 
+  await scenario('B4', '修订链：列表返回真实 rootFactId，确认后链头为 CONFIRMED（不再显示旧 DRAFT 误导）', async () => {
+    const list = await http(`/api/v1/business/equipment/press01/facts?from=${factWindow.from}&to=${factWindow.to}&at=${Date.now()}`, { token: tokens.reader })
+    assertEq(list.status, 200, '事实列表状态码')
+    const facts = (list.body.data?.facts ?? []) as { factId: string; rootFactId: string; revision: number; status: string; kind: string }[]
+    const chain = facts.filter((f) => f.kind === 'production.context').sort((a, b) => b.revision - a.revision)
+    assert(chain.length >= 2, `应有至少 2 个 revision（实际 ${chain.length}）`)
+    const head = chain[0]
+    assertEq(String(head.status), 'CONFIRMED', '链头（最新 revision）必须是 CONFIRMED')
+    const rootIds = new Set(chain.map((f) => f.rootFactId))
+    assertEq(rootIds.size, 1, `同链 revision 的 rootFactId 必须一致（实际 ${[...rootIds].join(',')}）`)
+    assert(String(head.rootFactId) !== String(head.factId), 'rootFactId 必须指向链根（而非等于自身 factId）')
+    const older = chain.slice(1)
+    assert(older.every((f) => f.revision < head.revision), '较早 revision 的 revision 必须更小')
+    return `链根 ${String(head.rootFactId).slice(-10)} 聚合 ${chain.length} 个 revision（${chain.map((f) => `r${f.revision}:${f.status}`).join(', ')}）；UI 仅展示链头并折叠历史（账本不可变）`
+  })
+
   /* ============ C. OEE 与 Replay ============ */
 
   await scenario('C1', 'OEE 预览（persist:false）使用正式四态 + reasonCodes（不填造数值）', async () => {
@@ -591,6 +636,28 @@ try {
     return `Replay(${String(row.evaluation_id).slice(-8)}) → persisted=false；原评价 result_digest/readiness 前后一致（未被改写）`
   })
 
+  await scenario('P0', 'P009 自动派生与计数映射发布路径核查（代码证据 + 精确阻断）', async () => {
+    // ① 影子队列默认关闭 → 内联提交返回 SHADOW_DISABLED（证明"默认不派生"）
+    const { ShadowQueue } = await import('../../process/shadowQueue')
+    const db = await openDatabase(dbPath, { migrate: false })
+    const disabled = new ShadowQueue(db, { enabledEquipmentIds: [], capacity: 4, maxAttempts: 1 })
+    const disabledResult = await disabled.submit({
+      equipmentId: 'press01', events: [], from: Date.now() - 3_600_000, to: Date.now(), evaluationAt: Date.now(), watermark: null, now: Date.now(),
+    })
+    // ② 打开影子但**没有已发布快照** → MISSING_SNAPSHOT（证明"派生依赖工艺快照发布"）
+    const enabled = new ShadowQueue(db, { enabledEquipmentIds: ['press01'], capacity: 4, maxAttempts: 1 })
+    const noSnapshot = await enabled.submit({
+      equipmentId: 'press01', events: [], from: Date.now() - 3_600_000, to: Date.now(), evaluationAt: Date.now(), watermark: null, now: Date.now(),
+    })
+    const derived = Number((await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM process_derived_revision'))?.c ?? 0)
+    const mappings = Number((await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_count_mapping'))?.c ?? 0)
+    const snapshots = Number((await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM process_snapshot'))?.c ?? 0)
+    await db.close()
+    assertEq(String(disabledResult.errorCode ?? ''), 'SHADOW_DISABLED', '未启用影子时必须返回 SHADOW_DISABLED')
+    assertEq(String(noSnapshot.errorCode ?? ''), 'MISSING_SNAPSHOT', '无已发布工艺快照时必须返回 MISSING_SNAPSHOT')
+    return `代码证据：影子队列存在（FORGEPULSE_PROCESS_SHADOW=1 + 设备白名单），但 submit 要求 process_snapshot 生效快照 → 当前 snapshots=${snapshots}、derived=${derived}、count_mapping=${mappings}；应用内无 SnapshotStore.publish 调用方，也无 CountMappingService.publish 的 HTTP 入口 → 正式候选/映射无法在现有产品路径产生（最小修复见 docs/p012-w1-verification.md §修复建议）`
+  })
+
   /* ============ D. 周期确认（含契约缺口） ============ */
 
   await scenario('D1', '周期候选/映射发现端点（只读）与无映射时的精确阻断', async () => {
@@ -628,15 +695,23 @@ try {
   /* ============ E. 真实 Chromium ============ */
 
   await scenario('E1', '真实 Chromium：配置发布、数据准备、事实拒绝、OEE 面板、诊断标注', async () => {
-    // 启动 Dashboard（Live Provider）并与本 API 对接
-    uiChild = spawn('npm', ['run', 'dev', '--', '--host', '127.0.0.1', '--port', String(UI_PORT), '--strictPort'], {
+    // 启动 Dashboard：直接执行 vite（避免 npm 包装层先退出导致端口随后消失），
+    // 就绪判据 = HTTP 200 + 子进程仍存活（不是固定 sleep）
+    uiChild = spawn(process.execPath, [resolve(ROOT, 'node_modules/vite/bin/vite.js'), '--host', '127.0.0.1', '--port', String(UI_PORT), '--strictPort'], {
       cwd: ROOT,
-      env: { ...process.env, VITE_DATA_SOURCE: 'live', VITE_API_BASE: apiBase },
+      env: { ...process.env, VITE_DATA_SOURCE: 'live', VITE_API_BASE: apiBase, NODE_ENV: 'development' },
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: true,
     })
     children.push(uiChild)
-    await waitFor(() => portOpen(UI_PORT), 90_000, 'Vite 端口')
+    let uiOut = ''
+    uiChild.stdout?.on('data', (c: Buffer) => (uiOut += String(c)))
+    uiChild.stderr?.on('data', (c: Buffer) => (uiOut += String(c)))
+    const uiAlive = (): boolean => uiChild !== null && uiChild.exitCode === null && uiChild.signalCode === null
+    await waitFor(async () => {
+      if (!uiAlive()) throw new Error(`Vite 进程已退出（exit=${String(uiChild?.exitCode)}）：${uiOut.slice(-300)}`)
+      return (await httpLen(`http://127.0.0.1:${UI_PORT}/`)) === 200
+    }, 90_000, 'Vite HTTP 就绪（200）')
 
     const chromePath = (() => {
       const explicit = process.env.FORGEPULSE_CHROME_PATH
@@ -661,14 +736,32 @@ try {
       localStorage.setItem('forgepulse.business.token', token as string)
       localStorage.setItem('forgepulse.config.token', token as string)
     }, tokens.recorder as unknown as string)
+    const gotoStable = async (path: string): Promise<void> => {
+      // 有界重试：只吸收"服务刚启动/正在重启"的瞬时连接错误，不用固定 sleep 掩盖进程退出
+      let lastErr: unknown = null
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        if (uiChild === null || uiChild.exitCode !== null) throw new Error(`Vite 进程已退出（exit=${String(uiChild?.exitCode)}）`)
+        try {
+          await page.goto(`${uiBase}${path}`, { waitUntil: 'domcontentloaded', timeout: 15_000 })
+          return
+        } catch (err) {
+          lastErr = err
+          await sleep(500)
+        }
+      }
+      throw new Error(`导航失败（已重试 20 次）：${String(lastErr)}`)
+    }
     const useToken = async (token: string): Promise<void> => {
-      if (!page.url().startsWith(uiBase)) await page.goto(`${uiBase}/#/`, { waitUntil: 'domcontentloaded' })
+      if (!page.url().startsWith(uiBase)) await gotoStable('/#/')
       await page.evaluate((value) => {
         localStorage.setItem('forgepulse.business.token', value as string)
         localStorage.setItem('forgepulse.config.token', value as string)
       }, token as unknown as string)
-      await page.reload({ waitUntil: 'domcontentloaded' })
-      await page.waitForTimeout(2_500)
+      await page.reload({ waitUntil: 'domcontentloaded' }).catch(async () => {
+        await gotoStable('/#/')
+      })
+      await page.waitForTimeout(1_500)
+      if (!uiAlive()) throw new Error('Vite 在页面重载期间退出（不接受用 sleep 掩盖）')
     }
     const mask = async () => {
       await page.evaluate(() => {
@@ -689,8 +782,8 @@ try {
     try {
       // ① 配置工作台：版本列表 + 运行态（含回执未实现）
       await useToken(tokens.approverB)
-      await page.goto(`${uiBase}/#/config`, { waitUntil: 'domcontentloaded' })
-      await page.waitForTimeout(5_000)
+      await gotoStable('/#/config')
+      await page.waitForTimeout(4_000)
       const configBody = (await page.textContent('body')) ?? ''
       assert(/配置工作台/.test(configBody), '配置工作台未渲染')
       assert(/采集端回执/.test(configBody) || /未实现/.test(configBody), '运行态面板必须显示"采集端回执 未实现"')
@@ -699,8 +792,8 @@ try {
 
       // ② 总览：生产数据准备 + 周期确认 + OEE 面板
       await useToken(tokens.recorder)
-      await page.goto(`${uiBase}/#/`, { waitUntil: 'domcontentloaded' })
-      await page.waitForTimeout(6_000)
+      await gotoStable('/#/')
+      await page.waitForTimeout(5_000)
       const overview = (await page.textContent('body')) ?? ''
       assert(/生产业务数据准备/.test(overview), '总览必须包含"生产业务数据准备"区块')
       assert(/周期确认/.test(overview), '总览必须包含"周期确认"区块')
@@ -729,8 +822,8 @@ try {
       visited.push('oee')
 
       // ⑤ 事实面板：拒绝原因输入（页面结构存在）
-      await page.goto(`${uiBase}/#/press/press01`, { waitUntil: 'domcontentloaded' })
-      await page.waitForTimeout(5_000)
+      await gotoStable('/#/press/press01')
+      await page.waitForTimeout(4_000)
       const pressBody = (await page.textContent('body')) ?? ''
       assert(/业务事实/.test(pressBody), '压力机详情必须包含业务事实面板')
       const rejectButtons = await page.getByRole('button', { name: '拒绝…' }).count()
@@ -738,8 +831,8 @@ try {
       visited.push('facts')
 
       // ⑥ 采集诊断：仅前端演示标注
-      await page.goto(`${uiBase}/#/diagnostics`, { waitUntil: 'domcontentloaded' })
-      await page.waitForTimeout(5_000)
+      await gotoStable('/#/diagnostics')
+      await page.waitForTimeout(4_000)
       const diag = (await page.textContent('body')) ?? ''
       assert(/仅前端演示/.test(diag), '诊断页必须标注点位增删改为"仅前端演示"')
       await shot('p012-w1-06-diagnostics-demo-label.png')
@@ -785,11 +878,28 @@ if (process.env.FORGEPULSE_VERIFY_NO_DOC !== '1') {
     '| --- | --- | --- | --- |',
     ...rows.map((r) => `| ${r.id} | ${r.name} | ${r.verdict} | ${r.detail.replace(/\|/g, '\\|')} |`),
     '',
-    '## 契约缺口（本次实测）',
+    '## 契约缺口（本次实测，含代码证据）',
     '',
-    '- 采集端回执：`CollectorRuntimeStatus` 类型含 `APPLIED` 但无产生路径 → 界面只能显示"未实现/待确认"。',
-    '- 周期确认：需要 P009 `process_derived_revision`（cycle）+ `business_count_mapping`（APPROVED），',
-    '  演示库无这两类数据 → 正式产量与 OEE `READY` 无法在演示环境达到（已在 D1/C1 给出具体 reasonCodes）。',
+    '1. **采集端回执**：`CollectorRuntimeStatus` 类型含 `APPLIED`，但代码中无任何路径产生它（实际只有',
+    '   `NOT_APPLICABLE` / `RELOAD_REQUIRED`）→ 界面只能显示"未实现/待确认"，不得作为验收条件。',
+    '2. **P009 周期派生（证据）**：`ShadowQueue.submit()` 在启用白名单但无生效快照时返回 `MISSING_SNAPSHOT`；',
+    '   而 `SnapshotStore.publish()` 在应用内**没有任何调用方**（仅测试构造）。因此默认运行不会产生',
+    '   `process_derived_revision`（cycle 候选）。',
+    '3. **计数映射发布（证据）**：`CountMappingService.publish()` 已实现（含批准证据/内容摘要校验），',
+    '   但**没有 HTTP 路由**；应用内也没有调用方 → `business_count_mapping` 为空，周期确认必然被',
+    '   `CYCLE_MAPPING_NOT_FOUND` 拒绝（数量只能来自已批准映射，禁止界面填数量）。',
+    '4. 由于 2/3，正式产量无法产生 → OEE 输入不全 → `persist` 被 fail-closed 拒绝（422 `METRIC_NOT_COMPUTABLE`），',
+    '   因此 **Replay 无持久化评价可回溯**（C2 NOT VERIFIED）。',
+    '',
+    '## 最小修复建议（不改冻结内核，不绕过来源要求）',
+    '',
+    '| 缺口 | 最小实现 | 影响面 | 备注 |',
+    '| --- | --- | --- | --- |',
+    '| P009 快照发布入口 | 在**配置发布生效成功**后调用 `SnapshotStore.publish()`（使用编译后的 process profile + 规则绑定 + 生效区间），或提供受控管理动作 | 1 处装配（`ConfigReleaseService` 成功回调 / 管理端点） | 只调用既有 API，不改 P009 内核 |',
+    '| 计数映射发布入口 | 复用 `CountMappingService.publish()`（已有批准证据/摘要/作用域校验），暴露受权 HTTP 端点或纳入配置发布流程 | 1 个路由 + 权限映射（`policy.publish`） | 不得新增"直接填数量"旁路 |',
+    '| 影子派生默认开启 | 按设备白名单启用 `FORGEPULSE_PROCESS_SHADOW=1`（已有），并在快照发布后自动提交 | 部署配置 | 需先有快照 |',
+    '| 采集端回执 | 单独提案（新增回执协议） | 采集端 + API | 本次明确**不实现** |',
+    '',
   ].join('\n')
   writeFileSync(resolve(ROOT, 'docs/p012-w1-verification.md'), report, 'utf8')
 }

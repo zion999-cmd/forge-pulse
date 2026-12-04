@@ -96,6 +96,8 @@ export interface FactWriteResult {
 
 export interface FactHistoryEntry {
   fact: BusinessFactEnvelope
+  /** 链根（`business_fact.root_fact_id`）——修订链聚合与展示用；不改变不可变修订规则 */
+  rootFactId: string
   contentDigest: string
   /** 被取代关系（来自 business_fact_supersession；未取代为 null） */
   supersededByRevision: number | null
@@ -686,6 +688,7 @@ export class BusinessFactRepository {
       }
       entries.push({
         fact: verified.fact,
+        rootFactId: String(row.root_fact_id),
         contentDigest: verified.contentDigest as string,
         supersededByRevision: row.superseded_by_revision === null ? null : Number(row.superseded_by_revision),
         supersededByFactId: row.superseded_by_fact_id,
@@ -837,6 +840,7 @@ export class BusinessFactRepository {
       const supersession = byFactId.get(row.fact_id)
       entries.push({
         fact: verified.fact as BusinessFactEnvelope,
+        rootFactId: String(row.root_fact_id),
         contentDigest: verified.contentDigest as string,
         supersededByRevision: supersession ? Number(supersession.superseded_by_revision) : null,
         supersededByFactId: supersession ? supersession.superseded_by_fact_id : null,
@@ -903,6 +907,7 @@ export class BusinessFactRepository {
       const supersession = byFactId.get(row.fact_id)
       entries.push({
         fact: verified.fact as BusinessFactEnvelope,
+        rootFactId: String(row.root_fact_id),
         contentDigest: verified.contentDigest as string,
         supersededByRevision: supersession ? Number(supersession.superseded_by_revision) : null,
         supersededByFactId: supersession ? supersession.superseded_by_fact_id : null,

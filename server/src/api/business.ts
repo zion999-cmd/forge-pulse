@@ -1308,9 +1308,17 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       return true
     }
     const raw = (body.body ?? {}) as Record<string, unknown>
-    const at = raw.at === undefined ? handlers.now() : Number(raw.at)
+    // 安全约束：审批/生效/回滚的时间基准只能来自服务端（生产请求不得伪造请求时刻绕过区间校验）。
+    // 测试需要可控时钟时，通过服务端 handlers.now 注入（不开放 HTTP 入口）。
+    if (raw.at !== undefined) {
+      sendError(res, 400, 'invalid_argument', '发布类请求不得声明 at：时间基准由服务端决定（不得伪造请求时刻）', {
+        businessCode: 'CONFIG_TIME_CLIENT_DECLARED',
+      })
+      return true
+    }
+    const at = handlers.now()
     if (!Number.isFinite(at)) {
-      sendError(res, 400, 'invalid_argument', 'at 必须是有限数值（epoch 毫秒）')
+      sendError(res, 400, 'invalid_argument', '服务端时钟不可用')
       return true
     }
     if (action === 'approve') {

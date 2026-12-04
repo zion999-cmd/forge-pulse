@@ -51,6 +51,23 @@ const FACT_LABELS: Record<string, string> = {
   'downtime.reason': '停机原因',
   'planned.stop': '计划停机',
 }
+/** 修订链聚合：同一 rootFactId 只展示最新 revision（账本仍保留全部不可变 revision） */
+function headFacts(facts: BusinessFactDto[]): { fact: BusinessFactDto; historyCount: number }[] {
+  const byRoot = new Map<string, BusinessFactDto[]>()
+  for (const fact of facts) {
+    const root = fact.rootFactId && fact.rootFactId.length > 0 ? fact.rootFactId : fact.factId
+    const list = byRoot.get(root) ?? []
+    list.push(fact)
+    byRoot.set(root, list)
+  }
+  return [...byRoot.values()]
+    .map((list) => {
+      const sorted = [...list].sort((a, b) => b.revision - a.revision)
+      return { fact: sorted[0], historyCount: list.length }
+    })
+    .sort((a, b) => b.fact.recordedAt - a.fact.recordedAt)
+}
+
 function factLabel(kind: string): string {
   return FACT_LABELS[kind] ?? kind
 }
@@ -414,10 +431,15 @@ export function FactPanel({ equipmentId }: { equipmentId: string }) {
           <Empty>暂无业务事实（可按需提交 DRAFT；DRAFT 不代表正式产量）</Empty>
         ) : (
           <ul className="divide-y divide-edge/60 text-[11px]">
-            {facts.map((fact) => (
+            {headFacts(facts).map(({ fact, historyCount }) => (
               <li key={fact.factId} className="px-2 py-1.5">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="font-medium text-slate-200">{factLabel(fact.kind)}</span>
+                  {historyCount > 1 && (
+                    <span className="text-[10px] text-muted" title="历史 revision 不可变，仅折叠展示">
+                      链 r{fact.revision}（共 {historyCount} 个 revision，较早 revision 已折叠）
+                    </span>
+                  )}
                   <span className="mono text-[10px] text-muted">{fact.kind}</span>
                   <span className="text-[10px] text-muted">r{fact.revision}</span>
                   <Badge tone={fact.status === 'CONFIRMED' ? 'ok' : fact.status === 'REJECTED' ? 'danger' : 'warn'}>{fact.status}</Badge>
