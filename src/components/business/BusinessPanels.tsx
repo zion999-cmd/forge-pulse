@@ -181,23 +181,47 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
   const [replay, setReplay] = useState<Record<string, unknown> | null>(null)
   const [message, setMessage] = useState<string | null>(null)
 
+  // P012/W1-E5：默认"最近 1 小时"，但允许用户**精确选择已存在的评价窗口**
+  // （正式评价按窗口持久化；窗口必须与评价时一致才能查到同一条记录）。
+  const [windowFromText, setWindowFromText] = useState(() => String(Date.now() - windowMs))
+  const [windowToText, setWindowToText] = useState(() => String(Date.now()))
   const window = useMemo(() => {
-    const toMs = Date.now()
-    return { fromMs: toMs - windowMs, toMs, at: toMs }
-  }, [windowMs])
+    const fromMs = Number(windowFromText)
+    const toMs = Number(windowToText)
+    if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs) {
+      const now = Date.now()
+      return { fromMs: now - windowMs, toMs: now, at: now, valid: false }
+    }
+    return { fromMs, toMs, at: toMs, valid: true }
+  }, [windowFromText, windowToText, windowMs])
 
   const load = useCallback(async () => {
     if (!token) {
       setMessage('缺少业务凭据：正式 OEE 查询需要认证（fact.read + 设备 scope）')
       return
     }
+    if (!window.valid) {
+      setMessage('评价窗口非法：需要 from < to（epoch 毫秒）；未发起查询，页面不显示旧窗口数据')
+      setLatest(null)
+      setHistory(null)
+      return
+    }
+    // 切换窗口后先清空旧数据，避免把上一窗口的评价当成本窗口结果
+    setLatest(null)
+    setHistory(null)
+    setReplay(null)
     const result = await getOeeLatest(equipmentId, window, token)
     if (result.ok) {
       setLatest(result.data)
       setMessage(null)
     } else {
-      setLatest((result.data as OeeEvaluationDto | null) ?? null)
-      setMessage(`${result.error?.businessCode ?? `HTTP ${result.status}`}：${result.error?.message ?? '查询失败'}`)
+      setLatest(null)
+      const code = result.error?.businessCode ?? ''
+      setMessage(
+        code === 'METRIC_EVALUATION_NOT_FOUND'
+          ? `该窗口暂无正式评价（设备 ${equipmentId}，[${new Date(window.fromMs).toLocaleTimeString('zh-CN', { hour12: false })} – ${new Date(window.toMs).toLocaleTimeString('zh-CN', { hour12: false })}]）；请确认评价窗口与已持久化评价一致`
+          : `${code || `HTTP ${result.status}`}：${result.error?.message ?? '查询失败'}`,
+      )
     }
     const hist = await getOeeHistory(equipmentId, window, token)
     if (hist.ok) setHistory(hist.data)
@@ -212,6 +236,52 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
 
   return (
     <Panel title="正式 OEE（P010 后端评价）">
+      <div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-4">
+        <label className="text-[11.5px] text-muted">
+          评价窗口起点（ms）
+          <input
+            data-testid="oee-window-from"
+            className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-200"
+            value={windowFromText}
+            onChange={(event) => setWindowFromText(event.target.value)}
+          />
+        </label>
+        <label className="text-[11.5px] text-muted">
+          评价窗口终点（ms）
+          <input
+            data-testid="oee-window-to"
+            className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-200"
+            value={windowToText}
+            onChange={(event) => setWindowToText(event.target.value)}
+          />
+        </label>
+        <div className="flex items-end">
+          <button
+            data-testid="oee-window-reset"
+            className="w-full rounded-md border border-edge px-2 py-1.5 text-[11.5px] text-slate-300 hover:bg-white/5"
+            onClick={() => {
+              const now = Date.now()
+              setWindowFromText(String(now - windowMs))
+              setWindowToText(String(now))
+            }}
+          >
+            最近 1 小时
+          </button>
+        </div>
+        <div className="flex items-end">
+          <button
+            data-testid="oee-refresh"
+            className="w-full rounded-md border border-edge px-2 py-1.5 text-[11.5px] text-slate-200 hover:bg-white/5"
+            onClick={() => void load()}
+          >
+            刷新评价
+          </button>
+        </div>
+      </div>
+      <div className="mt-1 text-[10.5px] text-muted">
+        设备 {equipmentId} · 评价窗口 [{new Date(window.fromMs).toLocaleString('zh-CN', { hour12: false })} – {new Date(window.toMs).toLocaleString('zh-CN', { hour12: false })}]
+        {window.valid ? '' : '（窗口非法）'}
+      </div>
       <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
         <label className="text-[11.5px] text-muted">
           设备

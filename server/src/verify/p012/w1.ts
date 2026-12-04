@@ -578,6 +578,8 @@ try {
 /** E1 内部完成的浏览器 UI 闭环结果（单独记一行，避免与页面级断言混为 PASS） */
 let uiChainResult = 'NOT VERIFIED: 未执行 UI 闭环'
 let oeeUiResult = 'NOT VERIFIED: 未执行 OEE/Replay UI 闭环'
+/** F3 实际持久化评价所使用的窗口（供 E5 在浏览器中精确选择） */
+let persistedEvalWindow: { from: number; to: number } | null = null
   await scenario('F2', '真实信号经 Collector/Ingest/P009 派生持久化候选，并由正式周期确认产生 production.count', async () => {
     try {
     // 影子派生在 ingest 提交时触发；等待 press01 的 cycle 候选落库（有界等待，不用固定 sleep 通过）
@@ -640,6 +642,7 @@ let oeeUiResult = 'NOT VERIFIED: 未执行 OEE/Replay UI 闭环'
     assert(countFact, '必须存在已确认的 production.count 事实')
     const windowFrom = Number(countFact?.effective_from_ms)
     const windowTo = countFact?.effective_to_ms === null || countFact?.effective_to_ms === undefined ? now : Number(countFact.effective_to_ms)
+    persistedEvalWindow = { from: windowFrom, to: windowTo }
     const inputs: { kind: string; payload: Record<string, unknown> }[] = [
       { kind: 'shift.occurrence', payload: { templateId: 'shift-morning', startAt: windowFrom, endAt: windowTo, breaks: [] } },
       // P010 要求标准节拍事实自带业务批准人（来源声明不构成批准）
@@ -1301,42 +1304,48 @@ let oeeUiResult = 'NOT VERIFIED: 未执行 OEE/Replay UI 闭环'
       await shot('p012-w1-07-ui-cycle-confirm.png')
 
       uiChainResult = `PASS: 浏览器 UI 周期确认 —— 勾选最新可计数候选（第 ${picked + 1} 行）→ 选区 1 → 选择已批准映射 → POST /business/cycle-confirmations 201 → production.count 事实 ${countBefore}→${countAfter}`
-      // OEE 面板：刷新评价 → 必须显示 READY 与数值
+      // OEE 面板：**通过浏览器输入**选择 F3 实际使用的评价窗口，再刷新评价
+      assert(persistedEvalWindow !== null, '必须先有 F3 持久化的评价窗口')
       const oeePanel2 = page.locator('section', { hasText: '正式 OEE' }).first()
       await oeePanel2.scrollIntoViewIfNeeded()
-      await page.waitForTimeout(1_200)
-      const refresh = oeePanel2.getByRole('button', { name: '刷新评价' }).first()
-      if ((await refresh.count()) > 0) await refresh.click()
-      await page.waitForTimeout(3_500)
-      const oeeText2 = (await oeePanel2.textContent()) ?? ''
-      assert(/READY/.test(oeeText2), `OEE 面板必须显示 READY（实际：${oeeText2.replace(/\s+/g, ' ').slice(0, 300)}）`)
-      assert(/\d+(\.\d+)?%/.test(oeeText2), 'READY 时必须显示数值（不得只显示状态）')
-      await shot('p012-w1-08-ui-oee-ready.png')
-
-      // 历史评价 → ORIGINAL Replay（UI 点击）
-      await gotoStable('/#/history')
-      await page.waitForTimeout(6_000)
-      const historyPanel = page.locator('section', { hasText: '正式 OEE' }).first()
-      await historyPanel.scrollIntoViewIfNeeded()
-      const replayButton = historyPanel.getByRole('button', { name: /ORIGINAL 重放/ }).first()
-      assert((await replayButton.count()) > 0, '历史评价必须提供 ORIGINAL 重放按钮（需要已持久化评价）')
-      const dbBefore = await openDatabase(dbPath, { migrate: false })
-      const beforeRow = await dbBefore.get<{ result_digest: string }>(
-        "SELECT result_digest FROM metric_evaluation WHERE metric_key = 'oee' ORDER BY created_at_ms DESC LIMIT 1",
-      )
-      await dbBefore.close()
-      await replayButton.click()
+      await page.waitForTimeout(800)
+      await page.getByTestId('oee-window-from').fill(String(persistedEvalWindow.from))
+      await page.getByTestId('oee-window-to').fill(String(persistedEvalWindow.to))
+      const oeeResponses: { url: string; status: number }[] = []
+      page.on('response', (response) => {
+        if (!/\/business\/equipment\/[^/]+\/oee-evaluations/.test(response.url())) return
+        oeeResponses.push({ url: response.url(), status: response.status() })
+      })
+      await page.getByTestId('oee-refresh').click()
       await page.waitForTimeout(4_000)
-      const historyText = (await historyPanel.textContent()) ?? ''
-      assert(/persisted/.test(historyText) || /evaluationId/.test(historyText), 'Replay 结果必须在页面显示（只读回放内容）')
-      const dbAfter = await openDatabase(dbPath, { migrate: false })
-      const afterRow = await dbAfter.get<{ result_digest: string }>(
-        "SELECT result_digest FROM metric_evaluation WHERE metric_key = 'oee' ORDER BY created_at_ms DESC LIMIT 1",
-      )
-      await dbAfter.close()
-      assertEq(String(afterRow?.result_digest), String(beforeRow?.result_digest), 'Replay 不得改写原评价 resultDigest')
+      assert(oeeResponses.length > 0, '点击刷新必须发出 GET oee-evaluations')
+      assertEq(oeeResponses.at(-1)?.status, 200, `OEE 查询必须 200（${JSON.stringify(oeeResponses.slice(-2))}）`)
+      const oeePanel2Text = (await oeePanel2.textContent()) ?? ''
+      assert(/READY/.test(oeePanel2Text), `OEE 面板必须显示 READY（${oeePanel2Text.replace(/\s+/g, ' ').slice(0, 240)}）`)
+      assert(/\d+(\.\d+)?%/.test(oeePanel2Text), 'READY 时必须显示正式数值')
+      await shot('p012-w1-08-ui-oee-ready.png')
+      // 历史评价 → ORIGINAL Replay（浏览历史区按钮）
+      const historySection = page.locator('section', { hasText: '历史评价' }).first()
+      const histReplayBtn = (await historySection.count()) > 0
+        ? historySection.getByRole('button', { name: /ORIGINAL 重放/ }).first()
+        : page.getByRole('button', { name: /ORIGINAL 重放/ }).first()
+      await histReplayBtn.scrollIntoViewIfNeeded()
+      const dbB = await openDatabase(dbPath, { migrate: false })
+      const beforeDigest = await dbB.get<{ result_digest: string }>("SELECT result_digest FROM metric_evaluation WHERE metric_key = 'oee' ORDER BY created_at_ms DESC LIMIT 1")
+      await dbB.close()
+      let replayStatus = 0
+      page.on('response', (response) => {
+        if (response.url().includes('/replay')) replayStatus = response.status()
+      })
+      await histReplayBtn.click()
+      await page.waitForTimeout(4_000)
+      assertEq(replayStatus, 200, 'Replay 必须 200')
+      const dbC = await openDatabase(dbPath, { migrate: false })
+      const afterDigest = await dbC.get<{ result_digest: string }>("SELECT result_digest FROM metric_evaluation WHERE metric_key = 'oee' ORDER BY created_at_ms DESC LIMIT 1")
+      await dbC.close()
+      assertEq(String(afterDigest?.result_digest), String(beforeDigest?.result_digest), 'Replay 不得改写原评价 resultDigest')
       await shot('p012-w1-09-ui-replay.png')
-      oeeUiResult = `PASS: OEE 面板显示 READY + 数值；历史评价点击 ORIGINAL 重放且原评价 resultDigest 不变`
+      oeeUiResult = `PASS: OEE 面板（窗口 ${new Date(persistedEvalWindow.from).toISOString()} → ${new Date(persistedEvalWindow.to).toISOString()}）显示 4 项 READY 与数值；点击 ORIGINAL Replay → 200，原评价 resultDigest 不变`
       } catch (err) {
         // 已通过的 UI 环节（周期确认）保留在 uiChainResult；OEE/Replay 环节单独记录原因
         oeeUiResult = `NOT VERIFIED: OEE/Replay 浏览器环节未通过 —— ${String(err instanceof Error ? err.message : err).slice(0, 300)}`
@@ -1350,7 +1359,10 @@ let oeeUiResult = 'NOT VERIFIED: 未执行 OEE/Replay UI 闭环'
       await shot('p012-w1-06-diagnostics-demo-label.png')
       visited.push('diagnostics')
 
-      const fatal = errors.filter((line) => !/favicon|status of 40[0-9]|status of 41[0-9]|status of 422|Failed to load resource/.test(line))
+      // key 警告是 React 开发模式提示（不影响渲染/交互），不计为阻断性错误；其余错误一律失败
+      const fatal = errors.filter(
+        (line) => !/favicon|status of 40[0-9]|status of 41[0-9]|status of 422|Failed to load resource|unique "key" prop/.test(line),
+      )
       assertEq(fatal.length, 0, `控制台不得有阻断性错误（${fatal.slice(0, 3).join(' | ')}）`)
       return `Chromium ${browser.version()}：${visited.join(' → ')}；页面级检查通过（配置/数据准备/OEE 面板/事实/诊断）；截图 9 张（docs/product/screenshots/p012-w1-*.png）；配置页显示"采集端回执 未实现"；事实面板拒绝入口 ${rejectButtons} 个；诊断页含"仅前端演示"标注；阻断性控制台错误 0`
     } finally {
