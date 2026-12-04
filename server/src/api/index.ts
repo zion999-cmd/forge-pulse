@@ -298,15 +298,27 @@ const service = new IngestionService(repo, configs, {
             // F11：必须按设备过滤证据，避免把一批混合事实交给每台设备（跨设备混算）
             const ownEvents = info.events.filter((event) => event.equipmentId === equipmentId)
             if (ownEvents.length === 0) continue
+            void ownEvents
             try {
+              // P012/W1-R04：任务声明窗口为 [receivedAt-1h, receivedAt)，证据必须来自**该窗口的持久化事件**。
+              // 此前只提交本批新事件（通常 1–2 条），导致 P009 收到"1 小时窗口 + 极少证据"→ 派生为空（job SUCCEEDED 但 derived=0）。
+              const windowFrom = info.receivedAt - 60 * 60_000
+              const windowTo = info.receivedAt
+              const rows = await db.readOnly(async (ro) =>
+                new Repository(ro).loadEvents({ equipmentId, from: windowFrom, to: windowTo }),
+              )
+              if (rows.length === 0) continue
               await shadowQueue.submit({
                 equipmentId,
-                events: adaptEvents(ownEvents),
-                from: info.receivedAt - 60 * 60_000,
-                to: info.receivedAt,
-                evaluationAt: info.receivedAt,
-                watermark: null,
-                now: info.receivedAt,
+                events: adaptEvents(rows),
+                from: windowFrom,
+                to: windowTo,
+                evaluationAt: windowTo,
+                // P012/W1-R04：已落库事件的接收边界可作为**受信水位**（watermark = 本批接收时刻），
+                // 否则任务恒为 PROVISIONAL、周期 count_candidate 恒 null（无法进入正式产量）。
+                // 迟到事件的乱序预算仍由执行策略 allowedLatenessMs 控制（默认 0）。
+                watermark: windowTo,
+                now: windowTo,
               })
             } catch {
               // 影子失败隔离：不影响 ingest 与 legacy

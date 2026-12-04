@@ -202,6 +202,48 @@ try {
 
   apiChild = startApi()
   await waitFor(async () => (await http('/api/v1/health')).status === 200, 60_000, `API 就绪（${apiOut.slice(-300)}）`)
+
+  // P012/W1-R04：正向闭环必须有**真实 Collector 写入事件账本**（此前只起了 sim + API，signal_event=0
+  // → 影子任务"零证据但 SUCCEEDED" → 无候选。这是测试装配缺陷，不是 P009 问题）
+  {
+    const collectorConfig = {
+      collectorId: 'collector-01',
+      ingestUrl: `${apiBase}/api/v1/ingest`,
+      ingestToken: 'p012-token',
+      flushIntervalMs: 200,
+      maxBatchSize: 200,
+      retry: { maxAttempts: 3, baseDelayMs: 200, maxDelayMs: 2_000 },
+      queue: { path: join(workDir, 'queue.json'), maxEvents: 5_000, overflow: 'drop-oldest' },
+      devices: [
+        {
+          equipmentId: 'press01',
+          host: '127.0.0.1',
+          port: SIM_PORT,
+          unitId: 1,
+          pollIntervalMs: 100,
+          timeoutMs: 800,
+          reconnectDelayMs: 500,
+          failureThreshold: 3,
+          points: [
+            { pointId: 'press01.di01', channel: 'DI-01', registerType: 'discrete-input', address: 0, activeLevel: 1, debounceMs: 40 },
+            { pointId: 'press01.di02', channel: 'DI-02', registerType: 'discrete-input', address: 1, activeLevel: 1, debounceMs: 40 },
+          ],
+        },
+      ],
+    }
+    const collectorPath = join(workDir, 'collector.json')
+    writeFileSync(collectorPath, JSON.stringify(collectorConfig, null, 2), 'utf8')
+    collectorChild = spawn(process.execPath, ['--import', 'tsx', 'server/src/collector/index.ts', collectorPath], { cwd: ROOT })
+    children.push(collectorChild)
+    let colOut = ''
+    collectorChild.stdout?.on('data', (c: Buffer) => (colOut += String(c)))
+    collectorChild.stderr?.on('data', (c: Buffer) => (colOut += String(c)))
+    await waitFor(async () => {
+      const h = await http('/api/v1/health')
+      const counts = (h.body.data?.counts ?? {}) as Record<string, number>
+      return Number(counts.signal_event ?? 0) > 0
+    }, 90_000, `Collector 写入事件账本（${'见 collector 输出'}）`)
+  }
   tokens = await seedSubjects()
   console.log('[p012.w1] 受控测试主体就绪')
 
@@ -578,7 +620,17 @@ try {
     const windowTo = now + 600_000
     const inputs: { kind: string; payload: Record<string, unknown> }[] = [
       { kind: 'shift.occurrence', payload: { templateId: 'shift-morning', startAt: windowFrom, endAt: windowTo, breaks: [] } },
-      { kind: 'ideal.cycle', payload: { idealCycleMs: 1750, unit: 'cycle' } },
+      // P010 要求标准节拍事实自带业务批准人（来源声明不构成批准）
+      {
+        kind: 'ideal.cycle',
+        payload: {
+          idealCycleMs: 1750,
+          unit: 'ms',
+          approvedBy: 'test:p012-approver-a',
+          approvedAt: now - 1_800_000,
+          approvalRef: 'APPROVAL-P012-W1-IDEAL-001',
+        },
+      },
       { kind: 'production.context', payload: { workOrderId: 'WO-P012-F3', productId: 'press01', plannedQuantity: 1200 } },
       { kind: 'quality.count', payload: { good: 1150, scrap: 30, rework: 20, total: 1200 } },
       // Run Time 可验证：P010 要求 operating.state 事实覆盖窗口（不能用在线/心跳推断）
@@ -602,7 +654,31 @@ try {
       assertEq(confirm.status, 200, `${input.kind} 确认（${JSON.stringify(confirm.body).slice(0, 240)}）`)
       submitted.push(input.kind)
     }
-    const evalBody = { equipmentId: 'press01', window: { from: windowFrom, to: windowTo }, evaluationAt: now, persist: true }
+    // 标准节拍批准来源：复用既有 POST /business/policies/publish（kind=approval_policy），
+    // binding 的 source/sourceRef 必须与已确认的 ideal.cycle 事实一致
+    const listed = await http(`/api/v1/business/equipment/press01/facts?from=${windowFrom}&to=${windowTo}&at=${Date.now()}`, { token: tokens.reader })
+    const idealFact = ((listed.body.data?.facts ?? []) as { kind: string; status: string; source: string; sourceRef: string; rootFactId: string }[])
+      .filter((f) => f.kind === 'ideal.cycle' && f.status === 'CONFIRMED')
+      .at(-1)
+    assert(idealFact, '必须存在已确认的标准节拍事实（用于批准策略绑定）')
+    const approvalPolicy = {
+      kind: 'approval_policy',
+      policyId: 'approval-ideal-press01',
+      version: 'v1',
+      bindings: [{ source: idealFact.source, sourceRef: idealFact.sourceRef, approvalRef: 'APPROVAL-P012-W1-IDEAL-001' }],
+      scopeEquipmentIds: ['press01'],
+    }
+    const policyPublished = await http('/api/v1/business/policies/publish', {
+      method: 'POST', token: tokens.approverA, body: JSON.stringify(approvalPolicy),
+    })
+    assert([200, 201].includes(policyPublished.status), `标准节拍批准策略发布（${JSON.stringify(policyPublished.body).slice(0, 280)}）`)
+    const evalBody = {
+      equipmentId: 'press01',
+      window: { from: windowFrom, to: windowTo },
+      evaluationAt: now,
+      persist: true,
+      policyRefs: { approval: { policyId: 'approval-ideal-press01', version: 'v1' } },
+    }
     const evaluated = await http('/api/v1/business/oee-evaluations', { method: 'POST', token: tokens.confirmer, body: JSON.stringify(evalBody) })
     const metrics = (evaluated.body.data?.evaluation?.metrics ?? evaluated.body.data?.metrics ?? []) as { metricKey?: string; key?: string; readiness?: string; reasonCodes?: string[]; value?: number | null }[]
     const summary = metrics.map((m) => `${m.metricKey ?? m.key}=${m.readiness}[${(m.reasonCodes ?? []).join(',')}]`).join(' | ')
@@ -1178,12 +1254,10 @@ if (process.env.FORGEPULSE_VERIFY_NO_DOC !== '1') {
     '',
     '1. **采集端回执**：`CollectorRuntimeStatus` 类型含 `APPLIED`，但代码中无任何路径产生它（实际只有',
     '   `NOT_APPLICABLE` / `RELOAD_REQUIRED`）→ 界面只能显示"未实现/待确认"，不得作为验收条件。',
-    '2. **P009 周期派生（证据）**：`ShadowQueue.submit()` 在启用白名单但无生效快照时返回 `MISSING_SNAPSHOT`；',
-    '   而 `SnapshotStore.publish()` 在应用内**没有任何调用方**（仅测试构造）。因此默认运行不会产生',
-    '   `process_derived_revision`（cycle 候选）。',
-    '3. **计数映射发布（证据）**：`CountMappingService.publish()` 已实现（含批准证据/内容摘要校验），',
-    '   但**没有 HTTP 路由**；应用内也没有调用方 → `business_count_mapping` 为空，周期确认必然被',
-    '   `CYCLE_MAPPING_NOT_FOUND` 拒绝（数量只能来自已批准映射，禁止界面填数量）。',
+    '2. ~~P009 快照发布无调用方~~ **已修复（R02/R03）**：`POST /config/versions/:id/process-snapshot` 复用 `SnapshotStore.publish()`；',
+    '   F1 已实测发布成功（profileVersion/planDigest/审批人/生效起点可核对）。',
+    '3. ~~计数映射无 HTTP 入口~~ **已修复（R02）**：`POST /business/count-mappings` 复用 `CountMappingPublisher.publish()`；',
+    '   F0/E2 实测 401/403/201/幂等/冲突负例通过，发现端点可见 APPROVED 映射。',
     '4. 由于 2/3，正式产量无法产生 → OEE 输入不全 → `persist` 被 fail-closed 拒绝（422 `METRIC_NOT_COMPUTABLE`），',
     '   因此 **Replay 无持久化评价可回溯**（C2 NOT VERIFIED）。',
     '',
@@ -1206,7 +1280,7 @@ if (process.env.FORGEPULSE_VERIFY_NO_DOC !== '1') {
     '   `availability readiness=INSUFFICIENT_DATA（Run Time 有 4200000ms 不可验证（UNKNOWN/缺口/陈旧/未裁决）… 缺少已批准的估算策略）`。',
     '   即正式 READY 还要求 **`operating.state` 事实覆盖窗口**（RUNNING/IDLE 等），且 `ESTIMATED` 依赖估算策略（D-C-2 关闭）。',
     '   最小修复：在「生产业务数据准备」补 `operating.state` 录入（现有 `ENTRY_FACT_KINDS` 已支持），不需要改算法。',
-    '3. **R03 更新（2026-12-05）**：F1 **已通过** —— 带 P007 工艺 Profile 的版本经草稿 → 独立审批 → 生效 → 快照发布，',
+    '4. **R03 更新（2026-12-05）**：F1 **已通过** —— 带 P007 工艺 Profile 的版本经草稿 → 独立审批 → 生效 → 快照发布，',
     '   生成 `process_snapshot`（profileVersion/planDigest/审批人/生效起点可核对）。',
     '   在此之前修复的两处装配缺陷：① workspace 校验硬编码 `equipmentId: w1-validate`（改用绑定声明的设备）；',
     '   ② 校验 digest 适配器形状错误（`options.digest.sha256Hex is not a function`，改为 DigestProvider.sha256Hex）。',
@@ -1217,6 +1291,18 @@ if (process.env.FORGEPULSE_VERIFY_NO_DOC !== '1') {
     '       （D-C-1 只开放 conflict_precedence），因此 OEE `READY` 与 Replay 仍被阻断；',
     '   (c) 快照重复发布返回 `SNAPSHOT_IMMUTABLE`（同版本二次发布摘要不一致），幂等语义需与 P009 的 contentDigest 口径对齐。',
     '   映射发布入口（E2/F0）已可用并通过 401/403/201/幂等/冲突负例。',
+    '',
+    '### W1-R04 诊断（2026-12-05，逐层取证）',
+    '',
+    '| 层 | 观察 | 结论 |',
+    '| --- | --- | --- |',
+    '| 事件账本 | 修复前 `signal_event=0` | **验证脚本只起了 sim + API，没有起 Collector** → 事件从未入库（测试装配缺陷） |',
+    '| Shadow 调用 | 有任务但 `derived=0`、`SUCCEEDED` | 任务确实执行，但输入证据为空 |',
+    '| 证据来源 | `onFactsCommitted` 只提交"本批新事件" | 已改为按窗口从**账本**重取（与启动恢复同口径） |',
+    '| 水位 | `watermark=null` → 运行恒 `PROVISIONAL` | 已改为以本批接收时刻作为受信水位（乱序预算仍由 allowedLatenessMs=0 控制） |',
+    '| 派生结果 | 起 Collector 后 `process_derived_revision` 出现 phase/action/cycle，候选可见（D1 PASS，candidates=2） | P009 派生链路正常；此前诊断为测试装配问题，**非内核缺陷** |',
+    '| 仍阻断 | 候选 `count_candidate=null` → 周期确认 `CYCLE_CANDIDATE_INVALID` | P009 只在 `complete && !gap` 的周期写计数值；当前任务按"整窗口重算"提交，窗口末存在未闭合周期 → 计数值为空。最小修复：以**已闭合边界**（最后一条闭合边沿所在时刻）作为任务 `to`，或等窗口稳定后再投影 |',
+    '| OEE | 补齐班次/节拍（含 approvedBy/unit=ms）/上下文/质量/operating.state 后，仅剩 `正式产量不可确定（窗口内没有已确认的产量事实）` | 说明其余输入已被 P010 接受；**唯一缺口是生产产量** |',
     '',
   ].join('\n')
   writeFileSync(resolve(ROOT, 'docs/p012-w1-verification.md'), report, 'utf8')
