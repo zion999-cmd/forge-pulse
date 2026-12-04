@@ -244,23 +244,33 @@ function thirdKindPlant(base: PlantConfig): PlantConfig {
   return plant
 }
 
-async function startStack(input: { plant: PlantConfig; dbPath: string; plantConfigPath?: string; configs: { equipmentId: string; port: number; unitId: number; kind: 'press' | 'welder' | 'generic'; points: { pointId: string; address: number }[] }[] }): Promise<void> {
+let activeStackConfigs: StackConfigs = []
+type StackConfigs = { equipmentId: string; port: number; unitId: number; kind: 'press' | 'welder' | 'generic'; points: { pointId: string; address: number }[] }[]
+
+/** 启动/重启软件从站（A12b-3 需要"从站断线"这一真实故障） */
+async function startSim(configs: StackConfigs): Promise<void> {
   const simConfigPath = join(workDir, 'simulator.json')
   writeFileSync(
     simConfigPath,
     JSON.stringify({
       scenario: { enabled: true, intervalMs: 1200 },
-      slaves: input.configs.map((device) => ({ equipmentId: device.equipmentId, host: '127.0.0.1', port: device.port, unitId: device.unitId, kind: device.kind })),
+      slaves: configs.map((device) => ({ equipmentId: device.equipmentId, host: '127.0.0.1', port: device.port, unitId: device.unitId, kind: device.kind })),
     }),
     'utf8',
   )
   simChild = spawn(process.execPath, ['--import', 'tsx', 'server/src/modbus/sim/index.ts', simConfigPath], { cwd: ROOT })
   children.push(simChild)
+  activeStackConfigs = configs
   await waitFor(
-    () => Promise.all(input.configs.map((device) => portOpenClose(device.port))).then((entries) => entries.every(Boolean)),
+    () => Promise.all(configs.map((device) => portOpenClose(device.port))).then((entries) => entries.every(Boolean)),
     30_000,
     '模拟从站端口可连',
   )
+}
+
+async function startStack(input: { plant: PlantConfig; dbPath: string; plantConfigPath?: string; configs: StackConfigs }): Promise<void> {
+  activeStackConfigs = input.configs
+  await startSim(input.configs)
 
   // 显式构造子进程环境：PLANT_CONFIG 必须是真实路径（undefined 会被 Node 转成字符串 "undefined"）
   const apiEnv: NodeJS.ProcessEnv = {
@@ -1072,21 +1082,21 @@ await scenario('D', 'A12a-1', '采集中断：按既有陈旧策略得到明确�
       }
       return data
     }
-    // 现有采集端**只在连接/失败/恢复时**上报 comm 事件（无周期心跳），
-    // 因此先重启 Collector 取一次新鲜心跳作为基线（不改判定算法）。
-    await stopChild(collectorChild)
-    collectorChild = null
-    await startCollector()
-    let baseline = await readState()
-    for (let attempt = 0; attempt < 40 && (baseline.lastCommAt?.epochMs ?? 0) === 0; attempt += 1) {
-      await new Promise((r) => setTimeout(r, 500))
-      baseline = await readState()
-    }
+    // W5-R02：采集端已有**周期成功心跳**，因此**不重启** Collector 也能取得新鲜心跳
+    // （旧版本靠"重启采集刷新心跳"规避缺口，该规避已删除）。
+    await waitFor(async () => ((await readState()).lastCommAt?.epochMs ?? 0) > 0, 60_000, '首次通信心跳')
+    const firstHeartbeat = (await readState()).lastCommAt?.epochMs ?? 0
+    await waitFor(
+      async () => ((await readState()).lastCommAt?.epochMs ?? 0) > firstHeartbeat,
+      60_000,
+      '周期心跳自然推进（不重启采集）',
+    )
+    const baseline = await readState()
     const baselineHeartbeat = baseline.lastCommAt?.epochMs ?? 0
-    assert(baselineHeartbeat > 0, '基线必须存在通信心跳时刻')
+    assert(baselineHeartbeat > firstHeartbeat, '基线心跳必须比更早的心跳更新（证明周期心跳在推进）')
+    assertEq(baseline.quality, 'good', '周期心跳期间质量必须为 good（不得误报心跳陈旧）')
     // 既有陈旧策略：press 的 rule.staleSignalMs = 45s（配置事实，不是测试参数）
     const staleSignalMs = 45_000
-    const stoppedHeartbeatAge = Date.now() - baselineHeartbeat
     stopAt = Date.now()
     await stopChild(collectorChild)
     collectorChild = null
@@ -1154,10 +1164,10 @@ await scenario('D', 'A12a-1', '采集中断：按既有陈旧策略得到明确�
     }
     assert(recovered !== null, '恢复采集后必须重新出现心跳且质量回到 good')
     return (
-      `基线心跳 ${baselineHeartbeat}（重启采集获得）→ 停 Collector；+3s ${earlyStale ? '已出现通信诊断（距心跳 ' + earlyHeartbeatAge + 'ms）' : '未出现通信/陈旧诊断（quality=' + early.quality + '，' + String(early.qualityReason ?? '').slice(0, 24) + '）'}；` +
+      `基线心跳 ${baselineHeartbeat}（周期心跳自然产生）→ 停 Collector；+3s ${earlyStale ? '已出现通信诊断（距心跳 ' + earlyHeartbeatAge + 'ms）' : '未出现通信/陈旧诊断（quality=' + early.quality + '，' + String(early.qualityReason ?? '').slice(0, 24) + '）'}；` +
       `${observed.at - stopAt}ms 后按既有 staleSignalMs=${staleSignalMs} 得到 quality=${observed.quality}（原因：${String(observed.reason).slice(0, 40)}…）；` +
       `停止后心跳冻结在 ${heartbeatB}（两次读取一致）；重启 Collector 后心跳推进到 ${recovered.heartbeat} 且 quality=good。` +
-      `（说明：现有采集端无周期心跳，comm=online 事件只在连接/失败时上报；${stoppedHeartbeatAge > staleSignalMs ? '本次运行前已超过陈旧阈值，属于既有产品缺口，已在报告中记录' : '本用例通过重启取新鲜心跳规避该缺口'}）`
+      '（说明：基线心跳由采集端周期成功心跳自然产生，全程未重启 Collector）'
     )
   } finally {
     await stackDb.close()
@@ -1252,6 +1262,222 @@ await scenario('D', 'A12a-3', '审计故障：同一业务身份下提交失败�
   return `唯一身份 ${uniqueRef.slice(0, 18)}…：审计表不可写 → 提交失败（${failedCode}）；源引用/幂等键/载荷均无事实行、无成功审计、无修订链记录，事实与审计总数前后一致（${factsBefore}）`
 })
 
+/* ---------------- W5-R02：周期心跳（连续健康 / 幂等 / 从站断线） ---------------- */
+
+await scenario(
+  'D',
+  'A12b-1',
+  '周期心跳：连续采集 ≥2×staleSignalMs 无误报陈旧、心跳持续推进、不产生业务副作用',
+  async () => {
+    const stackDb = await openDatabase(stackDbPath, { migrate: false })
+    try {
+      const readState = async () => {
+        const response = await httpJson(`${apiBase}/api/v1/equipment/press01/state?at=${Date.now()}`)
+        assertEq(response.status, 200, '状态查询必须 200')
+        return response.body.data as {
+          commStatus: string
+          quality: string
+          qualityReason: string | null
+          lastCommAt: { epochMs: number } | null
+        }
+      }
+      // 既有陈旧策略（配置事实）：press 的 rule.staleSignalMs = 45s
+      const staleSignalMs = 45_000
+      const windowMs = staleSignalMs * 2 + 10_000 // ≥ 2 个陈旧窗口（100s）
+      const count = async (sql: string, params: unknown[] = []) =>
+        Number((await stackDb.get<{ c: number }>(sql, params as never[]))?.c ?? 0)
+      const commBefore = await count("SELECT COUNT(*) AS c FROM system_event WHERE kind = 'comm'")
+      const factsBefore = await count('SELECT COUNT(*) AS c FROM cycle_record')
+      const signalsBefore = await count('SELECT COUNT(*) AS c FROM signal_event')
+      const startedAt = Date.now()
+      let lastHeartbeat = (await readState()).lastCommAt?.epochMs ?? 0
+      let advances = 0
+      let samples = 0
+      while (Date.now() - startedAt < windowMs) {
+        const state = await readState()
+        samples += 1
+        const heartbeat = state.lastCommAt?.epochMs ?? 0
+        // 反假阳性：连续采集期间**不得**出现心跳陈旧诊断（这正是 W5-R02 要修的缺陷）
+        assert(
+          state.quality !== 'bad' || !/心跳|过期|stale/i.test(String(state.qualityReason ?? '')),
+          `连续采集 ${Date.now() - startedAt}ms 时出现心跳陈旧诊断（quality=${state.quality}，${String(state.qualityReason).slice(0, 60)}）`,
+        )
+        assert(state.commStatus !== 'offline', '连续采集期间通信状态不得为 offline')
+        if (heartbeat > lastHeartbeat) {
+          advances += 1
+          lastHeartbeat = heartbeat
+        }
+        await new Promise((r) => setTimeout(r, 5_000))
+      }
+      const elapsedMs = Date.now() - startedAt
+      assert(elapsedMs >= staleSignalMs * 2, `连续采集窗口必须 ≥ 2×staleSignalMs（实际 ${elapsedMs}ms）`)
+      assert(advances >= 5, `心跳必须持续自然推进（${elapsedMs}ms 内实际推进 ${advances} 次，采样 ${samples} 次）`)
+
+      const commAfter = await count("SELECT COUNT(*) AS c FROM system_event WHERE kind = 'comm'")
+      const factsAfter = await count('SELECT COUNT(*) AS c FROM cycle_record')
+      const signalsAfter = await count('SELECT COUNT(*) AS c FROM signal_event')
+      // 心跳只进 system_event(kind=comm)：信号事件只能来自真实电平跳变，周期只能由信号跳变产生
+      const transitions = await count(
+        "SELECT COUNT(*) AS c FROM signal_event WHERE event_origin = 'transition' AND observed_at_ms >= ?",
+        [startedAt],
+      )
+      const snapshots = await count(
+        "SELECT COUNT(*) AS c FROM signal_event WHERE event_origin = 'snapshot' AND observed_at_ms >= ?",
+        [startedAt],
+      )
+      assertEq(snapshots >= 0, true, '快照事件查询可用')
+      assert(commAfter - commBefore >= advances, `心跳必须真实入库（comm 事件 +${commAfter - commBefore}，观测推进 ${advances} 次）`)
+      const cycleDelta = factsAfter - factsBefore
+      const signalDelta = signalsAfter - signalsBefore
+      // 允许 ≤1 条边界行（采集端批量投递存在数百毫秒延迟，事件可能落在窗口起点之后入库）
+      assert(
+        Math.abs(signalDelta - transitions) <= 1,
+        `心跳不得产生信号事件（信号事件 +${signalDelta}，真实电平跳变 ${transitions}，允许 1 条投递边界行）`,
+      )
+      assert(
+        cycleDelta <= transitions,
+        `周期只能由信号跳变产生，心跳不得因果增长周期（周期 +${cycleDelta}，跳变 ${transitions}）`,
+      )
+      return (
+        `连续采集 ${Math.round(elapsedMs / 1000)}s（≥2×staleSignalMs=${staleSignalMs}ms），采样 ${samples} 次全部无心跳陈旧/离线；` +
+        `通信心跳自然推进 ${advances} 次（comm 事件 +${commAfter - commBefore}，未重启 Collector）；` +
+        `信号事件 +${signalsAfter - signalsBefore}（全部为真实电平跳变 ${transitions} 条）、周期 +${factsAfter - factsBefore}（≤ 跳变数，心跳不产生业务副作用）`
+      )
+    } finally {
+      await stackDb.close()
+    }
+  },
+)
+
+await scenario('D', 'A12b-2', '周期心跳幂等：同一心跳重复投递不形成重复事件、不改派生结果', async () => {
+  const stackDb = await openDatabase(stackDbPath, { migrate: false })
+  try {
+    const collectorCfg = JSON.parse(read('server/config/collector.example.json')) as { collectorId: string }
+    const commBefore = Number(
+      (await stackDb.get<{ c: number }>("SELECT COUNT(*) AS c FROM system_event WHERE kind = 'comm'"))?.c ?? 0,
+    )
+    const cyclesBefore = Number((await stackDb.get<{ c: number }>('SELECT COUNT(*) AS c FROM cycle_record'))?.c ?? 0)
+    const heartbeatAt = Date.now()
+    const event = {
+      id: `comm-press01-${heartbeatAt}-online`,
+      equipmentId: 'press01',
+      ts: heartbeatAt,
+      observedAt: heartbeatAt,
+      receivedAt: heartbeatAt,
+      source: 'live',
+      quality: 'good',
+      kind: 'comm',
+      status: 'online',
+      detail: 'W5-R02 心跳幂等验证（重复投递同一事件）',
+      latencyMs: 1,
+    }
+    const send = async (batchId: string) => {
+      const response = await httpJson(`${apiBase}/api/v1/ingest`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer w5-token' },
+        body: JSON.stringify({ collectorId: collectorCfg.collectorId, batchId, events: [event] }),
+      })
+      assertEq(response.status, 200, `ingest 必须 200（实际 ${response.status} ${JSON.stringify(response.body).slice(0, 120)}）`)
+      return response.body.data as { inserted: number; duplicates: number; results?: { outcome: string }[] }
+    }
+    const first = await send(`w5r02-idem-a-${heartbeatAt}`)
+    const second = await send(`w5r02-idem-b-${heartbeatAt}`)
+    assertEq(first.inserted, 1, '首次投递心跳必须写入 1 条')
+    assertEq(second.inserted, 0, '重复投递心跳不得再次写入')
+    assertEq(second.duplicates, 1, '重复投递必须被判为 duplicate')
+    const commAfter = Number(
+      (await stackDb.get<{ c: number }>("SELECT COUNT(*) AS c FROM system_event WHERE kind = 'comm'"))?.c ?? 0,
+    )
+    const cyclesAfter = Number((await stackDb.get<{ c: number }>('SELECT COUNT(*) AS c FROM cycle_record'))?.c ?? 0)
+    assertEq(commAfter - commBefore, 1, '两次投递只能形成 1 条通信事件')
+    assertEq(cyclesAfter, cyclesBefore, '心跳不得改变周期结果')
+    const stored = await stackDb.all<{ dedupe_key: string; event_id: string }>(
+      "SELECT dedupe_key, event_id FROM system_event WHERE event_id = ?",
+      [event.id],
+    )
+    assertEq(stored.length, 1, '同一心跳事件 ID 只能存在一行')
+    assertEq(stored[0]?.dedupe_key, `press01|comm|${Math.round(heartbeatAt)}|online`, '心跳幂等键必须为既有 comm 契约格式')
+    return `心跳 ${event.id.slice(-24)}：首次 inserted=1，重复投递 inserted=0/duplicates=1；comm 事件净增 ${commAfter - commBefore} 行、周期净增 0；幂等键=${stored[0]?.dedupe_key}`
+  } finally {
+    await stackDb.close()
+  }
+})
+
+await scenario('D', 'A12b-3', '从站断线：心跳停止推进并及时陈旧；从站恢复后心跳恢复', async () => {
+  const stackDb = await openDatabase(stackDbPath, { migrate: false })
+  try {
+    const readState = async () => {
+      const response = await httpJson(`${apiBase}/api/v1/equipment/press01/state?at=${Date.now()}`)
+      assertEq(response.status, 200, '状态查询必须 200')
+      return response.body.data as {
+        commStatus: string
+        quality: string
+        qualityReason: string | null
+        lastCommAt: { epochMs: number } | null
+      }
+    }
+    const staleSignalMs = 45_000
+    // 先确认心跳在推进（避免在"本来就陈旧"的状态下做断言）
+    const before = (await readState()).lastCommAt?.epochMs ?? 0
+    await waitFor(
+      async () => ((await readState()).lastCommAt?.epochMs ?? 0) > before,
+      60_000,
+      '断线前心跳推进',
+    )
+    const stoppedAt = Date.now()
+    await stopChild(simChild)
+    simChild = null
+    // 心跳必须停止推进（从站不可读 → 没有成功读取 → 不得伪造心跳）
+    const heartbeatA = (await readState()).lastCommAt?.epochMs ?? 0
+    await new Promise((r) => setTimeout(r, 5_000))
+    const heartbeatB = (await readState()).lastCommAt?.epochMs ?? 0
+    assertEq(heartbeatB, heartbeatA, '从站断线后不得继续产生成功心跳')
+    let observed: { at: number; quality: string; commStatus: string; reason: string | null } | null = null
+    const deadline = stoppedAt + staleSignalMs + 30_000
+    while (Date.now() < deadline) {
+      const state = await readState()
+      const isCommDiagnosis =
+        state.commStatus === 'offline' ||
+        (state.quality === 'bad' && /心跳|过期|stale/i.test(String(state.qualityReason ?? '')))
+      if (isCommDiagnosis) {
+        observed = { at: Date.now(), quality: state.quality, commStatus: state.commStatus, reason: state.qualityReason }
+        break
+      }
+      await new Promise((r) => setTimeout(r, 1_000))
+    }
+    assert(observed !== null, '从站断线后必须在既有陈旧窗口内得到陈旧/离线诊断')
+    const sinceHeartbeat = observed.at - heartbeatB
+    if (observed.commStatus !== 'offline') {
+      assert(
+        sinceHeartbeat >= staleSignalMs * 0.9,
+        `从站断线的陈旧诊断必须由"最后心跳 + staleSignalMs"解释（实际 ${sinceHeartbeat}ms）`,
+      )
+    }
+    // 从站恢复 → 心跳重新推进、通信健康恢复
+    await startSim(activeStackConfigs)
+    let recovered: { heartbeat: number; quality: string } | null = null
+    const recoverDeadline = Date.now() + 90_000
+    while (Date.now() < recoverDeadline) {
+      const state = await readState()
+      const heartbeat = state.lastCommAt?.epochMs ?? 0
+      if (heartbeat > heartbeatB && state.commStatus !== 'offline') {
+        recovered = { heartbeat, quality: state.quality }
+        break
+      }
+      await new Promise((r) => setTimeout(r, 1_000))
+    }
+    assert(recovered !== null, '从站恢复后心跳必须重新推进且通信恢复')
+    return (
+      `从站断线（停止 5 个 Modbus 从站）→ 心跳冻结在 ${heartbeatB}（5s 内两次读取一致），` +
+      `${observed.at - stoppedAt}ms 后得到 quality=${observed.quality}（${String(observed.reason).slice(0, 40)}…）；` +
+      `从站恢复 → 心跳推进到 ${recovered.heartbeat}、commStatus 恢复（quality=${recovered.quality}）；` +
+      `断线期间未产生任何成功心跳（不伪造健康）`
+    )
+  } finally {
+    await stackDb.close()
+  }
+})
+
 /* ================================================================== */
 /* 清理与报告                                                         */
 /* ================================================================== */
@@ -1327,13 +1553,26 @@ if (process.env.FORGEPULSE_VERIFY_NO_DOC !== '1') {
       '| A09 第三类设备接入 | **PASS（配置/采集/通用内核）+ DEFERRED（正式持久化执行）** | A09：配置接入、真实 TCP 采集、P007/P009 **persist:false 内核执行**；A09b：无 `process_snapshot/run/authority/derived`、生效配置无 `processProfile` → 正式自动执行与 Dashboard 周期展示 **NOT VERIFIED / 尚不支持** |',
       '| A10 Mock 外部导入/幂等/对账 | PASS | 本脚本 A10 + `p011.w4` 16/16 |',
       '| A11 模拟/现场共用契约 | PASS | 本脚本 A11 |',
-      '| A12 OEE/Replay/权限/审计/旧回归 | PASS（关键负例）+ 独立回归 | **A12a-1** 采集陈旧/离线诊断与恢复、**A12a-2** 运行配置 200 + 字段核对 + 401/403、**A12a-3** 审计故障唯一身份零残留；OEE/Replay 以 `p010.*`/`p009` 回归支撑 |',
+      '| A12 OEE/Replay/权限/审计/旧回归 | PASS（关键负例）+ 独立回归 | **A12a-1** 采集陈旧/离线诊断与恢复（周期心跳自然产生，不重启采集）、**A12a-2** 运行配置 200 + 字段核对 + 401/403、**A12a-3** 审计故障唯一身份零残留；OEE/Replay 以 `p010.*`/`p009` 回归支撑 |',
+      '| A12b 周期通信心跳（W5-R02） | PASS | **A12b-1** 连续 100s（≥2×staleSignalMs）无心跳陈旧误报、心跳持续推进、不产生信号/周期副作用；**A12b-2** 同一心跳重复投递仅 1 行（幂等键 `设备|comm|时刻|状态`）；**A12b-3** 从站断线 → 心跳冻结 + 既有窗口内陈旧诊断 → 从站恢复 → 心跳/健康恢复 |',
+      '',
+      '## 周期通信心跳（W5-R02）',
+      '',
+      '- 采集端 `DevicePoller` 在**每次真实成功的 Modbus 读取之后**按 `heartbeatIntervalMs`',
+      '  （默认 10000ms，可配置 `[1000, 20000]`）上报 `comm/online`；断线/离线期间没有成功读取 → 心跳自然停止；',
+      '  恢复连接时立即上报恢复事件；',
+      '- 后端健康判定契约（`deriveCommFromEvents()` / `buildAcquisitionHealth()`）**未做任何修改**：',
+      '  周期心跳只是让 `lastCommAt` 在正常采集时保持新鲜；',
+      '- 事件 ID 与幂等键沿用既有 comm 契约（`comm-<设备>-<时刻>-online` / `<设备>|comm|<时刻>|online`），',
+      '  重复投递由 `system_event.dedupe_key` 唯一约束判重；',
+      '- 心跳只进入 `system_event(kind=comm)`，不产生信号事件，因此不改变周期、阶段、Replay 与正式产量。',
       '',
       '## 假阳性防护（W5-R01 新增/加强）',
       '',
-      '1. **采集中断**：断言必须出现 `quality=bad` 或 `commStatus=offline`，且不得早于既有 `staleSignalMs` 窗口的一半；',
-      '   同时断言"刚停 3s 仍是 good"（证明判定由策略时间驱动），并在重启 Collector 后要求 `quality=good` 且心跳更新；',
-      '   **`online` 不再是可接受结果**。',
+      '1. **采集中断**：断言必须出现**通信/陈旧**诊断（`commStatus=offline`，或 `quality=bad` 且原因为心跳超时），',
+      '   且该诊断距最后一次心跳不得早于 `staleSignalMs`；同时断言"刚停 3s 不出现通信诊断"、停止期间两次读取心跳一致，',
+      '   恢复采集后心跳推进且 `quality=good`；**`online` 不再是可接受结果**；',
+      '   基线心跳由 W5-R02 周期心跳**自然产生**（不通过重启 Collector 刷新）。',
       '2. **配置运行态**：已授权主体必须 `200` 且核对 `source/version/dataSource/collector/ruleVersions`；',
       '   未认证 `401`、无权限 `403` 作为反例——`401/403` 不再被当作"可诊断"通过。',
       '3. **审计回滚**：使用唯一 `sourceRef`/幂等键定位，断言提交失败且该身份下无事实行、无成功审计、无修订链记录、',

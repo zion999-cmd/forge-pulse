@@ -1,6 +1,12 @@
 import type { CommEvent, DataQuality, SignalEvent } from '../../../../src/models/types'
 import { signalDedupeKey } from '../../../../src/models/contract'
-import type { CollectorDeviceConfig, CollectorPointConfig } from './config'
+import {
+  DEFAULT_COMM_HEARTBEAT_MS,
+  MAX_COMM_HEARTBEAT_MS,
+  MIN_COMM_HEARTBEAT_MS,
+  type CollectorDeviceConfig,
+  type CollectorPointConfig,
+} from './config'
 import { ModbusTcpClient } from './client'
 import { METRIC, gauge, inc, observe } from '../../observability/metrics'
 import { classifyModbusError } from '../../observability/errors'
@@ -15,6 +21,9 @@ import { log } from '../../observability/logger'
  *  - 断线期间不产生任何信号事件；恢复后按当前实际电平做一次 resync（quality=uncertain）；
  *  - 连续失败达到阈值才判 offline，避免网络抖动被误判为断线；
  *  - 事件时间戳 = 读取完成时刻（轮询观测时间），不是物理动作发生时间。
+ *  - **周期成功心跳（P011/W5-R02）**：连续成功轮询时按 `heartbeatIntervalMs`（默认 10s）
+ *    上报一条 `comm/online`，使既有 `staleSignalMs` 陈旧判定只在**真正停止采集**时触发；
+ *    心跳只在真实读取成功后产生，离线/失败期间自然停止，恢复时立即上报恢复事件。
  */
 
 export type PollerPhase = 'idle' | 'online' | 'offline'
@@ -32,6 +41,12 @@ export interface DeviceHealth {
   totalPolls: number
   totalFailures: number
   lastError: string | null
+  /** 最近一次周期成功心跳时刻（W5-R02） */
+  lastHeartbeatAt: number | null
+  /** 累计上报的周期心跳条数（不含连接/恢复事件） */
+  heartbeats: number
+  /** 生效的心跳间隔 */
+  heartbeatIntervalMs: number
   points: { pointId: string; channel: string; raw: 0 | 1; logical: 0 | 1; quality: DataQuality }[]
 }
 
@@ -63,6 +78,8 @@ export class DevicePoller {
   private latest = new Map<string, { raw: 0 | 1; logical: 0 | 1; quality: DataQuality }>()
   private busy = false
   private stopped = false
+  private lastHeartbeatAt: number | null = null
+  private heartbeats = 0
 
   constructor(
     readonly device: CollectorDeviceConfig,
@@ -105,6 +122,9 @@ export class DevicePoller {
       totalPolls: this.totalPolls,
       totalFailures: this.totalFailures,
       lastError: this.lastError,
+      lastHeartbeatAt: this.lastHeartbeatAt,
+      heartbeats: this.heartbeats,
+      heartbeatIntervalMs: this.heartbeatIntervalMs(),
       points: this.device.points.map((p) => {
         const v = this.latest.get(p.pointId)
         return {
@@ -161,6 +181,23 @@ export class DevicePoller {
     if (this.phase !== 'online') {
       this.phase = 'online'
       this.sink.comm(this.commEvent(at, 'online', wasOffline ? 'Modbus TCP 连接恢复，开始状态同步' : 'Modbus TCP 连接建立'))
+      // 连接/恢复事件本身即一次"通信成功时刻"，心跳计时从此刻重新开始
+      this.lastHeartbeatAt = at
+    } else {
+      // 周期成功心跳：只在**本次读取确实成功**之后产生，绝不由独立定时器伪造
+      const interval = this.heartbeatIntervalMs()
+      if (this.lastHeartbeatAt === null || at - this.lastHeartbeatAt >= interval) {
+        this.lastHeartbeatAt = at
+        this.heartbeats += 1
+        inc(METRIC.commHeartbeatTotal, 1, { equipmentId: this.device.equipmentId })
+        this.sink.comm(
+          this.commEvent(
+            at,
+            'online',
+            `Modbus TCP 轮询正常（周期心跳 ${interval}ms，累计轮询 ${this.totalPolls} 次，延迟 ${latencyMs}ms）`,
+          ),
+        )
+      }
     }
 
     for (const reading of readings) {
@@ -296,6 +333,13 @@ export class DevicePoller {
       detail,
       latencyMs: this.lastLatencyMs ?? undefined,
     }
+  }
+
+  /** 生效的心跳间隔（配置值经钳制，保证明显小于 45s 陈旧阈值） */
+  private heartbeatIntervalMs(): number {
+    const configured = this.device.heartbeatIntervalMs ?? DEFAULT_COMM_HEARTBEAT_MS
+    if (!Number.isFinite(configured)) return DEFAULT_COMM_HEARTBEAT_MS
+    return Math.min(MAX_COMM_HEARTBEAT_MS, Math.max(MIN_COMM_HEARTBEAT_MS, Math.round(configured)))
   }
 
   private now(): number {

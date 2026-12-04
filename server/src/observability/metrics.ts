@@ -170,6 +170,7 @@ export const METRIC = {
   queueRetries: 'forgepulse_collector_queue_retry_total',
   queueAcked: 'forgepulse_collector_queue_acked_total',
   queueUnacked: 'forgepulse_collector_queue_unacked',
+  commHeartbeatTotal: 'forgepulse_collector_comm_heartbeat_total',
   collectorUptime: 'forgepulse_collector_uptime_seconds',
 
   // P009：影子队列/计算可观测性（复用现有注册表，不新增体系）
