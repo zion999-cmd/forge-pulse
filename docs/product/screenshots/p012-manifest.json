@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-04T16:38:38.974Z",
+  "generatedAt": "2026-12-04T16:54:16.177Z",
   "node": "v22.23.2",
   "prototype": "docs/product/prototype/index.html",
   "viewport": "1600x1000（fullPage 截图）",
@@ -17,7 +17,7 @@
       "id": "P02",
       "title": "运行总览（工厂/产线/设备 + 就绪与待办）",
       "file": "p012-02-overview.png",
-      "note": "271KB · route #/overview"
+      "note": "281KB · route #/overview"
     },
     {
       "id": "P03",
@@ -35,31 +35,31 @@
       "id": "P05",
       "title": "生产业务（就绪清单 + 周期确认 + 事实）",
       "file": "p012-05-production.png",
-      "note": "308KB · route #/production"
+      "note": "328KB · route #/production"
     },
     {
       "id": "P06",
       "title": "生产业务（确认周期后状态变化）",
       "file": "p012-06-production-confirmed.png",
-      "note": "313KB · route #/production"
+      "note": "332KB · route #/production"
     },
     {
       "id": "P07",
       "title": "配置与治理（发布五态进度）",
       "file": "p012-07-governance-publish.png",
-      "note": "326KB · route #/governance"
+      "note": "412KB · route #/governance"
     },
     {
       "id": "P08",
       "title": "配置与治理（运行状态与版本/回滚）",
       "file": "p012-08-governance-runtime.png",
-      "note": "311KB · route #/governance"
+      "note": "390KB · route #/governance"
     },
     {
       "id": "P09",
       "title": "配置与治理（审计记录弹窗）",
       "file": "p012-09-governance-audit.png",
-      "note": "275KB · route #/governance"
+      "note": "353KB · route #/governance"
     },
     {
       "id": "P10",
@@ -71,19 +71,19 @@
       "id": "P11",
       "title": "AI Copilot（能力发现 + 只读调用，写操作不可用）",
       "file": "p012-11-copilot.png",
-      "note": "262KB · route #/copilot"
+      "note": "304KB · route #/copilot"
     },
     {
       "id": "P12",
       "title": "工艺与分析（OEE 模块 + 规划中模块占位）",
       "file": "p012-12-analysis.png",
-      "note": "262KB · route #/analysis"
+      "note": "289KB · route #/analysis"
     },
     {
       "id": "P13",
       "title": "旧 Dashboard 迁移映射",
       "file": "p012-13-migration.png",
-      "note": "212KB · route #/migration"
+      "note": "211KB · route #/migration"
     }
   ]
 }

@@ -7,7 +7,7 @@
 
 | # | 差距 | 类别 | 证据 | 影响 | 建议 |
 | --- | --- | --- | --- | --- | --- |
-| A1 | **配置「生效」默认路径必然失败**：界面留空 = 点击瞬间 `Date.now()`，比审批时刻早 1–3ms，服务端拒绝 `CONFIG_EFFECTIVE_INTERVAL_INVALID`（400）。手填未来时间戳虽返回 200，但只登记**未来计划**（`PENDING_EFFECTIVE`），不会立即 active | 软件缺陷（UI 默认值） | `docs/product/screenshots/manifest.json` S14；截图 `14-config-activate.png` | 用户按界面默认操作**无法让新配置生效**，P011 W2「受控发布」闭环在 UI 上走不通 | 默认取 `max(now, approvedAt+1s)`；成功后提示"已生效/已登记计划到期时间"，并提供到期即时应用 |
+| A1 | **配置「生效」默认路径必然失败**：界面用**浏览器时钟** `Date.now()` 作为审批/生效起点，实测比服务端审批时刻早 3ms → 400 `CONFIG_EFFECTIVE_INTERVAL_INVALID`；改填未来时间只登记**未来计划**（`PENDING_EFFECTIVE`），不会立即 active | 软件缺陷（界面自行计算时间） | `manifest.json` S14；`release.ts#validateInterval`；`api/business.ts` approve 分支 | 用户按界面默认操作**无法让新配置生效**，P011 W2「受控发布」闭环在 UI 上走不通 | **审批/生效均省略 `effectiveFromMs`，由服务端取 `input.at`**（approve 参数改为可选，属最小后端改动、不放宽约束）；界面不再自行计算时间；未来时间必须提示"运行版本未变" |
 | A2 | **回滚入口不可达**：回滚要求目标版本 `active/archived`，而 A1 导致演示环境永远没有新的 active 版本 → 按钮全灰 | 软件缺陷（连带 A1） | 同上 S15；截图 `15-config-rollback.png` | 用户无法在 UI 完成"回滚"这一 P011 W2 明确交付 | 修 A1 后自然可用；另需提供"回滚到当前版本"保护提示 |
 | A3 | **OEE 无法闭环**：班次 / 理想节拍 / 停机原因 / 生产上下文（`operations/*`）与**周期确认**（`cycle-confirmations`）只有 API，界面无入口 | 产品缺口（入口缺失） | `src/services/liveApi.ts` `getOperationsSummary` 未被任何组件调用；界面无相关表单 | 正式 OEE 在演示环境恒为 `INSUFFICIENT_DATA`；正式产量无法产生 → P011 W3「正式产量 + OEE + 工作流」未达成 | 增加「业务数据准备」向导 + 周期确认页 |
 | A4 | **配置管理不是"通过 Web 管理设备/点位/角色"**：只能整包粘贴 PlantConfig JSON | 产品缺口（W1 要求未完全满足） | 截图 `06-config-workbench.png`、`11-config-validate.png` | 现场工程师无法在界面新增端点/点位、改极性、配角色绑定；仍需手写 JSON | 结构化编辑器（设备/端点/点位/工艺/角色）+ 表单校验 |

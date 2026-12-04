@@ -26,16 +26,17 @@
 
 | # | 任务 | 性质 | 依赖后端 | 改动面（预估） | 验收条件（可验证） |
 | --- | --- | --- | --- | --- | --- |
-| 1.1 | 配置「生效」默认值修复：默认 `max(now, approvedAt+1s)`，显示"将立即生效" | 缺陷 A1 | `config/versions/:id/activate` | `src/pages/ConfigWorkbench`（现页面，不新开页） | 不改任何参数点「生效」→ 200 且 `config_version.status='active'`；UI 与 `/config/runtime` 一致 |
-| 1.2 | 未来计划与已生效严格区分：选择未来时间 → 明确提示"已登记未来计划，运行版本未变"，显示到期时间 | 缺陷 A1 | `activate`(PENDING_EFFECTIVE) + `runtime.describe` | 同上 | 未来时间 → 库内无 active 变化、`runtime.pendingPlan` 有值；界面文案不得出现"已生效" |
-| 1.3 | 回滚可达性：存在 `active/archived` 时按钮可用；显示"生成新版本、历史不改写" | 缺陷 A2 | `rollback` | 同上 | 点击回滚 → 生成 `origin=rollback` 新版本，旧版本 `effective_to_ms` 不变 |
-| 1.4 | 五态展示：已批准 / 未来计划 / 运行已切换 / Collector 需重载 / Collector 已确认 | 缺陷 A1 | `runtime.collector.status` | ConfigWorkbench | 五态各自可见；`RELOAD_REQUIRED` 时给出重载指引 |
+| 1.1 | **时间权威化**：审批/生效请求**省略** `effectiveFromMs`，由服务端取 `input.at`（需 1 处最小后端改动：`approve` 的 `effectiveFromMs` 改为可选、缺省 `input.at`）；界面移除所有 `Date.now()` 推算 | 缺陷 A1（根因：浏览器时钟早于服务端 3ms 即被拒） | `config/versions/:id/{approve,activate}` | `server/src/api/business.ts`（1 处默认值）+ `src/pages/ConfigWorkbench` | ① 不改任何参数点「生效」→ 200 且库内 `status='active'`、`runtime.status='APPLIED'`；② 显式传 `from < approvedAtMs` 仍 400 `CONFIG_EFFECTIVE_INTERVAL_INVALID`（约束未被放宽）；③ 服务端日志/审计记录 `effective_from_ms == approved_at_ms` 或其后 |
+| 1.2 | 未来计划与已生效严格区分：用户选未来时间 → 提示"已登记未来计划，运行版本在 <时间> 前保持不变" | 缺陷 A1 | `activate`(PENDING_EFFECTIVE) + `runtime.pendingPlan` | 同上 | 未来时间 → 库内仍只有旧 active、`scheduled_at_ms` 非空、`runtime.status='PENDING_EFFECTIVE'` 且 `pendingPlan.effectiveFromMs` 正确；界面文案**不得**出现"已生效" |
+| 1.2b | 计划到期执行验证（用注入时钟/短间隔窗口，不等待真实时间）：到期后 `status='active'`、旧 active 归档、`runtime.status='APPLIED'`；失败时 `apply_failure_code` 落库且 `runtime.status!=='APPLIED'` | 缺陷（计划执行可见性） | `applyDuePlans()` + 启动恢复 | 后端已有；界面需展示"最近一次计划执行/失败" | 断点续跑（重启 API）仍能执行已登记计划；失败不虚报 APPLIED |
+| 1.3 | 回滚可达性：`active/archived` 目标按钮可用，展示"生成新版本、历史不改写"；请求带 `expectedActiveConfigVersionId` | 缺陷 A2 | `rollback` | `src/pages/ConfigWorkbench` | 点击回滚 → 新版本 `origin='rollback'`、`source_config_version_id=<目标>`、旧 active `effective_to_ms=回滚时刻`；基线不匹配 → `CONFIG_RELEASE_STALE_BASE` 且运行态不变 |
+| 1.4 | 发布状态展示：**已批准 / 未来计划（PENDING_EFFECTIVE）/ 运行已切换（APPLIED）/ 采集运行配置需重载（RELOAD_REQUIRED）** 四项分别可见；**采集端回执 = 未实现，仅显示"待确认"** | 缺陷 A1（状态混同） | `runtime.status`、`runtime.pendingPlan`、`runtime.collector{status,artifactDigest,reloadCommand}` | ConfigWorkbench | 四项状态与 `/config/runtime` 字段一一对应；`RELOAD_REQUIRED` 显示摘要与重载命令；**界面任何位置不得出现"Collector 已确认"** |
 | 1.5 | 业务事实行显示修复：`Invalid Date`、空主体、类型名 `production_context` vs `production.context`、缺数量/来源/理由列 | 缺陷 F1–F3 | `business/.../facts` DTO | `src/components/business/BusinessPanels.tsx` | 事实行显示：类型人类可读、数量、来源、理由、提交者、确认者、时间可读；无 `Invalid Date`/空主体 |
 | 1.6 | 事实「拒绝」补原因输入（按钮已存在） | 缺陷 F4 | `business/facts/:id/reject` | 同上 | 拒绝需填原因；审计可见原因 |
 | 1.7 | 生产数据准备入口：班次 / 理想节拍 / 生产计划 / 生产上下文 / 质量计数 | 缺陷 A3（P011 W3 未达成） | `business/facts` + `operations/*` | 新增 1 个页面/区块 | 录入后 `operations.describeAll` 的 views 有值；OEE readiness 从 INSUFFICIENT_DATA 变为 READY（缺项清零时） |
 | 1.8 | 周期确认入口（确认 / 修正 + 原因） | 缺陷 A3 | `cycle-confirmations` | 新增区块 | 确认 N 个周期 → `production.count` 增加 N；修正留审计 |
-| 1.9 | OEE 就绪清单（缺什么/未确认/冲突/可算指标）+ 一键跳转补齐 | 缺陷 A3 | `oee-evaluations` readiness/reasonCodes | 现有 OEE 面板改造 | 缺项 → 显示 3 类信息并可跳转；就绪后评价出数值 |
-| 1.10 | Replay 可达：评价成功持久化后可点击并展示只读回放 | 缺陷 A3 | `oee-evaluations/:id/replay` | 现有面板 | 有持久化评价 → Replay 按钮可用且返回摘要与 `persisted:false` |
+| 1.9 | OEE 就绪清单：使用 P010 **正式枚举** `READY/ESTIMATED/INSUFFICIENT_DATA/INVALID` + `reasonCodes`/`missingInputs`；缺项可跳转补齐 | 缺陷 A3 | `oee-evaluations`（readiness/reasonCodes/missingInputs） | 现有 OEE 面板改造 | ① 界面出现的状态值必须属于四态枚举，不得自造 `CONFLICT/NOT_APPLICABLE`；② 冲突以 reasonCode 呈现（`CONTEXT_CONFLICT` 等）；③ 缺项时 `value=null` 且显示对应 reasonCodes；④ **READY 只能由完整且符合审批要求的输入产生**（班次+计划+上下文+经确认产量+质量+理想节拍已审批，且无缺口/冲突），不得用演示数据触发 |
+| 1.10 | Replay 可达且语义正确：**ORIGINAL 只读复算**（用记录中的输入/规则/策略版本重算并比对摘要），不修改原评价、不写业务事实 | 缺陷 A3 | `oee-evaluations/:id/replay` | 现有面板 | 有持久化评价 → 可点击；返回含 `persisted:false`；**回放前后原评价记录的 `resultDigest`/`readiness` 不变**（DB 断言）；无持久化评价时按钮不可用并说明原因 |
 | 1.11 | 演示点位增删改的误导处理：改为"生成配置草稿"或明确标注"仅前端演示、不写库" | 缺陷 B5 | `config/drafts`（若选草稿路径） | Diagnostics 页 | 页面不再暗示"已改设备"；选择草稿路径时进入配置流程 |
 
 **第一批完成判据（整体）**：在干净演示环境（`npm run demo`）中，一名使用者**不粘贴任何 Token 以外的手工操作**即可完成
@@ -67,6 +68,16 @@
 | 3.5 | AI Copilot 产品化（只读能力发现 + 受控调用） | 3.1 框架 + 权限/审计口径 | 可在第二批后先行小规模落地 |
 | 3.6 | 自然语言分析 / 多工具编排 / 写操作代理 | 独立提案 + 安全评审（P012 明确不做） | 未来 |
 
+## 3.5 验收纪律（防止把未实现能力写进验收）
+
+| 规则 | 说明 |
+| --- | --- |
+| 不得以"Collector 已确认使用新配置"作为验收条件 | 当前**没有采集端回执协议**；`CollectorRuntimeStatus` 的 `APPLIED` 无产生路径。验收只能到 `RELOAD_REQUIRED` + 工件摘要 + 重载命令 |
+| 不得用演示数据凑 `READY` | OEE `READY` 必须由完整、有效且经审批的输入产生（班次/计划/上下文/已确认产量/质量/理想节拍已审批 + 无缺口冲突） |
+| 不得绕过业务事实确认 | 演示种子只能创建 `DRAFT`；必须由**不同主体** `confirm` 后才可能影响 readiness（`business_fact` 契约不变） |
+| Replay 不得被描述为"修改/覆盖原评价" | Replay 是 ORIGINAL 只读复算，回放不改写原评价与业务事实 |
+| 每条验收都要有**字段级**断言 | 例如"`config_version.status='active'` 且 `runtime.status='APPLIED'` 且 `runtime.configVersionId` 一致"，不接受"看起来生效了" |
+
 ## 4. UI 与新后端 API 的映射（逐项）
 
 | UI 动作 | 现有 API（已实现） | 需新增 | 说明 |
@@ -79,12 +90,13 @@
 | 就绪清单 | `GET .../oee-evaluations`（readiness/reasonCodes）+ `operations/describeAll` | — | 已实现 |
 | 班次/节拍/计划/上下文/质量 | `GET/POST /business/equipment/:id/operations/*`、`/business/facts*` | — | 已实现（界面全新） |
 | 周期确认 | `POST /api/v1/business/cycle-confirmations` | — | 已实现（界面全新） |
-| 配置校验/草稿/仿真/审批/生效/回滚 | `/config/{validate,drafts,versions/:id/{simulate,approve,activate,rollback}}` | — | 已实现 |
-| 运行态五态 | `GET /config/runtime` | — | 已实现 |
+| 配置校验/草稿/仿真/审批/生效/回滚 | `/config/{validate,drafts,versions/:id/{simulate,approve,activate,rollback}}` | approve 的 `effectiveFromMs` 允许缺省（=服务端 `input.at`） | 已实现；1.1 需 1 处最小改动 |
+| 运行态四类事实（approved / PENDING_EFFECTIVE / APPLIED / RELOAD_REQUIRED） | `GET /config/runtime` | — | 已实现；采集端回执未实现 |
 | 审计 | `GET /config/audit` | — | 已实现（界面全新） |
 | 集成健康/导入/对账 | `GET /integrations/:source/health`、`POST /integrations/:source/events`、`POST /integrations/reconcile` | 来源映射管理 API（后续） | 已实现（界面全新） |
-| Copilot 能力发现 | `GET /api/v1/business/capabilities`（16）、`GET /api/v1/capabilities`（4） | — | 已实现 |
-| Copilot 只读调用 | `POST /api/v1/capabilities/:id:invoke`（READ_ONLY_ONLY） | — | 已实现（P006 网关） |
+| Copilot 能力发现 | `GET /api/v1/capabilities`（4 项注册只读能力） | — | 已实现 |
+| Copilot 业务目录（仅可发现，无 invoke） | `GET /api/v1/business/capabilities`（16 项，含 4 写） | — | 已实现；**不得为 Copilot 新增调用通道** |
+| Copilot 只读调用 | `POST /api/v1/capabilities/<id>:invoke`（仅 4 项，READ_ONLY_ONLY） | — | 已实现（P006 网关） |
 | 登录/会话 | `authenticate`/`authorize`（服务端） | 会话端点（D-1 后） | 第二批 |
 
 ## 5. 复用清单（P011 已有能力，禁止重复实现）

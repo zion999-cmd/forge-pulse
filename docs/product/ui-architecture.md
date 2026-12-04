@@ -51,7 +51,7 @@ ForgePulse 工业运行分析平台
 | | 审计 | `/config/audit` | 已实现，**界面全新** |
 | 系统集成 | 来源健康/收据/对账 | `/integrations/:source/health`、`/integrations/reconcile` | 后端已实现（Mock HTTP），**界面全新**；真实厂商未对接 |
 | | 来源↔主体映射 | 部署配置（`FORGEPULSE_INTEGRATION_SUBJECTS`） | 只读展示；管理界面**不在本阶段** |
-| AI Copilot | 能力发现 | `/business/capabilities`（16 项）、`/capabilities`（4 项只读） | 后端已实现，**界面全新** |
+| AI Copilot | 能力发现 | `/api/v1/capabilities`（**4 项注册只读能力，可 invoke**）、`/api/v1/business/capabilities`（**16 项目录，仅可发现，无 invoke**） | 后端已实现，**界面全新** |
 | | 只读调用 | `/capabilities/:id:invoke`（READ_ONLY_ONLY） | 后端已实现（P006 网关），界面受控 |
 | | 自然语言/多工具编排 | — | **不在 P012** |
 

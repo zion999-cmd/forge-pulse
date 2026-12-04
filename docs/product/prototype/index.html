@@ -162,13 +162,15 @@ const DEMO = {
       commStatus:'online', points:[{id:'washer01.di01',ch:'DI-01',name:'加注开始',level:0},{id:'washer01.di02',ch:'DI-02',name:'液位',level:1}],
       endpoints:[{id:'ep-x1',host:'127.0.0.1',port:15025,unitId:41}], rule:'未绑定工艺规则（编译为 unclassified）', staleSignalMs:45000 },
   },
+  // readiness 只使用 P010 正式枚举：READY / ESTIMATED / INSUFFICIENT_DATA / INVALID
+  // 冲突/缺失/不可适用一律通过 reasonCodes 表达（不新增枚举）
   readiness: [
-    { key:'shift', name:'班次日历', state:'ready', detail:'3 个班次已定义（早/中/夜）' },
-    { key:'ideal', name:'理想节拍', state:'ready', detail:'压力机 1.75 s/件；对焊机 0.8 s/件' },
-    { key:'plan', name:'生产计划', state:'missing', detail:'本窗口缺计划产量与工单号' },
-    { key:'quality', name:'质量事实', state:'partial', detail:'良品 1 200 件已确认；报废/返工未录入' },
-    { key:'context', name:'生产上下文', state:'missing', detail:'工单/批次未关联到本窗口' },
-    { key:'cycles', name:'周期确认', state:'partial', detail:'65 个周期中 41 个已确认，24 个待确认' },
+    { key:'shift', name:'班次日历', state:'READY', detail:'3 个班次区间覆盖本窗口', codes:[] },
+    { key:'ideal', name:'理想节拍', state:'READY', detail:'压力机 1.75 s/件；对焊机 0.8 s/件（已审批版本）', codes:[] },
+    { key:'plan', name:'生产计划', state:'INSUFFICIENT_DATA', detail:'缺计划产量（plannedQuantity）', codes:['PRODUCTION_COUNT_MISSING'] },
+    { key:'quality', name:'质量事实', state:'INSUFFICIENT_DATA', detail:'良品已确认，报废/返工未录入', codes:['QUALITY_COUNT_MISSING'] },
+    { key:'context', name:'生产上下文', state:'INSUFFICIENT_DATA', detail:'工单/批次未关联到本窗口', codes:['CONTEXT_MISSING'] },
+    { key:'cycles', name:'周期确认', state:'INSUFFICIENT_DATA', detail:'65 个周期中 41 个已确认', codes:['PRODUCTION_COVERAGE_INCOMPLETE'] },
   ],
   cycles: [
     { id:'#61', equipment:'press01', start:'10:41:07', dur:'1.82 s', status:'unconfirmed', quality:'good' },
@@ -185,7 +187,7 @@ const DEMO = {
     { id:'cv-2412-07', ver:'v2.4', status:'draft', author:'工程师 A', at:'今日 09:12', detail:'新增清洗槽端点 + 点位映射' },
     { id:'cv-2412-06', ver:'v2.3', status:'approved', author:'工程师 A / 审批 李工', at:'今日 08:40', detail:'工艺阶段阈值 2400 → 2600 ms' },
     { id:'cv-2412-05', ver:'v2.2', status:'scheduled', author:'工程师 A / 审批 李工', at:'昨日 17:05', detail:'未来计划：明日 06:00 生效' },
-    { id:'cv-2412-04', ver:'v2.1', status:'active', author:'历史导入', at:'11-28 06:00', detail:'当前运行版本（Collector 已确认）' },
+    { id:'cv-2412-04', ver:'v2.1', status:'active', author:'历史导入', at:'11-28 06:00', detail:'当前运行版本（采集端已通过启动参数使用；无回执协议）' },
     { id:'cv-2412-03', ver:'v2.0', status:'archived', author:'历史导入', at:'11-20 06:00', detail:'可回滚目标' },
   ],
   audit: [
@@ -221,10 +223,10 @@ const DEMO = {
     { key:'energy', name:'能源分析', state:'future', note:'需要能耗采集与计量点（当前无采集通道）' },
   ],
   oee: {
-    availability:{ value:null, readiness:'INSUFFICIENT_DATA', reasons:['缺生产计划产量','周期确认 41/65'] },
-    performance:{ value:null, readiness:'INSUFFICIENT_DATA', reasons:['缺理想节拍生效区间'] },
-    quality:{ value:null, readiness:'INSUFFICIENT_DATA', reasons:['报废/返工未录入'] },
-    oee:{ value:null, readiness:'INSUFFICIENT_DATA', reasons:['A/P/Q 均不就绪'] },
+    availability:{ value:null, readiness:'INSUFFICIENT_DATA', reasons:['SHIFT_MISSING? 否','PLANNED_PRODUCTION_NOT_COMPUTABLE','PRODUCTION_COVERAGE_INCOMPLETE'] },
+    performance:{ value:null, readiness:'INSUFFICIENT_DATA', reasons:['IDEAL_CYCLE_COVERAGE_INCOMPLETE'] },
+    quality:{ value:null, readiness:'INSUFFICIENT_DATA', reasons:['QUALITY_COUNT_MISSING'] },
+    oee:{ value:null, readiness:'INSUFFICIENT_DATA', reasons:['OEE_FACTOR_UNAVAILABLE'] },
   },
 };
 
@@ -253,7 +255,13 @@ const state = {
 const $ = (s, r=document) => r.querySelector(s);
 const el = (html) => { const d=document.createElement('div'); d.innerHTML=html.trim(); return d.firstElementChild; };
 function toast(msg){ const t=$('#toast'); t.textContent=msg; t.style.display='block'; clearTimeout(t._t); t._t=setTimeout(()=>t.style.display='none',2600); }
-function badgeFor(state){ return { ready:['ok','就绪'], missing:['danger','缺失'], partial:['warn','部分'], conflict:['warn','冲突'] }[state] || ['muted',state]; }
+// readiness → 徽标（仅 P010 正式四态；冲突/缺失由 reasonCodes 表达）
+function badgeFor(state){
+  return {
+    READY:['ok','READY'], ESTIMATED:['info','ESTIMATED'],
+    INSUFFICIENT_DATA:['danger','INSUFFICIENT_DATA'], INVALID:['danger','INVALID'],
+  }[state] || ['muted', String(state)];
+}
 
 /* ---------------- shell ---------------- */
 function render(){
@@ -355,7 +363,7 @@ function logout(){ state.session=null; state.route='login'; location.hash='#/log
 function viewOverview(){
   const devs = Object.entries(DEMO.equipment);
   const running = devs.filter(([,d]) => d.status === 'running').length;
-  const ready = DEMO.readiness.filter(r => r.state === 'ready').length;
+  const ready = DEMO.readiness.filter(r => r.state === 'READY').length;
   const v = el(`<div>
     <div class="row" style="margin-bottom:12px">
       <div><h1>运行总览</h1><div class="sub">${DEMO.plant.name} · 2 条产线 · ${devs.length} 台设备 · 观察窗口 今日 06:00–14:00（早班）</div></div>
@@ -417,6 +425,7 @@ function viewOverview(){
           <div class="card-h"><h2>OEE 就绪度</h2><div class="r"><button class="btn sm" onclick="go('analysis')">查看评价</button></div></div>
           ${DEMO.readiness.map(r => { const [cls,label]=badgeFor(r.state); return `<div class="row" style="justify-content:space-between;padding:4px 0;border-bottom:1px solid #16202e">
             <span>${r.name}</span><span class="badge ${cls}">${label}</span></div>`; }).join('')}
+          <div class="hint" style="margin-top:6px">readiness 由后端评价派生（P010 四态枚举）；冲突以 reasonCodes 表达。</div>
           <div class="note warn" style="margin-top:10px">缺 3 项输入 → OEE 为 <b>INSUFFICIENT_DATA</b>（不填造数值）；去「生产业务」补齐。</div>
         </div>
         <div class="card">
@@ -553,11 +562,16 @@ function viewAnalysis(){
         <div class="grid cols-4" style="margin-bottom:10px">
           ${[['可用率 A',o.availability],['性能 P',o.performance],['质量 Q',o.quality],['OEE',o.oee]].map(([n,m]) => `
             <div class="card" style="background:#0c1420">
-              <div class="metric"><div class="lb">${n}</div><div class="vl">${m.value===null?'UNKNOWN':m.value}</div>
+              <div class="metric"><div class="lb">${n}</div><div class="vl">${m.value===null?'null':m.value}</div>
                 <div class="rs"><span class="badge warn">${m.readiness}</span> ${m.reasons.join(' · ')}</div></div>
             </div>`).join('')}
         </div>
-        <div class="note warn">缺输入时返回 reasonCodes，<b>不填造数值</b>。补齐路径：生产业务 → 班次/理想节拍/计划/质量/周期确认 → 重新评价。</div>
+        <div class="note warn">
+          缺输入时 <span class="mono">value=null</span> 且返回正式 <span class="mono">reasonCodes</span>，<b>不填造数值、不补 0</b>。
+          readiness 仅取 <span class="mono">READY / ESTIMATED / INSUFFICIENT_DATA / INVALID</span>；
+          <span class="mono">ESTIMATED</span> 仅在估算策略获批时出现（D-C-2 当前关闭）。
+          补齐路径：生产业务 → 班次/理想节拍/计划/质量/上下文/周期确认 → 重新评价。
+        </div>
         <div class="sep"></div>
         <div class="card-h"><h2>历史评价与 Replay</h2><div class="r"><span class="badge muted">只读</span></div></div>
         <table><thead><tr><th>评价 ID</th><th>窗口</th><th>结果</th><th>readiness</th><th>Replay</th></tr></thead><tbody>
@@ -566,14 +580,17 @@ function viewAnalysis(){
           <tr><td class="mono">eval-2412-07</td><td class="mono">09:00–10:00</td><td>—</td><td><span class="badge warn">INSUFFICIENT_DATA</span></td>
             <td><button class="btn sm" disabled>Replay</button></td></tr>
         </tbody></table>
-        <div class="hint" style="margin-top:8px">Replay 只在"评价已持久化"后可用；INSUFFICIENT_DATA 的评价不产生可回放结果（不伪造）。</div>
+        <div class="hint" style="margin-top:8px">
+          Replay = <b>ORIGINAL 只读复算</b>：使用评价记录中保存的输入/规则/策略版本重算并比对摘要，
+          <b>不修改原评价、不写业务事实</b>；只在"评价已持久化"后可用，INSUFFICIENT_DATA 的评价没有可回放结果（不伪造）。
+        </div>
       </div>
 
       <div class="grid" style="gap:12px">
         <div class="card">
           <div class="card-h"><h2>缺口 → 可执行动作</h2></div>
           <div class="list">
-            ${DEMO.readiness.filter(r=>r.state!=='ready').map(r => `<div class="item">
+            ${DEMO.readiness.filter(r=>r.state!=='READY').map(r => `<div class="item">
               <div class="t">${r.name} <span class="badge ${badgeFor(r.state)[0]}">${badgeFor(r.state)[1]}</span></div>
               <div class="m">${r.detail}</div>
               <div class="row" style="margin-top:6px"><button class="btn sm" onclick="go('production')">去补齐</button></div>
@@ -612,9 +629,10 @@ function viewProduction(){
           <div class="card-h"><h2>就绪清单（后端 readiness 派生）</h2><div class="r"><span class="badge muted">只读 + 操作入口</span></div></div>
           <table><thead><tr><th>输入</th><th>状态</th><th>说明</th><th>操作</th></tr></thead><tbody>
             ${DEMO.readiness.map(r => { const [c,l]=badgeFor(r.state); return `<tr>
-              <td>${r.name}</td><td><span class="badge ${c}">${l}</span></td><td class="hint">${r.detail}</td>
-              <td>${r.state==='ready' ? '<button class="btn sm ghost" disabled>已完成</button>'
-                : `<button class="btn sm" onclick="toast('打开 ${r.name} 录入表单（原型）')">去录入</button>`}</td></tr>`;}).join('')}
+              <td>${r.name}</td><td><span class="badge ${c}">${l}</span></td>
+              <td class="hint">${r.detail}${r.codes.length ? `<br/><span class="mono">${r.codes.join(' · ')}</span>` : ''}</td>
+              <td>${r.state==='READY' ? '<button class="btn sm ghost" disabled>已就绪</button>'
+                : `<button class="btn sm" onclick="toast('打开 ${r.name} 录入表单（原型）：写入 business_fact，提交后仍需独立确认')">去录入</button>`}</td></tr>`;}).join('')}
           </tbody></table>
           <div class="note warn" style="margin-top:10px">缺项不会自动补 0：界面必须显示 INSUFFICIENT_DATA 与缺失原因；冲突输入（如两套计划）单独标记为冲突并要求人工裁决。</div>
         </div>
@@ -664,7 +682,7 @@ function viewProduction(){
         <div class="card">
           <div class="card-h"><h2>OEE 就绪判定说明</h2></div>
           <div class="kv">
-            <div class="k">就绪来源</div><div>后端 readiness（四态：READY / INSUFFICIENT_DATA / CONFLICT / NOT_APPLICABLE）</div>
+            <div class="k">就绪来源</div><div>后端 readiness 正式枚举：<span class="mono">READY / ESTIMATED / INSUFFICIENT_DATA / INVALID</span>；冲突通过 reasonCodes（如 <span class="mono">CONTEXT_CONFLICT</span>）表达，不新增枚举</div>
             <div class="k">界面职责</div><div>解释缺什么、去哪补、谁确认；不计算 OEE</div>
             <div class="k">禁止</div><div>用示例/估算值填充缺失输入</div>
           </div>
@@ -690,11 +708,11 @@ function confirmFact(id){
 
 /* ---------------- 5. 配置与治理 ---------------- */
 const PUBLISH_STAGES = [
-  { k:'approved',  t:'版本已获批准',        d:'审批证据：审批人 + 摘要一致 + 非提交者' },
-  { k:'scheduled', t:'未来生效计划已登记',  d:'PENDING_EFFECTIVE：运行版本不变，仅在到期时切换' },
-  { k:'switched',  t:'运行配置已切换',      d:'服务端内存运行配置 + DB 投影同时更新' },
-  { k:'reload',    t:'Collector 需要重载',  d:'RELOAD_REQUIRED：采集端未热加载，需重启/受控重载' },
-  { k:'confirmed', t:'Collector 已确认生效',d:'采集端以新配置轮询（点位数/端点变化可见）' },
+  { k:'approved',  t:'版本已获批准',        d:'config_version.status=approved + approved_by/at/digest' },
+  { k:'scheduled', t:'生效请求受理（立即 / 未来计划）', d:'status=approved + scheduled_at_ms（PENDING_EFFECTIVE）或立即切换' },
+  { k:'switched',  t:'运行配置已切换（API 侧）', d:'runtime.status=APPLIED：内存运行配置 + DB active 投影一致' },
+  { k:'reload',    t:'采集运行配置已生成 · 需重载', d:'collector.status=RELOAD_REQUIRED + artifactDigest + reloadCommand' },
+  { k:'confirmed', t:'Collector 回执确认（未实现）', d:'当前无回执协议：系统无法确认采集端已按新配置运行（规划能力）' },
 ];
 function viewGovernance(){
   const v = el(`<div>
@@ -706,7 +724,7 @@ function viewGovernance(){
 
     <div class="card" style="margin-bottom:12px">
       <div class="card-h"><h2>发布流程（当前草稿 v2.4）</h2>
-        <div class="r"><span class="badge warn">关键修复：五种状态必须分开显示</span></div></div>
+        <div class="r"><span class="badge warn">关键修复：四类已实现事实必须分开显示 + 回执未实现</span></div></div>
       <div class="steps">
         ${PUBLISH_STAGES.map((s,i) => {
           const cls = i < state.publishStage ? 'done' : i === state.publishStage ? 'cur' : 'hold';
@@ -721,8 +739,15 @@ function viewGovernance(){
         <button class="btn ghost" onclick="resetPublish()">重置演示</button>
       </div>
       <div class="note ${state.publishStage>=2?'ok':''}" style="margin-top:10px">
-        生效时间默认值修复：界面默认填 <b>审批时刻 + 1 s</b>（服务端约束"生效起点不得早于审批时刻"）；
-        若用户选择未来时间，界面必须明确提示"<b>已登记未来计划，运行版本未变</b>"，不得显示为"已生效"。
+        <b>时间契约（以服务端为准，界面不自行计算时间）</b>：
+        审批时省略 <span class="mono">effectiveFromMs</span> → 服务端取 <span class="mono">input.at</span>；
+        生效时省略 → 复用审批记录的起点。立即生效条件为
+        <span class="mono">approvedAtMs ≤ from ≤ at(服务端现在)</span>；
+        <span class="mono">from &gt; at</span> → 登记未来计划（<span class="mono">PENDING_EFFECTIVE</span>，运行版本不变）；
+        <span class="mono">from &lt; approvedAtMs</span> → 400 <span class="mono">CONFIG_EFFECTIVE_INTERVAL_INVALID</span>（不得追溯改写历史）。
+      </div>
+      <div class="note warn" style="margin-top:8px">
+        不得假定"审批时刻 + 1s"必然立即生效：若该值大于服务端当前时刻，会被登记为<b>未来计划</b>；界面必须如实提示"运行版本未变"。
       </div>
     </div>
 
@@ -742,7 +767,12 @@ function viewGovernance(){
                 ${(vv.status==='active'||vv.status==='archived')?'<button class="btn sm" onclick="rollback(vv.ver)">回滚到此版本</button>':''}
               </td></tr>`).join('')}
           </tbody></table>
-          <div class="note" style="margin-top:10px">回滚 = <b>生成新版本</b>（origin=rollback，携带原审批证据），不改写历史区间；因此"回滚"永远可用（只要存在历史生效版本），不再出现按钮全灰。</div>
+          <div class="note" style="margin-top:10px">
+            回滚契约：请求必须带 <span class="mono">expectedActiveConfigVersionId</span>（并发基线，须等于当前 active，否则
+            <span class="mono">CONFIG_RELEASE_STALE_BASE</span>）；目标为 <span class="mono">active | archived</span> 版本；
+            结果 = 生成新版本（<span class="mono">origin=rollback</span>、<span class="mono">source_config_version_id</span>、携带原审批证据），
+            旧 active 的 <span class="mono">effective_to_ms</span> 记为回滚时刻，<b>历史区间不被改写</b>；同时作废未执行的未来计划。
+          </div>
         </div>
 
         <div class="card">
@@ -752,9 +782,15 @@ function viewGovernance(){
             <tr><td>审批</td><td>SIGNED · 李工 · 11-28 05:58</td><td class="hint">config_version.approved_by</td></tr>
             <tr><td>生效区间</td><td class="mono">[11-28 06:00, ∞)</td><td class="hint">effective_from/to_ms</td></tr>
             <tr><td>未来计划</td><td>${state.publishStage>=1?'<span class="badge plan">v2.3 明日 06:00 生效</span>':'—'}</td><td class="hint">PENDING_EFFECTIVE</td></tr>
-            <tr><td>Collector</td><td>${state.publishStage>=4?'<span class="badge ok">已确认使用新配置</span>':state.publishStage>=3?'<span class="badge warn">RELOAD_REQUIRED</span>':'<span class="badge muted">NOT_APPLICABLE</span>'}</td><td class="hint">collector.status</td></tr>
+            <tr><td>采集运行配置</td><td>${state.publishStage>=3?'<span class="badge warn">RELOAD_REQUIRED</span> <span class="hint">已生成，需人工重载</span>':'<span class="badge muted">NOT_APPLICABLE</span>'}</td><td class="hint">collector.status（当前只有 NOT_APPLICABLE / RELOAD_REQUIRED）</td></tr>
+            <tr><td>Collector 回执</td><td><span class="badge muted">未实现</span> <span class="hint">无回执协议，系统不能声称"采集端已按新配置运行"</span></td><td class="hint">规划能力（需独立提案）</td></tr>
           </tbody></table>
-          <div class="note warn" style="margin-top:10px">"已批准"≠"已生效"≠"Collector 已确认"：三者必须各自显示，禁止用一个大绿点掩盖差异。</div>
+          <div class="note warn" style="margin-top:10px">"已批准"≠"已生效"≠"采集端已按新配置运行"：三者必须各自显示，禁止用一个大绿点掩盖差异。</div>
+          <div class="note" style="margin-top:8px">
+            未来计划的执行机制：登记时只写 <span class="mono">scheduled_at_ms</span> 并把旧 active 的终点设为计划起点；
+            到期由调度器/启动恢复调用 <span class="mono">applyDuePlans()</span> 在事务内切换；
+            失败写 <span class="mono">apply_failure_code/at_ms/detail</span> 与 <span class="mono">apply_attempts</span>，<b>不得虚报 APPLIED</b>。
+          </div>
         </div>
       </div>
 
@@ -780,7 +816,7 @@ function viewGovernance(){
   return v;
 }
 function advancePublish(){ state.publishStage = Math.min(5, state.publishStage + 1); render();
-  toast(state.publishStage>=4?'Collector 已确认使用新配置':'流程已推进（演示）'); }
+  toast(state.publishStage>=5?'第 5 步是规划能力：当前无采集端回执协议，不能声称已确认':'流程已推进（演示）'); }
 function resetPublish(){ state.publishStage = 0; render(); }
 function approve(ver){ toast(`审批 ${ver}：需 approver 角色且非提交者（真实请求走 config.version.approve）`); }
 function schedule(ver){ toast(`${ver}：登记未来生效计划（运行版本不变）`); state.publishStage = Math.max(state.publishStage,1); render(); }
@@ -848,25 +884,39 @@ function viewCopilot(){
     </div>
 
     <div class="note warn" style="margin-bottom:12px">
-      本工作区当前只做两件事：①列出"系统支持哪些能力、需要什么权限"；②按参数发起<b>只读</b>调用并展示结果。
+      本工作区当前只做两件事：①列出"系统支持哪些能力、需要什么权限"；②对 <b>4 个注册只读能力</b>发起受控调用并展示结果。
       不提供"问一句话就自动改配置/改产量"的能力（P012 明确禁止）。
+    </div>
+    <div class="note" style="margin-bottom:12px">
+      契约：<b>可调用</b> = <span class="mono">CapabilityRegistry</span> 中 <span class="mono">effect=READ_ONLY</span> 的 4 项，
+      经 <span class="mono">POST /api/v1/capabilities/&lt;id&gt;:invoke</span>；注册期即拒绝 MUTATION/EXTERNAL_ACTION。<br/>
+      <b>可发现但不可调用</b> = <span class="mono">GET /api/v1/business/capabilities</span> 返回的 16 项业务能力目录
+      （含 4 项写操作），它们只能由各自 REST 端点在 RBAC 下执行，<b>Copilot 不提供执行入口</b>。
     </div>
 
     <div class="split">
       <div class="card">
         <div class="card-h"><h2>能力发现（Capability Registry）</h2>
           <div class="r"><span class="badge ok">READ_ONLY_ONLY</span><span class="chip">${DEMO.businessCapabilities.length + DEMO.platformCapabilities.length} 项</span></div></div>
-        <div class="tabs"><button class="active">业务能力（${DEMO.businessCapabilities.length}）</button><button class="ghosted">平台能力（${DEMO.platformCapabilities.length}）</button></div>
+        <div class="tabs"><button class="active">注册能力 · 可调用（${DEMO.platformCapabilities.length}）</button><button class="ghosted">业务能力目录 · 仅可发现（${DEMO.businessCapabilities.length}）</button></div>
         <div class="scroll">
-          <table><thead><tr><th>能力</th><th>写操作</th><th>所需权限</th><th></th></tr></thead><tbody>
-            ${DEMO.businessCapabilities.map(c => `<tr>
-              <td class="mono">${c}</td>
-              <td>${/confirm|submit|revise|reject/.test(c) ? '<span class="badge warn">是</span>' : '<span class="badge ok">否（只读）</span>'}</td>
-              <td class="hint">${/confirm|submit|revise|reject/.test(c) ? 'fact.confirm / fact.submit（按能力）' : 'fact.read + 设备作用域'}</td>
-              <td><button class="btn sm" ${/confirm|submit|revise|reject/.test(c)?'disabled':''} onclick="pickCapability('${c}')">查看/调用</button></td>
+          <table><thead><tr><th>注册能力（effect=READ_ONLY）</th><th>说明</th><th>权限</th><th></th></tr></thead><tbody>
+            ${DEMO.platformCapabilities.map(c => `<tr>
+              <td class="mono">${c.id}</td>
+              <td>${c.title}</td>
+              <td class="hint">fact.read + 设备作用域</td>
+              <td><button class="btn sm" onclick="pickCapability('${c.id}')">发起只读调用</button></td>
             </tr>`).join('')}
           </tbody></table>
-          <div class="hint" style="margin-top:6px">写操作能力在此只展示、不可从 Copilot 触发（避免"AI 改生产数据"）。</div>
+          <div class="sep"></div>
+          <div class="hint" style="margin-bottom:4px">业务能力目录（<span class="mono">GET /api/v1/business/capabilities</span>）：仅可发现，<b>无 invoke 端点</b>，因此 Copilot 不提供执行按钮。</div>
+          <table><thead><tr><th>业务能力</th><th>类型</th><th>执行方式</th></tr></thead><tbody>
+            ${DEMO.businessCapabilities.map(c => `<tr>
+              <td class="mono">${c}</td>
+              <td>${/confirm|submit|revise|reject/.test(c) ? '<span class="badge warn">写操作</span>' : '<span class="badge ok">只读</span>'}</td>
+              <td class="hint">${/confirm|submit|revise|reject/.test(c) ? '需人工在产品页面按权限操作' : '由对应 REST 端点调用'}</td>
+            </tr>`).join('')}
+          </tbody></table>
         </div>
       </div>
 
@@ -880,9 +930,10 @@ function viewCopilot(){
               <div class="k">权限</div><div>fact.read + press01 作用域</div>
             </div>
             <div class="row" style="margin-top:10px">
-              <button class="btn primary" onclick="toast('只读调用（原型）：结果进入下方结果区，不写入任何数据')">执行只读调用</button>
+              <button class="btn primary" onclick="toast('只读调用（原型）：POST /api/v1/capabilities/<id>:invoke，不写入任何业务数据')">执行只读调用</button>
               <button class="btn ghost" onclick="state.copilotSel=null;render()">清空</button>
-            </div>`
+            </div>
+            <div class="note" style="margin-top:8px">写操作能力（submit/confirm/revise/reject、production.count.confirm）在此<b>没有可执行入口</b>：它们只能由人工在业务页面按 RBAC 操作。</div>`
           : '<div class="hint">从左侧选择一个只读能力，查看其参数与权限要求。真实实现复用 <span class="mono">/api/v1/business/capabilities</span> 与 <span class="mono">/api/v1/capabilities</span>。</div>'}
         </div>
         <div class="card">
@@ -960,6 +1011,8 @@ window.toast = toast;
 /* ---------------- boot ---------------- */
 window.addEventListener('hashchange', () => {
   document.querySelectorAll('.modal').forEach((m) => m.remove());
+  const t = document.querySelector('#toast');
+  if (t) t.style.display = 'none';
   const r = (location.hash || '#/login').replace(/^#\//, '') || 'login';
   state.route = r;
   if (r !== 'login' && !state.session) {
