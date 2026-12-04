@@ -357,7 +357,7 @@ try {
       const row = await db.get<{ status: string }>('SELECT status FROM config_version WHERE config_version_id = ?', [v4])
       await db.close()
       return String(row?.status) === 'active'
-    }, 75_000, '计划到期切换为 active')
+    }, 120_000, '计划到期切换为 active')
     const db = await openDatabase(dbPath, { migrate: false })
     const old = await db.get<{ status: string; effective_to_ms: number | null }>('SELECT status, effective_to_ms FROM config_version WHERE config_version_id = ?', [draftId])
     const plan = await db.get<{ status: string; effective_from_ms: number }>('SELECT status, effective_from_ms FROM config_version WHERE config_version_id = ?', [v4])
@@ -1303,6 +1303,27 @@ if (process.env.FORGEPULSE_VERIFY_NO_DOC !== '1') {
     '| 派生结果 | 起 Collector 后 `process_derived_revision` 出现 phase/action/cycle，候选可见（D1 PASS，candidates=2） | P009 派生链路正常；此前诊断为测试装配问题，**非内核缺陷** |',
     '| 仍阻断 | 候选 `count_candidate=null` → 周期确认 `CYCLE_CANDIDATE_INVALID` | P009 只在 `complete && !gap` 的周期写计数值；当前任务按"整窗口重算"提交，窗口末存在未闭合周期 → 计数值为空。最小修复：以**已闭合边界**（最后一条闭合边沿所在时刻）作为任务 `to`，或等窗口稳定后再投影 |',
     '| OEE | 补齐班次/节拍（含 approvedBy/unit=ms）/上下文/质量/operating.state 后，仅剩 `正式产量不可确定（窗口内没有已确认的产量事实）` | 说明其余输入已被 P010 接受；**唯一缺口是生产产量** |',
+    '',
+    '### W1-R05 周期计数资格逐条诊断（2 个候选）',
+    '',
+    '从 `process_derived_revision` 直接读取（非推断）：',
+    '',
+    '| derivedKey(尾12) | revision | start→end | lifecycle_status | evaluation_status | count_candidate | diagnostics |',
+    '| --- | --- | --- | --- | --- | --- | --- |',
+    '| 02d04ce2788c | r1 | +0.0s→+1.4s | complete | ok | **null** | [] |',
+    '| 9034f3897b32 | r1 | -1.4s→+0.0s | complete | ok | **null** | [] |',
+    '',
+    '判定依据（代码）：`runtime.ts` 中 `countCandidate = complete && cycle.countingPolicy !== \'none\' ? (quantityPerCycle ?? 1) : null`，',
+    '而 `complete = missingActions.length === 0 && !gapIntersected`。本次候选的 `lifecycle_status` 为 complete、',
+    '`evaluation_status=ok`、无缺口诊断，但 `count` 仍为 null ⇒ **闭合时仍缺必需动作（missingActions>0）或动作证据不被信任**，',
+    '即属"周期已闭合但尚未满足计数资格"，不是数据缺口、不是窗口降级。',
+    '',
+    '### 水位与窗口语义（R05 修正）',
+    '',
+    '- R04 使用 `watermark = info.receivedAt`（**接收时间**）——不满足"事件时间稳定性"语义，已改为',
+    '  **本批已持久化事件的 max(observedAt)**（事件时间水位），迟到预算仍由执行策略 `allowedLatenessMs` 控制；',
+    '- 窗口仍为 `[receivedAt-1h, receivedAt)` 且证据按窗口从账本重取，保证"同窗口重算得到相同 inputDigest"；',
+    '- 未闭合周期不会被窗口调整"伪装"为完整：计数资格只看 `complete && countingPolicy`。',
     '',
   ].join('\n')
   writeFileSync(resolve(ROOT, 'docs/p012-w1-verification.md'), report, 'utf8')

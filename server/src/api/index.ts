@@ -308,16 +308,17 @@ const service = new IngestionService(repo, configs, {
                 new Repository(ro).loadEvents({ equipmentId, from: windowFrom, to: windowTo }),
               )
               if (rows.length === 0) continue
+              // P012/W1-R05：受信水位必须由**事件时间**决定，不能用接收时间（receivedAt 不能证明事件稳定）。
+              // 本批已持久化事件的 max(observedAt) 即"事件时间水位"；迟到预算由执行策略 allowedLatenessMs 控制。
+              const maxObservedAt = rows.reduce((max, row) => Math.max(max, Number(row.observedAt ?? row.ts ?? 0)), 0)
+              const trustedWatermark = Number.isFinite(maxObservedAt) && maxObservedAt > 0 ? maxObservedAt : null
               await shadowQueue.submit({
                 equipmentId,
                 events: adaptEvents(rows),
                 from: windowFrom,
                 to: windowTo,
                 evaluationAt: windowTo,
-                // P012/W1-R04：已落库事件的接收边界可作为**受信水位**（watermark = 本批接收时刻），
-                // 否则任务恒为 PROVISIONAL、周期 count_candidate 恒 null（无法进入正式产量）。
-                // 迟到事件的乱序预算仍由执行策略 allowedLatenessMs 控制（默认 0）。
-                watermark: windowTo,
+                watermark: trustedWatermark,
                 now: windowTo,
               })
             } catch {
