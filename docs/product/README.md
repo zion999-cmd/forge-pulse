@@ -1,4 +1,4 @@
-# 产品审查材料索引（P011 收口后）
+# 产品审查材料索引（P011 收口后，实现 `681b5f3`）
 
 > 本目录所有结论都有可复现证据：**真实启动 `npm run demo` + 真实 Chromium + 正式 Live API**。
 > 生成脚本：`npm run verify:product.ui`（截图与 `screenshots/manifest.json`）、

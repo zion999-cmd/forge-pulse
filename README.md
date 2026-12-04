@@ -314,6 +314,7 @@ Modbus TCP 模拟从站(7 DI)  →  采集端(轮询/去抖/队列)  →  POST /
 | --- | --- |
 | [`docs/status.md`](docs/status.md) | 当前阶段、可运行状态、已知限制与待决策事项 |
 | [`docs/p011-demo-verification.md`](docs/p011-demo-verification.md) | `npm run demo` 启动回归证据（Node 22 + 真实 Chromium + 截图） |
+| [`docs/product/`](docs/product/README.md) | **产品功能覆盖矩阵 / P001 对比报告 / UI 导航图 / 差距清单**（含 19 张操作截图与 5 张并排对比图） |
 | [`docs/proposals/`](docs/proposals/) | P000 工程基线、P001 Dashboard 追溯归档、P002 后端架构提案（提案原文） |
 | [`docs/handoffs/`](docs/handoffs/) | 各阶段执行证据与交接（含真实 commit、环境实测、逐条验收对照） |
 
