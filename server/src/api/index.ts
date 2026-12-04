@@ -37,6 +37,7 @@ import {
   type RuntimeHost,
 } from '../config/runtime'
 import { compilePlant } from '../../../src/models/domain/plantConfig'
+import { resolveDataSourceDeclaration } from '../../../src/models/domain/dataSource'
 
 /**
  * 后端服务入口。
@@ -156,6 +157,7 @@ if (!plantConfigPath && db.dialect === 'postgres') {
   console.warn('[forge-pulse] 警告：PostgreSQL 处于演示模式（FORGEPULSE_DEMO=1），加载的是 POC 演示设备，请勿用于生产。')
 }
 let configs
+let declaredDataSource: { mode?: string; fieldVerified?: boolean; basis?: string } | null = null
 let timelines: Record<string, import('../../../src/models/domain/plantConfig').RuleTimelineEntry[]> = {}
 let replaySnapshot: ReturnType<typeof buildConfigSnapshot> = []
 let replayConfigVersionId: string | null = null
@@ -183,6 +185,7 @@ if (restoredPlant && effectiveRow) {
     await db.close()
     process.exit(1)
   }
+  declaredDataSource = loaded.plant.dataSource ?? null
   const plantRepo = new PlantRepository(db)
   await plantRepo.applyPlantConfig(loaded.plant, Date.now())
   configs = loaded.equipment
@@ -415,6 +418,23 @@ if (effectiveRow) {
     effectiveToMs: effectiveRow.effective_to_ms == null ? null : Number(effectiveRow.effective_to_ms),
     configs,
     collector: { status: 'NOT_APPLICABLE', message: '启动恢复：Collector 使用其启动参数中的配置（运行配置投影见 /api/v1/config/runtime）' },
+  })
+}
+if (!effectiveRow) {
+  // W5-R01：PLANT_CONFIG / Demo 启动时也必须登记运行来源，否则 /api/v1/config/runtime 会报 NONE
+  runtimeController.markSource({
+    source: plantConfigPath ? 'PLANT_CONFIG' : 'DEMO',
+    configs,
+    version: plantConfigPath ? replayConfigVersionId : 'demo-default',
+    approval: 'DEMO',
+    dataSource: resolveDataSourceDeclaration({
+      // 来源以**配置包声明**为准（不得因为"用了 PLANT_CONFIG"就宣称 FIELD）
+      mode: plantConfigPath ? declaredDataSource?.mode : 'SIMULATION',
+      fieldVerified: plantConfigPath ? (declaredDataSource?.fieldVerified ?? false) : false,
+      basis: plantConfigPath
+        ? (declaredDataSource?.basis ?? `PLANT_CONFIG 启动（${plantConfigPath}）`)
+        : 'P011 Demo 启动（软件模拟输入，未现场验证）',
+    }).declaration,
   })
 }
 if (pendingInfo && effectiveRow) {

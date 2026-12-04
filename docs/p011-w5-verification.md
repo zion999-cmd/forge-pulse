@@ -1,10 +1,10 @@
 # P011 W5 验证记录（软件全链路验收 A01–A12）
 
-- 执行时间：2026-12-04T02:45:19.026Z
+- 执行时间：2026-12-04T08:17:10.151Z
 - 命令：`npm run verify:p011.w5`
-- 结果：**12/12 通过，0 失败**
-- 运行指纹：`9fae6f36ead3337e`（由本次运行结果计算）
-- 环境：隔离临时目录（SQLite）+ PG `forgepulse_test`（隔离 schema `p011w5_iso_b38316`）+ 真实 API/Collector/Sim 子进程 + 真实 Modbus TCP 从站 + 真实 Chromium（如可用）
+- 结果：**PASS 15 / FAIL 0 / BLOCKED 0 / NOT VERIFIED·DEFERRED 1**（共 16 项）
+- 运行指纹：`d2794c65d2502fe6`（由本次运行结果计算）
+- 环境：隔离临时目录（SQLite）+ PG `forgepulse_test`（隔离 schema `p011w5_iso_d1a377`）+ 真实 API/Collector/Sim 子进程 + 真实 Modbus TCP 从站 + 真实 Chromium（如可用）
 
 > **声明**：本记录验证**软件能力**（协议真实、输入模拟、结果由正式后端计算）；
 > **不代表**旧设备现场信号准确性、工艺口径或现场验证已通过。事件实际来源在无持久化证据时保持 UNKNOWN。
@@ -17,12 +17,16 @@
 | A | A11 | 模拟与未来现场使用同一采集/业务契约（切换 dataSource 不换实现） | PASS | SIMULATION/FIELD 仅声明不同，共用 4 个正式端与同一 Provider/入站契约；仿真复用通用编译与派生入口（无按类型分叉算法） |
 | B | A05 | 设备与工艺配置无需改源码即可管理（校验→草稿→审批→发布→API 生效） | PASS | 改名通过 校验→草稿→独立审批→发布 全链路；运行配置切换 1 次、数据库投影同步（press02.name=压力机 02（W5 配置改名）），未改任何源码 |
 | B | A06 | 仿真与正式执行语义一致且历史可复核（只读、确定性） | PASS | 仿真复用 P004 编译 + 通用派生 + P009 版控执行（persist=false/readOnly）；两次摘要一致；正式 cycle_record 0 行（未污染） |
-| B | A07 | 审批/未来生效/回滚与并发保护（含职责分离与重叠拒绝） | PASS | 自批被拒（职责分离）、审批通过、未来计划登记（PENDING_EFFECTIVE，运行版本不变）、回滚路径可诊断（CONFIG_EFFECTIVE_OVERLAP） |
-| B | A09 | 第三类设备：配置接入 + 真实协议采集 + 通用工艺执行 + 界面安全展示（UNKNOWN/UNSUPPORTED） | PASS | 第三类设备经纯配置接入：编译 kind=unclassified、ruleImplemented=false（不强制归类、不新增算法）；真实 Modbus TCP 事件 8 条入库、通信 online、点位 2；通用 P007 编译 + P009 版控执行产出 phases=1/cycles=1 且摘要确定；界面映射为 unconfigured、legacy 周期 0（UNSUPPORTED，不伪造）（kind=unclassified/ruleImplemented=false；events=8/comm=online；process=PROVISIONAL/phases=1/cycles=1；legacyCycles=0/unconfigured） |
+| B | A07a | 审批 / 未来生效 / 职责分离（未来计划不改变运行版本） | PASS | 自批被拒（职责分离）、审批通过、未来计划登记（PENDING_EFFECTIVE，运行版本不变：poc-v1-w5） |
+| B | A07b | 回滚：正常回滚形成新历史；冲突回滚拒绝且不改历史 | PASS | 正常回滚：生成新版本 899b71bd（origin=rollback、来源=f92549c0、携带原审批证据），历史仅 +1 且旧版本内容/区间不变；冲突回滚（基线过期）→ CONFIG_RELEASE_STALE_BASE，历史与生效版本完全不变 |
+| B | A09 | 第三类设备：配置接入 + 真实协议采集 + 通用工艺内核执行（persist:false，非正式持久化） | PASS | 第三类设备经纯配置接入：编译 kind=unclassified、ruleImplemented=false（不强制归类、不新增算法）；真实 Modbus TCP 事件 11 条入库、通信 online、点位 2；通用 P007 编译 + P009 版控执行（**persist:false 的内核执行**）产出 phases=2/cycles=2 且摘要确定；界面映射为 unconfigured、legacy 周期 0（UNSUPPORTED，不伪造）。**边界：正式运行配置中的自动执行与 Dashboard 周期展示未验证（见 A09b）**（kind=unclassified/ruleImplemented=false；events=11/comm=online；process=PROVISIONAL/phases=2/cycles=2；legacyCycles=0/unconfigured） |
+| B | A09b | 第三类设备的正式持久化执行链路核查（未接入即如实标注 NOT VERIFIED/DEFERRED） | DEFERRED | DEFERRED: 正式持久化执行链路核查：washer01 无 process_snapshot / process_run / process_authority / process_derived（均 0），生效 config_version 的 process_profile_json 为 null，legacy cycle_record 为 0 —— **结论：通用内核执行已验证；第三类设备的正式自动执行与 Dashboard 周期展示 NOT VERIFIED / 尚不支持（DEFERRED）**，未以 persist:false 的测试执行冒充正式业务周期 |
 | C | A08 | 人工业务事实 DRAFT → 独立确认 → OEE readiness（不虚构指标） | PASS | DRAFT → 自确认被拒（职责分离）→ 独立确认成功；OEE 评价在缺计划/质量/班次事实时返回 METRIC_WINDOW_INVALID，readiness=["INSUFFICIENT_DATA","INSUFFICIENT_DATA","INSUFFICIENT_DATA","INSUFFICIENT_DATA"]（无 READY、无伪造数值） |
 | C | A10 | Mock 外部 HTTP：导入 → 幂等 → 确认 → 差异对账（含越权排除） | PASS | MES Mock（真 HTTP）导入 2 条 → DRAFT；重复投递全部 IDEMPOTENT_REPLAY；独立确认成功；对账 {"REVISED":1,"PENDING_CONFIRMATION":1}（收据 4 条，无越权排除） |
-| C | A04 | Dashboard 与正式业务 API 一致（真实浏览器 + 真实 API） | PASS | 真实浏览器（live 模式）与 API 一致：页面渲染 PRS-01/Press 设备卡、无离线横幅、无运行时异常；API 返回 5 台设备（含第三类 washer01），页面通过同一 Provider 读取 |
-| D | A12a | 关键故障与权限负例（真实 HTTP）：未认证/越权/审计半事务/内存-库一致性 | PASS | 真实 HTTP/DB：未认证 401、审计故障整体回滚（无半事务、零残留）、运行配置状态可诊断（401）、停止 Collector 后通信状态可诊断（online）（401/审计回滚；runtime=401；collector-stopped=online） |
+| C | A04 | Dashboard 与正式业务 API 一致（真实浏览器 + 真实 API） | PASS | 真实浏览器（Chromium 151.0.7922.34，live 模式，标题"宇翔设备运行数据采集系统 · Dashboard"，正文 2019 字符，截图 /tmp/p011-w5-a04.png）：页面渲染 PRS-01/Press 设备卡、无离线横幅、无运行时异常；API 返回 5 台设备（含第三类 washer01），页面通过同一 Provider 读取 |
+| D | A12a-1 | 采集中断：按既有陈旧策略得到明确陈旧/离线诊断；恢复后心跳与质量恢复 | PASS | 基线心跳 1796372167040（重启采集获得）→ 停 Collector；+3s 未出现通信/陈旧诊断（quality=bad，信号组合不合理（仅检测到底/焊弧信号而无起始信号）；45547ms 后按既有 staleSignalMs=45000 得到 quality=bad（原因：超过 45000 ms 未收到通信心跳，数据可能已过期…）；停止后心跳冻结在 1796372177719（两次读取一致）；重启 Collector 后心跳推进到 1796372226564 且 quality=good。（说明：现有采集端无周期心跳，comm=online 事件只在连接/失败时上报；本用例通过重启取新鲜心跳规避该缺口） |
+| D | A12a-2 | 配置运行态：已授权主体必须 200 且字段可核对；未认证/无权限必须拒绝 | PASS | 已授权主体：200，来源=PLANT_CONFIG、版本=poc-v1-w5、dataSource=SIMULATION/verified=false、collector=NOT_APPLICABLE、规则版本 5 条；未认证 401、无权限 403 |
+| D | A12a-3 | 审计故障：同一业务身份下提交失败且无事实/审计/修订残留 | PASS | 唯一身份 w5r01-831d9107-212…：审计表不可写 → 提交失败（BUSINESS_AUDIT_FAILED）；源引用/幂等键/载荷均无事实行、无成功审计、无修订链记录，事实与审计总数前后一致（5） |
 
 ## 全链路
 
@@ -33,11 +37,38 @@
   → Dashboard（LiveProvider + 业务面板）→ 外部 Mock HTTP 导入 → 对账
 ```
 
-## 判定口径
+## 判定口径（W5-R01 收口后）
 
-- PASS：本脚本内由真实 HTTP/TCP/DB/浏览器证据支持；
-- A12（OEE/Replay/权限/审计及旧回归不退化）以**独立串行回归**结果支撑（见 `docs/architecture/P011_W5.md` 回归段落与 Handoff），
-  本脚本内只覆盖关键负例（未认证、审计回滚、运行配置可诊断、采集中断可诊断）。
+- **PASS**：本脚本内由真实 HTTP/TCP/DB/浏览器证据支持，且断言可被反例击穿；
+- **DEFERRED / NOT VERIFIED**：能力边界明确记录，不用测试代码的执行冒充正式链路；
+- A12（OEE/Replay/权限/审计及旧回归不退化）以**独立串行回归**结果支撑（见 `docs/architecture/P011_W5.md` 回归段落与 Handoff）。
+
+| 验收项 | 判定 | 覆盖说明 |
+| --- | --- | --- |
+| A01 种子幂等/不覆盖 | PASS | 本脚本 A01 |
+| A02 真实 Modbus TCP 链路 | PASS | 本脚本 A02（4 默认 + 第三类） |
+| A03 模拟输入与事件来源 UNKNOWN | PASS | 本脚本 A03 |
+| A04 Dashboard 与 API 一致 | PASS | 本脚本 A04（真实 Chromium） |
+| A05 配置无需改源码 | PASS | 本脚本 A05 |
+| A06 仿真/执行语义与历史可复核 | PASS | 本脚本 A06 + `p011.w2` W2-1/W2-10 |
+| A07 审批/未来生效/回滚/并发保护 | PASS | **A07a**（职责分离 + 未来计划 PENDING）+ **A07b**（正常回滚生成新历史、冲突回滚拒绝且不改历史）+ `p011.w2` W2-4/5/7/8 |
+| A08 人工录入/独立确认/OEE 闭环 | PASS | 本脚本 A08（缺事实如实 INSUFFICIENT_DATA） |
+| A09 第三类设备接入 | **PASS（配置/采集/通用内核）+ DEFERRED（正式持久化执行）** | A09：配置接入、真实 TCP 采集、P007/P009 **persist:false 内核执行**；A09b：无 `process_snapshot/run/authority/derived`、生效配置无 `processProfile` → 正式自动执行与 Dashboard 周期展示 **NOT VERIFIED / 尚不支持** |
+| A10 Mock 外部导入/幂等/对账 | PASS | 本脚本 A10 + `p011.w4` 16/16 |
+| A11 模拟/现场共用契约 | PASS | 本脚本 A11 |
+| A12 OEE/Replay/权限/审计/旧回归 | PASS（关键负例）+ 独立回归 | **A12a-1** 采集陈旧/离线诊断与恢复、**A12a-2** 运行配置 200 + 字段核对 + 401/403、**A12a-3** 审计故障唯一身份零残留；OEE/Replay 以 `p010.*`/`p009` 回归支撑 |
+
+## 假阳性防护（W5-R01 新增/加强）
+
+1. **采集中断**：断言必须出现 `quality=bad` 或 `commStatus=offline`，且不得早于既有 `staleSignalMs` 窗口的一半；
+   同时断言"刚停 3s 仍是 good"（证明判定由策略时间驱动），并在重启 Collector 后要求 `quality=good` 且心跳更新；
+   **`online` 不再是可接受结果**。
+2. **配置运行态**：已授权主体必须 `200` 且核对 `source/version/dataSource/collector/ruleVersions`；
+   未认证 `401`、无权限 `403` 作为反例——`401/403` 不再被当作"可诊断"通过。
+3. **审计回滚**：使用唯一 `sourceRef`/幂等键定位，断言提交失败且该身份下无事实行、无成功审计、无修订链记录、
+   事实/审计总数前后一致（不再用模糊 LIKE 前缀兜底）。
+4. **A09 边界**：显式断言第三类设备**没有**持久化 Profile 快照/流程运行/溯源派生，避免把 `persist:false` 的测试执行
+   说成正式业务周期。
 
 ## 现场上线前置条件（未在 W5 验证）
 

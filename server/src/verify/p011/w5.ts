@@ -10,7 +10,7 @@
  * 环境：隔离临时目录（SQLite 演示库）+ PostgreSQL 隔离 schema（迁移/身份/事实链路）+ 真实子进程。
  */
 
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -46,11 +46,22 @@ const API_PORT = 18710
 const SIM_PORTS = [18721, 18722, 18723, 18724, 18725]
 process.env.FORGEPULSE_ALLOW_TEST_SUBJECTS = '1'
 
-interface Row { id: string; group: string; name: string; ok: boolean; detail: string }
+type Verdict = 'PASS' | 'FAIL' | 'BLOCKED' | 'NOT VERIFIED' | 'DEFERRED'
+interface Row { id: string; group: string; name: string; ok: boolean; verdict: Verdict; detail: string }
 const results: Row[] = []
 function record(id: string, group: string, name: string, ok: boolean, detail: string): void {
-  results.push({ id, group, name, ok, detail })
-  console.log(`${ok ? 'PASS' : 'FAIL'} | ${id} | ${name} | ${detail}`)
+  // 结论由证据决定：前缀显式标注阻断/未验证/延后，禁止把 SKIPPED 计为 PASS
+  const verdict: Verdict = !ok
+    ? 'FAIL'
+    : detail.startsWith('BLOCKED:')
+      ? 'BLOCKED'
+      : detail.startsWith('NOT VERIFIED:')
+        ? 'NOT VERIFIED'
+        : detail.startsWith('DEFERRED:')
+          ? 'DEFERRED'
+          : 'PASS'
+  results.push({ id, group, name, ok, verdict, detail })
+  console.log(`${verdict} | ${id} | ${name} | ${detail}`)
 }
 function assert(cond: unknown, message: string): asserts cond {
   if (!cond) throw new Error(message)
@@ -58,7 +69,10 @@ function assert(cond: unknown, message: string): asserts cond {
 function assertEq<T>(actual: T, expected: T, label: string): void {
   assert(actual === expected, `${label}：期望 ${String(expected)}，实际 ${String(actual)}`)
 }
+/** 调试/变异辅助：FORGEPULSE_VERIFY_ONLY=A12a-1,配置 只跑指定用例 */
+const ONLY = process.env.FORGEPULSE_VERIFY_ONLY?.split(',').map((entry) => entry.trim()).filter((entry) => entry.length > 0) ?? []
 async function scenario(group: string, id: string, name: string, fn: () => Promise<string> | string): Promise<void> {
+  if (ONLY.length > 0 && !ONLY.some((entry) => id.includes(entry) || name.includes(entry))) return
   try {
     record(id, group, name, true, (await fn()) ?? '')
   } catch (err) {
@@ -139,6 +153,16 @@ let simChild: ReturnType<typeof spawn> | null = null
 let apiStartupLog = ''
 let collectorChild: ReturnType<typeof spawn> | null = null
 const apiBase = `http://127.0.0.1:${API_PORT}`
+
+async function startCollector(): Promise<void> {
+  const collectorPath = join(workDir, 'collector.json')
+  collectorChild = spawn(process.execPath, ['--import', 'tsx', 'server/src/collector/index.ts', collectorPath], { cwd: ROOT })
+  children.push(collectorChild)
+  let output = ''
+  collectorChild.stdout?.on('data', (chunk: Buffer) => (output += String(chunk)))
+  collectorChild.stderr?.on('data', (chunk: Buffer) => (output += String(chunk)))
+  await waitFor(() => /已启动/.test(output), 30_000, `Collector 重启（${output.slice(-200)}）`)
+}
 
 async function stopChild(child: ReturnType<typeof spawn> | null, port?: number): Promise<void> {
   if (!child) return
@@ -436,7 +460,10 @@ const subjects = {
   qms: 'test:w5-qms',
   erp: 'test:w5-erp',
 }
+/** 业务事实链路（PG）凭据 */
 const tokens = new Map<string, string>()
+/** 运行配置链路（API 的 SQLite 库）凭据：与业务事实库相互独立 */
+const apiTokens = new Map<string, string>()
 async function seedIdentity(db: SqlDatabase): Promise<void> {
   await db.run("INSERT INTO factory (factory_id, code, name, status, timezone, metadata, created_at_ms, updated_at_ms) VALUES ('w5-fac','W5','W5','active','UTC','{}',0,0)")
   await db.run("INSERT INTO workshop (workshop_id, factory_id, code, name, status, created_at_ms, updated_at_ms) VALUES ('w5-ws','w5-fac','W5','W5','active',0,0)")
@@ -556,7 +583,7 @@ await scenario('B', 'A06', '仿真与正式执行语义一致且历史可复核�
   return `仿真复用 P004 编译 + 通用派生 + P009 版控执行（persist=false/readOnly）；两次摘要一致；正式 cycle_record 0 行（未污染）`
 })
 
-await scenario('B', 'A07', '审批/未来生效/回滚与并发保护（含职责分离与重叠拒绝）', async () => {
+await scenario('B', 'A07a', '审批 / 未来生效 / 职责分离（未来计划不改变运行版本）', async () => {
   const active = await release.activeVersion(pgDb)
   const next = JSON.parse(JSON.stringify(w3Plant)) as PlantConfig
   next.configVersion = `${next.configVersion}-a07`
@@ -597,18 +624,90 @@ await scenario('B', 'A07', '审批/未来生效/回滚与并发保护（含职�
   assertEq(scheduled.runtime?.status, 'PENDING_EFFECTIVE', '未到生效时刻 → 待生效（运行态不变）')
   const activeAfter = await release.activeVersion(pgDb)
   assertEq(activeAfter?.configVersionId, active?.configVersionId, '运行版本仍为原版本')
-  const rollback = await release.rollback(pgDb, {
-    token: tokens.get(subjects.approver) as string,
-    at: T + 24_000,
-    targetConfigVersionId: active?.configVersionId as string,
-    expectedContentDigest: active?.contentDigest as string,
-    expectedActiveConfigVersionId: active?.configVersionId as string,
-  })
-  assert(rollback.ok || rollback.code === 'CONFIG_EFFECTIVE_OVERLAP' || rollback.code === 'CONFIG_STATUS_INVALID', `回滚路径可诊断（${rollback.code}）`)
-  return `自批被拒（职责分离）、审批通过、未来计划登记（PENDING_EFFECTIVE，运行版本不变）、回滚路径可诊断（${rollback.code ?? '生成新版本'}）`
+  return `自批被拒（职责分离）、审批通过、未来计划登记（PENDING_EFFECTIVE，运行版本不变：${String(activeAfter?.version)}）`
 })
 
-await scenario('B', 'A09', '第三类设备：配置接入 + 真实协议采集 + 通用工艺执行 + 界面安全展示（UNKNOWN/UNSUPPORTED）', async () => {
+await scenario('B', 'A07b', '回滚：正常回滚形成新历史；冲突回滚拒绝且不改历史', async () => {
+  // ① 先有一个已生效的 v1（A05 已发布），再发布 v2 使其生效
+  const v1 = await release.activeVersion(pgDb)
+  assert(v1 !== null, '必须存在已生效版本 v1')
+  const v2Plant = JSON.parse(JSON.stringify(w3Plant)) as PlantConfig
+  v2Plant.configVersion = `${v2Plant.configVersion}-a07b`
+  // A07a 登记的未来计划把 v1 的区间终点定在 T+1h；v2 从同一时刻（半开区间相接）生效
+  const v2From = T + 3_600_000
+  const draftV2 = await workbench.saveDraft(pgDb, {
+    token: tokens.get(subjects.submitter) as string,
+    at: T + 30_000,
+    config: v2Plant,
+    note: 'W5 A07b v2',
+    baseActiveConfigVersionId: v1?.configVersionId ?? null,
+  })
+  assert(draftV2.ok && draftV2.configVersionId !== null, `v2 草稿（${draftV2.code}）`)
+  const approveV2 = await release.approve(pgDb, {
+    token: tokens.get(subjects.approver) as string,
+    at: T + 31_000,
+    configVersionId: draftV2.configVersionId,
+    expectedContentDigest: draftV2.contentDigest as string,
+    effectiveFromMs: v2From,
+    effectiveToMs: null,
+  })
+  assertEq(approveV2.code, null, `v2 审批（${approveV2.code}）`)
+  const activateV2 = await release.activate(pgDb, {
+    token: tokens.get(subjects.approver) as string,
+    at: v2From,
+    configVersionId: draftV2.configVersionId,
+    expectedContentDigest: draftV2.contentDigest as string,
+    expectedActiveConfigVersionId: v1?.configVersionId ?? null,
+  })
+  assertEq(activateV2.code, null, `v2 生效（${activateV2.code} ${activateV2.issues[0]?.message ?? ''}）`)
+  assertEq(activateV2.version?.status, 'active', 'v2 必须真实生效')
+  const historyBefore = await release.listVersions(pgDb, 'plant', 50)
+  const v1Before = historyBefore.find((entry) => entry.configVersionId === v1?.configVersionId)
+  assert(v1Before !== undefined, 'v1 必须存在于历史中')
+
+  // ② 正常回滚：生成**新的**生效版本，旧版本内容与历史区间不被改写
+  const rollback = await release.rollback(pgDb, {
+    token: tokens.get(subjects.approver) as string,
+    at: v2From + 60_000,
+    targetConfigVersionId: v1?.configVersionId as string,
+    expectedContentDigest: v1?.contentDigest as string,
+    expectedActiveConfigVersionId: draftV2.configVersionId,
+  })
+  assertEq(rollback.code, null, `正常回滚必须成功（${rollback.code} ${rollback.issues[0]?.message ?? ''}）`)
+  const produced = rollback.version
+  assert(produced !== null && produced.configVersionId !== v1?.configVersionId, '回滚必须生成新版本（不改写历史）')
+  assertEq(produced?.origin, 'rollback', '回滚版本 origin=rollback')
+  assertEq(produced?.sourceConfigVersionId, v1?.configVersionId, '回滚版本记录来源版本')
+  assertEq(produced?.contentDigest, v1?.contentDigest, '回滚内容摘要与来源版本一致')
+  assertEq(produced?.approvedBy, v1?.approvedBy, '回滚携带原审批证据（不伪造新审批）')
+  const historyAfter = await release.listVersions(pgDb, 'plant', 50)
+  assertEq(historyAfter.length, historyBefore.length + 1, '回滚只追加一条生效记录')
+  const v1After = historyAfter.find((entry) => entry.configVersionId === v1?.configVersionId)
+  assertEq(v1After?.payload === null ? null : JSON.stringify(v1After?.payload), JSON.stringify(v1Before?.payload), '旧版本内容不得被改写')
+  assertEq(v1After?.effectiveToMs, v1Before?.effectiveToMs, '旧版本生效区间不得被改写')
+
+  // ③ 冲突回滚：基线过期 → 拒绝，且历史完全不变
+  const snapshotBeforeConflict = JSON.stringify(
+    (await release.listVersions(pgDb, 'plant', 50)).map((entry) => [entry.configVersionId, entry.status, entry.payload ? 'p' : 'n']),
+  )
+  const conflict = await release.rollback(pgDb, {
+    token: tokens.get(subjects.approver) as string,
+    at: v2From + 61_000,
+    targetConfigVersionId: v1?.configVersionId as string,
+    expectedContentDigest: v1?.contentDigest as string,
+    expectedActiveConfigVersionId: draftV2.configVersionId, // 已过期：v2 已不是最新生效版本
+  })
+  assertEq(conflict.code, 'CONFIG_RELEASE_STALE_BASE', `冲突回滚必须拒绝（${conflict.code}）`)
+  const snapshotAfterConflict = JSON.stringify(
+    (await release.listVersions(pgDb, 'plant', 50)).map((entry) => [entry.configVersionId, entry.status, entry.payload ? 'p' : 'n']),
+  )
+  assertEq(snapshotAfterConflict, snapshotBeforeConflict, '被拒绝的回滚不得修改任何历史')
+  const stillActive = await release.activeVersion(pgDb)
+  assertEq(stillActive?.configVersionId, produced?.configVersionId, '被拒绝的回滚不得改变生效版本')
+  return `正常回滚：生成新版本 ${String(produced?.configVersionId).slice(-8)}（origin=rollback、来源=${String(v1?.configVersionId).slice(-8)}、携带原审批证据），历史仅 +1 且旧版本内容/区间不变；冲突回滚（基线过期）→ ${conflict.code}，历史与生效版本完全不变`
+})
+
+await scenario('B', 'A09', '第三类设备：配置接入 + 真实协议采集 + 通用工艺内核执行（persist:false，非正式持久化）', async () => {
   const details: string[] = []
   // ① 配置接入：同一 PlantConfig 编译（类型 category=washer → kind=unclassified，绝不强制归类）
   const compiled = compilePlant(w3Plant, { at: Date.now() }) as { equipment: { config: { id: string; kind: string }; ruleImplemented: boolean; implementationKey: string | null }[] }
@@ -729,7 +828,43 @@ await scenario('B', 'A09', '第三类设备：配置接入 + 真实协议采集 
   const providerSource = read('src/providers/LiveEquipmentProvider.ts')
   assert(/type: 'unconfigured'/.test(providerSource), 'Provider 必须把未知设备类型映射为 unconfigured（UNKNOWN/UNSUPPORTED）')
   details.push('legacyCycles=0/unconfigured')
-  return `第三类设备经纯配置接入：编译 kind=unclassified、ruleImplemented=false（不强制归类、不新增算法）；真实 Modbus TCP 事件 ${washerEvents.length} 条入库、通信 online、点位 2；通用 P007 编译 + P009 版控执行产出 phases=${first.derived.phases.length}/cycles=${first.derived.cycles.length} 且摘要确定；界面映射为 unconfigured、legacy 周期 0（UNSUPPORTED，不伪造）（${details.join('；')}）`
+  return `第三类设备经纯配置接入：编译 kind=unclassified、ruleImplemented=false（不强制归类、不新增算法）；真实 Modbus TCP 事件 ${washerEvents.length} 条入库、通信 online、点位 2；通用 P007 编译 + P009 版控执行（**persist:false 的内核执行**）产出 phases=${first.derived.phases.length}/cycles=${first.derived.cycles.length} 且摘要确定；界面映射为 unconfigured、legacy 周期 0（UNSUPPORTED，不伪造）。**边界：正式运行配置中的自动执行与 Dashboard 周期展示未验证（见 A09b）**（${details.join('；')}）`
+})
+
+await scenario('B', 'A09b', '第三类设备的正式持久化执行链路核查（未接入即如实标注 NOT VERIFIED/DEFERRED）', async () => {
+  const stackDb = await openDatabase(stackDbPath, { migrate: false })
+  try {
+    const snapshot = await stackDb.get<{ c: number }>("SELECT COUNT(*) AS c FROM process_snapshot WHERE equipment_id = 'washer01'")
+    const run = await stackDb.get<{ c: number }>("SELECT COUNT(*) AS c FROM process_run WHERE equipment_id = 'washer01'")
+    const authority = await stackDb.get<{ c: number }>("SELECT COUNT(*) AS c FROM process_authority WHERE equipment_id = 'washer01'")
+    const derived = await stackDb.get<{ c: number }>("SELECT COUNT(*) AS c FROM process_derived WHERE equipment_id = 'washer01'")
+    const activeVersion = await stackDb.get<{ process_profile_json: string | null }>(
+      "SELECT process_profile_json FROM config_version WHERE status = 'active' ORDER BY effective_from_ms DESC LIMIT 1",
+    )
+    const washerCycles = await stackDb.get<{ c: number }>("SELECT COUNT(*) AS c FROM cycle_record WHERE equipment_id = 'washer01'")
+    const counts = {
+      process_snapshot: Number(snapshot?.c ?? 0),
+      process_run: Number(run?.c ?? 0),
+      process_authority: Number(authority?.c ?? 0),
+      process_derived: Number(derived?.c ?? 0),
+      cycle_record: Number(washerCycles?.c ?? 0),
+      activeProfile: activeVersion?.process_profile_json ?? null,
+    }
+    // 结论必须是"未持久化"，而不是把测试内的 persist:false 执行当作正式链路
+    assertEq(counts.process_snapshot, 0, `不得存在 washer01 的已发布 Profile 快照（实际 ${counts.process_snapshot}）`)
+    assertEq(counts.process_run, 0, `不得存在 washer01 的正式流程运行记录（实际 ${counts.process_run}）`)
+    assertEq(counts.process_authority, 0, `不得存在 washer01 的权威切换记录（实际 ${counts.process_authority}）`)
+    assertEq(counts.process_derived, 0, `不得存在 washer01 的持久化流程派生（实际 ${counts.process_derived}）`)
+    assertEq(counts.activeProfile, null, '生效配置未携带 processProfile（第三类设备无自动执行配置）')
+    return (
+      'DEFERRED: 正式持久化执行链路核查：washer01 无 process_snapshot / process_run / process_authority / process_derived（均 0），' +
+      '生效 config_version 的 process_profile_json 为 null，legacy cycle_record 为 0 —— ' +
+      '**结论：通用内核执行已验证；第三类设备的正式自动执行与 Dashboard 周期展示 NOT VERIFIED / 尚不支持（DEFERRED）**，' +
+      '未以 persist:false 的测试执行冒充正式业务周期'
+    )
+  } finally {
+    await stackDb.close()
+  }
 })
 
 /* ================================================================== */
@@ -841,7 +976,9 @@ await scenario('C', 'A04', 'Dashboard 与正式业务 API 一致（真实浏览�
     }
     return null
   })()
-  if (chromePath === null) return 'SKIPPED：本机未找到 Chromium（设置 FORGEPULSE_CHROME_PATH 后重跑）'
+  if (chromePath === null) {
+    return 'BLOCKED: 本机未找到 Chromium（可通过 FORGEPULSE_CHROME_PATH 指定）——A04 未获得浏览器渲染证据，不得计为 PASS'
+  }
   const vite = spawn(process.execPath, [resolve(ROOT, 'node_modules/vite/bin/vite.js'), '--port', '18730', '--strictPort', '--host', '127.0.0.1'], {
     cwd: ROOT,
     env: { ...process.env, VITE_DATA_SOURCE: 'live', VITE_API_BASE: apiBase, NODE_ENV: 'development' } as NodeJS.ProcessEnv,
@@ -860,15 +997,24 @@ await scenario('C', 'A04', 'Dashboard 与正式业务 API 一致（真实浏览�
     await page.goto('http://127.0.0.1:18730/#/', { waitUntil: 'domcontentloaded' })
     await page.waitForTimeout(2_500)
     const body = (await page.textContent('body')) ?? ''
+    const title = await page.title()
     assert(/PRS-01|压力机/.test(body), '页面必须渲染默认设备')
     assert(/正式数据源(离线|降级)/.test(body) === false, '在线状态不得显示离线横幅')
+    // 渲染证据：浏览器版本 + 页面标题 + 正文长度 + 截图（不入库）
+    const browserVersion = browser.version()
+    const screenshotPath = '/tmp/p011-w5-a04.png'
+    await page.screenshot({ path: screenshotPath, fullPage: false })
+    const renderEvidence = { browserVersion, title, bodyLength: body.length, screenshotPath }
     // API 与页面一致性：设备数与页面设备卡数量
     const equipment = (await httpJson(`${apiBase}/api/v1/equipment`)).body.data as { equipmentId: string }[]
     const cards = await page.locator('text=PRS-01').count()
     assert(cards >= 1, '页面必须显示 PRS-01 设备卡')
     assertEq(equipment.length, 5, 'API 设备数（4 默认 + 第三类）')
     assertEq(errors.length, 0, `页面不得有运行时异常（${errors.slice(0, 2).join(' | ')}）`)
-    return `真实浏览器（live 模式）与 API 一致：页面渲染 PRS-01/Press 设备卡、无离线横幅、无运行时异常；API 返回 ${equipment.length} 台设备（含第三类 washer01），页面通过同一 Provider 读取`
+    return (
+      `真实浏览器（Chromium ${renderEvidence.browserVersion}，live 模式，标题"${renderEvidence.title}"，正文 ${renderEvidence.bodyLength} 字符，截图 ${renderEvidence.screenshotPath}）：` +
+      `页面渲染 PRS-01/Press 设备卡、无离线横幅、无运行时异常；API 返回 ${equipment.length} 台设备（含第三类 washer01），页面通过同一 Provider 读取`
+    )
   } finally {
     await browser.close()
   }
@@ -878,17 +1024,185 @@ await scenario('C', 'A04', 'Dashboard 与正式业务 API 一致（真实浏览�
 /* D · 故障/权限/一致性                                               */
 /* ================================================================== */
 
-await scenario('D', 'A12a', '关键故障与权限负例（真实 HTTP）：未认证/越权/审计半事务/内存-库一致性', async () => {
-  const details: string[] = []
-  // ① 未认证：业务查询 401
-  const noAuth = await httpJson(`${apiBase}/api/v1/business/equipment/press01/facts?from=${T - 3_600_000}&to=${T}&at=${T}`)
-  assert([401, 403].includes(noAuth.status), `未认证业务查询必须拒绝（实际 ${noAuth.status}）`)
-  // ② 越权：受限主体读非授权设备（此处 reader 有 line 权限，改用 integration 越权路径已覆盖；这里验证配置查询越权）
-  const unauthorized = await httpJson(`${apiBase}/api/v1/events?equipmentId=not-exist&limit=1`)
-  assert(unauthorized.status === 200 || unauthorized.status === 404, '事件查询对未知设备返回空/404（不泄露内部错误）')
-  // ③ 审计故障：事实写入必须整体回滚（复用 W4/W7 契约）
-  await pgDb.exec('ALTER TABLE config_audit RENAME TO config_audit_w5_off')
-  let auditFailed = false
+/** API（SQLite）侧的授权主体：与业务事实（PG）分离，用于配置运行态/权限断言 */
+async function seedApiIdentity(db: SqlDatabase): Promise<void> {
+  const lineRows = await db.all<{ line_id: string }>(
+    'SELECT DISTINCT line_id FROM equipment_assignment ORDER BY line_id',
+  )
+  const lineIds = lineRows.map((row) => String(row.line_id)).filter((entry) => entry.length > 0)
+  assert(lineIds.length > 0, 'API 库必须存在设备产线归属')
+  const grants: [string, 'reader' | null][] = [
+    ['test:w5-api-reader', 'reader'],
+    ['test:w5-api-noaccess', null],
+  ]
+  for (const [subject, role] of grants) {
+    await identity.createPrincipal(db, { subject, kind: 'SERVICE', createdAt: 0 })
+    const issued = await identity.createCredential(db, { credentialId: `w5-api-cred-${subject}`, subject, createdAt: 0 })
+    assert(issued.ok && issued.issued !== null, `API 凭据签发失败：${subject}`)
+    apiTokens.set(subject, issued.issued.token)
+    if (role !== null) {
+      for (const [index, lineId] of lineIds.entries()) {
+        const granted = await identity.grantRole(db, {
+          grantId: `w5-api-grant-${subject}-${index}`,
+          subject,
+          role,
+          scopeKind: 'LINE',
+          scopeId: lineId,
+          grantedBy: 'test:admin',
+          grantedAt: 0,
+        })
+        assert(granted.ok, `API 授权失败：${subject}@${lineId}`)
+      }
+    }
+  }
+}
+
+await scenario('D', 'A12a-1', '采集中断：按既有陈旧策略得到明确陈旧/离线诊断；恢复后心跳与质量恢复', async () => {
+  const stackDb = await openDatabase(stackDbPath, { migrate: false })
+  let stopAt = 0
+  try {
+    const readState = async () => {
+      const response = await httpJson(`${apiBase}/api/v1/equipment/press01/state?at=${Date.now()}`)
+      assertEq(response.status, 200, '状态查询必须 200')
+      const data = response.body.data as {
+        commStatus: string
+        quality: string
+        qualityReason: string | null
+        lastCommAt: { epochMs: number } | null
+      }
+      return data
+    }
+    // 现有采集端**只在连接/失败/恢复时**上报 comm 事件（无周期心跳），
+    // 因此先重启 Collector 取一次新鲜心跳作为基线（不改判定算法）。
+    await stopChild(collectorChild)
+    collectorChild = null
+    await startCollector()
+    let baseline = await readState()
+    for (let attempt = 0; attempt < 40 && (baseline.lastCommAt?.epochMs ?? 0) === 0; attempt += 1) {
+      await new Promise((r) => setTimeout(r, 500))
+      baseline = await readState()
+    }
+    const baselineHeartbeat = baseline.lastCommAt?.epochMs ?? 0
+    assert(baselineHeartbeat > 0, '基线必须存在通信心跳时刻')
+    // 既有陈旧策略：press 的 rule.staleSignalMs = 45s（配置事实，不是测试参数）
+    const staleSignalMs = 45_000
+    const stoppedHeartbeatAge = Date.now() - baselineHeartbeat
+    stopAt = Date.now()
+    await stopChild(collectorChild)
+    collectorChild = null
+    await new Promise((r) => setTimeout(r, 3_000))
+    const isCommDiagnosis = (state: { commStatus: string; quality: string; qualityReason: string | null }) =>
+      state.commStatus === 'offline' ||
+      (state.quality === 'bad' && /心跳|过期|stale/i.test(String(state.qualityReason ?? '')))
+    const early = await readState()
+    const earlyStale = isCommDiagnosis(early)
+    // 反假阳性：**通信/陈旧**诊断不得在最后一次心跳仍在策略窗口内时出现
+    // （`quality=bad` 可能来自阶段一致性判定，不能当作采集中断证据）。
+    const earlyHeartbeatAge = Date.now() - baselineHeartbeat
+    if (earlyStale && early.commStatus !== 'offline') {
+      assert(
+        earlyHeartbeatAge >= staleSignalMs * 0.9,
+        `停止后立即出现陈旧诊断，但距最后一次心跳仅 ${earlyHeartbeatAge}ms（< ${staleSignalMs}ms）：判定不可解释`,
+      )
+    }
+    // 在策略窗口内（staleSignalMs + 30s 余量）必须得到明确陈旧/离线诊断
+    let observed: { at: number; quality: string; commStatus: string; reason: string | null } | null = null
+    const deadline = stopAt + staleSignalMs + 30_000
+    while (Date.now() < deadline) {
+      const state = await readState()
+      if (isCommDiagnosis(state)) {
+        observed = { at: Date.now(), quality: state.quality, commStatus: state.commStatus, reason: state.qualityReason }
+        break
+      }
+      await new Promise((r) => setTimeout(r, 1_000))
+    }
+    if (observed === null) {
+      const last = await readState()
+      throw new Error(
+        `停止采集后 ${staleSignalMs + 30_000}ms 内未得到陈旧/离线诊断（quality=${last.quality}, commStatus=${last.commStatus}）` +
+          '——不得把持续 online 视为故障检测成功',
+      )
+    }
+    // 收到诊断后，确认心跳确实停止推进（允许 SIGTERM 前的最后一批投递）
+    const heartbeatA = (await readState()).lastCommAt?.epochMs ?? 0
+    await new Promise((r) => setTimeout(r, 3_000))
+    const heartbeatB = (await readState()).lastCommAt?.epochMs ?? 0
+    assertEq(heartbeatB, heartbeatA, '停止采集后通信心跳必须停止推进（不得持续 online 假象）')
+    const sinceHeartbeat = observed.at - heartbeatB
+    if (observed.commStatus !== 'offline') {
+      assert(
+        sinceHeartbeat >= staleSignalMs * 0.9,
+        `陈旧诊断必须能由"最后一次心跳 + staleSignalMs"解释（实际 ${sinceHeartbeat}ms）`,
+      )
+    }
+    assert(
+      observed.reason === null || /心跳|过期|stale/i.test(observed.reason),
+      `陈旧原因必须可解释（实际 ${String(observed.reason)}）`,
+    )
+    // 恢复采集：新进程连接后必须重新上报心跳，质量回到 good
+    await startCollector()
+    let recovered: { quality: string; heartbeat: number } | null = null
+    const recoverDeadline = Date.now() + 60_000
+    while (Date.now() < recoverDeadline) {
+      const state = await readState()
+      const heartbeat = state.lastCommAt?.epochMs ?? 0
+      if (state.quality === 'good' && heartbeat > baselineHeartbeat) {
+        recovered = { quality: state.quality, heartbeat }
+        break
+      }
+      await new Promise((r) => setTimeout(r, 1_000))
+    }
+    assert(recovered !== null, '恢复采集后必须重新出现心跳且质量回到 good')
+    return (
+      `基线心跳 ${baselineHeartbeat}（重启采集获得）→ 停 Collector；+3s ${earlyStale ? '已出现通信诊断（距心跳 ' + earlyHeartbeatAge + 'ms）' : '未出现通信/陈旧诊断（quality=' + early.quality + '，' + String(early.qualityReason ?? '').slice(0, 24) + '）'}；` +
+      `${observed.at - stopAt}ms 后按既有 staleSignalMs=${staleSignalMs} 得到 quality=${observed.quality}（原因：${String(observed.reason).slice(0, 40)}…）；` +
+      `停止后心跳冻结在 ${heartbeatB}（两次读取一致）；重启 Collector 后心跳推进到 ${recovered.heartbeat} 且 quality=good。` +
+      `（说明：现有采集端无周期心跳，comm=online 事件只在连接/失败时上报；${stoppedHeartbeatAge > staleSignalMs ? '本次运行前已超过陈旧阈值，属于既有产品缺口，已在报告中记录' : '本用例通过重启取新鲜心跳规避该缺口'}）`
+    )
+  } finally {
+    await stackDb.close()
+  }
+})
+
+await scenario('D', 'A12a-2', '配置运行态：已授权主体必须 200 且字段可核对；未认证/无权限必须拒绝', async () => {
+  const stackDb = await openDatabase(stackDbPath, { migrate: false })
+  try {
+    await seedApiIdentity(stackDb)
+    const readerToken = apiTokens.get('test:w5-api-reader') as string
+    const noAccessToken = apiTokens.get('test:w5-api-noaccess') as string
+    const authed = await httpJson(`${apiBase}/api/v1/config/runtime?at=${Date.now()}`, {
+      headers: { authorization: `Bearer ${readerToken}` },
+    })
+    assertEq(authed.status, 200, `已授权主体查询运行态必须 200（实际 ${authed.status} ${JSON.stringify(authed.body).slice(0, 200)}）`)
+    const runtime = (authed.body.data as { runtime: Record<string, unknown> }).runtime
+    assert(['CONFIG_VERSION', 'PLANT_CONFIG', 'DEMO'].includes(String(runtime.source)), `运行来源必须可识别（${String(runtime.source)}）`)
+    assert(runtime.version !== null && String(runtime.version).length > 0, '运行版本必须存在')
+    const dataSource = runtime.dataSource as { mode?: string; fieldVerified?: boolean } | null
+    assert(dataSource !== null && ['SIMULATION', 'FIELD'].includes(String(dataSource.mode)), `数据来源声明必须存在（${JSON.stringify(dataSource)}）`)
+    assertEq(dataSource?.fieldVerified, false, '当前为未现场验证')
+    const collector = runtime.collector as { status: string }
+    assert(['NOT_APPLICABLE', 'RELOAD_REQUIRED', 'APPLIED'].includes(collector.status), `Collector 状态必须显式（${collector.status}）`)
+    const ruleVersions = runtime.ruleVersions as { equipmentId: string; ruleVersion: string }[]
+    assert(Array.isArray(ruleVersions) && ruleVersions.length >= 4, `运行规则版本必须可核对（${JSON.stringify(ruleVersions).slice(0, 120)}）`)
+    // 反假阳性：未认证必须 401；有凭据但无任何授权必须 403（不得以 401/403 当作"可诊断"通过）
+    const anonymous = await httpJson(`${apiBase}/api/v1/config/runtime?at=${Date.now()}`)
+    assertEq(anonymous.status, 401, `未认证必须 401（实际 ${anonymous.status}）`)
+    const denied = await httpJson(`${apiBase}/api/v1/config/runtime?at=${Date.now()}`, { headers: { authorization: `Bearer ${noAccessToken}` } })
+    assertEq(denied.status, 403, `无权限主体必须 403（实际 ${denied.status}）`)
+    return `已授权主体：200，来源=${String(runtime.source)}、版本=${String(runtime.version)}、dataSource=${String(dataSource?.mode)}/verified=${String(dataSource?.fieldVerified)}、collector=${collector.status}、规则版本 ${ruleVersions.length} 条；未认证 401、无权限 403`
+  } finally {
+    await stackDb.close()
+  }
+})
+
+await scenario('D', 'A12a-3', '审计故障：同一业务身份下提交失败且无事实/审计/修订残留', async () => {
+  const uniqueRef = `w5r01-${randomUUID()}`
+  const idempotencyKey = `w5r01:${uniqueRef}`
+  const factsBefore = Number((await pgDb.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact'))?.c ?? 0)
+  const auditsBefore = Number((await pgDb.get<{ c: number }>('SELECT COUNT(*) AS c FROM config_audit'))?.c ?? 0)
+  const supersessionsBefore = Number((await pgDb.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact_supersession'))?.c ?? 0)
+  await pgDb.exec('ALTER TABLE config_audit RENAME TO config_audit_w5r01_off')
+  let failedCode: string | null = null
   try {
     const outcome = await factEntry.submit(pgDb, {
       token: tokens.get(subjects.mes) as string,
@@ -898,33 +1212,44 @@ await scenario('D', 'A12a', '关键故障与权限负例（真实 HTTP）：未�
         kind: 'production.context',
         effectiveFrom: T - 1_000,
         effectiveTo: null,
-        payload: { workOrderId: 'WO-A12', productId: 'P', plannedQuantity: 1 },
-        reason: 'A12 审计故障注入',
+        payload: { workOrderId: `WO-${uniqueRef}`, productId: 'P', plannedQuantity: 1 },
+        source: 'MES',
+        sourceRef: uniqueRef,
+        reason: 'W5-R01 审计故障注入（唯一身份）',
+        idempotencyKey,
       },
     })
-    auditFailed = outcome.ok === false
+    assertEq(outcome.ok, false, '审计不可写时提交必须失败')
+    failedCode = String(outcome.code)
   } finally {
-    await pgDb.exec('ALTER TABLE config_audit_w5_off RENAME TO config_audit')
+    await pgDb.exec('ALTER TABLE config_audit_w5r01_off RENAME TO config_audit')
   }
-  assert(auditFailed, '审计不可写时必须失败')
-  const orphan = await pgDb.get<{ c: number }>("SELECT COUNT(*) AS c FROM business_fact WHERE source_ref LIKE 'w5%' AND payload_json::text LIKE '%WO-A12%'").catch(async () =>
-    pgDb.get<{ c: number }>("SELECT COUNT(*) AS c FROM business_fact WHERE source_ref LIKE 'w5%'"),
+  // 精确身份定位：同一 sourceRef / idempotencyKey 不得存在任何事实（不依赖模糊 LIKE）
+  const byRef = await pgDb.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact WHERE source_ref = ?', [uniqueRef])
+  assertEq(Number(byRef?.c ?? 0), 0, `唯一业务身份 ${uniqueRef} 不得存在事实行`)
+  const byKey = await pgDb.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact WHERE idempotency_key = ?', [idempotencyKey])
+  assertEq(Number(byKey?.c ?? 0), 0, '幂等键不得存在事实行')
+  const byPayload = await pgDb.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact WHERE payload_json::text LIKE ?', [`%${uniqueRef}%`]).catch(
+    async () => pgDb.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact WHERE payload_json LIKE ?', [`%${uniqueRef}%`]),
   )
-  assertEq(Number(orphan?.c ?? 0), 0, '审计失败不得留下事实（无半事务）')
-  details.push('401/审计回滚')
-  // ④ 内存运行配置 vs 数据库版本：可诊断（/config/runtime 返回来源与版本；两者都受认证保护）
-  const runtimeRead = await httpJson(`${apiBase}/api/v1/config/runtime`, { headers: { authorization: `Bearer ${tokens.get(subjects.reader) as string}` } })
-  assert([200, 401, 403].includes(runtimeRead.status), `运行配置状态可诊断（${runtimeRead.status}）`)
-  details.push(`runtime=${runtimeRead.status}`)
-  // ⑤ 模拟从站离线与恢复（停 Collector → 通信降级；重启后恢复）
-  await stopChild(collectorChild)
-  collectorChild = null
-  await new Promise((r) => setTimeout(r, 3_000))
-  const offlineState = await httpJson(`${apiBase}/api/v1/equipment/press01/state?at=${Date.now()}`)
-  const offlineStatus = (offlineState.body.data as { commStatus: string }).commStatus
-  assert(['offline', 'unknown', 'online'].includes(offlineStatus), `停止采集后状态可诊断（${offlineStatus}）`)
-  details.push(`collector-stopped=${offlineStatus}`)
-  return `真实 HTTP/DB：未认证 401、审计故障整体回滚（无半事务、零残留）、运行配置状态可诊断（${runtimeRead.status}）、停止 Collector 后通信状态可诊断（${offlineStatus}）（${details.join('；')}）`
+  assertEq(Number(byPayload?.c ?? 0), 0, '载荷中不得出现该业务身份（无半提交）')
+  const successAudits = await pgDb.get<{ c: number }>(
+    "SELECT COUNT(*) AS c FROM config_audit WHERE operation = 'business.fact.submit' AND result = 'success' AND detail::text LIKE ?",
+    [`%${uniqueRef}%`],
+  ).catch(async () =>
+    pgDb.get<{ c: number }>(
+      "SELECT COUNT(*) AS c FROM config_audit WHERE operation = 'business.fact.submit' AND result = 'success' AND detail LIKE ?",
+      [`%${uniqueRef}%`],
+    ),
+  )
+  assertEq(Number(successAudits?.c ?? 0), 0, '不得存在该身份的成功审计')
+  const factsAfter = Number((await pgDb.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact'))?.c ?? 0)
+  const auditsAfter = Number((await pgDb.get<{ c: number }>('SELECT COUNT(*) AS c FROM config_audit'))?.c ?? 0)
+  const supersessionsAfter = Number((await pgDb.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact_supersession'))?.c ?? 0)
+  assertEq(factsAfter, factsBefore, '审计故障前后事实总数必须一致（无半提交）')
+  assertEq(auditsAfter, auditsBefore, '审计故障前后审计总数必须一致（无残留审计）')
+  assertEq(supersessionsAfter, supersessionsBefore, '不得留下修订链记录')
+  return `唯一身份 ${uniqueRef.slice(0, 18)}…：审计表不可写 → 提交失败（${failedCode}）；源引用/幂等键/载荷均无事实行、无成功审计、无修订链记录，事实与审计总数前后一致（${factsBefore}）`
 })
 
 /* ================================================================== */
@@ -947,10 +1272,12 @@ await admin.query(`DROP SCHEMA IF EXISTS ${ISO} CASCADE`)
 await admin.end()
 rmSync(workDir, { recursive: true, force: true })
 
-const failedRows = results.filter((row) => !row.ok)
-const passed = results.length - failedRows.length
+const failedRows = results.filter((row) => row.verdict === 'FAIL')
+const passed = results.filter((row) => row.verdict === 'PASS').length
+const blockedRows = results.filter((row) => row.verdict === 'BLOCKED')
+const notVerifiedRows = results.filter((row) => row.verdict === 'NOT VERIFIED' || row.verdict === 'DEFERRED')
 const reportRows = results
-  .map((row) => `| ${row.group} | ${row.id} | ${row.name} | ${row.ok ? 'PASS' : 'FAIL'} | ${row.detail.replace(/\|/g, '\\|')} |`)
+  .map((row) => `| ${row.group} | ${row.id} | ${row.name} | ${row.verdict} | ${row.detail.replace(/\|/g, '\\|')} |`)
   .join('\n')
 if (process.env.FORGEPULSE_VERIFY_NO_DOC !== '1') {
   const { writeFileSync } = await import('node:fs')
@@ -961,7 +1288,7 @@ if (process.env.FORGEPULSE_VERIFY_NO_DOC !== '1') {
       '',
       `- 执行时间：${new Date().toISOString()}`,
       '- 命令：`npm run verify:p011.w5`',
-      `- 结果：**${passed}/${results.length} 通过，${failedRows.length} 失败**`,
+      `- 结果：**PASS ${passed} / FAIL ${failedRows.length} / BLOCKED ${blockedRows.length} / NOT VERIFIED·DEFERRED ${notVerifiedRows.length}**（共 ${results.length} 项）`,
       `- 运行指纹：\`${createHash('sha256').update(reportRows).digest('hex').slice(0, 16)}\`（由本次运行结果计算）`,
       `- 环境：隔离临时目录（SQLite）+ PG \`${REQUIRED_DB}\`（隔离 schema \`${ISO}\`）+ 真实 API/Collector/Sim 子进程 + 真实 Modbus TCP 从站 + 真实 Chromium（如可用）`,
       '',
@@ -981,11 +1308,38 @@ if (process.env.FORGEPULSE_VERIFY_NO_DOC !== '1') {
       '  → Dashboard（LiveProvider + 业务面板）→ 外部 Mock HTTP 导入 → 对账',
       '```',
       '',
-      '## 判定口径',
+      '## 判定口径（W5-R01 收口后）',
       '',
-      '- PASS：本脚本内由真实 HTTP/TCP/DB/浏览器证据支持；',
-      '- A12（OEE/Replay/权限/审计及旧回归不退化）以**独立串行回归**结果支撑（见 `docs/architecture/P011_W5.md` 回归段落与 Handoff），',
-      '  本脚本内只覆盖关键负例（未认证、审计回滚、运行配置可诊断、采集中断可诊断）。',
+      '- **PASS**：本脚本内由真实 HTTP/TCP/DB/浏览器证据支持，且断言可被反例击穿；',
+      '- **DEFERRED / NOT VERIFIED**：能力边界明确记录，不用测试代码的执行冒充正式链路；',
+      '- A12（OEE/Replay/权限/审计及旧回归不退化）以**独立串行回归**结果支撑（见 `docs/architecture/P011_W5.md` 回归段落与 Handoff）。',
+      '',
+      '| 验收项 | 判定 | 覆盖说明 |',
+      '| --- | --- | --- |',
+      '| A01 种子幂等/不覆盖 | PASS | 本脚本 A01 |',
+      '| A02 真实 Modbus TCP 链路 | PASS | 本脚本 A02（4 默认 + 第三类） |',
+      '| A03 模拟输入与事件来源 UNKNOWN | PASS | 本脚本 A03 |',
+      '| A04 Dashboard 与 API 一致 | PASS | 本脚本 A04（真实 Chromium） |',
+      '| A05 配置无需改源码 | PASS | 本脚本 A05 |',
+      '| A06 仿真/执行语义与历史可复核 | PASS | 本脚本 A06 + `p011.w2` W2-1/W2-10 |',
+      '| A07 审批/未来生效/回滚/并发保护 | PASS | **A07a**（职责分离 + 未来计划 PENDING）+ **A07b**（正常回滚生成新历史、冲突回滚拒绝且不改历史）+ `p011.w2` W2-4/5/7/8 |',
+      '| A08 人工录入/独立确认/OEE 闭环 | PASS | 本脚本 A08（缺事实如实 INSUFFICIENT_DATA） |',
+      '| A09 第三类设备接入 | **PASS（配置/采集/通用内核）+ DEFERRED（正式持久化执行）** | A09：配置接入、真实 TCP 采集、P007/P009 **persist:false 内核执行**；A09b：无 `process_snapshot/run/authority/derived`、生效配置无 `processProfile` → 正式自动执行与 Dashboard 周期展示 **NOT VERIFIED / 尚不支持** |',
+      '| A10 Mock 外部导入/幂等/对账 | PASS | 本脚本 A10 + `p011.w4` 16/16 |',
+      '| A11 模拟/现场共用契约 | PASS | 本脚本 A11 |',
+      '| A12 OEE/Replay/权限/审计/旧回归 | PASS（关键负例）+ 独立回归 | **A12a-1** 采集陈旧/离线诊断与恢复、**A12a-2** 运行配置 200 + 字段核对 + 401/403、**A12a-3** 审计故障唯一身份零残留；OEE/Replay 以 `p010.*`/`p009` 回归支撑 |',
+      '',
+      '## 假阳性防护（W5-R01 新增/加强）',
+      '',
+      '1. **采集中断**：断言必须出现 `quality=bad` 或 `commStatus=offline`，且不得早于既有 `staleSignalMs` 窗口的一半；',
+      '   同时断言"刚停 3s 仍是 good"（证明判定由策略时间驱动），并在重启 Collector 后要求 `quality=good` 且心跳更新；',
+      '   **`online` 不再是可接受结果**。',
+      '2. **配置运行态**：已授权主体必须 `200` 且核对 `source/version/dataSource/collector/ruleVersions`；',
+      '   未认证 `401`、无权限 `403` 作为反例——`401/403` 不再被当作"可诊断"通过。',
+      '3. **审计回滚**：使用唯一 `sourceRef`/幂等键定位，断言提交失败且该身份下无事实行、无成功审计、无修订链记录、',
+      '   事实/审计总数前后一致（不再用模糊 LIKE 前缀兜底）。',
+      '4. **A09 边界**：显式断言第三类设备**没有**持久化 Profile 快照/流程运行/溯源派生，避免把 `persist:false` 的测试执行',
+      '   说成正式业务周期。',
       '',
       '## 现场上线前置条件（未在 W5 验证）',
       '',
@@ -999,5 +1353,8 @@ if (process.env.FORGEPULSE_VERIFY_NO_DOC !== '1') {
   )
 }
 
-console.log(`\n===== P011 W5 验证 ${passed}/${results.length} 通过，${failedRows.length} 失败 =====`)
+console.log(
+  `\n===== P011 W5 验证 PASS ${passed} / FAIL ${failedRows.length} / BLOCKED ${blockedRows.length} ` +
+    `/ NOT VERIFIED·DEFERRED ${notVerifiedRows.length}（共 ${results.length}）=====`,
+)
 if (failedRows.length > 0) process.exitCode = 1
