@@ -1,10 +1,10 @@
 # P011 W4 验证记录（外部业务事实集成与差异对账）
 
-- 执行时间：2026-12-03T17:54:02.749Z
+- 执行时间：2026-12-04T02:49:27.585Z
 - 命令：`npm run verify:p011.w4`
 - 结果：**16/16 通过，0 失败**
 - 运行指纹：`8b13a953d2718044`（由本次运行结果计算）
-- 环境：真实 HTTP 集成入口（端口 18610）+ Mock 外部系统（MES/QMS/ERPNext，真实 HTTP）+ PG `forgepulse_test`（隔离 schema `p011w4_iso_3ffa72`）+ 临时 SQLite
+- 环境：真实 HTTP 集成入口（端口 18610）+ Mock 外部系统（MES/QMS/ERPNext，真实 HTTP）+ PG `forgepulse_test`（隔离 schema `p011w4_iso_2cc781`）+ 临时 SQLite
 - 性质：W4 交付（Adapter 契约 / 受控导入 / 幂等与冲突 / 权限 / 对账 / 失败恢复）；未连接任何真实厂商系统
 
 | 组 | 编号 | 内容 | 结果 | 说明 |

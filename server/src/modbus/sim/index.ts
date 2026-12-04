@@ -13,13 +13,13 @@ import { PRESS_STROKE, WELDER_ARC, playScenario } from './scenarios'
  */
 interface SimConfig {
   scenario?: { enabled?: boolean; intervalMs?: number }
-  slaves: { equipmentId: string; host: string; port: number; unitId: number; kind: 'press' | 'welder' }[]
+  slaves: { equipmentId: string; host: string; port: number; unitId: number; kind: 'press' | 'welder' | 'generic' }[]
 }
 
 const path = process.argv[2] ?? 'server/config/simulator.example.json'
 const config = JSON.parse(readFileSync(path, 'utf8')) as SimConfig
 const slaves = new Map<string, SimulatedSlave>()
-const kinds = new Map<string, 'press' | 'welder'>()
+const kinds = new Map<string, 'press' | 'welder' | 'generic'>()
 
 for (const s of config.slaves) {
   const slave = new SimulatedSlave({
@@ -41,10 +41,10 @@ const timers: ReturnType<typeof setInterval>[] = []
 if (config.scenario?.enabled !== false) {
   const intervalMs = config.scenario?.intervalMs ?? 6000
   for (const [equipmentId, slave] of slaves) {
-    const pointIds = kinds.get(equipmentId) === 'press'
-      ? [`${equipmentId}.di01`, `${equipmentId}.di02`]
-      : [`${equipmentId}.di01`]
-    const steps = kinds.get(equipmentId) === 'press' ? PRESS_STROKE : WELDER_ARC
+    // P011 W5：`generic` 为第三类设备（软件模拟方波；工艺语义由 P007 Profile 决定，不在模拟器里分支）
+    const kind = kinds.get(equipmentId) ?? 'welder'
+    const pointIds = kind === 'welder' ? [`${equipmentId}.di01`] : [`${equipmentId}.di01`, `${equipmentId}.di02`]
+    const steps = kind === 'press' ? PRESS_STROKE : kind === 'welder' ? WELDER_ARC : PRESS_STROKE
     timerLoop(equipmentId, slave, steps, pointIds, intervalMs)
   }
 }

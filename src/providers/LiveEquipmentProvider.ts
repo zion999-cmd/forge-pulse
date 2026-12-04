@@ -108,6 +108,10 @@ function toEvent(dto: SignalEventDto): EquipmentEvent {
 function toRuleConfig(dto: EquipmentDto): RuleConfig {
   const startPointId = dto.points.find((point) => point.role === 'cycle-start')?.pointId ?? dto.points[0]?.pointId ?? ''
   const endPointId = dto.points.find((point) => point.role === 'cycle-end')?.pointId ?? dto.points[1]?.pointId ?? ''
+  if (dto.kind === 'unclassified' || dto.kind === 'unknown' || (dto.kind !== 'press' && dto.kind !== 'welder')) {
+    // 第三类设备：通用契约不支持该类型的周期/阶段派生 → 明确 UNSUPPORTED（不伪造周期）
+    return { version: dto.ruleVersion, type: 'unconfigured', staleSignalMs: 45_000, debounceMs: 40 } as unknown as RuleConfig
+  }
   if (dto.kind === 'welder') {
     return {
       version: dto.ruleVersion,
