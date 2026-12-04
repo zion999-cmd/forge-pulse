@@ -1254,21 +1254,36 @@ let uiChainResult = 'NOT VERIFIED: 未执行 UI 闭环'
       assert(rowCount > 0, '周期确认面板必须列出候选（否则无法在 UI 完成正式产量）')
       // 只勾选"计数值非空"的候选（UI 不得把不合格候选当正式产量输入）
       let picked = -1
-      for (let index = 0; index < rowCount; index += 1) {
+      // 从**最新**（表格末行）往前找可计数候选：F2 已确认的是较早候选，避免与已确认者冲突
+      for (let index = rowCount - 1; index >= 0; index -= 1) {
         const cells = rows.nth(index).locator('td')
         const countText = (await cells.nth(4).textContent()) ?? ''
         if (/^\s*\d+\s*$/.test(countText)) { picked = index; break }
       }
       assert(picked >= 0, `面板中必须有可计数候选（共 ${rowCount} 行）`)
-      await rows.nth(picked).locator('input[type="checkbox"]').click({ force: true })
+      const checkbox = rows.nth(picked).locator('input[type="checkbox"]')
+      await checkbox.click({ force: true })
       await page.waitForTimeout(400)
+      // 证据：checkbox 真实选中 + 选区数量更新（按钮文本）
+      assertEq(await checkbox.isChecked(), true, '复选框必须真实选中（DOM checked）')
+      const confirmBtn = cyclePanel.getByRole('button', { name: /确认所选周期/ })
+      const btnText = (await confirmBtn.textContent()) ?? ''
+      assert(/（1）/.test(btnText), `选区数量必须更新为 1（按钮文本：${btnText}）`)
       const mappingSelect = cyclePanel.locator('select').first()
       const mappingOptions = await mappingSelect.locator('option').allTextContents()
       const usable = mappingOptions.find((option) => option.includes('map-press01-1cycle@v1'))
       assert(usable, `映射下拉必须包含已批准映射（实际：${mappingOptions.join(' | ')}）`)
       await mappingSelect.selectOption({ label: usable })
+      const responses: { status: number; body: string }[] = []
+      page.on('response', (response) => {
+        if (!response.url().includes('/business/cycle-confirmations')) return
+        void response.text().then((text) => responses.push({ status: response.status(), body: text.slice(0, 220) })).catch(() => undefined)
+      })
       await cyclePanel.getByRole('button', { name: /确认所选周期/ }).click()
-      await page.waitForTimeout(4_000)
+      await page.waitForTimeout(4_500)
+      assert(responses.length > 0, '点击确认必须实际发出 POST /business/cycle-confirmations')
+      const last = responses.at(-1)
+      assertEq(last?.status, 201, `周期确认接口状态（${String(last?.body).slice(0, 200)}）`)
       const cyclePanelText = (await cyclePanel.textContent()) ?? ''
       const uiMsg = /已确认：产量 \+\d+[^。]*/.exec(cyclePanelText)?.[0]
       const uiErr = /(CYCLE_[A-Z_]+|AUTH_[A-Z_]+|请选择[^。]{0,40}|请至少选择[^。]{0,40})/.exec(cyclePanelText)?.[0]

@@ -911,7 +911,7 @@ export function CycleConfirmationPanel({ equipmentId }: { equipmentId: string })
       setCandidates(result.data?.candidates ?? [])
       setMappings(result.data?.mappings ?? [])
       setRejected(result.data?.rejected ?? [])
-      setMessage(null)
+      // 注意：成功后**不清空 message**——否则会立刻抹掉刚完成的确认结果（P012/W1-E4 根因之一）
     } else {
       setMessage(`${result.error?.businessCode ?? `HTTP ${result.status}`}：${result.error?.message ?? '候选查询被拒绝'}`)
     }
@@ -948,13 +948,14 @@ export function CycleConfirmationPanel({ equipmentId }: { equipmentId: string })
         },
         token,
       )
+      // 先刷新候选，再写结果提示：保证刷新不会把"已确认/被拒绝"的结果覆盖掉
+      setSelected([])
+      await load()
       setMessage(
         result.ok
           ? `已确认：产量 +${String((result.data as { quantity?: number } | undefined)?.quantity ?? '—')}（写入正式产量，服务端按映射与候选重算）`
           : `${result.error?.businessCode ?? `HTTP ${result.status}`}：${result.error?.message ?? '确认被拒绝'}`,
       )
-      setSelected([])
-      await load()
     } finally {
       setBusy(false)
     }
