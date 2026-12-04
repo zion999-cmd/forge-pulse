@@ -82,7 +82,7 @@
 | 1.7 生产数据准备 | ✅ 已实施 | E1（页面区块 + 真实提交结果） |
 | 1.8 周期确认 | 🟡 部分（缺 P009 候选 + 已批准映射；已给出代码证据与最小修复范围） | P0（`SHADOW_DISABLED`/`MISSING_SNAPSHOT` 实测 + 无 `SnapshotStore.publish`/映射路由调用方）/ D1 / D2 |
 | 1.9 OEE 就绪 | 🟡 部分（READY 不可达） | C1 / C1b（fail-closed `METRIC_NOT_COMPUTABLE`） |
-| 1.10 Replay | ⛔ 未验证（链路阻断见 §3.4） | C2 / F1 / F2 / F3（无持久化评价） |
+| 1.10 Replay | ✅ 已实施（W1-R06：ORIGINAL Replay，回放前后摘要/readiness/事实账本不变） | C2 |
 | 1.11 演示点位误导 | ✅ 已实施 | E1（诊断页"仅前端演示"标注） |
 
 **未完成原因（不是断言放宽，已附代码证据）**：

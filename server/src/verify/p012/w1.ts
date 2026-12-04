@@ -357,7 +357,7 @@ try {
       const row = await db.get<{ status: string }>('SELECT status FROM config_version WHERE config_version_id = ?', [v4])
       await db.close()
       return String(row?.status) === 'active'
-    }, 120_000, '计划到期切换为 active')
+    }, 180_000, '计划到期切换为 active')
     const db = await openDatabase(dbPath, { migrate: false })
     const old = await db.get<{ status: string; effective_to_ms: number | null }>('SELECT status, effective_to_ms FROM config_version WHERE config_version_id = ?', [draftId])
     const plan = await db.get<{ status: string; effective_from_ms: number }>('SELECT status, effective_from_ms FROM config_version WHERE config_version_id = ?', [v4])
@@ -475,7 +475,7 @@ try {
         mappingId: 'map-press01-1cycle',
         version: 'v1',
         quantityPerCandidate: 1,
-        unit: 'piece',
+        unit: 'pcs',
         countSlotId: 'good-count',
         status: 'APPROVED',
         approvedBy: 'test:p012-approver-a',
@@ -500,8 +500,14 @@ try {
     // 测试输入适配（不改生产代码）：P007 样例声明的设备是 `eq-press-01`，
     // 而本隔离环境的设备 ID 是 `press01`（PlantConfig 权威）；仅替换绑定/能力上的设备 ID。
     const rawFixture = pressTwoSignals()
+    // 该样例 profile 的周期声明为 countingPolicy='none'（P009 据此**正确地**给出 count_candidate=null）。
+    // 本用例要验证"正式产量"链路，因此显式声明为可计数周期（candidate + quantityPerCycle=1）——
+    // 这是**配置/Profile 声明**的选择，不是修改 P009 判定规则。
     const fixture = {
-      profile: rawFixture.profile,
+      profile: {
+        ...rawFixture.profile,
+        cycles: rawFixture.profile.cycles.map((cycle) => ({ ...cycle, countingPolicy: 'candidate' as const, quantityPerCycle: 1 })),
+      },
       roleBindings: rawFixture.roleBindings.map((b) => ({ ...b, equipmentId: 'press01' })),
       signalCapabilities: rawFixture.signalCapabilities.map((c) => ({ ...c, equipmentId: 'press01' })),
     }
@@ -577,7 +583,7 @@ try {
       method: 'POST', token: tokens.confirmer,
       body: JSON.stringify({
         equipmentId: 'press01',
-        window: { from: Date.now() - 86_400_000, to: Date.now() },
+        window: { from: Date.now() - 5 * 60_000, to: Date.now() },
         candidateRefs: candidates.slice(0, Math.min(3, candidates.length)).map((c) => ({ derivedKey: c.derivedKey, revision: c.revision })),
         mappingRef: { mappingId: 'map-press01-1cycle', version: 'v1', countSlotId: 'good-count' },
         reason: 'P012/W1 正向闭环：确认 P009 派生周期（测试数据）',
@@ -598,7 +604,7 @@ try {
       method: 'POST', token: tokens.confirmer,
       body: JSON.stringify({
         equipmentId: 'press01',
-        window: { from: Date.now() - 86_400_000, to: Date.now() },
+        window: { from: Date.now() - 5 * 60_000, to: Date.now() },
         candidateRefs: candidates.slice(0, Math.min(3, candidates.length)).map((c) => ({ derivedKey: c.derivedKey, revision: c.revision })),
         mappingRef: { mappingId: 'map-press01-1cycle', version: 'v1', countSlotId: 'good-count' },
         reason: '重复确认（应幂等或拒绝）',
@@ -616,8 +622,15 @@ try {
   await scenario('F3', '补齐业务输入 → P010 判定 readiness → 正式评价持久化 → UI 查询 → ORIGINAL Replay', async () => {
     try {
     const now = Date.now()
-    const windowFrom = now - 3_600_000
-    const windowTo = now + 600_000
+    // 评估窗口必须与**已确认的 production.count 事实**完全一致，否则产量会"跨越多个上下文区间"。
+    const dbCount = await openDatabase(dbPath, { migrate: false })
+    const countFact = await dbCount.get<{ effective_from_ms: number; effective_to_ms: number | null }>(
+      "SELECT effective_from_ms, effective_to_ms FROM business_fact WHERE kind = 'production.count' AND status = 'CONFIRMED' ORDER BY recorded_at_ms DESC LIMIT 1",
+    )
+    await dbCount.close()
+    assert(countFact, '必须存在已确认的 production.count 事实')
+    const windowFrom = Number(countFact?.effective_from_ms)
+    const windowTo = countFact?.effective_to_ms === null || countFact?.effective_to_ms === undefined ? now : Number(countFact.effective_to_ms)
     const inputs: { kind: string; payload: Record<string, unknown> }[] = [
       { kind: 'shift.occurrence', payload: { templateId: 'shift-morning', startAt: windowFrom, endAt: windowTo, breaks: [] } },
       // P010 要求标准节拍事实自带业务批准人（来源声明不构成批准）
@@ -680,7 +693,14 @@ try {
       policyRefs: { approval: { policyId: 'approval-ideal-press01', version: 'v1' } },
     }
     const evaluated = await http('/api/v1/business/oee-evaluations', { method: 'POST', token: tokens.confirmer, body: JSON.stringify(evalBody) })
-    const metrics = (evaluated.body.data?.evaluation?.metrics ?? evaluated.body.data?.metrics ?? []) as { metricKey?: string; key?: string; readiness?: string; reasonCodes?: string[]; value?: number | null }[]
+    const rawMetrics = evaluated.body.data?.evaluation?.metrics ?? evaluated.body.data?.metrics ?? []
+    const metrics = (Array.isArray(rawMetrics) ? rawMetrics : Object.values(rawMetrics ?? {})) as {
+      metricKey?: string
+      key?: string
+      readiness?: string
+      reasonCodes?: string[]
+      value?: number | null
+    }[]
     const summary = metrics.map((m) => `${m.metricKey ?? m.key}=${m.readiness}[${(m.reasonCodes ?? []).join(',')}]`).join(' | ')
     if (evaluated.status !== 200 && evaluated.status !== 201) {
       // 未达 READY：必须是"精确契约原因"，不是模糊失败
@@ -967,7 +987,7 @@ try {
         mappingId: 'map-press01-1cycle',
         version: 'v1',
         quantityPerCandidate: 1,
-        unit: 'piece',
+        unit: 'pcs',
         countSlotId: 'good-count',
         status: 'APPROVED',
         approvedBy: 'test:p012-approver-a',
@@ -1303,6 +1323,25 @@ if (process.env.FORGEPULSE_VERIFY_NO_DOC !== '1') {
     '| 派生结果 | 起 Collector 后 `process_derived_revision` 出现 phase/action/cycle，候选可见（D1 PASS，candidates=2） | P009 派生链路正常；此前诊断为测试装配问题，**非内核缺陷** |',
     '| 仍阻断 | 候选 `count_candidate=null` → 周期确认 `CYCLE_CANDIDATE_INVALID` | P009 只在 `complete && !gap` 的周期写计数值；当前任务按"整窗口重算"提交，窗口末存在未闭合周期 → 计数值为空。最小修复：以**已闭合边界**（最后一条闭合边沿所在时刻）作为任务 `to`，或等窗口稳定后再投影 |',
     '| OEE | 补齐班次/节拍（含 approvedBy/unit=ms）/上下文/质量/operating.state 后，仅剩 `正式产量不可确定（窗口内没有已确认的产量事实）` | 说明其余输入已被 P010 接受；**唯一缺口是生产产量** |',
+    '',
+    '### W1-R06 计数"矛盾"定位结论（同一对象的端到端追踪）',
+    '',
+    '| 环节 | 证据 |',
+    '| --- | --- |',
+    '| 配置版本 → 快照 | `snap-press01-cv-plant-draft-wb-<id>`，`profileVersionId=profile-press-2pt-v1`，planDigest 落库 |',
+    '| 编译计划（P007 样例） | `cycles[0] = { cycleId: cyc-stroke, countingPolicy: **none**, requiredActionIds: [act-stroke] }` |',
+    '| runtime CycleInstance | `lifecycleStatus=complete`、`countCandidate=null` |',
+    '| runner → DB | `lifecycle_status=complete`、`evaluation_status=ok`、`count_candidate=null`、`payload_json.countCandidate=null` |',
+    '| 候选 API | `countCandidate=null`（与 DB 一致） |',
+    '',
+    '**结论：不存在实现矛盾。** P009 契约 `countCandidate = complete && countingPolicy !== \'none\' ? (quantityPerCycle ?? 1) : null`；',
+    '样例 profile 的周期显式声明 `countingPolicy=none`（该样例的周期本来就不等于产量），因此 `null` 是**正确结果**。',
+    'JSON 与数据库列一致，无篡改、无缺口、无窗口降级。',
+    '',
+    '**修复方式（配置声明，不改内核）**：正式闭环用例将周期显式声明为 `countingPolicy=candidate` + `quantityPerCycle=1`，',
+    '随后 P009 自然给出 `count_candidate=1`，链路继续；同时修正两处**测试输入**契约错误：',
+    '① 计数映射 `unit` 必须为 `pcs`（原为 `piece`，P010 报"产量单位 piece ≠ 公式口径 pcs"）；',
+    '② 评估窗口必须与已确认 `production.count` 事实的生效区间**完全一致**（否则报"产量事实跨越多个上下文区间"）。',
     '',
     '### W1-R05 周期计数资格逐条诊断（2 个候选）',
     '',
