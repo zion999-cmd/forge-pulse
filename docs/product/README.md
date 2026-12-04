@@ -13,7 +13,7 @@
 | [`screenshots/`](screenshots/) | **完整截图集**（18 张操作截图 + 5 张 P001 对比图）+ `manifest.json` 逐步结果 | 所有人 |
 | [`../proposals/P012.md`](../proposals/P012.md) | **P012/W0 产品 UI 架构与业务流程 Proposal**（七工作区、五闭环、分批计划、风险） | 负责人、技术负责人 |
 | [`ui-architecture.md`](ui-architecture.md) | **UI 信息架构**：工作区/页面树、统一设备模型、分析模块框架、身份会话形态、旧 Dashboard 迁移表 | 负责人、技术负责人 |
-| [`workflows.md`](workflows.md) | **关键业务闭环**：配置五态发布、OEE 就绪、身份权限、分析入口、Copilot 边界、失败空态 | 技术负责人 |
+| [`workflows.md`](workflows.md) | **关键业务闭环**：配置发布四类事实（approved / PENDING_EFFECTIVE / APPLIED / RELOAD_REQUIRED；采集端回执未实现）、OEE 就绪、身份权限、分析入口、Copilot 边界、失败空态 | 技术负责人 |
 | [`ui-implementation-plan.md`](ui-implementation-plan.md) | **分批实施计划**：三批任务、依赖核实、UI↔API 映射、复用清单、风险、W0 不做清单 | 负责人、技术负责人 |
 | [`prototype/index.html`](prototype/index.html) | **可运行静态 UI 原型**（设计原型，非生产；隔离示例数据，不连写接口） | 所有人 |
 | [`../p011-demo-verification.md`](../p011-demo-verification.md) | `npm run demo` 一键启动回归（D0–D5，含截图） | 技术负责人 |
@@ -40,7 +40,7 @@
 | `16-diagnostics-panel.png` / `17-config-runtime.png` | 采集诊断 / 配置运行态 面板特写 |
 | `18-offline-no-mock.png` | 停 API 后"正式数据源离线…不显示 Mock 数据" |
 | `compare-01..05-*.png` | P001 基线 vs 当前版本 并排对比 |
-| `p012-01..13-*.png` | **P012/W0 原型截图**：登录会话 / 运行总览 / 设备端点与诊断（含未归类设备）/ 生产业务（确认前后）/ 配置发布五态 / 运行态 / 审计 / 集成对账 / Copilot / 分析模块 / 迁移映射 |
+| `p012-01..13-*.png` | **P012/W0 原型截图**：登录会话 / 运行总览 / 设备端点与诊断（含未归类设备）/ 生产业务（确认前后）/ 配置发布四类事实 / 运行态 / 审计 / 集成对账 / Copilot / 分析模块 / 迁移映射 |
 
 ## 受控测试数据说明（不伪造现场数据）
 

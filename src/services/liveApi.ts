@@ -222,13 +222,50 @@ export interface BusinessFactDto {
   revision: number
   kind: string
   status: string
-  subject: string
-  equipmentId: string
-  payload: Record<string, unknown>
-  effectiveAt: number | null
+  /** 录入主体（服务端认证主体；旧字段名 subject 已废弃） */
+  recordedBy: string
+  /** 确认主体（未确认时为 null）——职责分离由服务端判定 */
+  confirmedBy: string | null
+  /** 录入/确认时刻（毫秒） */
   recordedAt: number
-  replacesFactId: string | null
+  confirmedAt: number | null
+  /** 事实来源（MANUAL/PLC/SENSOR/MES/QMS/...）与来源引用 */
+  source: string
+  sourceRef: string
+  /** 录入/修订理由 */
+  reason: string | null
+  effectiveFrom: number
+  effectiveTo: number | null
+  contentDigest: string
+  supersededByRevision: number | null
+  payload: Record<string, unknown>
   idempotentReplay?: boolean
+}
+
+/** 生产候选（只读，来自 P009 持久化派生；界面不得自行计数） */
+export interface CycleCandidateDto {
+  derivedKey: string
+  revision: number
+  startAtMs: number
+  endAtMs: number
+  lifecycleStatus: string
+  evaluationStatus: string
+  countCandidate: number | null
+  contentDigest: string
+  definitionId: string | null
+}
+
+/** 已批准的计数映射（只读；确认请求只能用它的引用） */
+export interface CountMappingDto {
+  mappingId: string
+  version: string
+  quantityPerCandidate: number
+  unit: string
+  countSlotId: string
+  approvedBy: string | null
+  approvedAtMs: number | null
+  approvalRef: string
+  contentDigest: string
 }
 
 /* ---------------- 具体调用 ---------------- */
@@ -283,6 +320,30 @@ export const confirmFact = (factId: string, body: Record<string, unknown>, token
   apiCall<BusinessFactDto>(`/api/v1/business/facts/${encodeURIComponent(factId)}/confirm`, { method: 'POST', token, body })
 export const rejectFact = (factId: string, body: Record<string, unknown>, token: string) =>
   apiCall<BusinessFactDto>(`/api/v1/business/facts/${encodeURIComponent(factId)}/reject`, { method: 'POST', token, body })
+export const getCycleCandidates = (
+  equipmentId: string,
+  params: { fromMs: number; toMs: number; at: number },
+  token: string,
+) => {
+  const search = new URLSearchParams({ from: String(params.fromMs), to: String(params.toMs), at: String(params.at) })
+  return apiCall<{ candidates: CycleCandidateDto[]; mappings: CountMappingDto[]; rejected: { derivedKey: string; revision: number; code: string }[] }>(
+    `/api/v1/business/equipment/${encodeURIComponent(equipmentId)}/cycle-candidates?${search.toString()}`,
+    { token },
+  )
+}
+
+export const confirmProductionCount = (
+  body: {
+    equipmentId: string
+    window: { from: number; to: number }
+    candidateRefs: { derivedKey: string; revision: number }[]
+    mappingRef: { mappingId: string; version: string; countSlotId: string }
+    reason: string
+    at?: number
+  },
+  token: string,
+) => apiCall<Record<string, unknown>>('/api/v1/business/cycle-confirmations', { method: 'POST', token, body })
+
 export const getOeeLatest = (equipmentId: string, params: { fromMs: number; toMs: number; at: number }, token: string) => {
   const search = new URLSearchParams({ fromMs: String(params.fromMs), toMs: String(params.toMs), at: String(params.at) })
   return apiCall<OeeEvaluationDto>(

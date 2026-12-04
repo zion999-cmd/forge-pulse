@@ -26,18 +26,18 @@
 
 | # | 任务 | 性质 | 依赖后端 | 改动面（预估） | 验收条件（可验证） |
 | --- | --- | --- | --- | --- | --- |
-| 1.1 | **时间权威化**：审批/生效请求**省略** `effectiveFromMs`，由服务端取 `input.at`（需 1 处最小后端改动：`approve` 的 `effectiveFromMs` 改为可选、缺省 `input.at`）；界面移除所有 `Date.now()` 推算 | 缺陷 A1（根因：浏览器时钟早于服务端 3ms 即被拒） | `config/versions/:id/{approve,activate}` | `server/src/api/business.ts`（1 处默认值）+ `src/pages/ConfigWorkbench` | ① 不改任何参数点「生效」→ 200 且库内 `status='active'`、`runtime.status='APPLIED'`；② 显式传 `from < approvedAtMs` 仍 400 `CONFIG_EFFECTIVE_INTERVAL_INVALID`（约束未被放宽）；③ 服务端日志/审计记录 `effective_from_ms == approved_at_ms` 或其后 |
-| 1.2 | 未来计划与已生效严格区分：用户选未来时间 → 提示"已登记未来计划，运行版本在 <时间> 前保持不变" | 缺陷 A1 | `activate`(PENDING_EFFECTIVE) + `runtime.pendingPlan` | 同上 | 未来时间 → 库内仍只有旧 active、`scheduled_at_ms` 非空、`runtime.status='PENDING_EFFECTIVE'` 且 `pendingPlan.effectiveFromMs` 正确；界面文案**不得**出现"已生效" |
-| 1.2b | 计划到期执行验证（用注入时钟/短间隔窗口，不等待真实时间）：到期后 `status='active'`、旧 active 归档、`runtime.status='APPLIED'`；失败时 `apply_failure_code` 落库且 `runtime.status!=='APPLIED'` | 缺陷（计划执行可见性） | `applyDuePlans()` + 启动恢复 | 后端已有；界面需展示"最近一次计划执行/失败" | 断点续跑（重启 API）仍能执行已登记计划；失败不虚报 APPLIED |
-| 1.3 | 回滚可达性：`active/archived` 目标按钮可用，展示"生成新版本、历史不改写"；请求带 `expectedActiveConfigVersionId` | 缺陷 A2 | `rollback` | `src/pages/ConfigWorkbench` | 点击回滚 → 新版本 `origin='rollback'`、`source_config_version_id=<目标>`、旧 active `effective_to_ms=回滚时刻`；基线不匹配 → `CONFIG_RELEASE_STALE_BASE` 且运行态不变 |
-| 1.4 | 发布状态展示：**已批准 / 未来计划（PENDING_EFFECTIVE）/ 运行已切换（APPLIED）/ 采集运行配置需重载（RELOAD_REQUIRED）** 四项分别可见；**采集端回执 = 未实现，仅显示"待确认"** | 缺陷 A1（状态混同） | `runtime.status`、`runtime.pendingPlan`、`runtime.collector{status,artifactDigest,reloadCommand}` | ConfigWorkbench | 四项状态与 `/config/runtime` 字段一一对应；`RELOAD_REQUIRED` 显示摘要与重载命令；**界面任何位置不得出现"Collector 已确认"** |
-| 1.5 | 业务事实行显示修复：`Invalid Date`、空主体、类型名 `production_context` vs `production.context`、缺数量/来源/理由列 | 缺陷 F1–F3 | `business/.../facts` DTO | `src/components/business/BusinessPanels.tsx` | 事实行显示：类型人类可读、数量、来源、理由、提交者、确认者、时间可读；无 `Invalid Date`/空主体 |
-| 1.6 | 事实「拒绝」补原因输入（按钮已存在） | 缺陷 F4 | `business/facts/:id/reject` | 同上 | 拒绝需填原因；审计可见原因 |
-| 1.7 | 生产数据准备入口：班次 / 理想节拍 / 生产计划 / 生产上下文 / 质量计数 | 缺陷 A3（P011 W3 未达成） | `business/facts` + `operations/*` | 新增 1 个页面/区块 | 录入后 `operations.describeAll` 的 views 有值；OEE readiness 从 INSUFFICIENT_DATA 变为 READY（缺项清零时） |
-| 1.8 | 周期确认入口（确认 / 修正 + 原因） | 缺陷 A3 | `cycle-confirmations` | 新增区块 | 确认 N 个周期 → `production.count` 增加 N；修正留审计 |
-| 1.9 | OEE 就绪清单：使用 P010 **正式枚举** `READY/ESTIMATED/INSUFFICIENT_DATA/INVALID` + `reasonCodes`/`missingInputs`；缺项可跳转补齐 | 缺陷 A3 | `oee-evaluations`（readiness/reasonCodes/missingInputs） | 现有 OEE 面板改造 | ① 界面出现的状态值必须属于四态枚举，不得自造 `CONFLICT/NOT_APPLICABLE`；② 冲突以 reasonCode 呈现（`CONTEXT_CONFLICT` 等）；③ 缺项时 `value=null` 且显示对应 reasonCodes；④ **READY 只能由完整且符合审批要求的输入产生**（班次+计划+上下文+经确认产量+质量+理想节拍已审批，且无缺口/冲突），不得用演示数据触发 |
-| 1.10 | Replay 可达且语义正确：**ORIGINAL 只读复算**（用记录中的输入/规则/策略版本重算并比对摘要），不修改原评价、不写业务事实 | 缺陷 A3 | `oee-evaluations/:id/replay` | 现有面板 | 有持久化评价 → 可点击；返回含 `persisted:false`；**回放前后原评价记录的 `resultDigest`/`readiness` 不变**（DB 断言）；无持久化评价时按钮不可用并说明原因 |
-| 1.11 | 演示点位增删改的误导处理：改为"生成配置草稿"或明确标注"仅前端演示、不写库" | 缺陷 B5 | `config/drafts`（若选草稿路径） | Diagnostics 页 | 页面不再暗示"已改设备"；选择草稿路径时进入配置流程 |
+| 1.1 | **时间权威化**：审批/生效请求**省略** `effectiveFromMs`，由服务端取 `input.at`（需 1 处最小后端改动：`approve` 的 `effectiveFromMs` 改为可选、缺省 `input.at`）；界面移除所有 `Date.now()` 推算 **✅ 已实施（P012/W1）：服务端 `approve` 的 `effectiveFromMs` 改为可选（缺省 `input.at`）；界面移除 `Date.now()` 推算** | 缺陷 A1（根因：浏览器时钟早于服务端 3ms 即被拒） | `config/versions/:id/{approve,activate}` | `server/src/api/business.ts`（1 处默认值）+ `src/pages/ConfigWorkbench` | ① 不改任何参数点「生效」→ 200 且库内 `status='active'`、`runtime.status='APPLIED'`；② 显式传 `from < approvedAtMs` 仍 400 `CONFIG_EFFECTIVE_INTERVAL_INVALID`（约束未被放宽）；③ 服务端日志/审计记录 `effective_from_ms == approved_at_ms` 或其后 |
+| 1.2 | 未来计划与已生效严格区分：用户选未来时间 → 提示"已登记未来计划，运行版本在 <时间> 前保持不变" **✅ 已实施：未来时间 → `PENDING_EFFECTIVE` + `pendingPlan`，界面明确"运行版本不变"** | 缺陷 A1 | `activate`(PENDING_EFFECTIVE) + `runtime.pendingPlan` | 同上 | 未来时间 → 库内仍只有旧 active、`scheduled_at_ms` 非空、`runtime.status='PENDING_EFFECTIVE'` 且 `pendingPlan.effectiveFromMs` 正确；界面文案**不得**出现"已生效" |
+| 1.2b | 计划到期执行验证（用注入时钟/短间隔窗口，不等待真实时间）：到期后 `status='active'`、旧 active 归档、`runtime.status='APPLIED'`；失败时 `apply_failure_code` 落库且 `runtime.status!=='APPLIED'` **✅ 已实施（调度器真实触发 + 注入失败 sink）：到期执行、旧版本终点=新版本起点、失败写 `runtime.failure` 且不虚报 APPLIED** | 缺陷（计划执行可见性） | `applyDuePlans()` + 启动恢复 | 后端已有；界面需展示"最近一次计划执行/失败" | 断点续跑（重启 API）仍能执行已登记计划；失败不虚报 APPLIED |
+| 1.3 | 回滚可达性：`active/archived` 目标按钮可用，展示"生成新版本、历史不改写"；请求带 `expectedActiveConfigVersionId` **✅ 已实施：回滚按钮可用、生成 `origin=rollback` 新版本、历史区间不改写、基线过期 409 `CONFIG_RELEASE_STALE_BASE`** | 缺陷 A2 | `rollback` | `src/pages/ConfigWorkbench` | 点击回滚 → 新版本 `origin='rollback'`、`source_config_version_id=<目标>`、旧 active `effective_to_ms=回滚时刻`；基线不匹配 → `CONFIG_RELEASE_STALE_BASE` 且运行态不变 |
+| 1.4 | 发布状态展示：**已批准 / 未来计划（PENDING_EFFECTIVE）/ 运行已切换（APPLIED）/ 采集运行配置需重载（RELOAD_REQUIRED）** 四项分别可见；**采集端回执 = 未实现，仅显示"待确认"** **✅ 已实施：运行态面板分别显示 approved / PENDING_EFFECTIVE / APPLIED / RELOAD_REQUIRED，并显式标注"采集端回执 未实现"** | 缺陷 A1（状态混同） | `runtime.status`、`runtime.pendingPlan`、`runtime.collector{status,artifactDigest,reloadCommand}` | ConfigWorkbench | 四项状态与 `/config/runtime` 字段一一对应；`RELOAD_REQUIRED` 显示摘要与重载命令；**界面任何位置不得出现"Collector 已确认"** |
+| 1.5 | 业务事实行显示修复：`Invalid Date`、空主体、类型名 `production_context` vs `production.context`、缺数量/来源/理由列 **✅ 已实施：事实行显示 类型(人类可读)+原始 kind、数量/来源/理由/提交者/确认者/时间，无 `Invalid Date`/空主体** | 缺陷 F1–F3 | `business/.../facts` DTO | `src/components/business/BusinessPanels.tsx` | 事实行显示：类型人类可读、数量、来源、理由、提交者、确认者、时间可读；无 `Invalid Date`/空主体 |
+| 1.6 | 事实「拒绝」补原因输入（按钮已存在） **✅ 已实施：拒绝需填原因（空原因 400），审计记录 `business.fact.reject/success`** | 缺陷 F4 | `business/facts/:id/reject` | 同上 | 拒绝需填原因；审计可见原因 |
+| 1.7 | 生产数据准备入口：班次 / 理想节拍 / 生产计划 / 生产上下文 / 质量计数 **✅ 已实施：总览页「生产业务数据准备」（shift/ideal.cycle/context/quality/downtime.reason，payload 原样提交，DRAFT→独立确认）** | 缺陷 A3（P011 W3 未达成） | `business/facts` + `operations/*` | 新增 1 个页面/区块 | 录入后 `operations.describeAll` 的 views 有值；OEE readiness 从 INSUFFICIENT_DATA 变为 READY（缺项清零时） |
+| 1.8 | 周期确认入口（确认 / 修正 + 原因） **🟡 部分实施：总览页「周期确认」区块 + 只读发现端点 `GET /business/equipment/:id/cycle-candidates`；**演示库无 P009 候选/已批准映射**，正式产量闭环仍被阻断（见 `docs/p012-w1-verification.md` D1）** | 缺陷 A3 | `cycle-confirmations` | 新增区块 | 确认 N 个周期 → `production.count` 增加 N；修正留审计 |
+| 1.9 | OEE 就绪清单：使用 P010 **正式枚举** `READY/ESTIMATED/INSUFFICIENT_DATA/INVALID` + `reasonCodes`/`missingInputs`；缺项可跳转补齐 **🟡 部分实施：OEE 面板显示正式四态/reasonCodes/缺失输入；`READY` 仍不可达（缺班次/产量/策略，且 persist 被 fail-closed 拒绝，见 C1/C1b）** | 缺陷 A3 | `oee-evaluations`（readiness/reasonCodes/missingInputs） | 现有 OEE 面板改造 | ① 界面出现的状态值必须属于四态枚举，不得自造 `CONFLICT/NOT_APPLICABLE`；② 冲突以 reasonCode 呈现（`CONTEXT_CONFLICT` 等）；③ 缺项时 `value=null` 且显示对应 reasonCodes；④ **READY 只能由完整且符合审批要求的输入产生**（班次+计划+上下文+经确认产量+质量+理想节拍已审批，且无缺口/冲突），不得用演示数据触发 |
+| 1.10 | Replay 可达且语义正确：**ORIGINAL 只读复算**（用记录中的输入/规则/策略版本重算并比对摘要），不修改原评价、不写业务事实 **⛔ 未验证（NOT VERIFIED）：无持久化 OEE 评价 → Replay 前后一致性无法验证（C2）；代码未改动 Replay** | 缺陷 A3 | `oee-evaluations/:id/replay` | 现有面板 | 有持久化评价 → 可点击；返回含 `persisted:false`；**回放前后原评价记录的 `resultDigest`/`readiness` 不变**（DB 断言）；无持久化评价时按钮不可用并说明原因 |
+| 1.11 | 演示点位增删改的误导处理：改为"生成配置草稿"或明确标注"仅前端演示、不写库" **✅ 已实施：诊断页点位增删改统一标注「仅前端演示（内存态）」，成功提示改为警示并声明不写配置** | 缺陷 B5 | `config/drafts`（若选草稿路径） | Diagnostics 页 | 页面不再暗示"已改设备"；选择草稿路径时进入配置流程 |
 
 **第一批完成判据（整体）**：在干净演示环境（`npm run demo`）中，一名使用者**不粘贴任何 Token 以外的手工操作**即可完成
 "录入业务数据 → 确认 → 周期确认 → 看到 OEE 数值 → Replay"与"改配置 → 校验 → 审批 → 生效 → 回滚 → 查审计"两条闭环，
@@ -67,6 +67,27 @@
 | 3.4 | 设备可靠性 / 质量过程 / 能源 | 故障/维护事实、质量事实扩展、能耗采集通道 | 各自提案 |
 | 3.5 | AI Copilot 产品化（只读能力发现 + 受控调用） | 3.1 框架 + 权限/审计口径 | 可在第二批后先行小规模落地 |
 | 3.6 | 自然语言分析 / 多工具编排 / 写操作代理 | 独立提案 + 安全评审（P012 明确不做） | 未来 |
+
+## 3.4 实施状态（P012/W1，验证见 `docs/p012-w1-verification.md`）
+
+| 项 | 状态 | 验证编号 |
+| --- | --- | --- |
+| 1.1 时间权威化（approve 可省略起点） | ✅ 已实施 | A1 / A1b（反向用例仍 400） |
+| 1.2 未来计划 ≠ 已生效 | ✅ 已实施 | A3（PENDING_EFFECTIVE、运行版本不变） |
+| 1.2b 计划到期执行 + 失败记录 | ✅ 已实施 | A4（真实调度器触发）/ A6（注入失败：不虚报 APPLIED） |
+| 1.3 回滚可达 + 历史不改写 + 基线保护 | ✅ 已实施 | A5（新版本 origin=rollback；409 STALE_BASE） |
+| 1.4 状态分离（含回执未实现） | ✅ 已实施 | A2（APPLIED + RELOAD_REQUIRED）/ A3 / E1（界面显示"采集端回执 未实现"） |
+| 1.5 事实展示字段 | ✅ 已实施 | B1（DTO 字段完整、payload 原值保留） |
+| 1.6 拒绝原因 + 审计 | ✅ 已实施 | B3（空原因 400；审计 success） |
+| 1.7 生产数据准备 | ✅ 已实施 | E1（页面区块 + 真实提交结果） |
+| 1.8 周期确认 | 🟡 部分（缺 P009 候选 + 已批准映射） | D1（NOT VERIFIED + 精确原因）/ D2（越权 401） |
+| 1.9 OEE 就绪 | 🟡 部分（READY 不可达） | C1 / C1b（fail-closed `METRIC_NOT_COMPUTABLE`） |
+| 1.10 Replay | ⛔ 未验证 | C2（无持久化评价） |
+| 1.11 演示点位误导 | ✅ 已实施 | E1（诊断页"仅前端演示"标注） |
+
+**未完成原因（不是断言放宽）**：演示库无 `process_derived_revision`（cycle）与 `business_count_mapping`（APPROVED），
+且 OEE 正式落库对非 `READY` 结果 fail-closed；因此"完整输入 → READY → 持久化评价 → Replay"链路在演示环境不可达。
+补齐需要 P009 派生落库与映射发布入口（第二批），不得用示例数据或跳过确认来凑 READY。
 
 ## 3.5 验收纪律（防止把未实现能力写进验收）
 

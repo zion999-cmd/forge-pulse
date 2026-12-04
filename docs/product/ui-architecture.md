@@ -13,7 +13,7 @@ ForgePulse 工业运行分析平台
 │     └── 设备详情      #/equipment?id=…  概览 / 端点与点位 / 实时信号 / 采集诊断 / 本设备配置
 ├── 工艺与分析          #/analysis        分析模块框架：OEE（已上线）+ 停机损失/节拍/可靠性/质量/能源（规划）
 ├── 生产业务            #/production      就绪向导：班次 → 节拍 → 计划 → 质量 → 周期确认 → OEE 就绪
-├── 配置与治理          #/governance      结构化配置 · 校验 · 草稿 · 仿真 · 审批 · 发布五态 · 回滚 · 审计
+├── 配置与治理          #/governance      结构化配置 · 校验 · 草稿 · 仿真 · 审批 · 发布四类事实 · 回滚 · 审计
 ├── 系统集成            #/integrations    来源健康 · 导入收据 · 对账差异 · 来源映射（只读）
 ├── AI Copilot          #/copilot         能力发现（只读）· 受控只读调用 · 结果区
 └── 旧 Dashboard 迁移   #/migration       旧页面 → 新位置映射（迁移期说明）
@@ -45,7 +45,7 @@ ForgePulse 工业运行分析平台
 | | 周期确认表（确认/修正） | `cycle-confirmations` | 后端已实现（P010 B6），**界面全新** |
 | | 业务事实表（数量/来源/理由/提交者/确认者） | `/business/.../facts` | 后端已实现，界面需修显示（第一批） |
 | 配置与治理 | 版本列表 + 状态 | `/config/versions` | 已实现 |
-| | 五态发布进度 | `/config/versions/:id/{approve,activate}` + `/config/runtime` | 已实现（界面需正确区分五态，第一批） |
+| | 发布状态（四类已实现事实 + 回执未实现） | `/config/versions/:id/{approve,activate,rollback}` + `/config/runtime` | **P012/W1 已实现**（approved / PENDING_EFFECTIVE / APPLIED / RELOAD_REQUIRED 分开显示；采集端回执标注未实现） |
 | | 仿真（只读） | `/config/versions/:id/simulate` | 已实现（界面交互待完善） |
 | | 回滚 | `/config/versions/:id/rollback` | 已实现（界面可达性依赖第一批修复） |
 | | 审计 | `/config/audit` | 已实现，**界面全新** |
@@ -119,7 +119,7 @@ AnalysisModule {
 | `/#/press/:id`、`/#/welder/:id` | `#/equipment?id=…` | 用统一设备模型 + 类型视图组件 | 旧路由 302 → 新页（带设备 ID） |
 | `/#/history` | `#/analysis` + 设备页历史 Tab | 事件/周期查询保留，增加分析模块框架 | 旧页只读 |
 | `/#/diagnostics` | `#/equipment` → 采集诊断 Tab | 点位增删改改为配置草稿 | **重点**：消除"前端内存点位操作"误导 |
-| `/#/config` | `#/governance` | 结构化配置 + 五态发布 + 审计 | 旧页保留直至新页功能覆盖 |
+| `/#/config` | `#/governance` | 结构化配置 + 发布状态 + 审计 | 旧页保留直至新页功能覆盖 |
 | （无） | `#/production`、`#/integrations`、`#/copilot` | 新增 | — |
 
 迁移三条硬性要求：

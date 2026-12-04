@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useSnapshot } from '../../app/store'
-import { OeePanel, SourceBadges } from '../../components/business/BusinessPanels'
+import { CycleConfirmationPanel, OeePanel, ProductionPrepPanel, SourceBadges } from '../../components/business/BusinessPanels'
 import { getConfigRuntime } from '../../services/liveApi'
 import { useNow } from '../../hooks/useNow'
 import { DeviceCard } from '../../components/DeviceCard'
@@ -255,6 +255,8 @@ export function OverviewPage() {
       </div>
       <div className="mt-4">
         <OeePanel equipmentIds={equipmentIds.length > 0 ? equipmentIds : ['press01']} />
+        <ProductionPrepPanel equipmentId={equipmentIds[0] ?? 'press01'} />
+        <CycleConfirmationPanel equipmentId={equipmentIds[0] ?? 'press01'} />
       </div>
     </div>
   )

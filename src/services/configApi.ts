@@ -101,6 +101,10 @@ export interface ConfigRuntimeDto {
   effectiveToMs: number | null
   appliedAtMs: number | null
   pendingEffectiveAtMs: number | null
+  /** 待执行的未来发布计划（到期前运行配置不变） */
+  pendingPlan?: { configVersionId: string; version: string; effectiveFromMs: number } | null
+  /** 到期切换失败诊断（不虚报 APPLIED） */
+  failure?: { code: string; atMs: number; detail: string | null } | null
   equipmentIds: string[]
   collector: { status: string; artifactPath?: string | null; artifactDigest?: string | null; reloadCommand?: string | null; message?: string }
   ruleVersions: { equipmentId: string; ruleVersion: string }[]
@@ -115,7 +119,13 @@ export interface ReleaseResponse {
   status: number
   ok?: boolean
   version?: ConfigVersionDto & { approvedBy?: string | null; approvedAtMs?: number | null; effectiveFromMs?: number | null; effectiveToMs?: number | null }
-  runtime?: { status: string; message: string; collector: { status: string; artifactPath?: string | null; reloadCommand?: string | null } }
+  runtime?: {
+    status: string
+    message: string
+    configVersionId?: string | null
+    source?: string
+    collector: { status: string; artifactPath?: string | null; artifactDigest?: string | null; reloadCommand?: string | null; message?: string }
+  }
   warnings?: string[]
   code?: string
   error?: { message?: string }
@@ -137,7 +147,8 @@ export async function simulateVersion(input: {
 export async function approveVersion(input: {
   configVersionId: string
   expectedContentDigest: string
-  effectiveFromMs: number
+  /** 省略 = 服务端使用本次请求的权威时间（P012/W1：客户端不再推算时间） */
+  effectiveFromMs?: number
   effectiveToMs: number | null
   token: string
 }): Promise<ReleaseResponse> {
@@ -146,7 +157,7 @@ export async function approveVersion(input: {
     token: input.token,
     body: JSON.stringify({
       expectedContentDigest: input.expectedContentDigest,
-      effectiveFromMs: input.effectiveFromMs,
+      ...(input.effectiveFromMs === undefined ? {} : { effectiveFromMs: input.effectiveFromMs }),
       effectiveToMs: input.effectiveToMs,
     }),
   })

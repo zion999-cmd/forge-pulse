@@ -97,9 +97,11 @@ export function ConfigWorkbenchPage() {
   }
 
   const onApprove = async (version: ConfigVersionDto) => {
-    const fromMs = effectiveFrom.trim().length === 0 ? Date.now() : Number(effectiveFrom)
-    if (!Number.isFinite(fromMs)) {
-      setMessage('生效起点必须是毫秒时间戳（留空 = 现在）')
+    // P012/W1：**不推算时间**。留空 → 省略 effectiveFromMs，服务端用本次请求的权威时刻；
+    // 显式填写 → 必须 ≥ 审批时刻（早于会被服务端 400 CONFIG_EFFECTIVE_INTERVAL_INVALID 拒绝）。
+    const explicit = effectiveFrom.trim().length > 0 ? Number(effectiveFrom) : undefined
+    if (explicit !== undefined && !Number.isFinite(explicit)) {
+      setMessage('生效起点必须是毫秒时间戳，或留空由服务端取当前权威时刻')
       return
     }
     setBusy(true)
@@ -107,11 +109,16 @@ export function ConfigWorkbenchPage() {
       const result = await approveVersion({
         configVersionId: version.configVersionId,
         expectedContentDigest: version.contentDigest,
-        effectiveFromMs: fromMs,
+        ...(explicit === undefined ? {} : { effectiveFromMs: explicit }),
         effectiveToMs: null,
         token,
       })
-      setMessage(result.status === 200 ? `已审批：${version.version}（审批人由服务端认证主体记录）` : `审批被拒绝（HTTP ${result.status}）：${result.error?.message ?? result.code ?? ''}`)
+      const fromMs = result.version?.effectiveFromMs ?? null
+      setMessage(
+        result.status === 200
+          ? `已审批：${version.version}（审批人由服务端认证主体记录；生效起点 ${fromMs === null ? '—' : new Date(fromMs).toLocaleString()}）`
+          : `审批被拒绝（HTTP ${result.status}）：${result.error?.message ?? result.code ?? ''}`,
+      )
       await refresh()
     } finally {
       setBusy(false)
@@ -119,20 +126,34 @@ export function ConfigWorkbenchPage() {
   }
 
   const onActivate = async (version: ConfigVersionDto) => {
-    const fromMs = effectiveFrom.trim().length === 0 ? undefined : Number(effectiveFrom)
+    // 留空 = 省略起点，服务端复用已批准起点（= 审批时刻 ≤ 服务端 now）→ 立即生效；
+    // 填未来时间 = 登记未来计划（PENDING_EFFECTIVE），运行版本保持不变。
+    const explicit = effectiveFrom.trim().length > 0 ? Number(effectiveFrom) : undefined
+    if (explicit !== undefined && !Number.isFinite(explicit)) {
+      setMessage('生效起点必须是毫秒时间戳，或留空由服务端决定')
+      return
+    }
     setBusy(true)
     try {
       const result = await activateVersion({
         configVersionId: version.configVersionId,
         expectedContentDigest: version.contentDigest,
         expectedActiveConfigVersionId: activeConfigVersionId,
-        ...(fromMs === undefined ? {} : { effectiveFromMs: fromMs }),
+        ...(explicit === undefined ? {} : { effectiveFromMs: explicit }),
         token,
       })
+      const runtimeStatus = result.runtime?.status ?? ''
+      const collector = result.runtime?.collector.status ?? ''
       setMessage(
-        result.status === 200
-          ? `已发布生效：${version.version}；运行态 ${result.runtime?.status ?? ''}（Collector：${result.runtime?.collector.status ?? ''}）`
-          : `发布被拒绝（HTTP ${result.status}）：${result.error?.message ?? result.code ?? ''}`,
+        result.status !== 200
+          ? `发布被拒绝（HTTP ${result.status}）：${result.error?.message ?? result.code ?? ''}`
+          : runtimeStatus === 'PENDING_EFFECTIVE'
+            ? `已登记未来生效计划：${version.version}（运行版本在到期前保持不变；到期由调度器执行）`
+            : `已发布生效：${version.version}；运行态 ${runtimeStatus}${
+                collector === 'RELOAD_REQUIRED'
+                  ? '；采集运行配置已生成，**需人工重载 Collector**（系统无回执协议，不能声称采集端已使用新配置）'
+                  : `（Collector：${collector}）`
+              }`,
       )
       await refresh()
     } finally {
@@ -414,7 +435,8 @@ export function ConfigWorkbenchPage() {
             )}
           </div>
           <div className="mt-3 text-[11px] text-muted">
-            回滚 = 生成**新的**受控生效版本（内容取自历史版本，保留原审批证据），不改写历史配置与历史区间。
+            回滚 = 生成**新的**受控生效版本（内容取自历史版本，保留原审批证据），不改写历史配置与历史区间；
+            请求使用当前运行版本作为并发基线（`expectedActiveConfigVersionId`），基线过期返回 `CONFIG_RELEASE_STALE_BASE`。
           </div>
         </Panel>
 
@@ -428,9 +450,22 @@ export function ConfigWorkbenchPage() {
             <div className="col-span-2 text-[11px] text-muted">
               Collector：{runtime?.collector.status ?? '—'} {runtime?.collector.reloadCommand ? `· ${runtime.collector.reloadCommand}` : ''}
             </div>
-            {runtime?.pendingEffectiveAtMs ? (
-              <div className="col-span-2 text-[11px] text-amber-300">待生效：{runtime.pendingEffectiveAtMs}（在此之前运行行为不变）</div>
+            {runtime?.pendingPlan ? (
+              <div className="col-span-2 text-[11px] text-amber-300">
+                未来计划：{runtime.pendingPlan.version} 将于 {new Date(runtime.pendingPlan.effectiveFromMs).toLocaleString()} 生效
+                （<span className="mono">PENDING_EFFECTIVE</span>，在此之前运行行为不变）
+              </div>
             ) : null}
+            {runtime?.failure ? (
+              <div className="col-span-2 text-[11px] text-red-300">
+                到期执行失败：{runtime.failure.code} @ {new Date(runtime.failure.atMs).toLocaleString()}
+                {runtime.failure.detail ? ` · ${runtime.failure.detail}` : ''}
+              </div>
+            ) : null}
+            <div className="col-span-2 text-[11px] text-muted">
+              采集端回执：<span className="text-amber-300">未实现</span>（无回执协议，系统不能声称采集端已按新配置运行；
+              {runtime?.collector.artifactDigest ? ` 工件摘要 ${runtime.collector.artifactDigest.slice(0, 12)}…` : ' 尚无工件摘要'}）
+            </div>
           </div>
           <div className="mt-3 grid grid-cols-2 gap-2">
             <label className="text-[12px] text-muted">

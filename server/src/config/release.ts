@@ -176,7 +176,12 @@ export class ConfigReleaseService {
       at: number
       configVersionId: string
       expectedContentDigest: string
-      effectiveFromMs: number
+      /**
+       * 生效区间起点。**省略 = 本次请求的权威时间 `input.at`**（服务端时钟）。
+       * 客户端不应自行推算时间（浏览器时钟与服务端存在毫秒级偏差，会被
+       * `validateInterval` 以"早于审批时刻"拒绝）；P012/W1 起以服务端时间为准。
+       */
+      effectiveFromMs?: number
       effectiveToMs: number | null
       note?: string
       runtime?: TestGateRuntimeConfig
@@ -211,7 +216,9 @@ export class ConfigReleaseService {
     if (version.contentDigest && version.contentDigest !== digest) {
       return fail('CONFIG_DIGEST_MISMATCH', '配置内容在保存后被修改（入库摘要与内容不符），拒绝审批', { version })
     }
-    const interval = this.validateInterval(input.effectiveFromMs, input.effectiveToMs, version.effectiveFromMs)
+    // 省略起点 → 服务端 input.at（审批时刻本身）；显式给值仍按原约束校验（不得早于审批时刻）
+    const effectiveFromMs = input.effectiveFromMs ?? input.at
+    const interval = this.validateInterval(effectiveFromMs, input.effectiveToMs, version.effectiveFromMs)
     if (!interval.ok) return { ...fail('CONFIG_EFFECTIVE_INTERVAL_INVALID', interval.message), version }
 
     const equipmentIds = equipmentIdsOf(version.payload)
@@ -247,7 +254,7 @@ export class ConfigReleaseService {
             actor.subject,
             input.at,
             digest,
-            input.effectiveFromMs,
+            effectiveFromMs,
             input.effectiveToMs,
             digest,
             source.declaration.mode,
@@ -272,7 +279,7 @@ export class ConfigReleaseService {
           detail: {
             configVersionId: input.configVersionId,
             contentDigest: digest,
-            effectiveFromMs: input.effectiveFromMs,
+            effectiveFromMs,
             effectiveToMs: input.effectiveToMs,
             submittedBy: version.submittedBy,
             equipmentIds,

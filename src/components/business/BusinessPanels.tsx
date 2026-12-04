@@ -13,7 +13,11 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Badge, Empty, Kpi, Panel } from '../ui'
 import {
+  confirmProductionCount,
   getConfigRuntime,
+  getCycleCandidates,
+  type CountMappingDto,
+  type CycleCandidateDto,
   getCycles,
   getDeliveryDiagnostics,
   getEquipmentList,
@@ -33,6 +37,51 @@ import {
 } from '../../services/liveApi'
 
 const TOKEN_KEY = 'forgepulse.business.token'
+
+/** 事实类型的人类可读名（展示用；存储的 `kind` 原值同时保留可见） */
+const FACT_LABELS: Record<string, string> = {
+  'shift.template': '班次模板',
+  'shift.occurrence': '班次实例',
+  'production.context': '生产上下文',
+  'production.count': '正式产量',
+  'quality.count': '质量计数',
+  'ideal.cycle': '理想节拍',
+  'operating.state': '运行状态',
+  'downtime.event': '停机事件',
+  'downtime.reason': '停机原因',
+  'planned.stop': '计划停机',
+}
+function factLabel(kind: string): string {
+  return FACT_LABELS[kind] ?? kind
+}
+function formatMs(ms: number | null | undefined): string {
+  if (ms === null || ms === undefined || !Number.isFinite(ms)) return '—'
+  return new Date(ms).toLocaleString('zh-CN', { hour12: false })
+}
+/** 事实摘要：展示**持久化的 payload 原值**（不做换算、不做推断） */
+function factSummary(fact: BusinessFactDto): string {
+  const payload = fact.payload ?? {}
+  const parts: string[] = []
+  const push = (label: string, value: unknown) => {
+    if (value === undefined || value === null || value === '') return
+    parts.push(`${label} ${String(value)}`)
+  }
+  push('良品', payload.good)
+  push('报废', payload.scrap)
+  push('返工', payload.rework)
+  push('合计', payload.total)
+  push('计划产量', payload.plannedQuantity)
+  push('工单', payload.workOrderId)
+  push('产品', payload.productId)
+  push('节拍(ms)', payload.idealCycleMs)
+  push('班次', payload.shiftId)
+  push('分钟', payload.minutes ?? payload.durationMinutes)
+  if (parts.length === 0) {
+    const keys = Object.keys(payload)
+    return keys.length === 0 ? '（payload 空）' : keys.map((key) => `${key}=${JSON.stringify(payload[key])}`).join(' ')
+  }
+  return parts.join(' · ')
+}
 
 export function useBusinessToken(): [string, (value: string) => void] {
   const [token, setToken] = useState<string>(() => localStorage.getItem(TOKEN_KEY) ?? '')
@@ -242,6 +291,8 @@ export function FactPanel({ equipmentId }: { equipmentId: string }) {
   const [kind, setKind] = useState('production.context')
   const [quantity, setQuantity] = useState('')
   const [busy, setBusy] = useState(false)
+  const [reasonFor, setReasonFor] = useState<string | null>(null)
+  const [reasonText, setReasonText] = useState('')
 
   const window = useMemo(() => {
     const toMs = Date.now()
@@ -298,15 +349,25 @@ export function FactPanel({ equipmentId }: { equipmentId: string }) {
   }
 
   const decide = async (fact: BusinessFactDto, action: 'confirm' | 'reject') => {
+    if (action === 'reject' && reasonText.trim().length === 0) {
+      setMessage('拒绝业务事实必须填写原因（写入审计，便于追溯）')
+      return
+    }
     setBusy(true)
     try {
-      const body = { at: Date.now(), chainFactId: fact.factId, reason: action === 'confirm' ? 'W3 看板独立确认（已核对证据）' : 'W3 看板拒绝（证据不足）' }
+      const body = {
+        at: Date.now(),
+        chainFactId: fact.factId,
+        reason: action === 'confirm' ? '产品页面独立确认（已核对证据）' : reasonText.trim(),
+      }
       const result = action === 'confirm' ? await confirmFact(fact.factId, body, token) : await rejectFact(fact.factId, body, token)
       setMessage(
         result.ok
-          ? `${action === 'confirm' ? '已确认' : '已拒绝'}：${fact.factId}（服务端独立判定职责分离与权限）`
+          ? `${action === 'confirm' ? '已确认' : '已拒绝'}：${fact.factId}（服务端独立判定职责分离与权限，审计同事务写入）`
           : `${result.error?.businessCode ?? `HTTP ${result.status}`}：${result.error?.message ?? '操作被拒绝'}`,
       )
+      setReasonFor(null)
+      setReasonText('')
       await load()
     } finally {
       setBusy(false)
@@ -354,31 +415,58 @@ export function FactPanel({ equipmentId }: { equipmentId: string }) {
         ) : (
           <ul className="divide-y divide-edge/60 text-[11px]">
             {facts.map((fact) => (
-              <li key={fact.factId} className="flex items-center justify-between gap-2 px-2 py-1.5">
-                <div className="min-w-0">
-                  <div className="truncate text-slate-200">
-                    {fact.kind} <span className="text-muted">r{fact.revision}</span> <Badge tone={fact.status === 'CONFIRMED' ? 'ok' : 'warn'}>{fact.status}</Badge>
-                  </div>
-                  <div className="truncate text-[10.5px] text-muted">
-                    {new Date(fact.recordedAt).toLocaleString()} · {fact.factId.slice(-10)} · subject={fact.subject}
-                  </div>
+              <li key={fact.factId} className="px-2 py-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium text-slate-200">{factLabel(fact.kind)}</span>
+                  <span className="mono text-[10px] text-muted">{fact.kind}</span>
+                  <span className="text-[10px] text-muted">r{fact.revision}</span>
+                  <Badge tone={fact.status === 'CONFIRMED' ? 'ok' : fact.status === 'REJECTED' ? 'danger' : 'warn'}>{fact.status}</Badge>
+                  <span className="text-[10px] text-muted">{factSummary(fact)}</span>
+                </div>
+                <div className="mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5 text-[10.5px] text-muted">
+                  <span>来源：{fact.source}</span>
+                  <span>理由：{fact.reason ?? '—'}</span>
+                  <span>生效：{formatMs(fact.effectiveFrom)} → {fact.effectiveTo === null ? '∞' : formatMs(fact.effectiveTo)}</span>
+                  <span>提交：{fact.recordedBy} · {formatMs(fact.recordedAt)}</span>
+                  <span>确认：{fact.confirmedBy ?? '—'} · {fact.confirmedAt === null ? '—' : formatMs(fact.confirmedAt)}</span>
+                  <span className="mono">#{fact.factId.slice(-10)}</span>
                 </div>
                 {fact.status === 'DRAFT' && (
-                  <div className="flex shrink-0 gap-1">
+                  <div className="mt-1 flex flex-wrap items-center gap-1">
                     <button
                       className="rounded-md border border-edge px-2 py-0.5 text-[10.5px] text-slate-300 hover:bg-white/5 disabled:opacity-40"
-                      disabled={busy}
+                      disabled={busy || reasonFor !== null}
                       onClick={() => void decide(fact, 'confirm')}
                     >
                       确认
                     </button>
                     <button
                       className="rounded-md border border-edge px-2 py-0.5 text-[10.5px] text-slate-300 hover:bg-white/5 disabled:opacity-40"
-                      disabled={busy}
-                      onClick={() => void decide(fact, 'reject')}
+                      disabled={busy || reasonFor !== null}
+                      onClick={() => setReasonFor(fact.factId)}
                     >
-                      拒绝
+                      拒绝…
                     </button>
+                    {reasonFor === fact.factId && (
+                      <span className="flex items-center gap-1">
+                        <input
+                          className="rounded-md border border-edge bg-base-900 px-1.5 py-0.5 text-[10.5px] text-slate-200"
+                          placeholder="拒绝原因（必填，写入审计）"
+                          value={reasonText}
+                          onChange={(event) => setReasonText(event.target.value)}
+                        />
+                        <button
+                          className="rounded-md border border-edge px-2 py-0.5 text-[10.5px] text-rose-300 hover:bg-white/5 disabled:opacity-40"
+                          disabled={busy || reasonText.trim().length === 0}
+                          onClick={() => void decide(fact, 'reject')}
+                        >
+                          确认拒绝
+                        </button>
+                        <button className="px-1 text-[10.5px] text-muted" onClick={() => { setReasonFor(null); setReasonText('') }}>
+                          取消
+                        </button>
+                      </span>
+                    )}
                   </div>
                 )}
               </li>
@@ -588,4 +676,354 @@ function useEquipmentStates(equipmentIds: string[]): { equipmentId: string; comm
     }
   }, [idKey, equipmentIds])
   return states
+}
+
+/* ------------------------------------------------------------------ */
+/* P012/W1：生产业务数据准备（班次 / 理想节拍 / 上下文 / 质量）        */
+/* ------------------------------------------------------------------ */
+
+const PREP_TEMPLATES: Record<string, string> = {
+  'shift.occurrence': JSON.stringify({ templateId: 'shift-morning', startAt: 0, endAt: 0, breaks: [] }, null, 1),
+  'ideal.cycle': JSON.stringify({ idealCycleMs: 1750, unit: 'cycle' }, null, 1),
+  'production.context': JSON.stringify({ workOrderId: 'WO-EXAMPLE', productId: 'press01', plannedQuantity: 1200 }, null, 1),
+  'quality.count': JSON.stringify({ good: 1150, scrap: 30, rework: 20, total: 1200 }, null, 1),
+  'downtime.reason': JSON.stringify({ reasonCode: 'TOOL_CHANGE', label: '换模' }, null, 1),
+}
+
+export function ProductionPrepPanel({ equipmentId }: { equipmentId: string }) {
+  const [token, setToken] = useBusinessToken()
+  const [kind, setKind] = useState('shift.occurrence')
+  const [payloadText, setPayloadText] = useState(PREP_TEMPLATES['shift.occurrence'])
+  const [fromMs, setFromMs] = useState('')
+  const [toMs, setToMs] = useState('')
+  const [reason, setReason] = useState('生产业务数据准备（产品页面录入，DRAFT 待独立确认）')
+  const [message, setMessage] = useState<string | null>(null)
+  const [facts, setFacts] = useState<BusinessFactDto[]>([])
+  const [busy, setBusy] = useState(false)
+
+  const windowRange = useMemo(() => {
+    const to = toMs.trim().length > 0 ? Number(toMs) : Date.now()
+    const from = fromMs.trim().length > 0 ? Number(fromMs) : to - 8 * 3_600_000
+    return { from, to }
+  }, [fromMs, toMs])
+
+  const load = useCallback(async () => {
+    if (!token) {
+      setMessage('缺少业务凭据：数据准备需要认证（fact.submit / fact.read + 设备 scope）')
+      return
+    }
+    const result = await getFacts(equipmentId, { fromMs: windowRange.from, toMs: windowRange.to, at: Date.now() }, token)
+    if (result.ok) setFacts(result.data?.facts ?? [])
+    else setMessage(`${result.error?.businessCode ?? `HTTP ${result.status}`}：${result.error?.message ?? '事实查询被拒绝'}`)
+  }, [equipmentId, token, windowRange.from, windowRange.to])
+
+  useEffect(() => {
+    if (token) void load()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token])
+
+  const submit = async () => {
+    let payload: Record<string, unknown>
+    try {
+      payload = JSON.parse(payloadText) as Record<string, unknown>
+    } catch (err) {
+      setMessage(`payload 不是合法 JSON：${String(err instanceof Error ? err.message : err)}`)
+      return
+    }
+    setBusy(true)
+    try {
+      const result = await submitFact(
+        {
+          kind,
+          equipmentId,
+          effectiveFrom: windowRange.from,
+          effectiveTo: windowRange.to,
+          payload,
+          reason,
+          source: 'MANUAL',
+          at: Date.now(),
+        },
+        token,
+      )
+      setMessage(
+        result.ok
+          ? `DRAFT 已提交：${result.data?.factId ?? ''}（status=${result.data?.status ?? 'DRAFT'}；需**不同主体**独立确认后才可能影响 OEE 就绪）`
+          : `${result.error?.businessCode ?? `HTTP ${result.status}`}：${result.error?.message ?? '提交被拒绝'}`,
+      )
+      await load()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Panel title={`生产业务数据准备（${equipmentId}）`}>
+      <TokenInput token={token} onChange={setToken} />
+      <div className="mt-2 text-[10.5px] text-muted">
+        所有输入都通过 <span className="mono">POST /api/v1/business/facts</span> 写入事实账本，提交后为 <b>DRAFT</b>；
+        必须由<b>不同主体</b>独立确认（职责分离由服务端判定）后才可能影响 OEE 就绪。界面不计算 OEE。
+      </div>
+      <div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-4">
+        <label className="text-[11.5px] text-muted">
+          事实类型
+          <select
+            className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-200"
+            value={kind}
+            onChange={(event) => {
+              setKind(event.target.value)
+              setPayloadText(PREP_TEMPLATES[event.target.value] ?? '{}')
+            }}
+          >
+            <option value="shift.occurrence">shift.occurrence（班次实例）</option>
+            <option value="ideal.cycle">ideal.cycle（理想节拍）</option>
+            <option value="production.context">production.context（生产上下文/工单）</option>
+            <option value="quality.count">quality.count（质量计数）</option>
+            <option value="downtime.reason">downtime.reason（停机原因）</option>
+          </select>
+        </label>
+        <label className="text-[11.5px] text-muted">
+          生效起点（ms，留空=8h 前）
+          <input
+            className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-200"
+            value={fromMs}
+            onChange={(event) => setFromMs(event.target.value)}
+            placeholder="例如 1767225600000"
+          />
+        </label>
+        <label className="text-[11.5px] text-muted">
+          生效终点（ms，留空=现在）
+          <input
+            className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-200"
+            value={toMs}
+            onChange={(event) => setToMs(event.target.value)}
+            placeholder="例如 1767254400000"
+          />
+        </label>
+        <label className="text-[11.5px] text-muted">
+          录入理由（写入审计）
+          <input
+            className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-200"
+            value={reason}
+            onChange={(event) => setReason(event.target.value)}
+          />
+        </label>
+      </div>
+      <label className="mt-2 block text-[11.5px] text-muted">
+        payload（按事实契约原样提交；界面不换算、不推断）
+        <textarea
+          className="mt-1 h-24 w-full rounded-md border border-edge bg-base-900 p-2 font-mono text-[11px] text-slate-200"
+          value={payloadText}
+          onChange={(event) => setPayloadText(event.target.value)}
+        />
+      </label>
+      <div className="mt-2 flex items-center gap-2">
+        <button
+          className="rounded-md border border-edge px-2.5 py-1 text-[11.5px] text-slate-200 hover:bg-white/5 disabled:opacity-40"
+          disabled={busy || token.length === 0}
+          onClick={() => void submit()}
+        >
+          提交 DRAFT
+        </button>
+        <button className="rounded-md border border-edge px-2.5 py-1 text-[11.5px] text-slate-300 hover:bg-white/5" disabled={busy} onClick={() => void load()}>
+          刷新事实
+        </button>
+        <span className="text-[10.5px] text-muted">窗口 [{formatMs(windowRange.from)} → {formatMs(windowRange.to)})</span>
+      </div>
+      {message !== null && <div className="mt-2 rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-200">{message}</div>}
+      <div className="mt-2 max-h-[220px] overflow-auto rounded-md border border-edge">
+        {facts.length === 0 ? (
+          <Empty>窗口内暂无事实（按需录入；DRAFT 需独立确认）</Empty>
+        ) : (
+          <ul className="divide-y divide-edge/60 text-[11px]">
+            {facts.map((fact) => (
+              <li key={fact.factId} className="px-2 py-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-slate-200">{factLabel(fact.kind)}</span>
+                  <Badge tone={fact.status === 'CONFIRMED' ? 'ok' : fact.status === 'REJECTED' ? 'danger' : 'warn'}>{fact.status}</Badge>
+                  <span className="text-[10.5px] text-muted">{factSummary(fact)}</span>
+                </div>
+                <div className="text-[10px] text-muted">
+                  提交 {fact.recordedBy} · {formatMs(fact.recordedAt)} ／ 确认 {fact.confirmedBy ?? '—'} ·{' '}
+                  {fact.confirmedAt === null ? '—' : formatMs(fact.confirmedAt)}
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </Panel>
+  )
+}
+
+/* ------------------------------------------------------------------ */
+/* P012/W1：周期确认（正式产量唯一入口）                               */
+/* ------------------------------------------------------------------ */
+
+export function CycleConfirmationPanel({ equipmentId }: { equipmentId: string }) {
+  const [token, setToken] = useBusinessToken()
+  const [candidates, setCandidates] = useState<CycleCandidateDto[]>([])
+  const [mappings, setMappings] = useState<CountMappingDto[]>([])
+  const [rejected, setRejected] = useState<{ derivedKey: string; revision: number; code: string }[]>([])
+  const [selected, setSelected] = useState<string[]>([])
+  const [mappingKey, setMappingKey] = useState('')
+  const [reason, setReason] = useState('周期确认（产品页面人工确认，写入正式产量）')
+  const [message, setMessage] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+
+  const windowRange = useMemo(() => {
+    const to = Date.now()
+    return { from: to - 24 * 3_600_000, to }
+  }, [])
+
+  const load = useCallback(async () => {
+    if (!token) {
+      setMessage('缺少业务凭据：周期确认需要认证（cycle.confirm + 设备 scope）')
+      return
+    }
+    const result = await getCycleCandidates(equipmentId, { fromMs: windowRange.from, toMs: windowRange.to, at: Date.now() }, token)
+    if (result.ok) {
+      setCandidates(result.data?.candidates ?? [])
+      setMappings(result.data?.mappings ?? [])
+      setRejected(result.data?.rejected ?? [])
+      setMessage(null)
+    } else {
+      setMessage(`${result.error?.businessCode ?? `HTTP ${result.status}`}：${result.error?.message ?? '候选查询被拒绝'}`)
+    }
+  }, [equipmentId, token, windowRange.from, windowRange.to])
+
+  useEffect(() => {
+    if (token) void load()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token])
+
+  const confirm = async () => {
+    const mapping = mappings.find((entry) => `${entry.mappingId}@${entry.version}` === mappingKey)
+    if (!mapping) {
+      setMessage('请选择一条已批准的计数映射（mappingRef 只能引用已批准映射，界面不得自行声明数量）')
+      return
+    }
+    if (selected.length === 0) {
+      setMessage('请至少选择一个已持久化的周期候选')
+      return
+    }
+    const refs = candidates
+      .filter((candidate) => selected.includes(`${candidate.derivedKey}@r${candidate.revision}`))
+      .map((candidate) => ({ derivedKey: candidate.derivedKey, revision: candidate.revision }))
+    setBusy(true)
+    try {
+      const result = await confirmProductionCount(
+        {
+          equipmentId,
+          window: { from: windowRange.from, to: windowRange.to },
+          candidateRefs: refs,
+          mappingRef: { mappingId: mapping.mappingId, version: mapping.version, countSlotId: mapping.countSlotId },
+          reason,
+          at: Date.now(),
+        },
+        token,
+      )
+      setMessage(
+        result.ok
+          ? `已确认：产量 +${String((result.data as { quantity?: number } | undefined)?.quantity ?? '—')}（写入正式产量，服务端按映射与候选重算）`
+          : `${result.error?.businessCode ?? `HTTP ${result.status}`}：${result.error?.message ?? '确认被拒绝'}`,
+      )
+      setSelected([])
+      await load()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <Panel title={`周期确认 · 正式产量（${equipmentId}）`}>
+      <TokenInput token={token} onChange={setToken} />
+      <div className="mt-2 text-[10.5px] text-muted">
+        正式产量 <span className="mono">production.count</span> 只经周期确认产生：候选来自 P009 持久化派生（最新 revision），
+        数量由<b>已批准计数映射</b>决定；请求不得携带数量，未经确认的周期不计入产量。
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-2">
+        <button className="rounded-md border border-edge px-2.5 py-1 text-[11.5px] text-slate-300 hover:bg-white/5" disabled={busy} onClick={() => void load()}>
+          刷新候选
+        </button>
+        <select
+          className="rounded-md border border-edge bg-base-900 px-2 py-1 text-[11.5px] text-slate-200"
+          value={mappingKey}
+          onChange={(event) => setMappingKey(event.target.value)}
+        >
+          <option value="">选择已批准计数映射…</option>
+          {mappings.map((mapping) => (
+            <option key={`${mapping.mappingId}@${mapping.version}`} value={`${mapping.mappingId}@${mapping.version}`}>
+              {mapping.mappingId}@{mapping.version} · {mapping.quantityPerCandidate} {mapping.unit}/周期 · 批准 {mapping.approvedBy ?? '—'}
+            </option>
+          ))}
+        </select>
+        <input
+          className="min-w-[220px] flex-1 rounded-md border border-edge bg-base-900 px-2 py-1 text-[11.5px] text-slate-200"
+          value={reason}
+          onChange={(event) => setReason(event.target.value)}
+          placeholder="确认理由（写入事实与审计）"
+        />
+        <button
+          className="rounded-md border border-edge px-2.5 py-1 text-[11.5px] text-slate-200 hover:bg-white/5 disabled:opacity-40"
+          disabled={busy || token.length === 0}
+          onClick={() => void confirm()}
+        >
+          确认所选周期（{selected.length}）
+        </button>
+      </div>
+      {message !== null && <div className="mt-2 rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-200">{message}</div>}
+      {mappings.length === 0 && (
+        <div className="mt-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-200">
+          未发现适用于该设备的<b>已批准计数映射</b>（<span className="mono">business_count_mapping</span>）：周期确认无法进行，
+          需要先由治理流程发布映射并批准。这是服务端契约要求（数量只能来自已批准映射），界面不提供"直接填数量"的旁路。
+        </div>
+      )}
+      <div className="mt-2 max-h-[240px] overflow-auto rounded-md border border-edge">
+        {candidates.length === 0 ? (
+          <Empty>窗口内没有已持久化的周期候选（P009 派生数据缺失时不产生正式产量，界面不伪造成周期）</Empty>
+        ) : (
+          <table className="w-full text-[11px]">
+            <thead>
+              <tr className="text-muted">
+                <th className="px-2 py-1 text-left">选择</th>
+                <th className="px-2 py-1 text-left">派生键</th>
+                <th className="px-2 py-1 text-left">revision</th>
+                <th className="px-2 py-1 text-left">区间</th>
+                <th className="px-2 py-1 text-left">计数值</th>
+                <th className="px-2 py-1 text-left">状态</th>
+              </tr>
+            </thead>
+            <tbody>
+              {candidates.map((candidate) => {
+                const key = `${candidate.derivedKey}@r${candidate.revision}`
+                return (
+                  <tr key={key} className="border-t border-edge/60">
+                    <td className="px-2 py-1">
+                      <input
+                        type="checkbox"
+                        checked={selected.includes(key)}
+                        onChange={(event) =>
+                          setSelected((prev) => (event.target.checked ? [...prev, key] : prev.filter((entry) => entry !== key)))
+                        }
+                      />
+                    </td>
+                    <td className="mono px-2 py-1">{candidate.derivedKey.slice(-16)}</td>
+                    <td className="px-2 py-1">r{candidate.revision}</td>
+                    <td className="px-2 py-1 text-muted">{formatMs(candidate.startAtMs)} → {formatMs(candidate.endAtMs)}</td>
+                    <td className="px-2 py-1">{candidate.countCandidate ?? '—'}</td>
+                    <td className="px-2 py-1 text-muted">{candidate.lifecycleStatus}/{candidate.evaluationStatus}</td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        )}
+      </div>
+      {rejected.length > 0 && (
+        <div className="mt-2 text-[10.5px] text-amber-300">
+          完整性校验未通过而未列出的候选：{rejected.map((entry) => `${entry.derivedKey.slice(-10)}@r${entry.revision}（${entry.code}）`).join('、')}
+        </div>
+      )}
+    </Panel>
+  )
 }

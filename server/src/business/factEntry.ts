@@ -128,6 +128,15 @@ export interface FactQueryResult {
     kind: FactKind
     status: BusinessFactEnvelope['status']
     recordedBy: string
+    /** 录入时刻（P012/W1 只读 DTO 增补） */
+    recordedAt: number
+    /** 确认时刻 / 确认主体（未确认时为 null） */
+    confirmedAt: number | null
+    /** 事实来源与来源引用（MANUAL/PLC/MES/...；不改变存储契约） */
+    source: BusinessFactEnvelope['source']
+    sourceRef: string
+    /** 录入/修订理由 */
+    reason: string | null
     confirmedBy: string | null
     effectiveFrom: number
     effectiveTo: number | null
@@ -773,7 +782,13 @@ function entryToDto(entry: FactHistoryEntry): FactQueryResult['facts'][number] {
     kind: entry.fact.kind,
     status: entry.fact.status,
     recordedBy: entry.fact.recordedBy,
+    /** P012/W1：只读 DTO 增补（不改变存储契约）——用于界面展示"谁在何时、以什么来源提交/确认、理由是什么" */
+    recordedAt: entry.fact.recordedAt,
+    confirmedAt: entry.fact.confirmedAt,
     confirmedBy: entry.fact.confirmedBy,
+    source: entry.fact.source,
+    sourceRef: entry.fact.sourceRef,
+    reason: entry.fact.reason,
     effectiveFrom: entry.fact.effectiveFrom,
     effectiveTo: entry.fact.effectiveTo,
     contentDigest: entry.contentDigest,

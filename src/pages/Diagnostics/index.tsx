@@ -86,7 +86,7 @@ export function DiagnosticsPage() {
     }
     if (!demo) return
     demo.addPoint(runtime.config.id, { channel, name: newName })
-    notify(`已新增模拟采集点 ${channel}，仅存在于演示配置`)
+    notify(`已新增「仅前端演示」点位 ${channel}：不写入设备配置、不产生配置草稿、刷新即失效；正式点位变更请走配置草稿流程`, 'warn')
     setNewChannel('')
     setNewName('')
   }
@@ -128,8 +128,9 @@ export function DiagnosticsPage() {
       />
 
       <DemoHint>
-        本页的采集点名称修改与新增点位属于演示配置，仅保存在浏览器内存中，刷新页面即恢复默认；
-        不会写入真实 Modbus 模块，也不会影响其他设备的点位配置。正式运行配置需通过采集服务下发并记录审计。
+        <b>本页的点位新增 / 重命名 / 恢复默认 = 仅前端演示（内存态）</b>：不写入数据库、不修改设备采集配置、不产生配置草稿、
+        刷新页面即恢复；<b>不构成正式配置变更</b>。正式的结构化点位编辑将在配置工作台（草稿 → 校验 → 审批 → 发布）中提供，
+        当前请勿把这里的操作当作已下发到现场。
       </DemoHint>
 
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
@@ -267,7 +268,7 @@ export function DiagnosticsPage() {
                     className="btn h-[26px] text-[11px]"
                     onClick={() => {
                       demo?.restorePoints(runtime.config.id)
-                      notify('已恢复该设备的默认定点配置')
+                      notify('已恢复「仅前端演示」点位列（未写入设备配置）', 'warn')
                     }}
                   >
                     <Icon name="refresh" size={11} />

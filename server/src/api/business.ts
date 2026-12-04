@@ -14,6 +14,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { SqlDatabase } from '../db/database'
 import type { BusinessAction } from './../business/identity'
 import { IdentityRepository, type AuthenticatedActor } from '../business/identity'
+import { verifyProcessDerivedRevision } from '../process/derivedIntegrity'
 import {
   BusinessOperationsViewService,
   type OperationsQuery,
@@ -1314,10 +1315,17 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     }
     if (action === 'approve') {
       const expectedContentDigest = typeof raw.expectedContentDigest === 'string' ? raw.expectedContentDigest : ''
-      const effectiveFromMs = Number(raw.effectiveFromMs)
+      // P012/W1：effectiveFromMs 可省略 → 服务端使用本次请求的权威时间 at（不在客户端推算时间）
+      const effectiveFromOmitted = raw.effectiveFromMs === undefined || raw.effectiveFromMs === null
+      const effectiveFromMs = effectiveFromOmitted ? undefined : Number(raw.effectiveFromMs)
       const effectiveToMs = raw.effectiveToMs === undefined || raw.effectiveToMs === null ? null : Number(raw.effectiveToMs)
-      if (expectedContentDigest.length === 0 || !Number.isFinite(effectiveFromMs)) {
-        sendError(res, 400, 'invalid_argument', '审批需要显式 expectedContentDigest 与 effectiveFromMs（半开区间起点）')
+      if (expectedContentDigest.length === 0 || (effectiveFromMs !== undefined && !Number.isFinite(effectiveFromMs))) {
+        sendError(
+          res,
+          400,
+          'invalid_argument',
+          '审批需要显式 expectedContentDigest；effectiveFromMs 可省略（服务端取本次请求时刻），给出时必须是有限数值',
+        )
         return true
       }
       const outcome = await handlers.configRelease.approve(handlers.db, {
@@ -1325,7 +1333,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
         at,
         configVersionId,
         expectedContentDigest,
-        effectiveFromMs,
+        ...(effectiveFromMs === undefined ? {} : { effectiveFromMs }),
         effectiveToMs,
         ...(typeof raw.note === 'string' ? { note: raw.note } : {}),
       })
@@ -1506,6 +1514,137 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
   }
 
   // ---------------- 写：正式生产计数确认（V2） ----------------
+  /**
+   * P012/W1：**只读**生产候选与计数映射发现（让"周期确认"在界面上可操作）。
+   *
+   * 为什么需要：写路径 `POST /business/cycle-confirmations` 要求客户端只提交
+   * `candidateRefs[{derivedKey,revision}]` 与 `mappingRef{mappingId,version,countSlotId}`，
+   * 但此前没有任何只读端点可以列出"已持久化候选"和"已批准映射"，界面无法构造合法请求。
+   *
+   * 纪律：
+   *  - 只读：不写事实、不写派生、不触发确认；
+   *  - 候选只取 `process_derived_revision` 中每个派生键的**最新 revision** 且 `kind='cycle'`，
+   *    经过 P009 `verifyProcessDerivedRevision` 完整性校验后才返回（被篡改的候选不返回）；
+   *  - 计数只返回持久化的 `count_candidate`（不计算、不接受客户端声明）；
+   *  - 映射只返回 `status='APPROVED'` 且适用本设备的记录（含批准证据摘要）。
+   */
+  if (path.startsWith(`${PREFIX}/equipment/`) && path.endsWith('/cycle-candidates') && req.method === 'GET') {
+    const equipmentId = path.slice(PREFIX.length + '/equipment/'.length, path.length - '/cycle-candidates'.length)
+    if (equipmentId.length === 0 || equipmentId.includes('/')) {
+      sendError(res, 400, 'invalid_argument', '缺少设备 ID')
+      return true
+    }
+    const windowParsed = parseWindow(url)
+    if (!windowParsed.ok) {
+      sendError(res, 400, 'invalid_argument', windowParsed.reason)
+      return true
+    }
+    const at = parseAt(url, handlers.now)
+    if (!at.ok) {
+      sendError(res, 400, 'invalid_argument', at.reason)
+      return true
+    }
+    const token = bearerToken(req)
+    if (token === null) {
+      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：候选与映射发现需要认证')
+      return true
+    }
+    const auth = await handlers.identity.authenticate(handlers.db, { token, at: at.value })
+    if (!auth.actor) {
+      sendError(res, 401, 'unauthenticated', '认证失败：主体无效或已禁用', {
+        businessCode: 'AUTH_UNAUTHENTICATED',
+      })
+      return true
+    }
+    const decision = await handlers.identity.authorize(handlers.db, {
+      actor: auth.actor,
+      action: 'fact.read',
+      equipmentId,
+      at: at.value,
+    })
+    if (!decision.ok) {
+      sendError(res, 403, 'forbidden', `主体 ${auth.actor.subject} 无权读取设备 ${equipmentId} 的生产候选`, {
+        businessCode: 'AUTH_FORBIDDEN',
+      })
+      return true
+    }
+
+    const rows = await handlers.db.all<Record<string, unknown>>(
+      `SELECT d.derived_key, d.revision, d.equipment_id, d.profile_version_id, d.policy_digest, d.engine_version, d.kind,
+              d.definition_id, d.start_at_ms, d.end_at_ms, d.lifecycle_status, d.evaluation_status, d.count_candidate,
+              d.content_digest, d.payload_json
+         FROM process_derived_revision d
+         JOIN (SELECT derived_key, MAX(revision) AS latest FROM process_derived_revision GROUP BY derived_key) m
+           ON m.derived_key = d.derived_key AND m.latest = d.revision
+        WHERE d.equipment_id = ? AND d.kind = 'cycle'
+          AND d.start_at_ms >= ? AND d.start_at_ms < ?
+        ORDER BY d.start_at_ms ASC`,
+      [equipmentId, windowParsed.value.from, windowParsed.value.to],
+    )
+    const candidates: Record<string, unknown>[] = []
+    const rejected: { derivedKey: string; revision: number; code: string }[] = []
+    for (const row of rows) {
+      const integrity = verifyProcessDerivedRevision(row as never)
+      if (!integrity.ok) {
+        rejected.push({
+          derivedKey: String(row.derived_key),
+          revision: Number(row.revision),
+          code: integrity.issues[0]?.code ?? 'DERIVED_INTEGRITY_FAILED',
+        })
+        continue
+      }
+      candidates.push({
+        derivedKey: String(row.derived_key),
+        revision: Number(row.revision),
+        startAtMs: Number(row.start_at_ms),
+        endAtMs: Number(row.end_at_ms),
+        lifecycleStatus: String(row.lifecycle_status),
+        evaluationStatus: String(row.evaluation_status),
+        /** 持久化计数值（仅 complete 且无缺口时非空）；界面不得自行推算 */
+        countCandidate: row.count_candidate === null || row.count_candidate === undefined ? null : Number(row.count_candidate),
+        contentDigest: String(row.content_digest),
+        definitionId: row.definition_id === null ? null : String(row.definition_id),
+      })
+    }
+
+    const mappingRows = await handlers.db.all<Record<string, unknown>>(
+      `SELECT mapping_id, version, quantity_per_candidate, unit, count_slot_id, status, approved_by, approved_at_ms,
+              approval_ref, equipment_ids_json, candidate_scope_json, content_digest
+         FROM business_count_mapping
+        WHERE status = 'APPROVED'
+        ORDER BY mapping_id ASC, version ASC`,
+    )
+    const mappings = mappingRows
+      .filter((row) => {
+        const scope = String(row.equipment_ids_json ?? '[]')
+        try {
+          const parsed = JSON.parse(scope) as unknown
+          return Array.isArray(parsed) && parsed.map(String).includes(equipmentId)
+        } catch {
+          return false
+        }
+      })
+      .map((row) => ({
+        mappingId: String(row.mapping_id),
+        version: String(row.version),
+        quantityPerCandidate: Number(row.quantity_per_candidate),
+        unit: String(row.unit),
+        countSlotId: String(row.count_slot_id),
+        approvedBy: row.approved_by === null ? null : String(row.approved_by),
+        approvedAtMs: row.approved_at_ms === null ? null : Number(row.approved_at_ms),
+        approvalRef: String(row.approval_ref),
+        contentDigest: String(row.content_digest),
+      }))
+
+    sendOk(
+      res,
+      200,
+      { capability: 'business.cycle.candidates', equipmentId, window: windowParsed.value, candidates, mappings, rejected },
+      { count: candidates.length, mappingCount: mappings.length },
+    )
+    return true
+  }
+
   if (path === `${PREFIX}/cycle-confirmations` && req.method === 'POST') {
     const token = bearerToken(req)
     if (token === null) {
