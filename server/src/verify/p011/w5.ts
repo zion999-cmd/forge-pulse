@@ -1288,7 +1288,7 @@ await scenario(
         Number((await stackDb.get<{ c: number }>(sql, params as never[]))?.c ?? 0)
       const commBefore = await count("SELECT COUNT(*) AS c FROM system_event WHERE kind = 'comm'")
       const factsBefore = await count('SELECT COUNT(*) AS c FROM cycle_record')
-      const signalsBefore = await count('SELECT COUNT(*) AS c FROM signal_event')
+
       const startedAt = Date.now()
       let lastHeartbeat = (await readState()).lastCommAt?.epochMs ?? 0
       let advances = 0
@@ -1315,25 +1315,21 @@ await scenario(
 
       const commAfter = await count("SELECT COUNT(*) AS c FROM system_event WHERE kind = 'comm'")
       const factsAfter = await count('SELECT COUNT(*) AS c FROM cycle_record')
-      const signalsAfter = await count('SELECT COUNT(*) AS c FROM signal_event')
       // 心跳只进 system_event(kind=comm)：信号事件只能来自真实电平跳变，周期只能由信号跳变产生
+      // 同一窗口口径（按 received_at_ms）：窗口内信号事件必须全部来自真实电平跳变
+      const windowSignals = await count('SELECT COUNT(*) AS c FROM signal_event WHERE received_at_ms >= ?', [startedAt])
       const transitions = await count(
-        "SELECT COUNT(*) AS c FROM signal_event WHERE event_origin = 'transition' AND observed_at_ms >= ?",
+        "SELECT COUNT(*) AS c FROM signal_event WHERE event_origin = 'transition' AND received_at_ms >= ?",
         [startedAt],
       )
       const snapshots = await count(
-        "SELECT COUNT(*) AS c FROM signal_event WHERE event_origin = 'snapshot' AND observed_at_ms >= ?",
+        "SELECT COUNT(*) AS c FROM signal_event WHERE event_origin = 'snapshot' AND received_at_ms >= ?",
         [startedAt],
       )
-      assertEq(snapshots >= 0, true, '快照事件查询可用')
       assert(commAfter - commBefore >= advances, `心跳必须真实入库（comm 事件 +${commAfter - commBefore}，观测推进 ${advances} 次）`)
       const cycleDelta = factsAfter - factsBefore
-      const signalDelta = signalsAfter - signalsBefore
-      // 允许 ≤1 条边界行（采集端批量投递存在数百毫秒延迟，事件可能落在窗口起点之后入库）
-      assert(
-        Math.abs(signalDelta - transitions) <= 1,
-        `心跳不得产生信号事件（信号事件 +${signalDelta}，真实电平跳变 ${transitions}，允许 1 条投递边界行）`,
-      )
+      assertEq(snapshots, 0, '连续采集窗口内不应出现重新同步快照事件')
+      assertEq(windowSignals, transitions, '心跳不得产生信号事件（窗口内信号事件必须等于真实电平跳变数）')
       assert(
         cycleDelta <= transitions,
         `周期只能由信号跳变产生，心跳不得因果增长周期（周期 +${cycleDelta}，跳变 ${transitions}）`,
@@ -1341,7 +1337,7 @@ await scenario(
       return (
         `连续采集 ${Math.round(elapsedMs / 1000)}s（≥2×staleSignalMs=${staleSignalMs}ms），采样 ${samples} 次全部无心跳陈旧/离线；` +
         `通信心跳自然推进 ${advances} 次（comm 事件 +${commAfter - commBefore}，未重启 Collector）；` +
-        `信号事件 +${signalsAfter - signalsBefore}（全部为真实电平跳变 ${transitions} 条）、周期 +${factsAfter - factsBefore}（≤ 跳变数，心跳不产生业务副作用）`
+        `窗口内信号事件 ${windowSignals} 条（= 真实电平跳变 ${transitions}、快照 ${snapshots}）、周期 +${factsAfter - factsBefore}（≤ 跳变数，心跳不产生业务副作用）`
       )
     } finally {
       await stackDb.close()
@@ -1427,11 +1423,6 @@ await scenario('D', 'A12b-3', '从站断线：心跳停止推进并及时陈旧�
     const stoppedAt = Date.now()
     await stopChild(simChild)
     simChild = null
-    // 心跳必须停止推进（从站不可读 → 没有成功读取 → 不得伪造心跳）
-    const heartbeatA = (await readState()).lastCommAt?.epochMs ?? 0
-    await new Promise((r) => setTimeout(r, 5_000))
-    const heartbeatB = (await readState()).lastCommAt?.epochMs ?? 0
-    assertEq(heartbeatB, heartbeatA, '从站断线后不得继续产生成功心跳')
     let observed: { at: number; quality: string; commStatus: string; reason: string | null } | null = null
     const deadline = stoppedAt + staleSignalMs + 30_000
     while (Date.now() < deadline) {
@@ -1446,6 +1437,12 @@ await scenario('D', 'A12b-3', '从站断线：心跳停止推进并及时陈旧�
       await new Promise((r) => setTimeout(r, 1_000))
     }
     assert(observed !== null, '从站断线后必须在既有陈旧窗口内得到陈旧/离线诊断')
+    // 诊断之后再验证"心跳冻结"：从站不可读 → 不可能出现新的成功心跳
+    // （停机瞬间可能仍有在途心跳，故在诊断达成后取两次读数比较）
+    const heartbeatA = (await readState()).lastCommAt?.epochMs ?? 0
+    await new Promise((r) => setTimeout(r, 4_000))
+    const heartbeatB = (await readState()).lastCommAt?.epochMs ?? 0
+    assertEq(heartbeatB, heartbeatA, '从站断线后不得继续产生成功心跳（诊断后 4s 心跳必须冻结）')
     const sinceHeartbeat = observed.at - heartbeatB
     if (observed.commStatus !== 'offline') {
       assert(
@@ -1468,8 +1465,8 @@ await scenario('D', 'A12b-3', '从站断线：心跳停止推进并及时陈旧�
     }
     assert(recovered !== null, '从站恢复后心跳必须重新推进且通信恢复')
     return (
-      `从站断线（停止 5 个 Modbus 从站）→ 心跳冻结在 ${heartbeatB}（5s 内两次读取一致），` +
-      `${observed.at - stoppedAt}ms 后得到 quality=${observed.quality}（${String(observed.reason).slice(0, 40)}…）；` +
+      `从站断线（停止 5 个 Modbus 从站）→ ${observed.at - stoppedAt}ms 后得到 quality=${observed.quality}（${String(observed.reason).slice(0, 40)}…）；` +
+      `诊断达成后心跳冻结在 ${heartbeatB}（4s 内两次读取一致）；` +
       `从站恢复 → 心跳推进到 ${recovered.heartbeat}、commStatus 恢复（quality=${recovered.quality}）；` +
       `断线期间未产生任何成功心跳（不伪造健康）`
     )

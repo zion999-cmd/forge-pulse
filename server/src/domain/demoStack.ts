@@ -78,7 +78,8 @@ async function waitHttp(url: string, timeoutMs: number): Promise<number | null> 
   const startedAt = Date.now()
   while (Date.now() - startedAt <= timeoutMs) {
     try {
-      const response = await fetch(url)
+      // 单次探测必须带超时：端口被"能连但不回 HTTP"的进程占用时不得永久挂起（R03 修复）
+      const response = await fetch(url, { signal: AbortSignal.timeout(1_500) })
       if (response.ok) return response.status
       await new Promise((r) => setTimeout(r, 100))
     } catch {
@@ -138,10 +139,13 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
   writeFileSync(derivedCollectorPath, JSON.stringify(collectorTemplate, null, 2), 'utf8')
 
   const start = (component: DemoComponent, args: string[], env: Record<string, string>): ChildProcess => {
+    // detached：让每个子进程自成一个进程组，退出时按**进程组**结束，
+    // 避免 `npx → tsx → node` 链条只杀掉最外层而残留子进程占用端口（R03 修复）。
     const child = spawn('npx', ['tsx', ...args], {
       cwd: root,
       env: { ...process.env, ...env },
       stdio: ['ignore', 'pipe', 'pipe'],
+      detached: true,
     })
     children.push({ component, child })
     child.stdout?.on('data', (chunk: Buffer) => push(component, String(chunk)))
@@ -166,14 +170,26 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
     return lines.slice(-limit).join(' | ') || '(无输出)'
   }
 
+  /** 结束整个子进程组（npx → tsx → node），并保证信号无法忽略时会升级为 SIGKILL */
+  const killGroup = (child: ChildProcess, signal: NodeJS.Signals): void => {
+    const pid = child.pid
+    if (pid == null) return
+    try {
+      process.kill(-pid, signal)
+    } catch {
+      try {
+        child.kill(signal)
+      } catch {
+        // 已经退出
+      }
+    }
+  }
+
   const stopAll = async () => {
-    for (const entry of children.reverse()) {
-      entry.child.kill('SIGTERM')
-    }
-    await sleep(150)
-    for (const entry of children) {
-      if (!entry.child.killed) entry.child.kill('SIGKILL')
-    }
+    for (const entry of [...children].reverse()) killGroup(entry.child, 'SIGTERM')
+    await sleep(300)
+    for (const entry of children) killGroup(entry.child, 'SIGKILL')
+    await sleep(120)
   }
 
   try {
@@ -209,16 +225,22 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
 
     // ④ Dashboard（可选；不启动则明确说明，不启用 mock 回退）
     if (options.withUi !== false) {
-      const vite = spawn('npm', ['run', 'dev', '--', '--port', '5173', '--strictPort'], {
+      // R03：显式绑定 127.0.0.1——默认 `--host` 只监听 localhost(::1)，会让 127.0.0.1 探活失败、
+      // 用户明明看到 Vite 已 ready 却被告知"Dashboard 未监听"。
+      const vite = spawn('npm', ['run', 'dev', '--', '--host', '127.0.0.1', '--port', '5173', '--strictPort'], {
         cwd: root,
         env: { ...process.env, VITE_DATA_SOURCE: 'live', VITE_API_BASE: `http://127.0.0.1:${apiPort}` },
         stdio: ['ignore', 'pipe', 'pipe'],
+        detached: true,
       })
       children.push({ component: 'ui', child: vite })
       vite.stdout?.on('data', (chunk: Buffer) => push('ui', String(chunk)))
       vite.stderr?.on('data', (chunk: Buffer) => push('ui', String(chunk)))
-      const uiOk = await waitTcp(5173, '127.0.0.1', readyTimeoutMs)
-      if (!uiOk) throw new DemoStartupError('ui', `Dashboard 未在 ${readyTimeoutMs}ms 内监听 5173；最后输出：${tail('ui')}`)
+      // 就绪判据用真实 HTTP（不是固定 sleep，也不只看"端口可连"）
+      const uiStatus = await waitHttp('http://127.0.0.1:5173/', readyTimeoutMs)
+      if (uiStatus === null) {
+        throw new DemoStartupError('ui', `Dashboard 未在 ${readyTimeoutMs}ms 内就绪（http://127.0.0.1:5173/）；最后输出：${tail('ui')}`)
+      }
     }
 
     // ⑤ 采集就绪判据：**每台设备都有真实事件落库**（不用固定 sleep，也不靠"看起来在线"）

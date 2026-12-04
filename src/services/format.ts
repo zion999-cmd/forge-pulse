@@ -46,7 +46,9 @@ export function formatSeconds(ms: number | null | undefined): string {
 }
 
 export function formatClockSpan(ms: number): string {
-  const total = Math.max(0, Math.round(ms / 1000))
+  // 非有限值（NaN/Infinity/缺字段）按 0 处理：避免把 NaN 渲染成 React children（R03 修复）
+  const safe = Number.isFinite(ms) ? ms : 0
+  const total = Math.max(0, Math.round(safe / 1000))
   const h = Math.floor(total / 3600)
   const m = Math.floor((total % 3600) / 60)
   const s = total % 60

@@ -15,7 +15,28 @@ const headless = args.includes('--headless')
 const apiPortArg = args.indexOf('--api-port')
 const apiPort = apiPortArg >= 0 ? Number(args[apiPortArg + 1]) : Number(process.env.PORT ?? 8090)
 
-const { startDemoStack, DemoStartupError } = await import('../server/src/domain/demoStack.ts')
+/**
+ * 入口守卫（P011 / R03）
+ *
+ * `demoStack.ts` 使用 TypeScript 参数属性等非 strip-only 语法，Node 22 内置的
+ * TypeScript "type stripping" 加载器**无法**执行它（ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX）。
+ * 正式入口是 `npm run demo`（= `tsx scripts/demo.mjs`）；这里对"直接用 node 运行"
+ * 给出明确指引，而不是抛一段难以理解的加载器堆栈。
+ */
+let demoModule
+try {
+  demoModule = await import('../server/src/domain/demoStack.ts')
+} catch (err) {
+  if (err?.code === 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX') {
+    console.error(
+      '[demo] 当前 Node 的 TypeScript 类型擦除模式无法加载 server/src/domain/demoStack.ts。\n' +
+        `[demo] 请使用正式入口：npm run demo（等价于 npx tsx scripts/demo.mjs）；当前 node ${process.version}。`,
+    )
+    process.exit(2)
+  }
+  throw err
+}
+const { startDemoStack, DemoStartupError } = demoModule
 
 const root = resolve(import.meta.dirname, '..')
 let stack = null

@@ -389,6 +389,7 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
         port: dto.modbus.port,
         unitId: dto.modbus.unitId,
         pollIntervalMs: dto.modbus.pollIntervalMs,
+        timeoutMs: dto.modbus.timeoutMs,
       },
       rule: toRuleConfig(dto),
       points: dto.points.map((point) => toPointConfig(point)),
@@ -528,14 +529,21 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
       cycles,
       anomalies: [],
       timeline: [],
+      // R03：必须产出真正的 `DailyStats` 契约（此前误用 cycleCount/anomalyCount/averageCycleMs，
+      // 又被 `as unknown as EquipmentRuntime` 掩盖，导致总览页把 undefined 渲染成 NaN）。
       stats: {
         windowStart: Date.now() - 24 * 3_600_000,
         windowEnd: Date.now(),
-        cycleCount: cycles.length,
-        anomalyCount: 0,
-        averageCycleMs: cycles.length === 0 ? null : cycles.reduce((sum, cycle) => sum + cycle.totalMs, 0) / cycles.length,
+        signalEvents: this.events.filter((ev) => ev.equipmentId === config.id && ev.kind === 'signal').length,
+        cycles: cycles.length,
+        anomalies: 0,
+        metricAvg: cycles.length === 0 ? null : cycles.reduce((sum, cycle) => sum + cycle.totalMs, 0) / cycles.length,
+        metricMin: cycles.length === 0 ? null : Math.min(...cycles.map((cycle) => cycle.totalMs)),
+        metricMax: cycles.length === 0 ? null : Math.max(...cycles.map((cycle) => cycle.totalMs)),
+        // 演示口径活动占比不适用于正式数据源 → 明确为 null（页面显示 --，不编造）
+        activityRatioDemo: null,
       },
       trend: [],
-    } as unknown as EquipmentRuntime
+    }
   }
 }

@@ -11,10 +11,12 @@ import { Chart } from '../../charts/Chart'
 import { activityRatioOption, eventsTrendOption } from '../../charts/options'
 import { TimelineList } from '../../components/equipment'
 import { formatClockSpan, formatDuration, formatPercent, formatTime } from '../../services/format'
+import { useProviderKind } from '../../app/store'
 import type { TimelineEntry } from '../../models/types'
 
 export function OverviewPage() {
   const snapshot = useSnapshot()
+  const providerKind = useProviderKind()
   const equipmentIds = snapshot.equipment.map((entry) => entry.config.id)
   const [runtime, setRuntime] = useState<Awaited<ReturnType<typeof getConfigRuntime>>['data'] extends infer T ? (T extends { runtime: infer R } ? R : null) : null>(null)
   useEffect(() => {
@@ -76,8 +78,10 @@ export function OverviewPage() {
       />
 
       <DemoHint>
-        本页面展示的是 Mock Provider 生成的模拟数据：压力机通过两个观测点（开始下压 / 到底-回位）识别动作，
-        对焊机以焊弧检测有效区间计算焊接时长。未接入真实 PLC，运行率类指标仅按演示口径计算并已标注。
+        {providerKind === 'live'
+          ? '本页面数据来自正式后端 API（Collector → 事件账本 → 派生），设备输入为软件模拟从站、协议为真实 Modbus TCP；未经现场验证，事件实际来源未持久化（UNKNOWN）。'
+          : '本页面展示的是 Mock Provider 生成的模拟数据：压力机通过两个观测点（开始下压 / 到底-回位）识别动作，对焊机以焊弧检测有效区间计算焊接时长。'}
+        压力机通过两个观测点识别动作、对焊机以焊弧有效区间计算焊接时长；运行率类指标按当前口径计算并已标注来源。
       </DemoHint>
 
       <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
@@ -121,10 +125,10 @@ export function OverviewPage() {
           icon={<Icon name="shield" size={14} />}
         />
         <Kpi
-          label="演示运行时长"
-          value={formatClockSpan(now - snapshot.demo.startedAt)}
+          label="页面会话时长"
+          value={formatClockSpan(now - (snapshot.demo.startedAt ?? now))}
           tone="muted"
-          hint="模拟时钟，非真实生产时间"
+          hint="页面会话时钟，非生产时间"
           icon={<Icon name="clock" size={14} />}
         />
       </div>

@@ -1,17 +1,39 @@
 # 宇翔设备运行阶段数据采集系统 · Dashboard
 
-> 任务编号：**YUXIANG-DASHBOARD-P001** · 阶段：工厂演示 / 前端 + 模拟数据适配层
-> 当前版本**未接入真实 PLC、Modbus 采集模块或数据库**，所有数值均由本地 Mock Provider 生成，界面已统一标注“演示模式 / 模拟数据”。
+> 任务编号：**YUXIANG-DASHBOARD-P001** · 当前阶段：**P011 软件全链路（真实 Modbus TCP 协议 + 正式后端 + Live Provider）**
+> 采集协议为**真实 Modbus TCP**，输入为**软件模拟从站**；数据经正式 Collector → Ingest → 事件账本 → 派生 → 业务 API → Dashboard。
+> 指标尚未经现场验证（界面固定标注「模拟数据 · 真实 Modbus TCP 协议 · 未经现场验证 · 事件实际来源：UNKNOWN」）。
 
-## 1. 快速开始
+## 1. 快速开始（一条命令起完整演示）
+
+**环境要求：Node.js ≥ 20；本仓库演示与验证在 Node.js `v22.23.2` 上执行。**（`npm ci` 会按 `package-lock.json` 安装锁定版本）
 
 ```bash
-# 环境：Node.js >= 20（开发验证使用 Node 22）
-npm install
-npm run dev          # http://localhost:5173
+npm ci
+npm run demo          # 模拟从站 → Collector → API → Dashboard（一条命令）
+# 就绪后打开：http://127.0.0.1:5173
+```
 
+`npm run demo` 会启动并串联四个组件（**仅编排既有程序，无 Mock 回退**）：
+
+| 组件 | 说明 | 默认地址 |
+| --- | --- | --- |
+| `sim` | 软件 Modbus TCP 从站（4 台默认设备） | `127.0.0.1:15021-15024` |
+| `api` | 正式后端（事件账本 + 派生 + 业务 API） | `http://127.0.0.1:8090/api/v1/health` |
+| `collector` | 正式采集端（真实 Modbus TCP 轮询 → HTTP ingest，含周期心跳） | — |
+| `ui` | Dashboard（Vite，`VITE_DATA_SOURCE=live`） | `http://127.0.0.1:5173` |
+
+- 启动失败会打印**具体组件 + 错误**并以非零码退出，**不会**自动退回浏览器 Mock；
+- `Ctrl+C` 结束时会按进程组清理全部子进程并释放端口；
+- 可选参数：`npm run demo -- --headless`（不启动 Dashboard）、`-- --api-port 8091`、`DEMO_VERBOSE=1`（打印子进程日志）。
+
+其它常用命令：
+
+```bash
+npm run dev          # 仅前端（默认 Mock 数据源，用于纯 UI 调试）
 npm run build        # 生产构建（tsc -b + vite build）
 npm run preview      # 预览生产构建 http://localhost:4173
+npm run verify:p011.demo   # 启动回归：正式 npm run demo 入口 + 真实 Chromium 页面核查（见 §6）
 ```
 
 验收脚本（需先启动 dev server，默认 http://localhost:5173）：
@@ -23,7 +45,7 @@ npm run preview        # 另开终端：http://localhost:4173
 npm run smoke:prod     # 对生产构建做页面冒烟 + 截图
 ```
 
-数据源通过 `VITE_DATA_SOURCE=mock|live` 切换（见 `.env.example`）。
+数据源通过 `VITE_DATA_SOURCE=mock|live` 切换（见 `.env.example`）：`live`（默认，正式 API；`demo` 即此模式）与 `mock`（仅纯 UI 调试，页面会明确标注「Mock 演示（非产品运行）」）——**live 失败时不会回退 mock**，页面显示"正式数据源离线…页面不显示 Mock 数据"。
 
 - `npm run acceptance` 读取 dev 模式下暴露的只读测试桥（`window.__OEE__`），用于校验统一数据源与页面数值一致；
   会重写 `docs/acceptance-report.md` 与 `docs/screenshots/01–07*.png`（含执行时间，故每次运行都会产生差异，属正常）。
@@ -128,7 +150,8 @@ src/
     query.ts               #   事件 / 周期过滤（Provider 与页面共用）
   providers/               # 数据访问层
     EquipmentDataProvider.ts   # 统一数据契约
-    MockEquipmentProvider.ts   # 模拟数据源实现 + 演示控制 API
+    LiveEquipmentProvider.ts   # 正式 API 数据源（默认；SSE 实时通道 + 有界重连，无 mock 回退）
+    MockEquipmentProvider.ts   # 模拟数据源（仅纯 UI 调试）+ 演示控制 API
     index.ts                   # 数据源工厂（唯一替换点）
   mock/                    # 模拟数据定义
     equipmentConfig.ts     #   四台设备 / 点位 / Modbus / 规则 / 时序参数
@@ -199,7 +222,12 @@ scripts/
 
 ## 6. 验收结论
 
-最近一次自动验收：**77 / 77 通过**，详见 [`docs/acceptance-report.md`](docs/acceptance-report.md)。
+**P011 演示启动回归（正式入口 + 真实浏览器）：`npm run verify:p011.demo` → 6/6 PASS**，详见
+[`docs/p011-demo-verification.md`](docs/p011-demo-verification.md)（Node.js `v22.23.2`、Chromium 151）：
+`npm run demo` 一键启动、真实采集流动、Dashboard 六页面渲染、停 API 后"不显示 Mock"、`Ctrl+C` 端口全部释放、
+端口占用时非零退出并点名组件。P011 软件全链路验收（A01–A12）见 `docs/p011-w5-verification.md`。
+
+前端交互自动验收：**77 / 77 通过**，详见 [`docs/acceptance-report.md`](docs/acceptance-report.md)。
 
 覆盖：五页面可打开、设备与点位配置、DI 状态与边沿、实时事件驱动更新、焊弧时长计算、周期一致性、通信中断不等同待机、待机场景、异常注入、历史筛选、CSV 内容逐行校验、点位新增/重命名/隔离/恢复、四种分辨率无横向溢出、控制台零错误。生产构建 `npm run build` 通过，`vite preview` 冒烟通过。
 
@@ -215,6 +243,7 @@ scripts/
 | `docs/screenshots/06-diagnostics.png` | 采集诊断与点位配置 |
 | `docs/screenshots/07-demo-console.png` | 演示控制台 |
 | `docs/screenshots/prod-*.png` | 生产构建（vite preview）截图 |
+| `docs/screenshots/p011-demo-01..07-*.png` | **`npm run demo`（正式 Live 数据源）真实浏览器截图**：总览（含 OEE 面板）/压力机/对焊机/历史/采集诊断/配置工作台/停 API 后的离线提示 |
 
 ## 8. 后端服务（P002）
 
@@ -284,16 +313,21 @@ Modbus TCP 模拟从站(7 DI)  →  采集端(轮询/去抖/队列)  →  POST /
 | 文件 | 内容 |
 | --- | --- |
 | [`docs/status.md`](docs/status.md) | 当前阶段、可运行状态、已知限制与待决策事项 |
+| [`docs/p011-demo-verification.md`](docs/p011-demo-verification.md) | `npm run demo` 启动回归证据（Node 22 + 真实 Chromium + 截图） |
 | [`docs/proposals/`](docs/proposals/) | P000 工程基线、P001 Dashboard 追溯归档、P002 后端架构提案（提案原文） |
 | [`docs/handoffs/`](docs/handoffs/) | 各阶段执行证据与交接（含真实 commit、环境实测、逐条验收对照） |
 
 ## 11. 已知限制 / 后续工作
 
-1. 未接入真实 Modbus TCP 采集模块；`MockEquipmentProvider` 为唯一数据源实现。
-2. 运行率类指标仅按演示口径展示（活动时长 / 观测窗口），不作为标准 OEE；未采集产量、合格率相关数据，故不展示。
-3. 演示配置（新增点位、重命名）仅存于内存，刷新即恢复默认，不会写入设备。
-4. 历史数据仅覆盖演示启动前 60 分钟（模拟时间轴），非真实生产日期。
-5. 接入真实采集服务需替换 Provider 并补充采集端，接口契约见 [`docs/modbus-integration.md`](docs/modbus-integration.md) 与 [`docs/architecture/api-contract.md`](docs/architecture/api-contract.md)。
+1. **协议真实、输入模拟**：Modbus TCP 由软件从站提供（`npm run demo`），未接入现场 PLC/传感器；现场验证状态 `fieldVerified=false`。
+2. **OEE 需要业务凭据**：OEE 面板调用正式评价 API（`fact.read` + 设备 scope），未配置 Token 时如实显示"缺少业务凭据"；
+   演示库无生产计划/质量/班次事实时显示 `INSUFFICIENT_DATA`（不填造指标）。
+3. **事件趋势图为空**：Live Provider 未做趋势分桶（`trend: []`），总览"采集事件趋势"在 live 模式下暂无曲线；派生数值（周期/事件/质量）均为正式 API 结果。
+4. **活动时长占比不适用正式源**：`activityRatioDemo` 在 live 模式为 `null`，页面显示 `--`（不编造演示口径指标）。
+5. 演示配置（新增点位、重命名）**仅前端内存**，刷新即恢复默认，不会写入设备配置；正式配置变更走 `/config` 工作台（草稿→审批→发布）。
+6. 事件实际来源尚未持久化（`UNKNOWN`），历史事件无法回溯"当时是模拟还是现场"；已在界面固定标注。
+7. 第三方设备（如清洗槽）可经纯配置接入采集与通用工艺内核，但**正式自动执行与 Dashboard 周期展示未接入**（DEFERRED）。
+8. Collector 配置变更需人工重启（无自动热更新编排）；详见 [`docs/status.md`](docs/status.md) 的残留风险。
 6. 后端已具备契约、持久化、查询与 Modbus 采集（对模拟从站）；**PostgreSQL 生产驱动尚未实现**（P005）。
 7. 后端 API 无认证，仅监听 `127.0.0.1`；生产前需网关鉴权（P005/P007）。
 8. 跨通信缺口的周期会被降级为 `incomplete/bad`（`CYCLE_SPANS_GAP`），缺口期间的动作为不可观测、不做推断。
