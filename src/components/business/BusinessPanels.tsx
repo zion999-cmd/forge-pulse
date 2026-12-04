@@ -710,6 +710,9 @@ const PREP_TEMPLATES: Record<string, string> = {
   'production.context': JSON.stringify({ workOrderId: 'WO-EXAMPLE', productId: 'press01', plannedQuantity: 1200 }, null, 1),
   'quality.count': JSON.stringify({ good: 1150, scrap: 30, rework: 20, total: 1200 }, null, 1),
   'downtime.reason': JSON.stringify({ reasonCode: 'TOOL_CHANGE', label: '换模' }, null, 1),
+  // P012/W1-R03：Run Time 可验证需要 operating.state 事实覆盖（P010 正式口径），
+  // 不能用"在线/心跳/信号事件"推断；状态与生效区间由人工录入并需独立确认。
+  'operating.state': JSON.stringify({ state: 'RUNNING', evidence: 'machine-on' }, null, 1),
 }
 
 export function ProductionPrepPanel({ equipmentId }: { equipmentId: string }) {
@@ -800,6 +803,7 @@ export function ProductionPrepPanel({ equipmentId }: { equipmentId: string }) {
             <option value="ideal.cycle">ideal.cycle（理想节拍）</option>
             <option value="production.context">production.context（生产上下文/工单）</option>
             <option value="quality.count">quality.count（质量计数）</option>
+            <option value="operating.state">operating.state（运行状态：RUNNING/IDLE/STOPPED/FAULT）</option>
             <option value="downtime.reason">downtime.reason（停机原因）</option>
           </select>
         </label>

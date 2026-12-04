@@ -207,14 +207,26 @@ export class ConfigWorkbenchService {
     // ④ 可选 P007 工艺 Profile 静态校验
     if (input.processProfile) {
       try {
+        // P012/W1-R03：校验必须使用**绑定声明/调用方声明的设备**，不能硬编码占位设备
+        // （此前用 'w1-validate' 会让所有真实绑定被判为"缺失绑定"，属校验装配缺陷）。
+        const declaredEquipmentId =
+          (typeof (input.processProfile as { equipmentId?: unknown }).equipmentId === 'string'
+            ? String((input.processProfile as { equipmentId?: string }).equipmentId)
+            : undefined) ??
+          (Array.isArray(input.processProfile.roleBindings)
+            ? (input.processProfile.roleBindings as { equipmentId?: string }[]).map((b) => b?.equipmentId).find((id) => typeof id === 'string')
+            : undefined) ??
+          'w1-validate'
         const result = compileProcessProfile(
           input.processProfile.profile as never,
           (input.processProfile.roleBindings ?? []) as never,
           (input.processProfile.signalCapabilities ?? []) as never,
           (input.processProfile.effectiveTimeline ?? []) as never,
           {
-            digest: (bytes: Uint8Array) => createHashRef().update(Buffer.from(bytes)).digest('hex'),
-            equipmentId: 'w1-validate',
+            // P012/W1-R03：compileProcessProfile 期望 DigestProvider.sha256Hex（契约形状），
+            // 此前传入 {update().digest()} 会在编译期抛 `options.digest.sha256Hex is not a function`。
+            digest: { sha256Hex: (bytes: Uint8Array) => createHashRef().update(Buffer.from(bytes)).digest('hex') },
+            equipmentId: declaredEquipmentId,
           } as never,
         ) as { ok: boolean; issues?: readonly { code: string; severity: string; message: string; path?: string }[]; plan?: unknown }
         if (!result.ok || result.plan === undefined || result.plan === null) {

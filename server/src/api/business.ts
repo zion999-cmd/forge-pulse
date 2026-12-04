@@ -967,9 +967,24 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       sendError(res, 404, 'not_found', `配置版本 ${configVersionId} 不存在`)
       return true
     }
-    if (version.status !== 'approved' && version.status !== 'active') {
-      sendError(res, 400, 'invalid_argument', `只有 approved/active 版本可以发布工艺快照（当前 ${version.status}）`, {
-        businessCode: 'PROCESS_SNAPSHOT_VERSION_NOT_ELIGIBLE',
+    // P012/W1-R03：只有**当前 active 且运行态确认为该版本**才允许发布"当前可执行快照"。
+    // 已批准但未生效（approved / 未来计划）不得提前成为可执行快照。
+    if (version.status !== 'active') {
+      sendError(res, 400, 'invalid_argument', `只有当前生效（active）版本可以发布可执行工艺快照（当前 ${version.status}）；已批准/未来计划不得提前发布`, {
+        businessCode: 'PROCESS_SNAPSHOT_VERSION_NOT_ACTIVE',
+      })
+      return true
+    }
+    const runtimeView = handlers.configRuntime.describe()
+    if (runtimeView.configVersionId !== configVersionId) {
+      sendError(res, 409, 'business_conflict', `运行态尚未切换到该版本（运行 ${String(runtimeView.configVersionId ?? '(无)')}）`, {
+        businessCode: 'PROCESS_SNAPSHOT_RUNTIME_MISMATCH',
+      })
+      return true
+    }
+    if (runtimeView.failure !== null && runtimeView.failure !== undefined) {
+      sendError(res, 409, 'business_conflict', `运行态存在应用失败诊断（${runtimeView.failure.code}），不得发布工艺快照`, {
+        businessCode: 'PROCESS_SNAPSHOT_RUNTIME_FAILED',
       })
       return true
     }
@@ -991,7 +1006,11 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       sendError(res, 401, 'unauthenticated', '认证失败：主体无效或已禁用')
       return true
     }
-    const equipmentIds = (profile.equipmentIds as string[] | undefined) ?? (version.equipmentIds as string[] | undefined) ?? []
+    // 设备集合来自 profile 的绑定声明（每个绑定显式声明 equipmentId），不猜测
+    const bindingEquipmentIds = Array.isArray(profile.roleBindings)
+      ? (profile.roleBindings as { equipmentId?: string }[]).map((b) => b?.equipmentId).filter((id): id is string => typeof id === 'string')
+      : []
+    const equipmentIds = [...new Set(bindingEquipmentIds.length > 0 ? bindingEquipmentIds : ((profile.equipmentIds as string[] | undefined) ?? []))]
     const results: { equipmentId: string; ok: boolean; snapshotId: string; errorCode?: string; message?: string }[] = []
     for (const equipmentId of equipmentIds) {
       const decision = await handlers.identity.authorize(handlers.db, { actor: auth.actor, action: 'policy.publish', equipmentId, at })
@@ -1008,7 +1027,23 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
         profile: (profile.profile ?? profile) as never,
         roleBindings: (profile.roleBindings ?? []) as never,
         signalCapabilities: (profile.signalCapabilities ?? []) as never,
-        policy: (profile.policy ?? { policyVersion: 'process-exec@1', allowedLatenessMs: 0, staleAfterMs: 3_600_000, timestampPolicy: 'raw-observed' }) as never,
+        policy: (profile.policy ??
+          {
+            policyVersion: 'process-exec@1',
+            allowedLatenessMs: 0,
+            staleAfterMs: 3_600_000,
+            timestampPolicy: 'raw-observed',
+            timeQuality: { clockDomain: 'collector-monotonic', calibrated: false, maxErrorMs: null },
+            // 每个逻辑点位的解释策略：由 profile 的 signalCapabilities 显式给出（缺失不猜默认值）
+            points: Object.fromEntries(
+              (Array.isArray(profile.signalCapabilities) ? (profile.signalCapabilities as { pointId?: string; sampleMode?: string }[]) : [])
+                .filter((capability) => typeof capability?.pointId === 'string')
+                .map((capability) => [
+                  String(capability.pointId),
+                  { debounceMs: 0, activeLevel: 1, sampleMode: capability.sampleMode === 'edge-interrupt' ? 'edge-interrupt' : 'polling' },
+                ]),
+            ),
+          }) as never,
         snapshotId,
         publishedAt: at,
       })
@@ -1021,10 +1056,19 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       })
     }
     const allOk = results.length > 0 && results.every((entry) => entry.ok)
+    // 跨设备部分成功必须显式可见：逐设备结果 + allPublished=false，调用方不得当作整体成功
     sendOk(
       res,
       allOk ? 200 : 422,
-      { capability: 'process.snapshot.publish', configVersionId, published: results, allPublished: allOk },
+      {
+        capability: 'process.snapshot.publish',
+        configVersionId,
+        published: results,
+        allPublished: allOk,
+        partial: !allOk && results.some((entry) => entry.ok),
+        effectiveFromMs: Number(version.effectiveFromMs ?? at),
+        effectiveToMs: version.effectiveToMs ?? null,
+      },
       { persisted: allOk },
     )
     return true

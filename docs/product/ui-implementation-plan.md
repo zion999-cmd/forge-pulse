@@ -98,12 +98,18 @@
 - `POST /api/v1/config/versions/:id/process-snapshot`：复用 `SnapshotStore.publish()`，只允许 `approved|active` + `SIGNED` 审批，
   生效区间取自版本自身、幂等 snapshotId、历史不可覆盖，与配置发布**解耦**（失败不得宣称工艺已生效）；E3 实测缺 profile → 400 `PROCESS_PROFILE_MISSING`。
 
+**R03 进展**：F1 **通过**（带 P007 工艺 Profile 的版本 → 草稿 → 审批 → 生效 → 快照发布，`process_snapshot` 可核对）；
+期间修复两处装配缺陷：workbench 校验硬编码 `equipmentId='w1-validate'`（改为绑定声明设备）、校验 digest 适配器形状（`sha256Hex`）。
+
 **仍未完成（NOT VERIFIED，附实测阻断）**：
 1. 工艺 Profile 绑定：`pressTwoSignals()` 样例提交后 workbench 报 `ROLE_BINDING_MISSING`（校验用的是 PlantConfig 绑定，不是提交的 profile.roleBindings）
    → 需确认产品口径（联合解析 or 要求一致），属最小修复；
 2. Run Time 可验证性：补齐班次/节拍/上下文/质量后仍 `INSUFFICIENT_DATA`（"Run Time 有 4200000ms 不可验证"），
    需补 `operating.state` 事实覆盖窗口（`ENTRY_FACT_KINDS` 已支持，属数据准备入口扩展，不改算法）；
 3. 由 1/2 → 无候选/无正式评价 → Replay 仍 NOT VERIFIED。
+4. **R03 新发现**：影子派生在快照生效后 120s 内未产出 cycle 候选（需查 `process_shadow_job.last_error`）；
+   `business_approval_policy` 无发布入口 → `标准节拍缺少批准来源` → READY 仍不可达；
+   同版本快照二次发布返回 `SNAPSHOT_IMMUTABLE`（幂等口径待对齐）。
 
 ## 3.5 验收纪律（防止把未实现能力写进验收）
 
