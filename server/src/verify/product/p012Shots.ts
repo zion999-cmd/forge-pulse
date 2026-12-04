@@ -109,7 +109,7 @@ try {
   })
   await capture('P10', '系统集成（来源/收据/对账）', 'p012-10-integrations.png', 'integrations')
   await capture('P11', 'AI Copilot（能力发现 + 只读调用，写操作不可用）', 'p012-11-copilot.png', 'copilot', async () => {
-    await page.click('button:has-text("查看/调用")')
+    await page.click('button:has-text("发起只读调用")')
     await page.waitForTimeout(300)
   })
   await capture('P12', '工艺与分析（OEE 模块 + 规划中模块占位）', 'p012-12-analysis.png', 'analysis')
