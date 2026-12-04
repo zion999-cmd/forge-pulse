@@ -345,14 +345,15 @@ export const confirmProductionCount = (
 ) => apiCall<Record<string, unknown>>('/api/v1/business/cycle-confirmations', { method: 'POST', token, body })
 
 export const getOeeLatest = (equipmentId: string, params: { fromMs: number; toMs: number; at: number }, token: string) => {
-  const search = new URLSearchParams({ fromMs: String(params.fromMs), toMs: String(params.toMs), at: String(params.at) })
+  // 服务端 GET 评价接口使用 from/to（半开区间），不是 fromMs/toMs（否则 400）
+  const search = new URLSearchParams({ from: String(params.fromMs), to: String(params.toMs), at: String(params.at) })
   return apiCall<OeeEvaluationDto>(
     `/api/v1/business/equipment/${encodeURIComponent(equipmentId)}/oee-evaluations?${search.toString()}`,
     { token },
   )
 }
 export const getOeeHistory = (equipmentId: string, params: { fromMs: number; toMs: number; at: number }, token: string) => {
-  const search = new URLSearchParams({ fromMs: String(params.fromMs), toMs: String(params.toMs), at: String(params.at) })
+  const search = new URLSearchParams({ from: String(params.fromMs), to: String(params.toMs), at: String(params.at) })
   return apiCall<OeeEvaluationDto>(
     `/api/v1/business/equipment/${encodeURIComponent(equipmentId)}/oee-evaluations/history?${search.toString()}`,
     { token },

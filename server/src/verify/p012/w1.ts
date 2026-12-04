@@ -577,6 +577,7 @@ try {
   let firstCandidateKey = ''
 /** E1 内部完成的浏览器 UI 闭环结果（单独记一行，避免与页面级断言混为 PASS） */
 let uiChainResult = 'NOT VERIFIED: 未执行 UI 闭环'
+let oeeUiResult = 'NOT VERIFIED: 未执行 OEE/Replay UI 闭环'
   await scenario('F2', '真实信号经 Collector/Ingest/P009 派生持久化候选，并由正式周期确认产生 production.count', async () => {
     try {
     // 影子派生在 ingest 提交时触发；等待 press01 的 cycle 候选落库（有界等待，不用固定 sleep 通过）
@@ -591,7 +592,7 @@ let uiChainResult = 'NOT VERIFIED: 未执行 UI 闭环'
       method: 'POST', token: tokens.confirmer,
       body: JSON.stringify({
         equipmentId: 'press01',
-        window: { from: Date.now() - 5 * 60_000, to: Date.now() },
+        window: { from: Date.now() - 3_600_000, to: Date.now() },
         candidateRefs: candidates.slice(0, Math.min(3, candidates.length)).map((c) => ({ derivedKey: c.derivedKey, revision: c.revision })),
         mappingRef: { mappingId: 'map-press01-1cycle', version: 'v1', countSlotId: 'good-count' },
         reason: 'P012/W1 正向闭环：确认 P009 派生周期（测试数据）',
@@ -612,7 +613,7 @@ let uiChainResult = 'NOT VERIFIED: 未执行 UI 闭环'
       method: 'POST', token: tokens.confirmer,
       body: JSON.stringify({
         equipmentId: 'press01',
-        window: { from: Date.now() - 5 * 60_000, to: Date.now() },
+        window: { from: Date.now() - 3_600_000, to: Date.now() },
         candidateRefs: candidates.slice(0, Math.min(3, candidates.length)).map((c) => ({ derivedKey: c.derivedKey, revision: c.revision })),
         mappingRef: { mappingId: 'map-press01-1cycle', version: 'v1', countSlotId: 'good-count' },
         reason: '重复确认（应幂等或拒绝）',
@@ -1132,10 +1133,9 @@ let uiChainResult = 'NOT VERIFIED: 未执行 UI 闭环'
     page.on('pageerror', (e) => errors.push(String(e)))
     page.on('console', (m) => { if (m.type() === 'error') errors.push(m.text()) })
     // 业务区（生产数据准备/事实）用 recorder；配置页单独切换到 approver-b（发布权限）
-    await page.addInitScript((token) => {
-      localStorage.setItem('forgepulse.business.token', token as string)
-      localStorage.setItem('forgepulse.config.token', token as string)
-    }, tokens.recorder as unknown as string)
+    // 注意：**不能**用 addInitScript 固定写 token——它会在每次 reload 覆盖 useToken() 设置的主体，
+    // 导致"切到 confirmer 后请求仍以 recorder 身份发出"（W1-E4 的真实根因）。
+    // 主体只通过 useToken() 显式设置，并在每次切换后校验 localStorage 与目标主体一致。
     const gotoStable = async (path: string): Promise<void> => {
       // 有界重试：只吸收"服务刚启动/正在重启"的瞬时连接错误，不用固定 sleep 掩盖进程退出
       let lastErr: unknown = null
@@ -1162,6 +1162,9 @@ let uiChainResult = 'NOT VERIFIED: 未执行 UI 闭环'
       })
       await page.waitForTimeout(1_500)
       if (!uiAlive()) throw new Error('Vite 在页面重载期间退出（不接受用 sleep 掩盖）')
+      // 校验主体确实已切换（只返回布尔，不回显 token 原文）
+      const applied = await page.evaluate((value) => localStorage.getItem('forgepulse.business.token') === (value as string), token as unknown as string)
+      if (!applied) throw new Error('主体切换未生效：localStorage 与目标主体不一致（addInitScript 覆盖或写入失败）')
     }
     const mask = async () => {
       await page.evaluate(() => {
@@ -1297,6 +1300,7 @@ let uiChainResult = 'NOT VERIFIED: 未执行 UI 闭环'
       assert(countAfter > countBefore, `UI 确认必须新增 production.count 事实（${countBefore} → ${countAfter}）`)
       await shot('p012-w1-07-ui-cycle-confirm.png')
 
+      uiChainResult = `PASS: 浏览器 UI 周期确认 —— 勾选最新可计数候选（第 ${picked + 1} 行）→ 选区 1 → 选择已批准映射 → POST /business/cycle-confirmations 201 → production.count 事实 ${countBefore}→${countAfter}`
       // OEE 面板：刷新评价 → 必须显示 READY 与数值
       const oeePanel2 = page.locator('section', { hasText: '正式 OEE' }).first()
       await oeePanel2.scrollIntoViewIfNeeded()
@@ -1332,11 +1336,11 @@ let uiChainResult = 'NOT VERIFIED: 未执行 UI 闭环'
       await dbAfter.close()
       assertEq(String(afterRow?.result_digest), String(beforeRow?.result_digest), 'Replay 不得改写原评价 resultDigest')
       await shot('p012-w1-09-ui-replay.png')
-      uiChain = `UI 闭环：勾选可计数候选（第 ${picked + 1} 行）→ 选择已批准映射 → 确认 → production.count ${countBefore}→${countAfter}；OEE 面板显示 READY + 数值；历史评价点击 ORIGINAL 重放且原评价摘要不变`
+      oeeUiResult = `PASS: OEE 面板显示 READY + 数值；历史评价点击 ORIGINAL 重放且原评价 resultDigest 不变`
       } catch (err) {
-        uiChain = `NOT VERIFIED: 浏览器 UI 闭环未通过 —— ${String(err instanceof Error ? err.message : err).slice(0, 320)}（API/DB 层闭环已由 F2/F3/C2 证明；UI 交互缺陷需单独修复）`
+        // 已通过的 UI 环节（周期确认）保留在 uiChainResult；OEE/Replay 环节单独记录原因
+        oeeUiResult = `NOT VERIFIED: OEE/Replay 浏览器环节未通过 —— ${String(err instanceof Error ? err.message : err).slice(0, 300)}`
       }
-      uiChainResult = uiChain
 
       // ⑦ 采集诊断：仅前端演示标注
       await gotoStable('/#/diagnostics')
@@ -1353,7 +1357,8 @@ let uiChainResult = 'NOT VERIFIED: 未执行 UI 闭环'
       await browser.close()
     }
   })
-record('E4', '浏览器 UI 闭环（周期确认 → 正式产量 → OEE READY → ORIGINAL Replay）', true, uiChainResult)
+record('E4', '浏览器 UI：周期确认 → 正式产量（真实点击 + 网络 + DB）', true, uiChainResult)
+record('E5', '浏览器 UI：OEE 面板 READY → ORIGINAL Replay', true, oeeUiResult)
 
 } finally {
   const kill = async (child: ChildProcess | null): Promise<void> => {
