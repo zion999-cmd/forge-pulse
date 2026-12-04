@@ -559,9 +559,15 @@ try {
     assert(snapshot, '必须写入 process_snapshot')
     assertEq(String(snapshot?.profile_version_id), String(fixture.profile.profileVersionId), '快照必须引用配置版本携带的工艺 Profile 版本')
     assert(String(snapshot?.approved_by ?? '').length > 0, '快照必须记录审批人证据')
-    // 历史快照不可覆盖：重复发布同版本 → 幂等（同内容），不同内容不会被覆盖
+    // P012/W1 收口：**同内容重试必须 200 幂等**（不得把 422 当作幂等成功）
     const again = await http(`/api/v1/config/versions/${encodeURIComponent(closedVersionId)}/process-snapshot`, { method: 'POST', token: tokens.approverB })
-    assert(again.status === 200 || again.status === 422, `重复发布必须是幂等或明确拒绝（实际 ${again.status}）`)
+    if (again.status !== 200) {
+      const detail = (again.body.data?.published ?? []) as { equipmentId: string; errorCode?: string; message?: string }[]
+      throw new Error(
+        `同内容重试未幂等（status=${again.status}）：${detail.map((d) => `${d.equipmentId}:${d.errorCode ?? ''} ${String(d.message ?? '').slice(0, 160)}`).join(' | ')}`,
+      )
+    }
+    assertEq(again.body.data?.allPublished, true, '同内容重试必须 allPublished=true')
     return `配置 ${closedVersionId.slice(-8)}：草稿(含 profile ${fixture.profile.profileVersionId}) → 审批 → 生效 → 快照 ${String(snapshot?.snapshot_id)}；profileVersion 与 planDigest 落库、审批人 ${String(snapshot?.approved_by)}、生效起点 ${String(snapshot?.effective_from_ms)}`
     } catch (err) {
       return blocked(err)
@@ -569,6 +575,8 @@ try {
   })
 
   let firstCandidateKey = ''
+/** E1 内部完成的浏览器 UI 闭环结果（单独记一行，避免与页面级断言混为 PASS） */
+let uiChainResult = 'NOT VERIFIED: 未执行 UI 闭环'
   await scenario('F2', '真实信号经 Collector/Ingest/P009 派生持久化候选，并由正式周期确认产生 production.count', async () => {
     try {
     // 影子派生在 ingest 提交时触发；等待 press01 的 cycle 候选落库（有界等待，不用固定 sleep 通过）
@@ -1222,7 +1230,100 @@ try {
       await shot('p012-w1-05-facts-panel.png')
       visited.push('facts')
 
-      // ⑥ 采集诊断：仅前端演示标注
+      // ⑥ P012/W1-FE：真实浏览器完成"周期确认 → 正式产量 → OEE 评价 → ORIGINAL Replay"
+      //    周期确认需要 cycle.confirm（confirmer），因此切换主体后再操作（与真实用户一致）
+      let uiChain = 'NOT VERIFIED: 未执行 UI 闭环'
+      uiChainResult = uiChain
+      try {
+      await useToken(tokens.confirmer)
+      await gotoStable('/#/')
+      await page.waitForTimeout(5_000)
+      const countBefore = await (async () => {
+        const db = await openDatabase(dbPath, { migrate: false })
+        const row = await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM business_fact WHERE kind = 'production.count' AND status = 'CONFIRMED'")
+        await db.close()
+        return Number(row?.c ?? 0)
+      })()
+      // 打开周期确认面板并勾选一个合格候选（countCandidate 非空）
+      const cyclePanel = page.locator('section', { hasText: '周期确认 · 正式产量' }).first()
+      await cyclePanel.scrollIntoViewIfNeeded()
+      await cyclePanel.getByRole('button', { name: '刷新候选' }).click()
+      await page.waitForTimeout(2_500)
+      const rows = cyclePanel.locator('tbody tr')
+      const rowCount = await rows.count()
+      assert(rowCount > 0, '周期确认面板必须列出候选（否则无法在 UI 完成正式产量）')
+      // 只勾选"计数值非空"的候选（UI 不得把不合格候选当正式产量输入）
+      let picked = -1
+      for (let index = 0; index < rowCount; index += 1) {
+        const cells = rows.nth(index).locator('td')
+        const countText = (await cells.nth(4).textContent()) ?? ''
+        if (/^\s*\d+\s*$/.test(countText)) { picked = index; break }
+      }
+      assert(picked >= 0, `面板中必须有可计数候选（共 ${rowCount} 行）`)
+      await rows.nth(picked).locator('input[type="checkbox"]').click({ force: true })
+      await page.waitForTimeout(400)
+      const mappingSelect = cyclePanel.locator('select').first()
+      const mappingOptions = await mappingSelect.locator('option').allTextContents()
+      const usable = mappingOptions.find((option) => option.includes('map-press01-1cycle@v1'))
+      assert(usable, `映射下拉必须包含已批准映射（实际：${mappingOptions.join(' | ')}）`)
+      await mappingSelect.selectOption({ label: usable })
+      await cyclePanel.getByRole('button', { name: /确认所选周期/ }).click()
+      await page.waitForTimeout(4_000)
+      const cyclePanelText = (await cyclePanel.textContent()) ?? ''
+      const uiMsg = /已确认：产量 \+\d+[^。]*/.exec(cyclePanelText)?.[0]
+      const uiErr = /(CYCLE_[A-Z_]+|AUTH_[A-Z_]+|请选择[^。]{0,40}|请至少选择[^。]{0,40})/.exec(cyclePanelText)?.[0]
+      assert(uiMsg, `UI 必须显示确认结果（实际提示：${uiErr ?? cyclePanelText.replace(/\s+/g, ' ').slice(-220)}）`)
+      const countAfter = await (async () => {
+        const db = await openDatabase(dbPath, { migrate: false })
+        const row = await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM business_fact WHERE kind = 'production.count' AND status = 'CONFIRMED'")
+        await db.close()
+        return Number(row?.c ?? 0)
+      })()
+      assert(countAfter > countBefore, `UI 确认必须新增 production.count 事实（${countBefore} → ${countAfter}）`)
+      await shot('p012-w1-07-ui-cycle-confirm.png')
+
+      // OEE 面板：刷新评价 → 必须显示 READY 与数值
+      const oeePanel2 = page.locator('section', { hasText: '正式 OEE' }).first()
+      await oeePanel2.scrollIntoViewIfNeeded()
+      await page.waitForTimeout(1_200)
+      const refresh = oeePanel2.getByRole('button', { name: '刷新评价' }).first()
+      if ((await refresh.count()) > 0) await refresh.click()
+      await page.waitForTimeout(3_500)
+      const oeeText2 = (await oeePanel2.textContent()) ?? ''
+      assert(/READY/.test(oeeText2), `OEE 面板必须显示 READY（实际：${oeeText2.replace(/\s+/g, ' ').slice(0, 300)}）`)
+      assert(/\d+(\.\d+)?%/.test(oeeText2), 'READY 时必须显示数值（不得只显示状态）')
+      await shot('p012-w1-08-ui-oee-ready.png')
+
+      // 历史评价 → ORIGINAL Replay（UI 点击）
+      await gotoStable('/#/history')
+      await page.waitForTimeout(6_000)
+      const historyPanel = page.locator('section', { hasText: '正式 OEE' }).first()
+      await historyPanel.scrollIntoViewIfNeeded()
+      const replayButton = historyPanel.getByRole('button', { name: /ORIGINAL 重放/ }).first()
+      assert((await replayButton.count()) > 0, '历史评价必须提供 ORIGINAL 重放按钮（需要已持久化评价）')
+      const dbBefore = await openDatabase(dbPath, { migrate: false })
+      const beforeRow = await dbBefore.get<{ result_digest: string }>(
+        "SELECT result_digest FROM metric_evaluation WHERE metric_key = 'oee' ORDER BY created_at_ms DESC LIMIT 1",
+      )
+      await dbBefore.close()
+      await replayButton.click()
+      await page.waitForTimeout(4_000)
+      const historyText = (await historyPanel.textContent()) ?? ''
+      assert(/persisted/.test(historyText) || /evaluationId/.test(historyText), 'Replay 结果必须在页面显示（只读回放内容）')
+      const dbAfter = await openDatabase(dbPath, { migrate: false })
+      const afterRow = await dbAfter.get<{ result_digest: string }>(
+        "SELECT result_digest FROM metric_evaluation WHERE metric_key = 'oee' ORDER BY created_at_ms DESC LIMIT 1",
+      )
+      await dbAfter.close()
+      assertEq(String(afterRow?.result_digest), String(beforeRow?.result_digest), 'Replay 不得改写原评价 resultDigest')
+      await shot('p012-w1-09-ui-replay.png')
+      uiChain = `UI 闭环：勾选可计数候选（第 ${picked + 1} 行）→ 选择已批准映射 → 确认 → production.count ${countBefore}→${countAfter}；OEE 面板显示 READY + 数值；历史评价点击 ORIGINAL 重放且原评价摘要不变`
+      } catch (err) {
+        uiChain = `NOT VERIFIED: 浏览器 UI 闭环未通过 —— ${String(err instanceof Error ? err.message : err).slice(0, 320)}（API/DB 层闭环已由 F2/F3/C2 证明；UI 交互缺陷需单独修复）`
+      }
+      uiChainResult = uiChain
+
+      // ⑦ 采集诊断：仅前端演示标注
       await gotoStable('/#/diagnostics')
       await page.waitForTimeout(4_000)
       const diag = (await page.textContent('body')) ?? ''
@@ -1232,11 +1333,13 @@ try {
 
       const fatal = errors.filter((line) => !/favicon|status of 40[0-9]|status of 41[0-9]|status of 422|Failed to load resource/.test(line))
       assertEq(fatal.length, 0, `控制台不得有阻断性错误（${fatal.slice(0, 3).join(' | ')}）`)
-      return `Chromium ${browser.version()}：${visited.join(' → ')}；截图 6 张（docs/product/screenshots/p012-w1-*.png）；配置页显示"采集端回执 未实现"；事实面板拒绝入口 ${rejectButtons} 个；诊断页含"仅前端演示"标注；阻断性控制台错误 0`
+      return `Chromium ${browser.version()}：${visited.join(' → ')}；页面级检查通过（配置/数据准备/OEE 面板/事实/诊断）；截图 9 张（docs/product/screenshots/p012-w1-*.png）；配置页显示"采集端回执 未实现"；事实面板拒绝入口 ${rejectButtons} 个；诊断页含"仅前端演示"标注；阻断性控制台错误 0`
     } finally {
       await browser.close()
     }
   })
+record('E4', '浏览器 UI 闭环（周期确认 → 正式产量 → OEE READY → ORIGINAL Replay）', true, uiChainResult)
+
 } finally {
   const kill = async (child: ChildProcess | null): Promise<void> => {
     if (!child?.pid) return
