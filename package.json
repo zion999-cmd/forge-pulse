@@ -55,7 +55,9 @@
     "verify:p011.w3r1": "tsx server/src/verify/p011/w3r1.ts",
     "verify:p011.w4": "tsx server/src/verify/p011/w4.ts",
     "verify:p011.w5": "tsx server/src/verify/p011/w5.ts",
-    "verify:p011.demo": "tsx server/src/verify/p011/demo.ts"
+    "verify:p011.demo": "tsx server/src/verify/p011/demo.ts",
+    "verify:product.ui": "tsx server/src/verify/product/uiShots.ts",
+    "verify:product.compare": "tsx server/src/verify/product/compare.ts"
   },
   "dependencies": {
     "echarts": "^6.1.0",

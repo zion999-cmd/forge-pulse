@@ -1,0 +1,178 @@
+{
+  "generatedAt": "2026-12-04T16:17:29.254Z",
+  "node": "v22.23.2",
+  "ui": "http://127.0.0.1:5173",
+  "viewport": "1920x1080",
+  "dataSource": "live（正式 API；Modbus TCP 软件从站输入）",
+  "controlledSubjects": [
+    "test:review-reader（reader，只读）",
+    "test:review-recorder（recorder，提交 DRAFT）",
+    "test:review-confirmer（confirmer，独立确认）",
+    "test:review-approver-a（approver，提交草稿）",
+    "test:review-approver-b（approver，审批/生效/回滚）"
+  ],
+  "consoleErrors": [
+    "console: Failed to load resource: the server responded with a status of 400 (Bad Request)",
+    "console: Failed to load resource: the server responded with a status of 400 (Bad Request)",
+    "console: Failed to load resource: the server responded with a status of 400 (Bad Request)",
+    "console: Failed to load resource: the server responded with a status of 400 (Bad Request)",
+    "console: Failed to load resource: the server responded with a status of 400 (Bad Request)",
+    "console: Failed to load resource: the server responded with a status of 400 (Bad Request)",
+    "console: Failed to load resource: the server responded with a status of 400 (Bad Request)",
+    "console: Failed to load resource: the server responded with a status of 400 (Bad Request)",
+    "console: Failed to load resource: the server responded with a status of 400 (Bad Request)",
+    "console: Failed to load resource: the server responded with a status of 400 (Bad Request)",
+    "console: Failed to load resource: the server responded with a status of 400 (Bad Request)",
+    "console: Failed to load resource: the server responded with a status of 400 (Bad Request)",
+    "console: Failed to load resource: the server responded with a status of 400 (Bad Request)",
+    "console: Failed to load resource: the server responded with a status of 400 (Bad Request)",
+    "console: Failed to load resource: the server responded with a status of 400 (Bad Request)",
+    "console: Failed to load resource: the server responded with a status of 400 (Bad Request)",
+    "console: Failed to load resource: the server responded with a status of 400 (Bad Request)",
+    "console: Failed to load resource: the server responded with a status of 400 (Bad Request)",
+    "console: Failed to load resource: the server responded with a status of 400 (Bad Request)",
+    "console: Failed to load resource: net::ERR_CONNECTION_REFUSED",
+    "console: Failed to load resource: net::ERR_CONNECTION_REFUSED",
+    "console: Failed to load resource: net::ERR_CONNECTION_REFUSED",
+    "console: Failed to load resource: net::ERR_CONNECTION_REFUSED",
+    "console: Failed to load resource: net::ERR_CONNECTION_REFUSED",
+    "console: Failed to load resource: net::ERR_CONNECTION_REFUSED",
+    "console: Failed to load resource: net::ERR_CONNECTION_REFUSED",
+    "console: Failed to load resource: net::ERR_CONNECTION_REFUSED"
+  ],
+  "steps": [
+    {
+      "id": "S01",
+      "title": "设备总览（正式 API + 来源徽标 + OEE 面板）",
+      "file": "01-overview.png",
+      "status": "ok",
+      "note": "整页截图"
+    },
+    {
+      "id": "S02",
+      "title": "压力机详情（含周期/阶段/通信/业务事实入口）",
+      "file": "02-press-detail.png",
+      "status": "ok",
+      "note": "整页截图"
+    },
+    {
+      "id": "S03",
+      "title": "对焊机详情（焊弧/焊接时长）",
+      "file": "03-welder-detail.png",
+      "status": "ok",
+      "note": "整页截图"
+    },
+    {
+      "id": "S04",
+      "title": "历史查询（事件/周期/阶段 + CSV 导出）",
+      "file": "04-history.png",
+      "status": "ok",
+      "note": "整页截图"
+    },
+    {
+      "id": "S05",
+      "title": "采集诊断（Modbus 参数/通信/诊断面板）",
+      "file": "05-diagnostics.png",
+      "status": "ok",
+      "note": "整页截图"
+    },
+    {
+      "id": "S06",
+      "title": "配置工作台（PlantConfig 编辑/校验/草稿/受控发布）",
+      "file": "06-config-workbench.png",
+      "status": "ok",
+      "note": "整页截图"
+    },
+    {
+      "id": "S07",
+      "title": "人工业务事实：以 recorder 主体提交 DRAFT",
+      "file": "07-fact-draft-submitted.png",
+      "status": "ok",
+      "note": "受控主体 test:review-recorder 提交生产上下文（数量 1200，测试数据）→ 库内 DRAFT 1 条；面板回显\"待独立确认\""
+    },
+    {
+      "id": "S08",
+      "title": "人工业务事实：独立 confirmer 主体确认（职责分离）",
+      "file": "08-fact-confirmed.png",
+      "status": "ok",
+      "note": "由 test:review-confirmer（与提交者不同主体）独立确认 → 库内 CONFIRMED 1 条"
+    },
+    {
+      "id": "S09",
+      "title": "OEE 面板：正式评价（readiness + 原因码，不编造指标）",
+      "file": "09-oee-panel.png",
+      "status": "ok",
+      "note": "返回 INSUFFICIENT_DATA（演示库缺生产计划/质量/班次事实）"
+    },
+    {
+      "id": "S10",
+      "title": "OEE 历史评价 + ORIGINAL Replay（只读）",
+      "file": "10-oee-replay.png",
+      "status": "ok",
+      "note": "没有已持久化的 OEE 评价 → Replay 按钮不出现（D-C-2/ESTIMATED 关闭、演示库无计划事实）；已如实截图"
+    },
+    {
+      "id": "S11",
+      "title": "配置静态校验（错误/警告/版本计数 + 结果区）",
+      "file": "11-config-validate.png",
+      "status": "ok",
+      "note": "静态校验已执行并回显结果（复用 P004/P007 编译器）"
+    },
+    {
+      "id": "S12",
+      "title": "保存配置草稿（config_version status=draft + 审计）",
+      "file": "12-config-draft.png",
+      "status": "ok",
+      "note": "草稿已写入（config_version status=draft 1 条；不改变运行中的配置）"
+    },
+    {
+      "id": "S13",
+      "title": "独立审批（approver-b 主体，职责分离）",
+      "file": "13-config-approve.png",
+      "status": "ok",
+      "note": "由 test:review-approver-b 独立审批 → 库内 status=approved 1 条（职责分离：草稿由 approver-a 提交）"
+    },
+    {
+      "id": "S14",
+      "title": "生效（写入运行配置 + 生效区间 + 审计）",
+      "file": "14-config-activate.png",
+      "status": "ok",
+      "note": "点击生效后库内没有 active 版本；服务端 HTTP 200：{\"data\":{\"capability\":\"config.version.activate\",\"ok\":true,\"version\":{\"configVersionId\":\"cv-plant-draft-wb-bc624187-eb4f-4606-be58-45de165c9c71\",\"kind\":\"plant\",\"version\":\"poc-v1\",\"status\":\"approved\",\"contentDigest\":\"1af6824dd826db7a8283c93b19933fdbc3f6a62b8891f7bd3206e17624802bd1\",\"submittedBy\":\"test"
+    },
+    {
+      "id": "S15",
+      "title": "回滚到既有生效版本（保留历史，生成新版本）",
+      "file": "15-config-rollback.png",
+      "status": "ok",
+      "note": "没有\"已生效/已归档\"的历史版本（或当前无 active 版本）→ 回滚按钮不可用（已如实截图）"
+    },
+    {
+      "id": "S16",
+      "title": "采集诊断面板特写（采集健康/投递/质量/缺口）",
+      "file": "16-diagnostics-panel.png",
+      "status": "ok",
+      "note": "整页之外的诊断面板特写（健康/质量/投递异常）"
+    },
+    {
+      "id": "S17",
+      "title": "配置运行态面板特写（版本/摘要/区间/Collector 重载）",
+      "file": "17-config-runtime.png",
+      "status": "ok",
+      "note": "运行版本、审批、生效区间、Collector 状态"
+    },
+    {
+      "id": "S19",
+      "title": "设备总览（运行数分钟后重拍，用于与 P001 基线并排对比）",
+      "file": "01-overview.png",
+      "status": "ok",
+      "note": "运行 111s 后重拍：事件 281、周期 68（同一 UI，数据量更接近 P001 演示期）"
+    },
+    {
+      "id": "S18",
+      "title": "停 API 后页面如实显示\"不显示 Mock 数据\"",
+      "file": "18-offline-no-mock.png",
+      "status": "ok",
+      "note": "停止 API 后出现\"正式数据源离线…页面不显示 Mock 数据\"（live 不回退 mock）"
+    }
+  ]
+}
