@@ -14,7 +14,7 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { join, resolve } from 'node:path'
 
@@ -303,6 +303,27 @@ await scenario('D2', '真实 Chromium 打开既有 6 个页面 + OEE 面板（�
     { id: 'diagnostics', path: '/#/diagnostics', expect: [/采集诊断|诊断/], shot: 'p011-demo-05-diagnostics.png' },
     { id: 'config', path: '/#/config', expect: [/配置|工作台/], shot: 'p011-demo-06-config.png' },
   ]
+  /** 滚动到指定面板并截图（元素级特写：验收人需要看清面板内容） */
+  const shotPanel = async (
+    page: import('playwright').Page,
+    text: string,
+    file: string,
+    minBytes = 15_000,
+  ): Promise<string> => {
+    const locator = page.getByText(text, { exact: false }).first()
+    await locator.waitFor({ state: 'attached', timeout: 15_000 })
+    // 把**整个面板**滚到视口中央（只滚到"可见"会让面板贴在画面下缘，截不全）
+    await locator.evaluate((el) => {
+      const container = el.closest('section') ?? el.parentElement ?? el
+      container.scrollIntoView({ block: 'center' })
+    })
+    await page.waitForTimeout(1_800)
+    const path = join(SHOTS, file)
+    await page.screenshot({ path, fullPage: false })
+    const size = statSync(path).size
+    assert(size >= minBytes, `${file} 截图疑似空白（${size} bytes < ${minBytes}）`)
+    return `${file}(${Math.round(size / 1024)}KB)`
+  }
   const collected: string[] = []
   let apiRequests = 0
   const pageErrors: string[] = []
@@ -360,6 +381,17 @@ await scenario('D2', '真实 Chromium 打开既有 6 个页面 + OEE 面板（�
       if (target.id === 'diagnostics') assert(/Modbus|通信/.test(body), '采集诊断必须展示 Modbus/通信信息')
       if (target.id === 'config') assert(/草稿|版本|校验/.test(body), '配置工作台必须展示草稿/版本/校验入口')
     }
+    // 关键业务面板特写（同一浏览器会话，正式 Live 数据）
+    await page.goto(`http://127.0.0.1:${UI_PORT}/#/`, { waitUntil: 'domcontentloaded' })
+    await page.waitForTimeout(2_500)
+    collected.push(await shotPanel(page, '正式 OEE', 'p011-demo-08-oee-panel.png'))
+    await page.goto(`http://127.0.0.1:${UI_PORT}/#/press/press01`, { waitUntil: 'domcontentloaded' })
+    await page.waitForTimeout(2_500)
+    collected.push(await shotPanel(page, '业务事实', 'p011-demo-09-business-facts.png'))
+    await page.goto(`http://127.0.0.1:${UI_PORT}/#/diagnostics`, { waitUntil: 'domcontentloaded' })
+    await page.waitForTimeout(2_500)
+    collected.push(await shotPanel(page, '采集诊断（正式 API）', 'p011-demo-10-acquisition-diagnostics.png'))
+    collected.push(await shotPanel(page, '配置发布状态', 'p011-demo-11-config-runtime.png'))
     assert(apiRequests > 0, '页面必须向正式 API 发起请求（否则可能是 Mock 数据源）')
     assertEq(pageErrors.length, 0, `不得出现页面级运行时异常（${pageErrors.join(' | ')}）`)
     const fatal = consoleErrors.filter((line) => !/favicon|404 \(Not Found\)/i.test(line))
@@ -518,6 +550,10 @@ if (process.env.FORGEPULSE_VERIFY_NO_DOC !== '1') {
       '| `docs/screenshots/p011-demo-05-diagnostics.png` | 采集诊断 |',
       '| `docs/screenshots/p011-demo-06-config.png` | 配置管理与业务操作入口 |',
       '| `docs/screenshots/p011-demo-07-offline-no-mock.png` | 停 API 后"正式数据源离线…不显示 Mock 数据" |',
+      '| `docs/screenshots/p011-demo-08-oee-panel.png` | OEE 面板特写（正式评价 API + readiness/原因码） |',
+      '| `docs/screenshots/p011-demo-09-business-facts.png` | 业务事实面板特写（DRAFT 录入 / 独立确认入口） |',
+      '| `docs/screenshots/p011-demo-10-acquisition-diagnostics.png` | 采集诊断面板特写（采集健康/投递/质量） |',
+      '| `docs/screenshots/p011-demo-11-config-runtime.png` | 配置发布状态特写（运行版本/生效区间/Collector） |',
       '',
       '> 说明：截图由真实 Chromium（headless）打开 `http://127.0.0.1:5173` 产生；数据来自正式 Live Provider（页面请求命中 `/api/v1`）。',
       '',
