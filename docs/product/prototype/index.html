@@ -1,0 +1,977 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>ForgePulse · P012 产品 UI 原型（设计原型，非生产）</title>
+<style>
+  :root{
+    --bg:#0b1017; --panel:#111826; --panel2:#0e1521; --edge:#1e2937; --edge2:#273244;
+    --text:#e6edf7; --muted:#8b98ab; --muted2:#6b7889;
+    --accent:#3b82f6; --ok:#22c55e; --warn:#f59e0b; --danger:#ef4444; --info:#38bdf8; --purple:#a78bfa;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font:13px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
+  a{color:inherit;text-decoration:none}
+  .proto-banner{background:linear-gradient(90deg,#7c2d12,#b45309);color:#fff7ed;font-size:12px;padding:6px 16px;display:flex;gap:14px;align-items:center;position:sticky;top:0;z-index:50}
+  .proto-banner b{font-weight:700}
+  .proto-banner .spacer{flex:1}
+  .layout{display:grid;grid-template-columns:236px 1fr;min-height:calc(100vh - 30px)}
+  /* sidebar */
+  .side{background:var(--panel2);border-right:1px solid var(--edge);padding:14px 10px;position:sticky;top:30px;height:calc(100vh - 30px);overflow:auto}
+  .brand{display:flex;gap:9px;align-items:center;padding:4px 8px 14px}
+  .brand .mark{width:26px;height:26px;border-radius:7px;background:linear-gradient(135deg,#3b82f6,#22d3ee);display:grid;place-items:center;font-weight:800;font-size:12px;color:#04121f}
+  .brand .t{font-size:13px;font-weight:700;letter-spacing:.2px}
+  .brand .s{font-size:10px;color:var(--muted2);letter-spacing:.14em;text-transform:uppercase}
+  .nav-group{margin:12px 4px 4px;font-size:10.5px;color:var(--muted2);letter-spacing:.12em;text-transform:uppercase}
+  .nav a{display:flex;align-items:center;gap:9px;padding:8px 10px;border-radius:8px;color:#c8d3e2;font-size:12.5px;margin:2px 0}
+  .nav a:hover{background:#16202f}
+  .nav a.active{background:#17233a;color:#fff;box-shadow:inset 0 0 0 1px #24406b}
+  .nav a .ic{width:16px;text-align:center;opacity:.9}
+  .nav a .tag{margin-left:auto;font-size:9.5px;padding:1px 5px;border-radius:5px;border:1px solid var(--edge2);color:var(--muted)}
+  .side .who{margin-top:14px;border:1px solid var(--edge);border-radius:10px;padding:10px;background:#0c1420}
+  .side .who .n{font-size:12px;font-weight:600}
+  .side .who .r{font-size:11px;color:var(--muted);margin-top:2px}
+  /* main */
+  main{padding:16px 20px 40px;max-width:1520px}
+  .topbar{display:flex;align-items:center;gap:12px;margin-bottom:14px}
+  .crumb{font-size:12px;color:var(--muted)}
+  .topbar .right{margin-left:auto;display:flex;gap:8px;align-items:center}
+  .env{font-size:11px;border:1px solid #24406b;background:#12203a;color:#bfdbfe;padding:3px 8px;border-radius:999px}
+  h1{font-size:19px;margin:0 0 3px}
+  h2{font-size:14.5px;margin:0 0 2px}
+  .sub{color:var(--muted);font-size:12px}
+  .grid{display:grid;gap:12px}
+  .cols-2{grid-template-columns:1fr 1fr}
+  .cols-3{grid-template-columns:repeat(3,1fr)}
+  .cols-4{grid-template-columns:repeat(4,1fr)}
+  .cols-6{grid-template-columns:repeat(6,1fr)}
+  .cols-main{grid-template-columns:1.35fr 1fr}
+  .card{background:var(--panel);border:1px solid var(--edge);border-radius:12px;padding:13px 14px}
+  .card.pad0{padding:0;overflow:hidden}
+  .card-h{display:flex;align-items:center;gap:8px;margin-bottom:10px}
+  .card-h .r{margin-left:auto;display:flex;gap:6px;align-items:center}
+  .kpi .l{font-size:11.5px;color:var(--muted)}
+  .kpi .v{font-size:23px;font-weight:700;margin-top:4px;font-variant-numeric:tabular-nums}
+  .kpi .h{font-size:11px;color:var(--muted2);margin-top:3px}
+  .badge{display:inline-flex;align-items:center;gap:4px;font-size:10.5px;padding:2px 7px;border-radius:999px;border:1px solid var(--edge2);color:#c9d5e5;white-space:nowrap}
+  .badge.ok{border-color:#14532d;background:#08281a;color:#86efac}
+  .badge.warn{border-color:#78350f;background:#2a1b06;color:#fdba74}
+  .badge.danger{border-color:#7f1d1d;background:#2a0d0d;color:#fca5a5}
+  .badge.info{border-color:#1e3a8a;background:#0d1c38;color:#93c5fd}
+  .badge.muted{color:var(--muted)}
+  .badge.plan{border-color:#4c1d95;background:#191033;color:#c4b5fd}
+  table{width:100%;border-collapse:collapse;font-size:12px}
+  th{text-align:left;color:var(--muted);font-weight:600;font-size:11px;padding:7px 9px;border-bottom:1px solid var(--edge);background:#0d1522}
+  td{padding:7px 9px;border-bottom:1px solid #16202e;vertical-align:middle}
+  tr:hover td{background:#0f1724}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums}
+  .num{font-variant-numeric:tabular-nums}
+  .btn{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--edge2);background:#16202f;color:#dbe6f5;border-radius:8px;padding:5px 10px;font-size:12px;cursor:pointer}
+  .btn:hover{background:#1b2739}
+  .btn.primary{background:#1d4ed8;border-color:#2563eb;color:#fff}
+  .btn.primary:hover{background:#2563eb}
+  .btn.ghost{background:transparent}
+  .btn[disabled]{opacity:.42;cursor:not-allowed}
+  .btn.sm{padding:3px 8px;font-size:11px;border-radius:6px}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .sep{height:1px;background:var(--edge);margin:12px 0}
+  .list{display:flex;flex-direction:column;gap:8px}
+  .item{border:1px solid var(--edge);border-radius:9px;padding:9px 10px;background:#0d1521}
+  .item .t{font-size:12.5px;font-weight:600}
+  .item .m{font-size:11.5px;color:var(--muted);margin-top:2px}
+  .kv{display:grid;grid-template-columns:104px 1fr;gap:5px 10px;font-size:12px}
+  .kv .k{color:var(--muted)}
+  .tabs{display:flex;gap:4px;border-bottom:1px solid var(--edge);margin-bottom:12px}
+  .tabs button{background:none;border:none;color:var(--muted);padding:8px 11px;font-size:12px;cursor:pointer;border-bottom:2px solid transparent}
+  .tabs button.active{color:#fff;border-bottom-color:var(--accent)}
+  .tree{font-size:12px}
+  .tree .node{padding:5px 8px;border-radius:7px;display:flex;gap:7px;align-items:center;cursor:pointer}
+  .tree .node:hover{background:#131d2b}
+  .tree .node.sel{background:#152238;box-shadow:inset 0 0 0 1px #24406b}
+  .tree .lvl2{padding-left:22px}.tree .lvl3{padding-left:40px}
+  .dot{width:7px;height:7px;border-radius:50%;display:inline-block}
+  .dot.ok{background:var(--ok)}.dot.warn{background:var(--warn)}.dot.bad{background:var(--danger)}.dot.off{background:#475569}
+  .steps{display:flex;gap:0;margin:6px 0 14px;flex-wrap:wrap}
+  .step{flex:1;min-width:150px;padding:9px 10px;border:1px solid var(--edge);border-right:none;background:#0d1521;position:relative}
+  .step:last-child{border-right:1px solid var(--edge)}
+  .step .n{font-size:10.5px;color:var(--muted2)}
+  .step .t{font-size:12px;font-weight:600;margin-top:2px}
+  .step.done{background:#0b1a12;border-color:#14532d}
+  .step.done .n{color:#4ade80}
+  .step.cur{background:#0d1b34;border-color:#24406b}
+  .step.cur .n{color:#93c5fd}
+  .step.hold{opacity:.65}
+  .note{border-left:3px solid var(--accent);background:#0d1727;padding:8px 10px;border-radius:0 8px 8px 0;font-size:11.8px;color:#b9c6d8}
+  .note.warn{border-left-color:var(--warn);background:#1b1408;color:#fcd9a8}
+  .note.bad{border-left-color:var(--danger);background:#1b0d0d;color:#f6b6b6}
+  .note.ok{border-left-color:var(--ok);background:#08170f;color:#a7e8bd}
+  .split{display:grid;grid-template-columns:1fr 380px;gap:12px}
+  .chip{display:inline-block;font-size:11px;padding:2px 7px;border-radius:6px;background:#131f31;border:1px solid var(--edge2);color:#c3d0e2}
+  .bar{height:7px;border-radius:99px;background:#1b2635;overflow:hidden}
+  .bar>i{display:block;height:100%;background:linear-gradient(90deg,#3b82f6,#22d3ee)}
+  .metric{display:grid;grid-template-columns:1fr auto;gap:2px 8px;align-items:center}
+  .metric .lb{font-size:11.5px;color:var(--muted)}
+  .metric .vl{font-size:17px;font-weight:700;font-variant-numeric:tabular-nums}
+  .metric .rs{grid-column:1/-1;font-size:10.5px;color:var(--muted2)}
+  .ghosted{opacity:.55}
+  .toast{position:fixed;right:18px;bottom:18px;background:#0f1c2f;border:1px solid #24406b;color:#dbeafe;padding:10px 13px;border-radius:10px;font-size:12px;box-shadow:0 10px 30px #0008;display:none;z-index:99;max-width:420px}
+  .login-wrap{display:grid;place-items:center;min-height:calc(100vh - 30px);padding:30px}
+  .login{width:430px;background:var(--panel);border:1px solid var(--edge);border-radius:14px;padding:20px}
+  .login input{width:100%;background:#0b1320;border:1px solid var(--edge2);border-radius:8px;color:var(--text);padding:8px 10px;font-size:12.5px}
+  .login label{font-size:11.5px;color:var(--muted);display:block;margin:10px 0 4px}
+  .modal{position:fixed;inset:0;background:#03060bcc;display:none;place-items:center;z-index:60}
+  .modal .box{width:640px;background:var(--panel);border:1px solid var(--edge2);border-radius:14px;padding:18px}
+  .scroll{max-height:340px;overflow:auto}
+  .hint{font-size:11px;color:var(--muted2)}
+  .strike{text-decoration:line-through;color:var(--muted2)}
+</style>
+</head>
+<body>
+<div class="proto-banner">
+  <b>设计原型 · P012/W0</b>
+  <span>非生产环境 · 隔离静态示例数据 · 不连接正式业务写接口 · 不代表已完成产品</span>
+  <span class="spacer"></span>
+  <span id="buildTag">baseline e88cfec</span>
+</div>
+<div id="app"></div>
+<div class="toast" id="toast"></div>
+
+<script>
+/* =========================================================================
+ * P012/W0 静态原型：只描述信息架构、交互与状态，不含任何真实业务逻辑。
+ * 所有数据均为演示用示例，绝不调用后端写接口。
+ * ========================================================================= */
+
+const DEMO = {
+  plant: { name: '银翔钢圈厂', lines: [
+    { id: 'line-1', name: '冲压线 A', equipment: ['press01','press02','press03'] },
+    { id: 'line-2', name: '焊接线 B', equipment: ['welder01','washer01'] },
+  ]},
+  equipment: {
+    press01: { code:'PRS-01', name:'压力机 01', type:'press', typeLabel:'压力机', status:'running', quality:'good', lastComm:'12s 前', commStatus:'online',
+      points:[{id:'press01.di01',ch:'DI-01',name:'开始下压',level:1},{id:'press01.di02',ch:'DI-02',name:'到底/回位',level:1}],
+      endpoints:[{id:'ep-p1',host:'127.0.0.1',port:15021,unitId:1}],
+      rule:'PRESS-RULE-v0.1-demo', staleSignalMs:45000 },
+    press02: { code:'PRS-02', name:'压力机 02', type:'press', typeLabel:'压力机', status:'running', quality:'good', lastComm:'10s 前', commStatus:'online', points:[], endpoints:[], rule:'PRESS-RULE-v0.1-demo', staleSignalMs:45000 },
+    press03: { code:'PRS-03', name:'压力机 03', type:'press', typeLabel:'压力机', status:'idle', quality:'good', lastComm:'9s 前', commStatus:'online', points:[], endpoints:[], rule:'PRESS-RULE-v0.1-demo', staleSignalMs:45000 },
+    welder01: { code:'WLD-01', name:'对焊机 01', type:'welder', typeLabel:'对焊机', status:'running', quality:'good', lastComm:'11s 前', commStatus:'online',
+      points:[{id:'welder01.di01',ch:'DI-01',name:'焊弧检测',level:1}], endpoints:[{id:'ep-w1',host:'127.0.0.1',port:15024,unitId:21}],
+      rule:'WELD-RULE-v0.1-demo', staleSignalMs:45000 },
+    washer01: { code:'WSH-01', name:'清洗槽 01', type:'unclassified', typeLabel:'未归类（第三类设备）', status:'unknown', quality:'uncertain', lastComm:'—',
+      commStatus:'online', points:[{id:'washer01.di01',ch:'DI-01',name:'加注开始',level:0},{id:'washer01.di02',ch:'DI-02',name:'液位',level:1}],
+      endpoints:[{id:'ep-x1',host:'127.0.0.1',port:15025,unitId:41}], rule:'未绑定工艺规则（编译为 unclassified）', staleSignalMs:45000 },
+  },
+  readiness: [
+    { key:'shift', name:'班次日历', state:'ready', detail:'3 个班次已定义（早/中/夜）' },
+    { key:'ideal', name:'理想节拍', state:'ready', detail:'压力机 1.75 s/件；对焊机 0.8 s/件' },
+    { key:'plan', name:'生产计划', state:'missing', detail:'本窗口缺计划产量与工单号' },
+    { key:'quality', name:'质量事实', state:'partial', detail:'良品 1 200 件已确认；报废/返工未录入' },
+    { key:'context', name:'生产上下文', state:'missing', detail:'工单/批次未关联到本窗口' },
+    { key:'cycles', name:'周期确认', state:'partial', detail:'65 个周期中 41 个已确认，24 个待确认' },
+  ],
+  cycles: [
+    { id:'#61', equipment:'press01', start:'10:41:07', dur:'1.82 s', status:'unconfirmed', quality:'good' },
+    { id:'#60', equipment:'press01', start:'10:40:41', dur:'1.79 s', status:'confirmed', quality:'good' },
+    { id:'#59', equipment:'welder01', start:'10:40:12', dur:'0.81 s', status:'unconfirmed', quality:'uncertain' },
+    { id:'#58', equipment:'press03', start:'10:39:55', dur:'1.76 s', status:'confirmed', quality:'good' },
+  ],
+  facts: [
+    { id:'fact-8f21', type:'production.context', label:'生产上下文', value:'工单 WO-2412-08 / 批次 B-77', status:'CONFIRMED', by:'张工 → 李工（独立确认）', at:'10:32', source:'MANUAL' },
+    { id:'fact-8f19', type:'quality.count', label:'质量计数', value:'良品 1 200 / 报废 — / 返工 —', status:'DRAFT', by:'张工', at:'10:20', source:'MANUAL' },
+    { id:'fact-8f11', type:'shift.occurrence', label:'班次实际', value:'早班 06:00–14:00（8h）', status:'CONFIRMED', by:'系统导入 → 王工确认', at:'06:05', source:'MES' },
+  ],
+  versions: [
+    { id:'cv-2412-07', ver:'v2.4', status:'draft', author:'工程师 A', at:'今日 09:12', detail:'新增清洗槽端点 + 点位映射' },
+    { id:'cv-2412-06', ver:'v2.3', status:'approved', author:'工程师 A / 审批 李工', at:'今日 08:40', detail:'工艺阶段阈值 2400 → 2600 ms' },
+    { id:'cv-2412-05', ver:'v2.2', status:'scheduled', author:'工程师 A / 审批 李工', at:'昨日 17:05', detail:'未来计划：明日 06:00 生效' },
+    { id:'cv-2412-04', ver:'v2.1', status:'active', author:'历史导入', at:'11-28 06:00', detail:'当前运行版本（Collector 已确认）' },
+    { id:'cv-2412-03', ver:'v2.0', status:'archived', author:'历史导入', at:'11-20 06:00', detail:'可回滚目标' },
+  ],
+  audit: [
+    { at:'09:12', subject:'engineer-a', action:'config.draft', result:'success', detail:'创建草稿 v2.4（digest 1af682…）' },
+    { at:'09:20', subject:'engineer-a', action:'config.version.simulate', result:'success', detail:'仿真窗口 09:00–10:00，persist=false' },
+    { at:'08:41', subject:'approver-b', action:'config.version.approve', result:'success', detail:'批准 v2.3（提交者 engineer-a，独立审批）' },
+    { at:'08:39', subject:'engineer-a', action:'config.version.approve', result:'rejected', detail:'CONFIG_DUTY_SEPARATION：提交者不得自审自批' },
+    { at:'08:02', subject:'operator-c', action:'business.fact.confirm', result:'success', detail:'确认质量计数 fact-8f19 的上一版本' },
+  ],
+  sources: [
+    { name:'MES（Mock HTTP）', kind:'MES', health:'ok', last:'2 分钟前', receipts:38, pending:2, conflicts:1 },
+    { name:'QMS（Mock HTTP）', kind:'QMS', health:'ok', last:'6 分钟前', receipts:12, pending:0, conflicts:0 },
+    { name:'ERPNext（Mock HTTP）', kind:'ERP', health:'degraded', last:'18 分钟前', receipts:5, pending:3, conflicts:2 },
+  ],
+  reconcile: [
+    { at:'10:28', source:'MES', subject:'WO-2412-08', field:'plannedQuantity', external:'1 500', internal:'1 200', classify:'REVISED' },
+    { at:'10:11', source:'ERPNext', subject:'B-77', field:'batchStatus', external:'released', internal:'(缺)', classify:'PENDING_CONFIRMATION' },
+    { at:'09:52', source:'QMS', subject:'qc-2412-08', field:'scrapCount', external:'18', internal:'18', classify:'MATCHED' },
+  ],
+  businessCapabilities: ['equipment.operations.describeAll','equipment.operations.state','equipment.operations.downtime','equipment.operations.shifts','equipment.operations.context','equipment.operations.idealCycle','oee.evaluation.evaluate','oee.evaluation.latest','oee.evaluation.history','oee.evaluation.replay','business.fact.submit','business.fact.revise','business.fact.confirm','business.fact.reject','business.fact.query','production.count.confirm'],
+  platformCapabilities: [
+    { id:'forgepulse.equipment.status.get', title:'设备运行状态', readOnly:true },
+    { id:'forgepulse.process.cycles.query', title:'工艺周期查询', readOnly:true },
+    { id:'forgepulse.diagnostics.explain', title:'采集诊断解释', readOnly:true },
+    { id:'forgepulse.oee.evaluate', title:'OEE 只读评价', readOnly:true },
+  ],
+  analyses: [
+    { key:'oee', name:'OEE 综合评价', state:'live', note:'P010 正式评价：A/P/Q + 四态 readiness + reasonCodes' },
+    { key:'downtime', name:'停机损失分析', state:'planned', note:'依赖停机原因事实（operations.downtime）——已有数据，未做模块' },
+    { key:'cycle', name:'工艺节拍分析', state:'planned', note:'依赖周期与阶段（P009）' },
+    { key:'reliability', name:'设备可靠性', state:'planned', note:'依赖长期故障/维护事实（未建模）' },
+    { key:'quality', name:'质量与过程分析', state:'planned', note:'依赖质量事实（P010 已支持 quality.count）' },
+    { key:'energy', name:'能源分析', state:'future', note:'需要能耗采集与计量点（当前无采集通道）' },
+  ],
+  oee: {
+    availability:{ value:null, readiness:'INSUFFICIENT_DATA', reasons:['缺生产计划产量','周期确认 41/65'] },
+    performance:{ value:null, readiness:'INSUFFICIENT_DATA', reasons:['缺理想节拍生效区间'] },
+    quality:{ value:null, readiness:'INSUFFICIENT_DATA', reasons:['报废/返工未录入'] },
+    oee:{ value:null, readiness:'INSUFFICIENT_DATA', reasons:['A/P/Q 均不就绪'] },
+  },
+};
+
+const WORKSPACES = [
+  { key:'overview',  name:'运行总览',   ic:'▤', routes:['#/overview'] },
+  { key:'equipment', name:'设备与采集', ic:'⚙', routes:['#/equipment'] },
+  { key:'analysis',  name:'工艺与分析', ic:'▤', routes:['#/analysis'] },
+  { key:'production',name:'生产业务',   ic:'▣', routes:['#/production'] },
+  { key:'governance',name:'配置与治理', ic:'⛨', routes:['#/governance'] },
+  { key:'integrations',name:'系统集成', ic:'⇄', routes:['#/integrations'] },
+  { key:'copilot',   name:'AI Copilot', ic:'✦', routes:['#/copilot'], tag:'只读' },
+];
+
+const state = {
+  route: 'overview',
+  session: null,            // { subject, roles[], scopes[] }
+  equipTab: 'overview',
+  selEquipment: 'press01',
+  prepStep: 3,
+  cycles: DEMO.cycles.map((c) => ({...c})),
+  facts: DEMO.facts.map((f) => ({...f})),
+  publishStage: 3,          // 0..5 见 governance
+  copilotSel: null,
+};
+
+const $ = (s, r=document) => r.querySelector(s);
+const el = (html) => { const d=document.createElement('div'); d.innerHTML=html.trim(); return d.firstElementChild; };
+function toast(msg){ const t=$('#toast'); t.textContent=msg; t.style.display='block'; clearTimeout(t._t); t._t=setTimeout(()=>t.style.display='none',2600); }
+function badgeFor(state){ return { ready:['ok','就绪'], missing:['danger','缺失'], partial:['warn','部分'], conflict:['warn','冲突'] }[state] || ['muted',state]; }
+
+/* ---------------- shell ---------------- */
+function render(){
+  const app = $('#app');
+  app.innerHTML = '';
+  if (state.route === 'login' || !state.session) {
+    app.appendChild(viewLogin());
+    return;
+  }
+  const wrap = el(`<div class="layout"></div>`);
+  wrap.appendChild(sidebar());
+  const m = el('<main></main>');
+  m.appendChild(topbar());
+  const view = {
+    overview: viewOverview, equipment: viewEquipment, analysis: viewAnalysis,
+    production: viewProduction, governance: viewGovernance, integrations: viewIntegrations,
+    copilot: viewCopilot, migration: viewMigration,
+  }[state.route] || viewOverview;
+  m.appendChild(view());
+  wrap.appendChild(m);
+  app.appendChild(wrap);
+}
+
+function sidebar(){
+  const nav = el(`<aside class="side"></aside>`);
+  nav.appendChild(el(`<div class="brand"><div class="mark">FP</div><div><div class="t">ForgePulse</div><div class="s">Industrial OEE Platform</div></div></div>`));
+  const group = el(`<div class="nav"></div>`);
+  group.appendChild(el(`<div class="nav-group">工作区</div>`));
+  for (const w of WORKSPACES){
+    group.appendChild(el(`<a href="javascript:void 0" data-ws="${w.key}" class="${state.route===w.key?'active':''}">
+      <span class="ic">${w.ic}</span><span>${w.name}</span>${w.tag?`<span class="tag">${w.tag}</span>`:''}</a>`));
+  }
+  group.appendChild(el(`<div class="nav-group" style="margin-top:14px">迁移与说明</div>`));
+  group.appendChild(el(`<a href="javascript:void 0" data-ws="migration" class="${state.route==='migration'?'active':''}"><span class="ic">↺</span><span>旧 Dashboard 迁移</span></a>`));
+  nav.appendChild(group);
+  nav.appendChild(el(`<div class="who">
+      <div class="n">${state.session.subject}</div>
+      <div class="r">${state.session.roles.join(' · ')}</div>
+      <div class="r" style="margin-top:4px;color:#6b7889">作用域：${state.session.scopes.join(' / ')}</div>
+      <button class="btn sm ghost" style="margin-top:8px" onclick="logout()">切换主体</button>
+    </div>`));
+  nav.addEventListener('click', (e) => {
+    const a = e.target.closest('a[data-ws]');
+    if (!a) return;
+    state.route = a.dataset.ws;
+    location.hash = '#/' + state.route;
+    render();
+  });
+  return nav;
+}
+
+function topbar(){
+  const ws = WORKSPACES.find(w => w.key === state.route);
+  const title = ws ? ws.name : (state.route==='migration' ? '旧 Dashboard 迁移' : '');
+  return el(`<div class="topbar">
+    <div><div class="crumb">ForgePulse / ${title}</div></div>
+    <div class="right">
+      <span class="badge warn">模拟数据</span><span class="badge">真实 Modbus TCP 协议</span><span class="badge warn">未经现场验证</span>
+      <span class="badge muted">事件来源：UNKNOWN</span>
+      <span class="env">设计原型 · 示例数据</span>
+    </div>
+  </div>`);
+}
+
+/* ---------------- login ---------------- */
+function viewLogin(){
+  return el(`<div class="login-wrap"><div class="login">
+    <div class="row" style="gap:10px;margin-bottom:6px">
+      <div class="mark" style="width:30px;height:30px;border-radius:8px;background:linear-gradient(135deg,#3b82f6,#22d3ee);display:grid;place-items:center;font-weight:800;color:#04121f">FP</div>
+      <div><div style="font-weight:700">ForgePulse 登录（设计原型）</div><div class="hint">复用 P010 服务端 RBAC：角色 × 设备作用域 × 职责分离</div></div>
+    </div>
+    <label>主体（Subject）</label><input value="zhang.gong（张工 · 工艺工程师）" readonly />
+    <label>认证方式</label><input value="企业 SSO / 平台会话（W0 只设计接入方式，不选型）" readonly />
+    <label>角色（由服务端授权表派生，客户端不可修改）</label>
+    <div class="row" style="margin-top:4px">
+      <span class="chip">reader</span><span class="chip">recorder</span><span class="chip">confirmer</span>
+      <span class="chip" style="opacity:.5">approver（未授权）</span>
+    </div>
+    <label>设备作用域</label>
+    <div class="row" style="margin-top:4px"><span class="chip">冲压线 A</span><span class="chip">焊接线 B</span></div>
+    <div class="note" style="margin-top:12px">审批动作需要 <b>approver</b> 角色，且 <b>不得由提交者本人审批</b>（职责分离由服务端判定，界面只做提示与禁用）。</div>
+    <div class="row" style="margin-top:14px">
+      <button class="btn primary" onclick="login()">进入工作台（演示会话）</button>
+      <span class="hint">原型不做真实认证，点击即进入只读演示</span>
+    </div>
+    <div class="sep"></div>
+    <div class="hint">替代当前的"手工粘贴 Bearer Token"：会话仍使用同一套服务端身份与审计，不新增平行权限模型。</div>
+  </div></div>`);
+}
+function login(){
+  state.session = { subject:'zhang.gong（张工 · 工艺工程师）', roles:['reader','recorder','confirmer'], scopes:['冲压线 A','焊接线 B'] };
+  state.route = 'overview';
+  location.hash = '#/overview';
+  render();
+}
+function logout(){ state.session=null; state.route='login'; location.hash='#/login'; render(); }
+
+/* ---------------- 1. 运行总览 ---------------- */
+function viewOverview(){
+  const devs = Object.entries(DEMO.equipment);
+  const running = devs.filter(([,d]) => d.status === 'running').length;
+  const ready = DEMO.readiness.filter(r => r.state === 'ready').length;
+  const v = el(`<div>
+    <div class="row" style="margin-bottom:12px">
+      <div><h1>运行总览</h1><div class="sub">${DEMO.plant.name} · 2 条产线 · ${devs.length} 台设备 · 观察窗口 今日 06:00–14:00（早班）</div></div>
+      <div class="row" style="margin-left:auto">
+        <button class="btn">切换窗口</button><button class="btn">导出（只读）</button>
+        <button class="btn primary" onclick="go('production')">去准备业务数据</button>
+      </div>
+    </div>
+
+    <div class="grid cols-6" style="margin-bottom:12px">
+      <div class="card kpi"><div class="l">设备在线</div><div class="v">${devs.filter(([,d])=>d.commStatus==='online').length}/${devs.length}</div><div class="h">采集通信正常</div></div>
+      <div class="card kpi"><div class="l">运行中</div><div class="v">${running}</div><div class="h">当前有动作或循环</div></div>
+      <div class="card kpi"><div class="l">今日周期</div><div class="v">65</div><div class="h">待确认 24 · 已确认 41</div></div>
+      <div class="card kpi"><div class="l">正式产量</div><div class="v">1 200</div><div class="h">仅经周期确认计入（P010）</div></div>
+      <div class="card kpi"><div class="l">OEE 就绪项</div><div class="v">${ready}/6</div><div class="h">缺计划/上下文/报废</div></div>
+      <div class="card kpi"><div class="l">异常摘要</div><div class="v">2</div><div class="h">通信 0 · 数据质量 2</div></div>
+    </div>
+
+    <div class="split">
+      <div class="grid" style="gap:12px">
+        <div class="card">
+          <div class="card-h"><h2>产线与设备状态</h2><div class="r"><span class="badge ok">实时</span><span class="badge muted">SSE</span></div></div>
+          <table><thead><tr><th>设备</th><th>类型</th><th>状态</th><th>当前动作</th><th>通信</th><th>质量</th><th>今日周期</th><th></th></tr></thead><tbody>
+          ${DEMO.plant.lines.map(line => line.equipment.map((id, idx) => {
+            const d = DEMO.equipment[id];
+            return `<tr>
+              <td>${idx===0?`<span class="hint" style="display:block;margin-bottom:3px">${line.name}</span>`:''}<b>${d.name}</b> <span class="hint">${d.code}</span></td>
+              <td><span class="badge ${d.type==='unclassified'?'plan':'muted'}">${d.typeLabel}</span></td>
+              <td>${d.status==='running'?'<span class="badge ok">运行中</span>':d.status==='idle'?'<span class="badge">待机</span>':'<span class="badge muted">状态未知</span>'}</td>
+              <td class="mono">${d.type==='press'?'下压 1.59 s':d.type==='welder'?'焊弧 1.59 s':'—'}</td>
+              <td>${d.commStatus==='online'?'<span class="dot ok"></span> 在线':'<span class="dot off"></span> 中断'} <span class="hint">${d.lastComm}</span></td>
+              <td>${d.quality==='good'?'<span class="badge ok">good</span>':'<span class="badge warn">uncertain</span>'}</td>
+              <td class="num">${d.type==='unclassified'?'0 <span class="hint">（未归类，不计周期）</span>':'22'}</td>
+              <td><button class="btn sm" onclick="openEquipment('${id}')">设备详情</button></td>
+            </tr>`;
+          }).join('')).join('')}
+          </tbody></table>
+        </div>
+
+        <div class="card">
+          <div class="card-h"><h2>异常与缺口摘要</h2><div class="r"><span class="badge muted">仅展示 · 不改数据</span></div></div>
+          <div class="list">
+            <div class="item"><div class="t">数据质量降级 · 对焊机 01</div><div class="m">3 个周期 quality=uncertain（焊弧抖动）；不影响正式评价，但会降低 A 可用性置信度</div></div>
+            <div class="item"><div class="t">周期待确认 24 个</div><div class="m">未确认周期不计入正式产量 → <a href="javascript:void 0" onclick="go('production')" style="color:#93c5fd">去确认</a></div></div>
+            <div class="item"><div class="t">第三类设备未归类 · 清洗槽 01</div><div class="m">采集正常、不产生周期（A09b DEFERRED）——需在配置中绑定工艺规则后才进入分析</div></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid" style="gap:12px">
+        <div class="card">
+          <div class="card-h"><h2>工厂树</h2></div>
+          <div class="tree">
+            <div class="node sel">🏭 ${DEMO.plant.name}</div>
+            ${DEMO.plant.lines.map(l => `<div class="node lvl2">🔗 ${l.name}</div>` + l.equipment.map(id => `<div class="node lvl3" onclick="openEquipment('${id}')"><span class="dot ${DEMO.equipment[id].commStatus==='online'?'ok':'off'}"></span>${DEMO.equipment[id].name}</div>`).join('')).join('')}
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-h"><h2>OEE 就绪度</h2><div class="r"><button class="btn sm" onclick="go('analysis')">查看评价</button></div></div>
+          ${DEMO.readiness.map(r => { const [cls,label]=badgeFor(r.state); return `<div class="row" style="justify-content:space-between;padding:4px 0;border-bottom:1px solid #16202e">
+            <span>${r.name}</span><span class="badge ${cls}">${label}</span></div>`; }).join('')}
+          <div class="note warn" style="margin-top:10px">缺 3 项输入 → OEE 为 <b>INSUFFICIENT_DATA</b>（不填造数值）；去「生产业务」补齐。</div>
+        </div>
+        <div class="card">
+          <div class="card-h"><h2>需要你处理</h2></div>
+          <div class="list">
+            <div class="item"><div class="t">确认 24 个周期</div><div class="m"><a href="javascript:void 0" onclick="go('production')" style="color:#93c5fd">生产业务 → 周期确认</a></div></div>
+            <div class="item"><div class="t">审批配置 v2.3（你是审批人）</div><div class="m"><a href="javascript:void 0" onclick="go('governance')" style="color:#93c5fd">配置与治理 → 版本审批</a></div></div>
+            <div class="item"><div class="t">ERPNext 对账差异 2 条</div><div class="m"><a href="javascript:void 0" onclick="go('integrations')" style="color:#93c5fd">系统集成 → 对账</a></div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>`);
+  return v;
+}
+
+function go(route){ state.route = route; location.hash = '#/' + route; render(); }
+function openEquipment(id){ state.selEquipment = id; state.equipTab='overview'; state.route='equipment'; location.hash='#/equipment'; render(); }
+
+/* ---------------- 2. 设备与采集 ---------------- */
+function viewEquipment(){
+  const id = state.selEquipment;
+  const d = DEMO.equipment[id];
+  const tabs = [['overview','概览'],[`endpoints`,'端点与点位'],['signals','实时信号'],['diagnostics','采集诊断'],['config','本设备配置']];
+  const v = el(`<div>
+    <div class="row" style="margin-bottom:12px">
+      <div><h1>设备与采集</h1><div class="sub">统一设备模型（设备类型只是模型实例）：压力机 / 对焊机 / 未归类第三类设备共用同一套采集与诊断入口</div></div>
+      <div class="row" style="margin-left:auto"><button class="btn">新增设备（走配置草稿）</button><button class="btn primary" onclick="go('governance')">配置与治理</button></div>
+    </div>
+    <div class="split">
+      <div class="card pad0">
+        <div style="padding:12px 14px 6px"><div class="card-h"><h2>${d.name} <span class="hint">${d.code}</span></h2>
+          <div class="r"><span class="badge ${d.type==='unclassified'?'plan':'muted'}">${d.typeLabel}</span>
+          ${d.commStatus==='online'?'<span class="badge ok">通信在线</span>':'<span class="badge danger">通信中断</span>'}</div></div></div>
+        <div style="padding:0 14px">
+          <div class="tabs">${tabs.map(([k,label]) => `<button data-tab="${k}" class="${state.equipTab===k?'active':''}">${label}</button>`).join('')}</div>
+          <div id="equipBody">${equipBody(id, d)}</div>
+        </div>
+      </div>
+      <div class="grid" style="gap:12px">
+        <div class="card">
+          <div class="card-h"><h2>设备清单</h2></div>
+          <div class="tree">
+            ${Object.entries(DEMO.equipment).map(([eid,e]) => `<div class="node ${eid===id?'sel':''}" onclick="openEquipment('${eid}')">
+              <span class="dot ${e.commStatus==='online'?'ok':'off'}"></span>${e.name}
+              <span class="hint" style="margin-left:auto">${e.typeLabel}</span></div>`).join('')}
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-h"><h2>本设备就绪状态</h2></div>
+          <div class="kv">
+            <div class="k">采集端点</div><div>${d.endpoints.length} 个（Modbus TCP）</div>
+            <div class="k">点位</div><div>${d.points.length || '—'} 个（DI）</div>
+            <div class="k">工艺规则</div><div class="mono">${d.rule}</div>
+            <div class="k">陈旧阈值</div><div>${d.staleSignalMs} ms（周期心跳 10 s）</div>
+            <div class="k">配置版本</div><div>v2.1（运行中）</div>
+          </div>
+          <div class="note ${d.type==='unclassified'?'warn':'ok'}" style="margin-top:10px">
+            ${d.type==='unclassified' ? '未归类设备：可采集、可诊断，但<b>不产生工艺周期</b>（A09b DEFERRED）。要进入分析必须先绑定工艺规则。' : '该设备类型已绑定工艺规则，可产生阶段与周期，进入 OEE 分析。'}
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>`);
+  v.querySelectorAll('.tabs button').forEach(b => b.onclick = () => { state.equipTab = b.dataset.tab; render(); });
+  return v;
+}
+
+function equipBody(id, d){
+  if (state.equipTab === 'overview'){
+    return `<table><thead><tr><th>指标</th><th>值</th><th>说明</th></tr></thead><tbody>
+      <tr><td>通信状态</td><td>${d.commStatus==='online'?'<span class="badge ok">online</span>':'<span class="badge danger">offline</span>'}</td><td class="hint">最后成功通信 ${d.lastComm}；周期心跳 10 s（W5-R02）</td></tr>
+      <tr><td>数据质量</td><td>${d.quality==='good'?'<span class="badge ok">good</span>':'<span class="badge warn">uncertain</span>'}</td><td class="hint">由后端 derive 判定，界面不自行推断</td></tr>
+      <tr><td>当前动作</td><td class="mono">${d.type==='press'?'下压 · 1.59 s':d.type==='welder'?'焊弧有效 · 1.59 s':'—'}</td><td class="hint">来自工艺阶段（P007/P009）</td></tr>
+      <tr><td>今日周期</td><td class="num">${d.type==='unclassified'?'0':'22'}</td><td class="hint">${d.type==='unclassified'?'未归类 → 不产生周期':'已确认 14 / 待确认 8'}</td></tr>
+    </tbody></table>`;
+  }
+  if (state.equipTab === 'endpoints'){
+    return `<table><thead><tr><th>端点</th><th>主机:端口</th><th>站号</th><th>点位</th><th>绑定</th><th></th></tr></thead><tbody>
+      ${d.endpoints.map(e => `<tr><td class="mono">${e.id}</td><td class="mono">${e.host}:${e.port}</td><td>${e.unitId}</td>
+        <td>${d.points.length || 2}</td><td><span class="badge ok">已绑定</span></td>
+        <td><button class="btn sm" onclick="editConfig('编辑端点')">编辑（生成配置草稿）</button></td></tr>`).join('') || '<tr><td colspan="6" class="hint">该设备暂无端点（示例未展开）</td></tr>'}
+    </tbody></table>
+    <div class="note" style="margin-top:10px">点位的增删改**不直接改库**：在这里编辑后进入「配置与治理」的草稿 → 校验 → 审批 → 发布流程。</div>`;
+  }
+  if (state.equipTab === 'signals'){
+    return `<table><thead><tr><th>通道</th><th>传感器</th><th>电平</th><th>最后变化</th><th>质量</th></tr></thead><tbody>
+      ${(d.points.length ? d.points : [{ch:'DI-01',name:'开始下压',level:1},{ch:'DI-02',name:'到底/回位',level:0}]).map(p => `<tr>
+        <td class="mono">${p.ch}</td><td>${p.name}</td><td>${p.level?'<span class="badge ok">1（有效）</span>':'<span class="badge muted">0</span>'}</td>
+        <td class="mono">10:41:07</td><td><span class="badge ok">good</span></td></tr>`).join('')}
+    </tbody></table>`;
+  }
+  if (state.equipTab === 'diagnostics'){
+    return `<div class="grid cols-2" style="gap:10px">
+      <div class="item"><div class="t">采集健康</div><div class="m">轮询 100 ms · 失败 0 · 延迟 1 ms · 周期心跳 10 s</div></div>
+      <div class="item"><div class="t">投递健康</div><div class="m">队列 0 · 批次成功 46 · 重试 0 · 拒绝 0</div></div>
+      <div class="item"><div class="t">数据缺口</div><div class="m">0 个缺口（data_gap 由后端派生）</div></div>
+      <div class="item"><div class="t">时间诊断</div><div class="m">采集端 ↔ 服务端时钟偏差 12 ms（阈值 2 s）</div></div>
+    </div>
+    <div class="note" style="margin-top:10px">诊断结论来自后端（<span class="mono">/api/v1/diagnostics/delivery</span>、<span class="mono">/api/v1/diagnostics/time</span>）；界面只展示，不自行计算健康度。</div>`;
+  }
+  return `<div class="list">
+    <div class="item"><div class="t">本设备在配置中的位置</div><div class="m">PlantConfig › equipment[] › endpoints[] › points[] › ruleBindings[]；编辑后走草稿流程</div></div>
+    <div class="item"><div class="t">当前生效配置</div><div class="m mono">cv-2412-04 / v2.1 · 审批 李工 · 生效 [11-28 06:00, ∞)</div></div>
+    <div class="row"><button class="btn" onclick="editConfig('设备配置')">基于当前版本创建草稿</button>
+      <button class="btn ghost" onclick="go('governance')">查看版本历史</button></div>
+  </div>`;
+}
+function editConfig(what){ toast(`${what}：原型不写入数据——真实流程将进入「配置与治理」草稿（config_version status=draft + 审计）`); }
+
+/* ---------------- 3. 工艺与分析 ---------------- */
+function viewAnalysis(){
+  const o = DEMO.oee;
+  const moduleCard = (m) => `<div class="card ${m.state!=='live'?'ghosted':''}">
+    <div class="card-h"><h2>${m.name}</h2><div class="r">${
+      m.state==='live' ? '<span class="badge ok">已上线</span>' : m.state==='planned' ? '<span class="badge plan">规划中</span>' : '<span class="badge muted">未来</span>'}</div></div>
+    <div class="sub" style="min-height:34px">${m.note}</div>
+    <div class="row" style="margin-top:8px">${m.state==='live'
+      ? '<button class="btn sm" onclick="void 0">打开模块</button>'
+      : '<button class="btn sm" disabled>未上线</button><span class="hint">不展示未实现功能</span>'}</div>
+  </div>`;
+  return el(`<div>
+    <div class="row" style="margin-bottom:12px">
+      <div><h1>工艺与分析</h1><div class="sub">分析模块框架：OEE 是第一个标准模块；其余模块只占位，未实现不展示数据</div></div>
+      <div class="row" style="margin-left:auto"><button class="btn" onclick="go('production')">准备业务数据</button><button class="btn primary">刷新评价（只读）</button></div>
+    </div>
+
+    <div class="grid cols-3" style="margin-bottom:12px">${DEMO.analyses.map(moduleCard).join('')}</div>
+
+    <div class="split">
+      <div class="card">
+        <div class="card-h"><h2>OEE 综合评价（P010 正式口径）</h2>
+          <div class="r"><span class="badge warn">INSUFFICIENT_DATA</span><span class="badge muted">METRIC_DEFINITION_VERSION</span></div></div>
+        <div class="grid cols-4" style="margin-bottom:10px">
+          ${[['可用率 A',o.availability],['性能 P',o.performance],['质量 Q',o.quality],['OEE',o.oee]].map(([n,m]) => `
+            <div class="card" style="background:#0c1420">
+              <div class="metric"><div class="lb">${n}</div><div class="vl">${m.value===null?'UNKNOWN':m.value}</div>
+                <div class="rs"><span class="badge warn">${m.readiness}</span> ${m.reasons.join(' · ')}</div></div>
+            </div>`).join('')}
+        </div>
+        <div class="note warn">缺输入时返回 reasonCodes，<b>不填造数值</b>。补齐路径：生产业务 → 班次/理想节拍/计划/质量/周期确认 → 重新评价。</div>
+        <div class="sep"></div>
+        <div class="card-h"><h2>历史评价与 Replay</h2><div class="r"><span class="badge muted">只读</span></div></div>
+        <table><thead><tr><th>评价 ID</th><th>窗口</th><th>结果</th><th>readiness</th><th>Replay</th></tr></thead><tbody>
+          <tr><td class="mono">eval-2412-08</td><td class="mono">10:00–11:00</td><td>—</td><td><span class="badge warn">INSUFFICIENT_DATA</span></td>
+            <td><button class="btn sm" disabled>Replay（无持久化结果）</button></td></tr>
+          <tr><td class="mono">eval-2412-07</td><td class="mono">09:00–10:00</td><td>—</td><td><span class="badge warn">INSUFFICIENT_DATA</span></td>
+            <td><button class="btn sm" disabled>Replay</button></td></tr>
+        </tbody></table>
+        <div class="hint" style="margin-top:8px">Replay 只在"评价已持久化"后可用；INSUFFICIENT_DATA 的评价不产生可回放结果（不伪造）。</div>
+      </div>
+
+      <div class="grid" style="gap:12px">
+        <div class="card">
+          <div class="card-h"><h2>缺口 → 可执行动作</h2></div>
+          <div class="list">
+            ${DEMO.readiness.filter(r=>r.state!=='ready').map(r => `<div class="item">
+              <div class="t">${r.name} <span class="badge ${badgeFor(r.state)[0]}">${badgeFor(r.state)[1]}</span></div>
+              <div class="m">${r.detail}</div>
+              <div class="row" style="margin-top:6px"><button class="btn sm" onclick="go('production')">去补齐</button></div>
+            </div>`).join('')}
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-h"><h2>分析模块扩展位</h2></div>
+          <div class="hint">未来模块只在此占位，不展示任何数值；新增模块必须各自说明数据依赖与 readiness 口径。</div>
+          <div class="row" style="margin-top:8px"><span class="chip">停机损失</span><span class="chip">节拍分析</span><span class="chip">可靠性</span><span class="chip">质量过程</span><span class="chip">能源</span></div>
+        </div>
+      </div>
+    </div>
+  </div>`);
+}
+
+/* ---------------- 4. 生产业务 ---------------- */
+function viewProduction(){
+  const steps = ['班次日历','理想节拍','生产计划','质量事实','周期确认','OEE 就绪'];
+  const v = el(`<div>
+    <div class="row" style="margin-bottom:12px">
+      <div><h1>生产业务</h1><div class="sub">业务数据准备 → 独立确认 → 周期确认 → 正式产量 → OEE 就绪。所有写入必须落到 P010 业务事实与周期确认契约</div></div>
+      <div class="row" style="margin-left:auto"><span class="badge info">当前主体：${state.session.subject}</span><button class="btn primary" onclick="go('analysis')">查看 OEE</button></div>
+    </div>
+
+    <div class="steps">
+      ${steps.map((s,i) => {
+        const cls = i < state.prepStep ? 'done' : i === state.prepStep ? 'cur' : 'hold';
+        return `<div class="step ${cls}"><div class="n">${i<state.prepStep?'已完成':i===state.prepStep?'进行中':'待执行'}</div><div class="t">${i+1}. ${s}</div></div>`;
+      }).join('')}
+    </div>
+
+    <div class="split">
+      <div class="grid" style="gap:12px">
+        <div class="card">
+          <div class="card-h"><h2>就绪清单（后端 readiness 派生）</h2><div class="r"><span class="badge muted">只读 + 操作入口</span></div></div>
+          <table><thead><tr><th>输入</th><th>状态</th><th>说明</th><th>操作</th></tr></thead><tbody>
+            ${DEMO.readiness.map(r => { const [c,l]=badgeFor(r.state); return `<tr>
+              <td>${r.name}</td><td><span class="badge ${c}">${l}</span></td><td class="hint">${r.detail}</td>
+              <td>${r.state==='ready' ? '<button class="btn sm ghost" disabled>已完成</button>'
+                : `<button class="btn sm" onclick="toast('打开 ${r.name} 录入表单（原型）')">去录入</button>`}</td></tr>`;}).join('')}
+          </tbody></table>
+          <div class="note warn" style="margin-top:10px">缺项不会自动补 0：界面必须显示 INSUFFICIENT_DATA 与缺失原因；冲突输入（如两套计划）单独标记为冲突并要求人工裁决。</div>
+        </div>
+
+        <div class="card">
+          <div class="card-h"><h2>周期确认（正式产量唯一入口）</h2>
+            <div class="r"><span class="badge muted">cycle.confirm</span><button class="btn sm" onclick="confirmAll()">批量确认（演示）</button></div></div>
+          <table><thead><tr><th>周期</th><th>设备</th><th>开始</th><th>时长</th><th>质量</th><th>状态</th><th>操作</th></tr></thead><tbody>
+            ${state.cycles.map(c => `<tr>
+              <td class="mono">${c.id}</td><td>${DEMO.equipment[c.equipment].name}</td><td class="mono">${c.start}</td><td class="num">${c.dur}</td>
+              <td>${c.quality==='good'?'<span class="badge ok">good</span>':'<span class="badge warn">uncertain</span>'}</td>
+              <td>${c.status==='confirmed'?'<span class="badge ok">已确认</span>':'<span class="badge warn">待确认</span>'}</td>
+              <td>${c.status==='confirmed'?'<button class="btn sm ghost" disabled>已计入产量</button>'
+                : `<button class="btn sm primary" onclick="confirmCycle('${c.id}')">确认</button><button class="btn sm" onclick="toast('修正周期（原型）：需填写修正原因，写入审计')">修正</button>`}</td>
+            </tr>`).join('')}
+          </tbody></table>
+          <div class="hint" style="margin-top:8px">未确认周期不计入 <span class="mono">production.count</span>；修正需原因并留审计（P010 B6）。</div>
+        </div>
+
+        <div class="card">
+          <div class="card-h"><h2>业务事实（含数量/来源/理由/确认人）</h2>
+            <div class="r"><button class="btn sm" onclick="toast('新建事实：类型 + 业务键 + 数量 + 来源 + 理由（原型）')">新建事实</button></div></div>
+          <table><thead><tr><th>类型</th><th>内容</th><th>来源</th><th>状态</th><th>提交 / 确认</th><th>操作</th></tr></thead><tbody>
+            ${state.facts.map(f => `<tr>
+              <td>${f.label}<div class="hint mono">${f.type}</div></td>
+              <td>${f.value}</td><td><span class="chip">${f.source}</span></td>
+              <td>${f.status==='CONFIRMED'?'<span class="badge ok">CONFIRMED</span>':'<span class="badge warn">DRAFT</span>'}</td>
+              <td class="hint">${f.by} · ${f.at}</td>
+              <td>${f.status==='CONFIRMED'
+                ? `<button class="btn sm ghost" onclick="toast('修订将生成新版本（fact.revise），旧版本保留')">修订</button>`
+                : `<button class="btn sm primary" onclick="confirmFact('${f.id}')">确认</button><button class="btn sm" onclick="toast('拒绝需填写原因（fact.reject）')">拒绝</button>`}</td>
+            </tr>`).join('')}
+          </tbody></table>
+          <div class="note" style="margin-top:10px">列表必须显示数量与来源，且**提交者 ≠ 确认者**（职责分离由服务端判定）。</div>
+        </div>
+      </div>
+
+      <div class="grid" style="gap:12px">
+        <div class="card">
+          <div class="card-h"><h2>刚发生（示例）</h2></div>
+          <div class="list">
+            <div class="item"><div class="t">缺生产计划</div><div class="m">本窗口无计划产量 → A 可用率的分母缺失</div></div>
+            <div class="item"><div class="t">质量事实部分</div><div class="m">良品已确认，报废/返工未录入 → Q 不就绪</div></div>
+            <div class="item"><div class="t">24 个周期待确认</div><div class="m">确认后正式产量从 1 200 更新（需重新评价）</div></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-h"><h2>OEE 就绪判定说明</h2></div>
+          <div class="kv">
+            <div class="k">就绪来源</div><div>后端 readiness（四态：READY / INSUFFICIENT_DATA / CONFLICT / NOT_APPLICABLE）</div>
+            <div class="k">界面职责</div><div>解释缺什么、去哪补、谁确认；不计算 OEE</div>
+            <div class="k">禁止</div><div>用示例/估算值填充缺失输入</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>`);
+  return v;
+}
+function confirmCycle(id){
+  const c = state.cycles.find(x => x.id === id);
+  if (c) c.status = 'confirmed';
+  toast(`周期 ${id} 已确认（示例）：production.count +1，需重新评价 OEE`);
+  render();
+}
+function confirmAll(){ state.cycles.forEach(c => c.status='confirmed'); toast('已确认 4 个周期（示例）'); render(); }
+function confirmFact(id){
+  const f = state.facts.find(x => x.id === id);
+  if (f) { f.status='CONFIRMED'; f.by = `${f.by} → ${state.session.subject}（独立确认）`; }
+  toast(`事实 ${id} 已确认（示例，真实请求走 business.fact.confirm）`);
+  render();
+}
+
+/* ---------------- 5. 配置与治理 ---------------- */
+const PUBLISH_STAGES = [
+  { k:'approved',  t:'版本已获批准',        d:'审批证据：审批人 + 摘要一致 + 非提交者' },
+  { k:'scheduled', t:'未来生效计划已登记',  d:'PENDING_EFFECTIVE：运行版本不变，仅在到期时切换' },
+  { k:'switched',  t:'运行配置已切换',      d:'服务端内存运行配置 + DB 投影同时更新' },
+  { k:'reload',    t:'Collector 需要重载',  d:'RELOAD_REQUIRED：采集端未热加载，需重启/受控重载' },
+  { k:'confirmed', t:'Collector 已确认生效',d:'采集端以新配置轮询（点位数/端点变化可见）' },
+];
+function viewGovernance(){
+  const v = el(`<div>
+    <div class="row" style="margin-bottom:12px">
+      <div><h1>配置与治理</h1><div class="sub">结构化配置 → 校验 → 草稿 → 仿真 → 独立审批 → 发布 → 生效状态 → 回滚 → 审计</div></div>
+      <div class="row" style="margin-left:auto"><button class="btn" onclick="toast('新建草稿：基于 v2.1 复制（原型）')">新建草稿</button>
+        <button class="btn primary" onclick="openAudit()">查看审计</button></div>
+    </div>
+
+    <div class="card" style="margin-bottom:12px">
+      <div class="card-h"><h2>发布流程（当前草稿 v2.4）</h2>
+        <div class="r"><span class="badge warn">关键修复：五种状态必须分开显示</span></div></div>
+      <div class="steps">
+        ${PUBLISH_STAGES.map((s,i) => {
+          const cls = i < state.publishStage ? 'done' : i === state.publishStage ? 'cur' : 'hold';
+          return `<div class="step ${cls}"><div class="n">${i<state.publishStage?'已完成':i===state.publishStage?'当前':'未开始'}</div><div class="t">${s.t}</div></div>`;
+        }).join('')}
+      </div>
+      <div class="row">
+        <span class="badge warn">现在：${PUBLISH_STAGES[Math.min(state.publishStage,4)].t}</span>
+        <span class="hint">${PUBLISH_STAGES[Math.min(state.publishStage,4)].d}</span>
+        <span style="margin-left:auto"></span>
+        <button class="btn" onclick="advancePublish()">推进到下一步（演示）</button>
+        <button class="btn ghost" onclick="resetPublish()">重置演示</button>
+      </div>
+      <div class="note ${state.publishStage>=2?'ok':''}" style="margin-top:10px">
+        生效时间默认值修复：界面默认填 <b>审批时刻 + 1 s</b>（服务端约束"生效起点不得早于审批时刻"）；
+        若用户选择未来时间，界面必须明确提示"<b>已登记未来计划，运行版本未变</b>"，不得显示为"已生效"。
+      </div>
+    </div>
+
+    <div class="split">
+      <div class="grid" style="gap:12px">
+        <div class="card">
+          <div class="card-h"><h2>版本列表</h2><div class="r"><span class="badge muted">不可变 · 半开区间生效</span></div></div>
+          <table><thead><tr><th>版本</th><th>状态</th><th>说明</th><th>提交 / 审批</th><th>操作</th></tr></thead><tbody>
+            ${DEMO.versions.map(vv => `<tr>
+              <td class="mono">${vv.ver}<div class="hint">${vv.id}</div></td>
+              <td>${{draft:'<span class="badge">draft</span>',approved:'<span class="badge info">approved</span>',scheduled:'<span class="badge plan">scheduled</span>',active:'<span class="badge ok">active</span>',archived:'<span class="badge muted">archived</span>'}[vv.status]}</td>
+              <td>${vv.detail}</td><td class="hint">${vv.author}<br>${vv.at}</td>
+              <td class="row">
+                ${vv.status==='draft'?'<button class="btn sm" onclick="toast(\'校验/仿真（原型）\')">校验/仿真</button><button class="btn sm primary" onclick="approve(vv.ver)">审批</button>':''}
+                ${vv.status==='approved'?'<button class="btn sm primary" onclick="schedule(vv.ver)">登记生效</button>':''}
+                ${vv.status==='active'?'<button class="btn sm ghost" disabled>运行中</button>':''}
+                ${(vv.status==='active'||vv.status==='archived')?'<button class="btn sm" onclick="rollback(vv.ver)">回滚到此版本</button>':''}
+              </td></tr>`).join('')}
+          </tbody></table>
+          <div class="note" style="margin-top:10px">回滚 = <b>生成新版本</b>（origin=rollback，携带原审批证据），不改写历史区间；因此"回滚"永远可用（只要存在历史生效版本），不再出现按钮全灰。</div>
+        </div>
+
+        <div class="card">
+          <div class="card-h"><h2>运行配置状态（四类事实分开）</h2><div class="r"><span class="badge muted">只读</span></div></div>
+          <table><thead><tr><th>事实</th><th>当前值</th><th>来源</th></tr></thead><tbody>
+            <tr><td>运行版本</td><td class="mono">v2.1（cv-2412-04）</td><td class="hint">config.runtime.describe</td></tr>
+            <tr><td>审批</td><td>SIGNED · 李工 · 11-28 05:58</td><td class="hint">config_version.approved_by</td></tr>
+            <tr><td>生效区间</td><td class="mono">[11-28 06:00, ∞)</td><td class="hint">effective_from/to_ms</td></tr>
+            <tr><td>未来计划</td><td>${state.publishStage>=1?'<span class="badge plan">v2.3 明日 06:00 生效</span>':'—'}</td><td class="hint">PENDING_EFFECTIVE</td></tr>
+            <tr><td>Collector</td><td>${state.publishStage>=4?'<span class="badge ok">已确认使用新配置</span>':state.publishStage>=3?'<span class="badge warn">RELOAD_REQUIRED</span>':'<span class="badge muted">NOT_APPLICABLE</span>'}</td><td class="hint">collector.status</td></tr>
+          </tbody></table>
+          <div class="note warn" style="margin-top:10px">"已批准"≠"已生效"≠"Collector 已确认"：三者必须各自显示，禁止用一个大绿点掩盖差异。</div>
+        </div>
+      </div>
+
+      <div class="grid" style="gap:12px">
+        <div class="card">
+          <div class="card-h"><h2>审批注意</h2></div>
+          <div class="list">
+            <div class="item"><div class="t">职责分离</div><div class="m">提交者本人审批 → 服务端 403 <span class="mono">CONFIG_DUTY_SEPARATION</span>；界面提前禁用并说明</div></div>
+            <div class="item"><div class="t">摘要一致</div><div class="m">审批时校验 contentDigest：配置被改动则拒绝</div></div>
+            <div class="item"><div class="t">区间不重叠</div><div class="m">半开区间 [from,to)；重叠/倒序由服务端拒绝，界面给出原因</div></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-h"><h2>审计（最近）</h2><div class="r"><button class="btn sm" onclick="openAudit()">全部</button></div></div>
+          <div class="list">
+            ${DEMO.audit.slice(0,4).map(a => `<div class="item"><div class="t">${a.action} <span class="badge ${a.result==='success'?'ok':'danger'}">${a.result}</span></div>
+              <div class="m">${a.subject} · ${a.at} · ${a.detail}</div></div>`).join('')}
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>`);
+  return v;
+}
+function advancePublish(){ state.publishStage = Math.min(5, state.publishStage + 1); render();
+  toast(state.publishStage>=4?'Collector 已确认使用新配置':'流程已推进（演示）'); }
+function resetPublish(){ state.publishStage = 0; render(); }
+function approve(ver){ toast(`审批 ${ver}：需 approver 角色且非提交者（真实请求走 config.version.approve）`); }
+function schedule(ver){ toast(`${ver}：登记未来生效计划（运行版本不变）`); state.publishStage = Math.max(state.publishStage,1); render(); }
+function rollback(ver){ toast(`回滚到 ${ver}：将生成新版本 origin=rollback，历史区间不改写`); }
+
+/* ---------------- 6. 系统集成 ---------------- */
+function viewIntegrations(){
+  return el(`<div>
+    <div class="row" style="margin-bottom:12px">
+      <div><h1>系统集成</h1><div class="sub">外部来源 → 适配契约 → 导入收据 → 幂等/冲突 → 对账差异。当前后端为 Mock HTTP 夹具，未做真实厂商联调</div></div>
+      <div class="row" style="margin-left:auto"><button class="btn" onclick="toast('来源↔主体映射：部署配置，界面只读（原型）')">来源映射</button>
+        <button class="btn primary" onclick="toast('触发一次对账（原型）：POST /api/v1/integrations/reconcile')">运行对账</button></div>
+    </div>
+
+    <div class="grid cols-3" style="margin-bottom:12px">
+      ${DEMO.sources.map(s => `<div class="card">
+        <div class="card-h"><h2>${s.name}</h2><div class="r">${
+          s.health==='ok'?'<span class="badge ok">健康</span>':'<span class="badge warn">降级</span>'}</div></div>
+        <div class="kv">
+          <div class="k">最近同步</div><div>${s.last}</div>
+          <div class="k">导入收据</div><div>${s.receipts} 条</div>
+          <div class="k">待确认</div><div>${s.pending}</div>
+          <div class="k">冲突</div><div>${s.conflicts}</div>
+        </div>
+      </div>`).join('')}
+    </div>
+
+    <div class="split">
+      <div class="card">
+        <div class="card-h"><h2>对账差异（按 source_ref 分组）</h2><div class="r"><span class="badge muted">不自动覆盖人工确认</span></div></div>
+        <table><thead><tr><th>时间</th><th>来源</th><th>业务键</th><th>字段</th><th>外部值</th><th>账本值</th><th>分类</th></tr></thead><tbody>
+          ${DEMO.reconcile.map(r => `<tr>
+            <td class="mono">${r.at}</td><td>${r.source}</td><td class="mono">${r.subject}</td><td class="mono">${r.field}</td>
+            <td class="mono">${r.external}</td><td class="mono">${r.internal}</td>
+            <td>${{REVISED:'<span class="badge info">REVISED</span>',PENDING_CONFIRMATION:'<span class="badge warn">待确认</span>',MATCHED:'<span class="badge ok">一致</span>'}[r.classify]}</td>
+          </tr>`).join('')}
+        </tbody></table>
+        <div class="note" style="margin-top:10px">对账比较的是<b>导入收据摘要</b>（适配器口径），不是业务事实摘要；越权设备的记录只计入"已排除"数量，不泄露内容。</div>
+      </div>
+      <div class="grid" style="gap:12px">
+        <div class="card">
+          <div class="card-h"><h2>导入收据（幂等）</h2></div>
+          <div class="list">
+            <div class="item"><div class="t">MES / WO-2412-08</div><div class="m">版本 3 · 首次导入 10:28 · 重投 2 次均判 IDEMPOTENT_REPLAY</div></div>
+            <div class="item"><div class="t">ERPNext / B-77</div><div class="m">版本 1 · 冲突：batchStatus 外部 released / 账本缺失</div></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-h"><h2>边界说明</h2></div>
+          <div class="hint">W0 只设计入口与信息结构；真实厂商联调、凭据管理、重试队列均不在 P012/W0 范围。外部导入只能进入 DRAFT，绝不直接写 CONFIRMED。</div>
+        </div>
+      </div>
+    </div>
+  </div>`);
+}
+
+/* ---------------- 7. AI Copilot ---------------- */
+function viewCopilot(){
+  const sel = state.copilotSel;
+  return el(`<div>
+    <div class="row" style="margin-bottom:12px">
+      <div><h1>AI Copilot <span class="badge muted">只读</span></h1>
+        <div class="sub">基于 P010 Capability Registry 的<b>能力发现 + 受控只读调用</b>；自然语言分析与多工具编排未上线，不在本阶段实现</div></div>
+      <div class="row" style="margin-left:auto"><span class="badge warn">未上线：LLM 对话</span><span class="badge warn">未上线：自动写操作</span></div>
+    </div>
+
+    <div class="note warn" style="margin-bottom:12px">
+      本工作区当前只做两件事：①列出"系统支持哪些能力、需要什么权限"；②按参数发起<b>只读</b>调用并展示结果。
+      不提供"问一句话就自动改配置/改产量"的能力（P012 明确禁止）。
+    </div>
+
+    <div class="split">
+      <div class="card">
+        <div class="card-h"><h2>能力发现（Capability Registry）</h2>
+          <div class="r"><span class="badge ok">READ_ONLY_ONLY</span><span class="chip">${DEMO.businessCapabilities.length + DEMO.platformCapabilities.length} 项</span></div></div>
+        <div class="tabs"><button class="active">业务能力（${DEMO.businessCapabilities.length}）</button><button class="ghosted">平台能力（${DEMO.platformCapabilities.length}）</button></div>
+        <div class="scroll">
+          <table><thead><tr><th>能力</th><th>写操作</th><th>所需权限</th><th></th></tr></thead><tbody>
+            ${DEMO.businessCapabilities.map(c => `<tr>
+              <td class="mono">${c}</td>
+              <td>${/confirm|submit|revise|reject/.test(c) ? '<span class="badge warn">是</span>' : '<span class="badge ok">否（只读）</span>'}</td>
+              <td class="hint">${/confirm|submit|revise|reject/.test(c) ? 'fact.confirm / fact.submit（按能力）' : 'fact.read + 设备作用域'}</td>
+              <td><button class="btn sm" ${/confirm|submit|revise|reject/.test(c)?'disabled':''} onclick="pickCapability('${c}')">查看/调用</button></td>
+            </tr>`).join('')}
+          </tbody></table>
+          <div class="hint" style="margin-top:6px">写操作能力在此只展示、不可从 Copilot 触发（避免"AI 改生产数据"）。</div>
+        </div>
+      </div>
+
+      <div class="grid" style="gap:12px">
+        <div class="card">
+          <div class="card-h"><h2>调用面板</h2></div>
+          ${sel ? `<div class="kv">
+              <div class="k">能力</div><div class="mono">${sel}</div>
+              <div class="k">方法</div><div>GET（只读）</div>
+              <div class="k">参数</div><div class="mono">from=今日06:00 to=14:00 equipmentId=press01</div>
+              <div class="k">权限</div><div>fact.read + press01 作用域</div>
+            </div>
+            <div class="row" style="margin-top:10px">
+              <button class="btn primary" onclick="toast('只读调用（原型）：结果进入下方结果区，不写入任何数据')">执行只读调用</button>
+              <button class="btn ghost" onclick="state.copilotSel=null;render()">清空</button>
+            </div>`
+          : '<div class="hint">从左侧选择一个只读能力，查看其参数与权限要求。真实实现复用 <span class="mono">/api/v1/business/capabilities</span> 与 <span class="mono">/api/v1/capabilities</span>。</div>'}
+        </div>
+        <div class="card">
+          <div class="card-h"><h2>结果区（只读）</h2><div class="r"><span class="badge muted">结构化结果</span></div></div>
+          <div class="hint">结果必须以结构化数据 + 来源 + 口径说明展示（例如 "OEE readiness=INSUFFICIENT_DATA，缺 3 项输入"），不得生成未经后端计算的数值。</div>
+          <div class="note" style="margin-top:8px">未来：自然语言问答 / 多工具编排 / 写操作代理 —— 需单独提案与审批，P012 不实现。</div>
+        </div>
+        <div class="card">
+          <div class="card-h"><h2>进入方式（产品位置）</h2></div>
+          <div class="list">
+            <div class="item"><div class="t">全局入口</div><div class="m">左侧导航最后一项「AI Copilot」；每个分析模块右上角提供"用 Copilot 解释"（只读）</div></div>
+            <div class="item"><div class="t">上下文注入</div><div class="m">当前设备/窗口/评价 ID 自动带入参数（用户可改，服务端重算权限）</div></div>
+            <div class="item"><div class="t">安全边界</div><div class="m">只读能力 + 对象级作用域 + 审计；不提供写操作</div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>`);
+}
+function pickCapability(c){ state.copilotSel = c; render(); }
+
+/* ---------------- 迁移视图 ---------------- */
+function viewMigration(){
+  const rows = [
+    ['设备总览 `/#/`','运行总览 `#/overview`','保留设备卡/趋势，增加工厂树、OEE 就绪、待办'],
+    ['压力机详情 `/#/press/:id`','设备与采集 `#/equipment?id=press01`','统一设备模型：按设备类型渲染差异，不再以压力机为顶层'],
+    ['对焊机详情 `/#/welder/:id`','设备与采集 `#/equipment?id=welder01`','同上'],
+    ['历史分析 `/#/history`','工艺与分析 `#/analysis` + 设备页历史 Tab','事件/周期查询保留；增加分析模块框架与 Replay 入口'],
+    ['采集诊断 `/#/diagnostics`','设备与采集 → 采集诊断 Tab','点位增删改改为配置草稿流程（不再前端内存）'],
+    ['配置工作台 `/#/config`','配置与治理 `#/governance`','结构化配置 + 五态发布进度 + 审计入口'],
+    ['（无）','生产业务 `#/production`','新增：班次/节拍/计划/质量/周期确认/OEE 就绪'],
+    ['（无）','系统集成 `#/integrations`','新增：来源/收据/对账'],
+    ['（无）','AI Copilot `#/copilot`','新增：能力发现 + 只读调用'],
+  ];
+  return el(`<div>
+    <div class="row" style="margin-bottom:12px"><div><h1>旧 Dashboard 迁移</h1>
+      <div class="sub">原则：不推倒重来。旧页面在迁移期保留可用，按工作区逐个搬迁并保留旧路由重定向</div></div>
+      <div class="row" style="margin-left:auto"><span class="badge ok">渐进替换</span><span class="badge muted">旧路由 301 → 新路由</span></div></div>
+    <div class="card">
+      <table><thead><tr><th>旧页面（现在可用）</th><th>新位置</th><th>迁移说明</th></tr></thead><tbody>
+        ${rows.map(r => `<tr><td class="mono">${r[0]}</td><td class="mono">${r[1]}</td><td class="hint">${r[2]}</td></tr>`).join('')}
+      </tbody></table>
+      <div class="note ok" style="margin-top:10px">迁移期要求：新旧两套入口可并存；同一数据源（正式 API）；旧页面不再新增功能，只修缺陷。</div>
+    </div>
+    <div class="grid cols-3" style="margin-top:12px">
+      <div class="card"><div class="card-h"><h2>第一批（P011 缺陷闭环）</h2></div><div class="hint">配置生效/计划状态/回滚、事实显示与字段映射、生产数据准备与周期确认、OEE 就绪与 Replay 路径、演示点位误导处理</div></div>
+      <div class="card"><div class="card-h"><h2>第二批（通用工作台）</h2></div><div class="hint">登录会话、结构化配置、模块化导航、审计入口、集成工作区</div></div>
+      <div class="card"><div class="card-h"><h2>第三批（分析平台）</h2></div><div class="hint">分析模块框架、AI Copilot 入口、行业分析模块（仅规划）</div></div>
+    </div>
+  </div>`);
+}
+
+/* ---------------- 审计弹窗 ---------------- */
+function openAudit(){
+  const m = el(`<div class="modal" style="display:grid"><div class="box">
+    <div class="card-h"><h2>配置审计（只读 · 来自 config_audit）</h2>
+      <div class="r"><button class="btn sm" onclick="this.closest('.modal').remove()">关闭</button></div></div>
+    <div class="scroll"><table><thead><tr><th>时间</th><th>主体</th><th>操作</th><th>结果</th><th>详情</th></tr></thead><tbody>
+      ${DEMO.audit.map(a => `<tr><td class="mono">${a.at}</td><td class="mono">${a.subject}</td><td class="mono">${a.action}</td>
+        <td>${a.result==='success'?'<span class="badge ok">success</span>':'<span class="badge danger">rejected</span>'}</td>
+        <td class="hint">${a.detail}</td></tr>`).join('')}
+    </tbody></table></div>
+    <div class="note" style="margin-top:10px">审计与状态变更同事务；失败请求单独事务记录（可能 auditDegraded）。界面上必须能按时间/主体/操作/结果筛选。</div>
+  </div></div>`);
+  document.body.appendChild(m);
+}
+
+window.login = login; window.logout = logout; window.go = go; window.openEquipment = openEquipment;
+window.confirmCycle = confirmCycle; window.confirmAll = confirmAll; window.confirmFact = confirmFact;
+window.advancePublish = advancePublish; window.resetPublish = resetPublish;
+window.approve = approve; window.schedule = schedule; window.rollback = rollback;
+window.pickCapability = pickCapability; window.openAudit = openAudit; window.editConfig = editConfig;
+window.toast = toast;
+
+/* ---------------- boot ---------------- */
+window.addEventListener('hashchange', () => {
+  document.querySelectorAll('.modal').forEach((m) => m.remove());
+  const r = (location.hash || '#/login').replace(/^#\//, '') || 'login';
+  state.route = r;
+  if (r !== 'login' && !state.session) {
+    state.session = { subject:'zhang.gong（张工 · 工艺工程师）', roles:['reader','recorder','confirmer'], scopes:['冲压线 A','焊接线 B'] };
+  }
+  render();
+});
+
+const hash = (location.hash || '#/login').replace(/^#\//,'');
+state.route = hash || 'login';
+if (state.route !== 'login') { state.session = { subject:'zhang.gong（张工 · 工艺工程师）', roles:['reader','recorder','confirmer'], scopes:['冲压线 A','焊接线 B'] }; }
+render();
+</script>
+</body>
+</html>

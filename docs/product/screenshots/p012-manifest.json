@@ -1,0 +1,89 @@
+{
+  "generatedAt": "2026-12-04T16:38:38.974Z",
+  "node": "v22.23.2",
+  "prototype": "docs/product/prototype/index.html",
+  "viewport": "1600x1000（fullPage 截图）",
+  "dataSource": "静态示例数据（不连接任何后端接口）",
+  "chrome": "151.0.7922.34",
+  "consoleErrors": [],
+  "shots": [
+    {
+      "id": "P01",
+      "title": "登录与会话（替代手工粘贴 Token）",
+      "file": "p012-01-login.png",
+      "note": "98KB · route #/login"
+    },
+    {
+      "id": "P02",
+      "title": "运行总览（工厂/产线/设备 + 就绪与待办）",
+      "file": "p012-02-overview.png",
+      "note": "271KB · route #/overview"
+    },
+    {
+      "id": "P03",
+      "title": "设备与采集（统一设备模型 · 端点与点位）",
+      "file": "p012-03-equipment-endpoints.png",
+      "note": "164KB · route #/equipment"
+    },
+    {
+      "id": "P04",
+      "title": "设备与采集（第三类未归类设备 · 采集诊断）",
+      "file": "p012-04-equipment-unclassified.png",
+      "note": "184KB · route #/equipment"
+    },
+    {
+      "id": "P05",
+      "title": "生产业务（就绪清单 + 周期确认 + 事实）",
+      "file": "p012-05-production.png",
+      "note": "308KB · route #/production"
+    },
+    {
+      "id": "P06",
+      "title": "生产业务（确认周期后状态变化）",
+      "file": "p012-06-production-confirmed.png",
+      "note": "313KB · route #/production"
+    },
+    {
+      "id": "P07",
+      "title": "配置与治理（发布五态进度）",
+      "file": "p012-07-governance-publish.png",
+      "note": "326KB · route #/governance"
+    },
+    {
+      "id": "P08",
+      "title": "配置与治理（运行状态与版本/回滚）",
+      "file": "p012-08-governance-runtime.png",
+      "note": "311KB · route #/governance"
+    },
+    {
+      "id": "P09",
+      "title": "配置与治理（审计记录弹窗）",
+      "file": "p012-09-governance-audit.png",
+      "note": "275KB · route #/governance"
+    },
+    {
+      "id": "P10",
+      "title": "系统集成（来源/收据/对账）",
+      "file": "p012-10-integrations.png",
+      "note": "193KB · route #/integrations"
+    },
+    {
+      "id": "P11",
+      "title": "AI Copilot（能力发现 + 只读调用，写操作不可用）",
+      "file": "p012-11-copilot.png",
+      "note": "262KB · route #/copilot"
+    },
+    {
+      "id": "P12",
+      "title": "工艺与分析（OEE 模块 + 规划中模块占位）",
+      "file": "p012-12-analysis.png",
+      "note": "262KB · route #/analysis"
+    },
+    {
+      "id": "P13",
+      "title": "旧 Dashboard 迁移映射",
+      "file": "p012-13-migration.png",
+      "note": "212KB · route #/migration"
+    }
+  ]
+}
