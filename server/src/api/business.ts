@@ -495,6 +495,18 @@ export function businessErrorStatus(code: CycleConfirmationErrorCode): { status:
 }
 
 /** OEE 评价错误码 → HTTP 状态（稳定映射） */
+
+/**
+ * P010 语义：`METRIC_AUTH_FAILED` 可能来自①认证失败（缺/无效凭据 → 401）或②授权失败（角色/作用域 → 403）。
+ * 只按 **issue codes** 区分，不改变服务层判定。
+ */
+export function metricAuthFailureStatus(issues: readonly { code: string }[]): { status: 401 | 403; errorCode: ApiErrorCode } {
+  const authorization = issues.some((issue) =>
+    ['AUTH_FORBIDDEN', 'AUTH_SCOPE_FORBIDDEN', 'AUTH_SCOPE_UNRESOLVABLE', 'AUTH_ROLE_AMBIGUOUS', 'AUTH_DUTY_SEPARATION'].includes(issue.code),
+  )
+  return authorization ? { status: 403, errorCode: 'forbidden' } : { status: 401, errorCode: 'unauthenticated' }
+}
+
 export function metricErrorStatus(code: MetricEvaluationErrorCode): { status: number; errorCode: ApiErrorCode } {
   switch (code) {
     case 'METRIC_AUTH_FAILED':
@@ -2104,7 +2116,8 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       )
       return true
     }
-    const mapped = metricErrorStatus(result.code as MetricEvaluationErrorCode)
+    const mapped0 = metricErrorStatus(result.code as MetricEvaluationErrorCode)
+    const mapped = result.code === 'METRIC_AUTH_FAILED' ? metricAuthFailureStatus(result.issues) : mapped0
     sendError(res, mapped.status, mapped.errorCode, result.issues[0]?.message ?? 'OEE 评价被拒绝', {
       businessCode: result.code,
       codes: result.issues.map((issue) => issue.code),
@@ -2161,7 +2174,8 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       })
       return true
     }
-    const mapped = metricErrorStatus(result.code as MetricEvaluationErrorCode)
+    const mapped0 = metricErrorStatus(result.code as MetricEvaluationErrorCode)
+    const mapped = result.code === 'METRIC_AUTH_FAILED' ? metricAuthFailureStatus(result.issues) : mapped0
     sendError(res, mapped.status, mapped.errorCode, result.issues[0]?.message ?? '查询被拒绝', {
       businessCode: result.code,
       codes: result.issues.map((issue) => issue.code),
@@ -2209,7 +2223,13 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     }
     const headers: Record<string, string> = result.audit.auditDegraded ? { 'x-audit-degraded': '1' } : {}
     if (result.verdict === 'IRRECOVERABLE') {
-      const mapped = replayErrorStatus((result.code ?? 'METRIC_REPLAY_INPUT_UNAVAILABLE') as ReplayErrorCode)
+      // P010：认证失败 401，授权失败（角色/作用域/职责分离）403 —— 按 issue codes 区分，不放宽判定
+      const authzIssues = result.issues.filter((issue) =>
+        ['AUTH_FORBIDDEN', 'AUTH_SCOPE_FORBIDDEN', 'AUTH_SCOPE_UNRESOLVABLE', 'AUTH_ROLE_AMBIGUOUS', 'AUTH_DUTY_SEPARATION'].includes(issue.code)
+        || /职责分离|缺少 .*所需角色|无权|作用域不可解析/.test(issue.message))
+      const mapped = (result.code === 'METRIC_AUTH_FAILED' || authzIssues.length > 0
+        ? metricAuthFailureStatus(result.issues.length > 0 ? result.issues : authzIssues)
+        : replayErrorStatus((result.code ?? 'METRIC_REPLAY_INPUT_UNAVAILABLE') as ReplayErrorCode))
       sendError(
         res,
         mapped.status,
@@ -2271,7 +2291,8 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       }, { capability: 'oee.evaluation.re-evaluate', basisMode: 'CURRENT' })
       return true
     }
-    const mapped = metricErrorStatus(result.code as MetricEvaluationErrorCode)
+    const mapped0 = metricErrorStatus(result.code as MetricEvaluationErrorCode)
+    const mapped = result.code === 'METRIC_AUTH_FAILED' ? metricAuthFailureStatus(result.issues) : mapped0
     // Replay-R01：认证/授权失败时不得返回任何历史业务数据（数值/readiness/摘要）；
     // 仅当授权通过（previous 已按设备作用域读取）后才附带历史 revision 概览。
     const authorizedFailure = result.code !== 'METRIC_AUTH_FAILED' && result.previous !== null

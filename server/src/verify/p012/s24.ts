@@ -31,6 +31,7 @@ import { adaptProcessFixture } from './fixtures'
 const ROOT = resolve(import.meta.dirname, '../../../..')
 const ORIGIN = 'http://127.0.0.1:5199'
 const T = Date.now()
+const serverClock = { now: T }
 const dir = mkdtempSync(join(tmpdir(), 's24-'))
 const dbPath = join(dir, 's24.sqlite')
 
@@ -96,6 +97,7 @@ for (const [subject, roles] of subjects) {
   bearer.set(subject, cred.issued.token)
 }
 await sessions.setPassword(db, { subject: 'acct:confirmer', password: 's24-Str0ng-pass', at: T })
+await sessions.setPassword(db, { subject: 'acct:reader', password: 'reader-Str0ng-pass', at: T })
 
 const authConfig = {
   cookieAuthEnabled: true, allowedOrigins: [ORIGIN], secureCookie: false, cookiePath: '/', ttlSeconds: 3600,
@@ -300,6 +302,7 @@ const row = await db.get<{ fact_id: string; status: string; recorded_by: string;
   `SELECT fact_id, status, recorded_by, confirmed_by, payload_json FROM business_fact WHERE kind = 'production.count' AND status = 'CONFIRMED' ORDER BY revision DESC LIMIT 1`,
 )
 assert(row, 'DB：未找到 CONFIRMED production.count')
+eq(String(row?.confirmed_by ?? ''), 'acct:confirmer', 'confirmed_by 必须精确等于 acct:confirmer')
 const claimRows = await db.all<{ candidate_instance_id: string; fact_id: string; derived_key: string }>(
   'SELECT candidate_instance_id, fact_id, derived_key FROM business_cycle_candidate_claim ORDER BY candidate_instance_id ASC')
 assert(claimRows.length >= 1, 'DB：claim 未生成')
@@ -311,6 +314,7 @@ eq(claimDerived.size, claimRows.length, 'DB：同一候选被重复 claim')
 const dup = await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact WHERE kind = ?', ['production.count'])
 const audit = await db.get<{ actor: string; scope_equipment_id: string | null }>(
   "SELECT actor, scope_equipment_id FROM config_audit WHERE operation LIKE '%cycle%' ORDER BY at_ms DESC, audit_id DESC LIMIT 1")
+eq(String(audit?.scope_equipment_id ?? ''), 'press01', '审计记录设备作用域必须为 press01')
 assert(audit, 'DB：缺少周期确认审计记录')
 eq(String(audit?.actor), 'acct:confirmer', '审计主体必须等于真实确认主体')
 // production.count 由系统聚合写入（recorded_by='system'），确认主体必须由 confirmed_by 或审计证据承载
@@ -334,5 +338,142 @@ eq(claimRows2.length, claimRows.length, '重复确认不得新增 claim 行')
 eq(new Set(claimRows2.map((r) => r.candidate_instance_id)).size, claimRows2.length, '重复确认后 claim 唯一性仍成立')
 log('PASS | S24-4 | 重复确认幂等', `status=${again.status}`)
 log('PASS | S24 | 正式产量闭环', JSON.stringify({ factId: row?.fact_id, status: row?.status, recordedBy: row?.recorded_by, confirmedBy: row?.confirmed_by, claims: claimRows.length, audit: audit?.actor }))
+
+async function loginAs(subject: string, password: string): Promise<{ cookie: string; subject: string }> {
+  const res = await call('/api/v1/auth/login', { method: 'POST', origin: ORIGIN, csrf: true, body: { subject, password } })
+  assert(res.status === 200, `${subject} Cookie 登录失败 ${res.status} ${res.text.slice(0, 200)}`)
+  const cookie = /forgepulse_session=([^;]+)/.exec(String(res.headers.get('set-cookie') ?? ''))?.[1] ?? ''
+  assert(cookie.length > 20, `${subject} 未获得会话 Cookie`)
+  return { cookie, subject }
+}
+
+function cookieWrite(cred: { cookie: string }, path: string, body: unknown) {
+  return call(path, { method: 'POST', origin: ORIGIN, csrf: true, cookie: cred.cookie, body })
+}
+
+/* ---------------- S25：正式 OEE READY ---------------- */
+const countFact = await db.get<{ effective_from_ms: number; effective_to_ms: number | null }>(
+  `SELECT effective_from_ms, effective_to_ms FROM business_fact WHERE kind = 'production.count' AND status = 'CONFIRMED' ORDER BY revision DESC LIMIT 1`)
+assert(countFact, 'S25 前置：缺少已确认 production.count')
+const wFrom = Number(countFact?.effective_from_ms)
+const wTo = countFact?.effective_to_ms === null || countFact?.effective_to_ms === undefined ? Date.now() : Number(countFact.effective_to_ms)
+
+// 事实提交主体（recorder）与独立确认主体（confirmer）分离
+await identity.createPrincipal(db, { subject: 'acct:recorder', displayName: 'recorder', kind: 'USER', createdAt: T })
+for (const spec of equipmentSpecs) {
+  await identity.grantRole(db, { grantId: `g-recorder-${spec.id}-${T}`, subject: 'acct:recorder', role: 'recorder',
+    scopeKind: 'EQUIPMENT', scopeId: spec.id, grantedBy: 'test:admin', grantedAt: T })
+}
+const recorderCred = await identity.createCredential(db, { credentialId: `cred-recorder-${T}`, subject: 'acct:recorder', createdAt: T })
+assert(recorderCred.issued, 'recorder Bearer 凭据')
+
+const confirmer = await loginAs('acct:confirmer', 's24-Str0ng-pass')
+const inputs: Array<{ kind: string; payload: Record<string, unknown> }> = [
+  { kind: 'shift.occurrence', payload: { templateId: 'shift-morning', startAt: wFrom, endAt: wTo, breaks: [] } },
+  { kind: 'ideal.cycle', payload: { idealCycleMs: 1750, unit: 'ms', approvedBy: 'acct:approver2', approvedAt: T - 1_800_000, approvalRef: 'APPROVAL-S25-IDEAL-001' } },
+  { kind: 'production.context', payload: { workOrderId: 'WO-S25', productId: 'press01', plannedQuantity: 1200 } },
+  { kind: 'quality.count', payload: { good: 1150, scrap: 30, rework: 20, total: 1200 } },
+  { kind: 'operating.state', payload: { state: 'RUNNING', evidence: 'manual-confirmed-machine-on' } },
+]
+for (const input of inputs) {
+  const submit = await call('/api/v1/business/facts', {
+    method: 'POST', bearer: recorderCred.issued.token,
+    body: { kind: input.kind, equipmentId: 'press01', effectiveFrom: wFrom, effectiveTo: wTo, payload: input.payload,
+      reason: `S25 正式 OEE 输入（${input.kind}）`, source: 'MANUAL', at: T },
+  })
+  eq(submit.status, 201, `${input.kind} 提交必须 201（实际 ${submit.status} ${submit.text.slice(0, 200)}）`)
+  const factId = String((submit.json.data as { factId?: string })?.factId ?? '')
+  const confirmFact = await cookieWrite(confirmer, `/api/v1/business/facts/${encodeURIComponent(factId)}/confirm`,
+    { at: T, chainFactId: factId, reason: `独立确认（${input.kind}）` })
+  eq(confirmFact.status, 200, `${input.kind} 独立确认必须 200（实际 ${confirmFact.status} ${confirmFact.text.slice(0, 200)}）`)
+}
+// 标准节拍批准策略（绑定已确认 ideal.cycle 事实）
+const listed = await call(`/api/v1/business/equipment/press01/facts?from=${wFrom}&to=${wTo}&at=${T}`, { cookie: confirmer.cookie })
+const idealFact = ((listed.json.data as { facts?: Array<{ kind: string; status: string; source: string; sourceRef: string }> })?.facts ?? [])
+  .filter((f) => f.kind === 'ideal.cycle' && f.status === 'CONFIRMED').at(-1)
+assert(idealFact, '必须存在已确认的 ideal.cycle 事实')
+const policyPub = await call('/api/v1/business/policies/publish', {
+  method: 'POST', bearer: bearer.get('acct:approver'),
+  body: { kind: 'approval_policy', policyId: 'approval-ideal-press01', version: 'v1',
+    bindings: [{ source: idealFact?.source, sourceRef: idealFact?.sourceRef, approvalRef: 'APPROVAL-S25-IDEAL-001' }],
+    scopeEquipmentIds: ['press01'] },
+})
+assert([200, 201].includes(policyPub.status), `标准节拍批准策略发布（${policyPub.status} ${policyPub.text.slice(0, 300)}）`)
+
+// 正式评价（Cookie + metric.persist）
+const evaluated = await cookieWrite(confirmer, '/api/v1/business/oee-evaluations', {
+  equipmentId: 'press01', window: { from: wFrom, to: wTo }, evaluationAt: Date.now(), persist: true,
+  policyRefs: { approval: { policyId: 'approval-ideal-press01', version: 'v1' } },
+})
+assert([200, 201].includes(evaluated.status), `OEE 正式评价必须 200/201（实际 ${evaluated.status} ${evaluated.text.slice(0, 400)}）`)
+const persisted = await db.get<{ evaluation_id: string; readiness: string; result_digest: string }>(
+  "SELECT evaluation_id, readiness, result_digest FROM metric_evaluation WHERE metric_key = 'oee' ORDER BY created_at_ms DESC LIMIT 1")
+assert(persisted, 'DB：正式评价未持久化')
+eq(String(persisted?.readiness), 'READY', 'OEE readiness 必须 READY')
+assert(String(persisted?.result_digest ?? '').length >= 16, 'result_digest 必须非空')
+const evaluationId = String(persisted?.evaluation_id)
+log('PASS | S25 | 正式 OEE READY', `evaluationId=${evaluationId.slice(-10)} digest=${String(persisted?.result_digest).slice(0, 12)}`)
+
+/* ---------------- S26：ORIGINAL Replay ---------------- */
+const reader = await loginAs('acct:reader', 'reader-Str0ng-pass')
+const evalRowsBefore = Number((await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM metric_evaluation WHERE metric_key = 'oee'"))?.c ?? 0)
+const replay = await cookieWrite(reader, `/api/v1/business/oee-evaluations/${encodeURIComponent(evaluationId)}/replay`, { at: T })
+eq(replay.status, 200, `ORIGINAL Replay 必须 200（实际 ${replay.status} ${replay.text.slice(0, 300)}）`)
+const replayData = replay.json as { data?: { persisted?: boolean; verdict?: string }; persisted?: boolean; verdict?: string }
+const persistedFlag = replayData.data?.persisted ?? replayData.persisted
+const verdict = replayData.data?.verdict ?? replayData.verdict
+if (persistedFlag !== undefined) {
+  eq(persistedFlag, false, 'Replay 响应若提供 persisted 必须为 false')
+}
+// ORIGINAL Replay 为只读：以"评价行数不变 + 原摘要/readiness 不变"作为未持久化的严格证据
+const evalRowsAfter = Number((await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM metric_evaluation WHERE metric_key = 'oee'"))?.c ?? 0)
+eq(evalRowsAfter, evalRowsBefore, 'Replay 不得新增评价行（persisted=false 的严格证据）')
+eq(String(verdict), 'REPRODUCED', `ORIGINAL Replay verdict 必须 REPRODUCED（实际 ${String(verdict)}）`)
+const afterRow = await db.get<{ readiness: string; result_digest: string }>(
+  "SELECT readiness, result_digest FROM metric_evaluation WHERE evaluation_id = ? AND metric_key = 'oee'", [evaluationId])
+eq(String(afterRow?.result_digest), String(persisted?.result_digest), 'Replay 不得改写原评价 result_digest')
+eq(String(afterRow?.readiness), 'READY', 'Replay 不得改写原评价 readiness')
+const evalRows = await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM metric_evaluation WHERE metric_key = 'oee'")
+log('PASS | S26 | ORIGINAL Replay', `verdict=${String(verdict)} persisted=${String(persistedFlag)} rows=${evalRows?.c}`)
+
+/* ---------------- S27：权限矩阵（同一真实评价） ---------------- */
+{
+  // 撤权 → 403
+  const subject2 = 'acct:revoked-reader'
+  await identity.createPrincipal(db, { subject: subject2, displayName: subject2, kind: 'USER', createdAt: T })
+  await identity.grantRole(db, { grantId: `g-rr2-${T}`, subject: subject2, role: 'reader', scopeKind: 'EQUIPMENT',
+    scopeId: 'press01', grantedBy: 'test:admin', grantedAt: T })
+  await sessions.setPassword(db, { subject: subject2, password: 'revoked-Str0ng-pass', at: T })
+  const revokedCred = await loginAs(subject2, 'revoked-Str0ng-pass')
+  await identity.revokeRole(db, `g-rr2-${T}`, serverClock.now)
+  const denied = await cookieWrite(revokedCred, `/api/v1/business/oee-evaluations/${encodeURIComponent(evaluationId)}/replay`, { at: T })
+  eq(denied.status, 403, `撤权后 Replay 必须 403（实际 ${denied.status} ${denied.text.slice(0, 200)}）`)
+  assert(!/"metrics"|resultDigest|result_digest/.test(denied.text), '撤权拒绝响应不得泄露 OEE 数据')
+
+  // 跨设备无权 → 403
+  const cross = 'acct:cross-reader'
+  await identity.createPrincipal(db, { subject: cross, displayName: cross, kind: 'USER', createdAt: T })
+  await identity.grantRole(db, { grantId: `g-cross-${T}`, subject: cross, role: 'reader', scopeKind: 'EQUIPMENT',
+    scopeId: 'welder01', grantedBy: 'test:admin', grantedAt: T })
+  await sessions.setPassword(db, { subject: cross, password: 'cross-Str0ng-pass', at: T })
+  const crossCred = await loginAs(cross, 'cross-Str0ng-pass')
+  const crossRes = await cookieWrite(crossCred, `/api/v1/business/oee-evaluations/${encodeURIComponent(evaluationId)}/replay`, { at: T })
+  eq(crossRes.status, 403, `跨设备主体 Replay 必须 403（实际 ${crossRes.status} ${crossRes.text.slice(0, 200)}）`)
+  assert(!/"metrics"|resultDigest|result_digest/.test(crossRes.text), '跨设备拒绝响应不得泄露 OEE 数据')
+
+  // 过期会话 → 401
+  const expired = await sessions.issue(db, { subject: 'acct:reader', at: serverClock.now - 10_000, ttlMs: 1 })
+  assert(expired.value, '签发过期会话')
+  const expiredRes = await cookieWrite({ cookie: expired.value.token },
+    `/api/v1/business/oee-evaluations/${encodeURIComponent(evaluationId)}/replay`, { at: T })
+  eq(expiredRes.status, 401, `过期会话 Replay 必须 401（实际 ${expiredRes.status}）`)
+  assert(!/"metrics"|resultDigest|result_digest/.test(expiredRes.text), '过期会话拒绝响应不得泄露 OEE 数据')
+
+  // 有权 Cookie（对照）→ 200
+  const allowed = await cookieWrite(reader, `/api/v1/business/oee-evaluations/${encodeURIComponent(evaluationId)}/replay`, { at: T })
+  eq(allowed.status, 200, '有权 Cookie 对照必须 200')
+  log('PASS | S27 | 权限矩阵', '200 / 撤权 403 / 跨设备 403 / 过期 401（均无数据泄露）')
+}
+
 await api.close()
 await db.close()
