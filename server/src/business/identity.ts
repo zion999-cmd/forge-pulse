@@ -540,6 +540,28 @@ export class IdentityRepository {
     }
   }
 
+  /**
+   * P012/W2-2：**统一的认证/授权主体解析**（供业务服务内部复用）。
+   * - 提供 `actor` 时必须是本模块签发且快照未篡改（`actorSnapshotOf`），否则拒绝且**不回退** token；
+   * - `actor` 与 `token` 并存 → 拒绝（避免身份歧义）；
+   * - 未提供 `actor` → 完全保留原 Bearer `authenticate()` 语义。
+   */
+  async resolveActorFor(
+    db: SqlDatabase,
+    input: { token?: string; actor?: AuthenticatedActor; at: number; runtime?: TestGateRuntimeConfig },
+  ): Promise<{ actor: AuthenticatedActor | null; issues: readonly AuthzIssue[] }> {
+    if (input.actor !== undefined) {
+      if (!actorSnapshotOf(input.actor)) {
+        return { actor: null, issues: [{ code: 'AUTH_UNAUTHENTICATED', path: 'actor', message: '不可信的认证主体（未由本模块签发或被篡改）' }] }
+      }
+      if (typeof input.token === 'string' && input.token.length > 0) {
+        return { actor: null, issues: [{ code: 'AUTH_FORBIDDEN', path: 'actor', message: '不得同时使用 Bearer 与已认证 Actor' }] }
+      }
+      return { actor: input.actor, issues: [] }
+    }
+    return this.authenticate(db, { token: input.token ?? '', at: input.at, ...(input.runtime ? { runtime: input.runtime } : {}) })
+  }
+
   /* ---------------- 角色授权 ---------------- */
 
   async grantRole(

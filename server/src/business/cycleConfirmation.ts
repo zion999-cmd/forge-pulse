@@ -117,6 +117,8 @@ export interface CycleConfirmationRequest {
   equipmentId: string
   /** Bearer Token（不落日志/审计） */
   token: string
+  /** P012/W2-2：HTTP 层已认证的可信 Actor（Cookie 会话） */
+  actor?: AuthenticatedActor
   /** 显式确认时刻（不读系统时间） */
   at: number
   /** 确认窗口 `[from, to)` */
@@ -534,7 +536,7 @@ export class CycleConfirmationService {
         }
 
         // 1) B3 认证 + 设备 scope 授权（`cycle.confirm`）
-        const auth = await this.identity.authenticate(exec, { token: request.token, at: request.at, runtime: request.runtime })
+        const auth = await this.identity.resolveActorFor(exec, { token: request.token, actor: request.actor, at: request.at, ...(request.runtime ? { runtime: request.runtime } : {}) })
         if (!auth.actor) {
           return { rejected: true as const, code: 'CYCLE_AUTH_FAILED' as const, issues: auth.issues.map(toIssue), actor: null }
         }

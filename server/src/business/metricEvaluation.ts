@@ -1060,7 +1060,7 @@ export class MetricEvaluationService {
       audit: { operation: METRIC_PERSIST_OPERATION, auditId: null, auditDegraded: false },
     }
     return db.readOnly(async (ro) => {
-      const auth = await this.identity.authenticate(ro, { token: input.token, at: input.at, runtime: input.runtime })
+      const auth = await this.identity.resolveActorFor(ro, { token: input.token, actor: (input as { actor?: AuthenticatedActor }).actor, at: input.at, ...(input.runtime ? { runtime: input.runtime } : {}) })
       if (!auth.actor) {
         return { ...empty, code: 'METRIC_AUTH_FAILED', issues: auth.issues.map(toIssue) }
       }

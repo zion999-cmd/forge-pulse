@@ -240,7 +240,7 @@ export class MetricReplayService {
 
     // ① 只读计算
     const computed = await db.readOnly(async (ro) => {
-      const auth = await this.identity.authenticate(ro, { token: input.token, at: input.at, runtime: input.runtime })
+      const auth = await this.identity.resolveActorFor(ro, { token: input.token, actor: (input as { actor?: AuthenticatedActor }).actor, at: input.at, ...(input.runtime ? { runtime: input.runtime } : {}) })
       if (!auth.actor) {
         return {
           kind: 'auth' as const,
@@ -557,7 +557,7 @@ export class MetricReplayService {
      * 响应中不得出现任何历史数值、readiness 或摘要。
      */
     const gate = await db.readOnly(async (ro) => {
-      const auth = await this.identity.authenticate(ro, { token: input.token, at: input.evaluationAt, runtime: input.runtime })
+      const auth = await this.identity.resolveActorFor(ro, { token: input.token, actor: (input as { actor?: AuthenticatedActor }).actor, at: input.evaluationAt, ...(input.runtime ? { runtime: input.runtime } : {}) })
       if (!auth.actor) {
         return { ok: false as const, issues: auth.issues }
       }
