@@ -21,6 +21,7 @@ import { ConfigAuditRepository } from '../replay/repository'
 import type { SqlDatabase } from '../db/database'
 import { encodeEventCursor, type EventHub, type HubMessage } from './hub'
 import { handleBusinessRequest, type BusinessApiDeps } from './business'
+import { applyCorsHeaders, authHttpConfigFromEnv, handleAuthRequest, type AuthHttpConfig, type AuthHttpDeps } from '../auth/http'
 
 const MAX_RANGE_MS = 7 * 24 * 60 * 60 * 1000
 const DEFAULT_LIMIT = 200
@@ -45,6 +46,8 @@ interface Ctx {
   readyForTraffic?: boolean
   /** P010 W5-B7：业务能力（只读运营视图 + 正式生产计数确认）HTTP 挂载点 */
   business?: BusinessApiDeps
+  /** P012/W2-2：平台账号认证 HTTP 挂载点（默认关闭；未启用时不签发任何 Cookie） */
+  auth?: AuthHttpDeps
 }
 
 export interface ApiServerOptions extends Ctx {
@@ -168,6 +171,16 @@ export function createApiServer(opts: ApiServerOptions) {
           faults: opts.faults,
         })
         return
+      }
+
+      // ---------------- P012/W2-2 平台账号认证（Bearer 与 Cookie 严格分离） ----------------
+      if (path === '/api/v1/auth' || path.startsWith('/api/v1/auth/')) {
+        if (!opts.auth) {
+          fail(res, 503, 'unsupported_query', '认证入口未启用')
+          return
+        }
+        const handled = await handleAuthRequest(req, res, opts.auth)
+        if (handled) return
       }
 
       // ---------------- P010 W5-B7 业务能力 ----------------
@@ -730,6 +743,9 @@ export function createApiServer(opts: ApiServerOptions) {
     }
   }
 
+  // 配置错误（如启用 Cookie 认证却未配置可信来源 / 生产禁用 Secure）必须**拒绝启动**
+  const authConfig: AuthHttpConfig = opts.auth?.config ?? authHttpConfigFromEnv()
+
   const server = createServer((req, res) => {
     const requestId = String(req.headers['x-request-id'] ?? '') || newId('req')
     const traceId = String(req.headers['x-trace-id'] ?? '') || requestId
@@ -740,9 +756,7 @@ export function createApiServer(opts: ApiServerOptions) {
      * 只读业务数据 + Bearer 鉴权；不使用 cookie 凭证模式，因此 `*` 不构成凭证泄露。
      */
     if (!res.hasHeader('access-control-allow-origin')) {
-      res.setHeader('access-control-allow-origin', '*')
-      res.setHeader('access-control-allow-headers', 'authorization, content-type, x-request-id, x-trace-id, last-event-id')
-      res.setHeader('access-control-expose-headers', 'x-request-id, x-trace-id')
+      applyCorsHeaders(req, res, authConfig)
     }
     const startedAt = Date.now()
     const url = new URL(req.url ?? '/', 'http://localhost')

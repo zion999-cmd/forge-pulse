@@ -126,9 +126,10 @@ setSessionResolver(fn: (db, token, at) => Promise<{ subject: string; sessionId: 
 | 1 | 迁移 `019_platform_session`（`business_password_credential` + `business_session`，SQLite/PG 同源 DDL） | ✅ 已实施 | `verify:p010.db` 28/28、`verify:p005.1` 13/13（含迁移应用） |
 | 2 | `SessionService` + `passwords`（scrypt + 唯一盐、登录限流、签发/校验/撤销、改密、一次性 bootstrap 持久化） | ✅ 已实施 | `verify:p012.w2session` **10/10**；迁移 `020_platform_bootstrap` 单行标记 |
 | 2b | **事务原子性加固**（bootstrap 单事务 + 并发唯一、改密与撤销同事务、异步 scrypt + 有界并发、双维度限流、参数预算） | ✅ 已实施 | `verify:p012.w2session` **16/16**（P11–P16 为故障注入/并发/资源负例） |
-| 3 | `IdentityRepository` 会话桥接（Bearer 与 Cookie 严格分离：显式无效 Bearer 不得回退会话） | ⛔ 未实施 | — |
-| 4 | `/api/v1/auth/{login,session,logout,password}` + Cookie（HttpOnly/Strict/Secure）、CSRF、同源优先 CORS | ⛔ 未实施 | — |
+| 3 | `IdentityRepository.authenticateSessionSubject()` 会话桥接 + `resolveCredential()`（Bearer/Cookie 严格分离、双凭据拒绝、无效 Bearer 不降级） | ✅ 已实施（HTTP 边界） | `verify:p012.w2http` T3 |
+| 4 | `/api/v1/auth/{login,session,logout,password}` + Cookie（HttpOnly/Strict/Secure）+ CSRF/Origin + CORS 白名单 | ✅ 已实施（默认**关闭**，`FORGEPULSE_COOKIE_AUTH=1` 才启用） | `verify:p012.w2http` T1/T2/T5/T6/T9/T10 |
 | 5 | 前端 `/login`、Session Context、顶栏身份与退出；新工作区去手工 Token | ⛔ 未实施 | — |
+| 5b | 业务处理器全面改用 `resolveCredential()`（当前仅 HTTP 边界 + 新端点用 Cookie；`business.ts` 事实录入仍走 Bearer） | ⛔ 未实施 | — |
 | 6 | `verify:p012.w2session`（10 类断言 + 负例）+ W1 27 / W2-1 15 回归 | ⛔ 未实施 | — |
 
 > 迁移仅**新增**两表，不影响既有鉴权路径（Bearer 语义未变）；在步骤 3 完成前，任何 Cookie 请求都不会被接受。
@@ -174,3 +175,47 @@ Cookie 属性/CSRF/Origin/CORS、前端 `/login` 与会话上下文、`verify:p0
 **已知限制（诚实披露）**：限流计数为**进程内**内存态 —— 重启清零、多进程不共享（水平扩容时每个实例各自计数）。生产建议：接入共享计数器（如 PG `login_attempt` 表或 Redis）后再上线多实例；本轮不引入新中间件，已单列遗留项。
 
 **P3 语义说明**：一次性标记是**全局**的（`bootstrap_key='admin'` 单行）。标记已写入后，任何主体再次调用都返回 `AUTH_BOOTSTRAP_ALREADY_DONE`（先查标记的快路径 + 事务内唯一插入双重保证）。
+
+
+## 8. 第 3 步：HTTP 认证边界（Bearer/Cookie 严格分离）
+
+### 8.1 凭据解析顺序（`server/src/auth/http.ts`）
+
+| 请求凭据 | 结果 |
+| --- | --- |
+| Bearer + 会话 Cookie 同时出现 | **401 `AUTH_CREDENTIAL_AMBIGUOUS`**（不择一使用，不形成身份混合） |
+| 仅 Bearer | 原 P010 `identity.authenticate()`（语义完全不变，含 `test:*` 双闸门） |
+| 显式 Bearer 但无效 | **401**，**绝不回退** Cookie |
+| 仅 Cookie | `SessionService.verify()` → `identity.authenticateSessionSubject()`（受控签发，复用 ACTIVE/双闸门/角色矩阵） |
+| 无凭据 | 401 `AUTH_UNAUTHENTICATED` |
+
+`AuthenticatedActor` 只能由 `IdentityRepository` 内部 brand 签发；HTTP 层无法构造或伪造。
+
+### 8.2 接口与 Cookie
+
+| 接口 | 行为 |
+| --- | --- |
+| `POST /api/v1/auth/login` | Origin+CSRF 校验 → `sessions.login()` → `Set-Cookie` + 安全 profile（subject/displayName/roles/scopes/expiresAt；**不含** token/密码/摘要） |
+| `GET /api/v1/auth/session` | 经 `resolveCredential()` 认证 → 同上 profile + `credential` 来源标记 |
+| `POST /api/v1/auth/logout` | Origin+CSRF → 撤销当前会话 → 清除 Cookie（`Max-Age=0`） |
+| `POST /api/v1/auth/password` | Origin+CSRF + 当前主体认证 → 校验旧密码 → 更新且在**同一事务**撤销该主体全部会话 → 清 Cookie |
+
+Cookie：`HttpOnly; SameSite=Strict; Path=<config>; Max-Age=<ttl>[; Secure]`。
+
+### 8.3 CSRF / Origin / CORS
+
+- Cookie 写请求（**含登录与退出**）必须同时满足：可信 `Origin` + `x-forgepulse-csrf: 1`；缺失/伪造 → 403（`CSRF_ORIGIN_MISSING` / `CSRF_ORIGIN_UNTRUSTED` / `CSRF_TOKEN_MISSING`）。
+- CORS：仅回显 `FORGEPULSE_ALLOWED_ORIGINS` 内的来源，并带 `access-control-allow-credentials: true`；**外站不回显 ACAO**，绝不反射任意 Origin。
+- 配置错误**拒绝启动**：启用 Cookie 认证但未配置白名单；生产（`NODE_ENV=production`）显式 `FORGEPULSE_COOKIE_SECURE=0`。
+- 未启用 Cookie 认证时保持既有 `*` 只读语义（无浏览器凭据，不构成凭证泄露）。
+
+### 8.4 默认关闭（关键）
+
+`FORGEPULSE_COOKIE_AUTH` 未设为 `1` 时：`/api/v1/auth/*` 一律 **503 `AUTH_COOKIE_DISABLED`**，**不签发任何 Cookie**（T9 验证）。这是"未通过全部安全断言前不开放"的强制闸门。
+
+### 8.5 遗留（阻断"生产可上线"的判断）
+
+1. `business.ts` 的事实录入/查询仍只接受 Bearer（`bearerToken()`），**尚未**统一走 `resolveCredential()` —— 因此浏览器目前还无法用 Cookie 完成业务写操作；
+2. 前端 `/login`、Session Context、顶栏身份与退出未实施；
+3. 浏览器端到端（登录 → 七工作区 → 周期确认 → 产量 → OEE → Replay → 退出）未实施；
+4. 限流仍为**进程内**计数（多实例需共享计数器）。

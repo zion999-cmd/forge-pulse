@@ -72,7 +72,7 @@ const MAX_N_TIMES_R = (512 * 1024 * 1024) / 128
 const MAX_CONCURRENT_SCRYPT = Number(process.env.FORGEPULSE_SCRYPT_CONCURRENCY ?? 2)
 const MAX_QUEUED_SCRYPT = Number(process.env.FORGEPULSE_SCRYPT_QUEUE ?? 32)
 let running = 0
-const waiters: Array<() => void> = []
+const waiters: Array<{ resolve: () => void }> = []
 
 export class ScryptSaturatedError extends Error {
   constructor() {
@@ -82,19 +82,34 @@ export class ScryptSaturatedError extends Error {
 }
 
 async function acquire(): Promise<void> {
+  // 名额移交：等待者被唤醒时**直接继承名额**（running 保持不变），
+  // 避免"先 decrement 再 increment"的窗口里被第三方超发 → running > maxConcurrent。
   if (running < MAX_CONCURRENT_SCRYPT) {
     running += 1
     return
   }
   if (waiters.length >= MAX_QUEUED_SCRYPT) throw new ScryptSaturatedError()
-  await new Promise<void>((resolve) => waiters.push(resolve))
-  running += 1
+  await new Promise<void>((resolve) => waiters.push({ resolve }))
 }
 
 function release(): void {
-  running -= 1
   const next = waiters.shift()
-  if (next) next()
+  if (next) {
+    // 名额移交给等待者：running 不减，等待者继续持有该名额
+    next.resolve()
+    return
+  }
+  running -= 1
+}
+
+/** 执行体：无论成功/失败/抛出，名额都必须归还（异常不泄漏名额） */
+async function withSlot<T>(fn: () => Promise<T>): Promise<T> {
+  await acquire()
+  try {
+    return await fn()
+  } finally {
+    release()
+  }
 }
 
 function scryptAsync(password: string, salt: Buffer, params: ScryptParams): Promise<Buffer> {
@@ -116,13 +131,10 @@ export async function hashPasswordAsync(
   assertPasswordStrength(password)
   assertParams(params)
   const salt = randomBytes(32)
-  await acquire()
-  try {
+  return withSlot(async () => {
     const derived = await scryptAsync(password, salt, params)
     return { algorithm: 'scrypt', params: { ...params }, salt: salt.toString('base64'), hash: derived.toString('base64') }
-  } finally {
-    release()
-  }
+  })
 }
 
 /** 异步校验：**任何异常输入都返回 false**；队列饱和时抛 ScryptSaturatedError（调用方 fail-closed） */
@@ -137,20 +149,20 @@ export async function verifyPasswordAsync(password: unknown, record: PasswordHas
   const salt = Buffer.from(record.salt, 'base64')
   const expected = Buffer.from(record.hash, 'base64')
   if (salt.length === 0 || expected.length !== record.params.keyLen) return false
-  await acquire()
-  try {
-    const derived = await scryptAsync(password, salt, record.params)
-    return derived.length === expected.length && timingSafeEqual(derived, expected)
-  } catch (err) {
-    if (err instanceof ScryptSaturatedError) throw err
-    return false
-  } finally {
-    release()
-  }
+  return withSlot(async () => {
+    try {
+      const derived = await scryptAsync(password, salt, record.params)
+      return derived.length === expected.length && timingSafeEqual(derived, expected)
+    } catch {
+      return false
+    }
+  })
 }
 
-export function scryptBudgetState(): { running: number; queued: number; maxConcurrent: number } {
-  return { running, queued: waiters.length, maxConcurrent: MAX_CONCURRENT_SCRYPT }
+export const SCRYPT_LIMITS = { maxConcurrent: MAX_CONCURRENT_SCRYPT, maxQueue: MAX_QUEUED_SCRYPT }
+
+export function scryptBudgetState(): { running: number; queued: number; maxConcurrent: number; maxQueue: number } {
+  return { running, queued: waiters.length, maxConcurrent: MAX_CONCURRENT_SCRYPT, maxQueue: MAX_QUEUED_SCRYPT }
 }
 
 export function assertPasswordStrength(password: unknown): asserts password is string {

@@ -495,6 +495,51 @@ export class IdentityRepository {
     }
   }
 
+  /**
+   * P012/W2-2：**受控的会话身份签发**（供 SessionService 校验通过后调用）。
+   * 与 Bearer 路径共用同一套主体状态、test:* 双闸门与 actor brand；
+   * 不新增权限体系，也不允许调用方直接构造 AuthenticatedActor。
+   */
+  async authenticateSessionSubject(
+    db: SqlDatabase,
+    input: { subject: string; sessionId: string; at: number; runtime?: TestGateRuntimeConfig },
+  ): Promise<{ actor: AuthenticatedActor | null; issues: readonly AuthzIssue[] }> {
+    const principal = await this.findPrincipal(db, input.subject)
+    if (!principal) {
+      return { actor: null, issues: [{ code: 'AUTH_UNAUTHENTICATED', path: 'subject', message: '会话主体不存在' }] }
+    }
+    if (principal.status !== 'ACTIVE') {
+      return { actor: null, issues: [{ code: 'AUTH_PRINCIPAL_DISABLED', path: 'subject', message: '主体已禁用' }] }
+    }
+    if (isTestSubject(input.subject)) {
+      const identity = await describeDatabaseIdentity(db)
+      const runtime = input.runtime ?? testGateRuntimeFromEnv()
+      const gate = testSubjectGate(runtime, identity)
+      if (!gate.ok) {
+        const invalid = /AUTH_TEST_GATE_INVALID/.test(gate.reason ?? '')
+        return {
+          actor: null,
+          issues: [
+            {
+              code: invalid ? 'AUTH_TEST_GATE_INVALID' : 'AUTH_FORBIDDEN',
+              path: 'subject',
+              message: `test:* 主体被拒绝：${gate.reason ?? ''}`,
+            },
+          ],
+        }
+      }
+    }
+    return {
+      actor: issueActor({
+        subject: input.subject,
+        kind: principal.kind as PrincipalKind,
+        credentialId: `session:${input.sessionId}`,
+        authenticatedAt: input.at,
+      }),
+      issues: [],
+    }
+  }
+
   /* ---------------- 角色授权 ---------------- */
 
   async grantRole(
