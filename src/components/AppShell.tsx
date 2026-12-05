@@ -6,15 +6,21 @@ import { DemoConsole } from './DemoConsole'
 import { PageErrorBoundary } from './ErrorBoundary'
 import { useNow } from '../hooks/useNow'
 import { formatClockSpan, formatTime } from '../services/format'
+import { LEGACY_ROUTES, WORKSPACES } from '../app/workspaces'
 
-const NAV = [
-  { to: '/', label: '设备总览', icon: 'grid', match: '/' },
-  { to: '/press/press01', label: '压力机详情', icon: 'press', match: '/press' },
-  { to: '/welder/welder01', label: '对焊机详情', icon: 'welder', match: '/welder' },
-  { to: '/history', label: '历史分析', icon: 'history', match: '/history' },
-  { to: '/diagnostics', label: '采集诊断', icon: 'diagnostics', match: '/diagnostics' },
-  { to: '/config', label: '配置工作台', icon: 'grid', match: '/config' },
-]
+/**
+ * P012 / W2-1：一级导航 = 七工作区（来自 `src/app/workspaces.ts` 单一来源）；
+ * 旧页面（压力机/焊机/历史/诊断/配置）在迁移期保留在「迁移与旧页面」菜单内，不占一级导航。
+ */
+const NAV_ICONS: Record<string, string> = {
+  overview: 'grid',
+  equipment: 'press',
+  analysis: 'history',
+  production: 'play',
+  governance: 'settings',
+  integrations: 'link',
+  copilot: 'bolt',
+}
 
 export function AppShell() {
   const snapshot = useSnapshot()
@@ -52,25 +58,47 @@ export function AppShell() {
             </div>
           </div>
 
-          <nav className="ml-3 flex items-center gap-0.5">
-            {NAV.map((item) => {
+          <nav className="ml-2 flex min-w-0 items-center gap-0.5 overflow-x-auto">
+            {WORKSPACES.map((item) => {
               const active = isActive(item.match)
               return (
                 <NavLink
                   key={item.to}
                   to={item.to}
-                  className={`flex items-center gap-1.5 rounded-lg px-3 py-[7px] text-[12.5px] font-medium transition ${
+                  className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-[7px] text-[12.5px] font-medium transition ${
                     active
                       ? 'bg-accent/15 text-white shadow-[inset_0_0_0_1px_rgba(59,130,246,0.35)]'
                       : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-200'
                   }`}
                 >
-                  <Icon name={item.icon} size={14} className={active ? 'text-accent-soft' : 'opacity-70'} />
+                  <Icon name={NAV_ICONS[item.key] ?? 'grid'} size={14} className={active ? 'text-accent-soft' : 'opacity-70'} />
                   {item.label}
+                  {item.status === 'planned' ? <span className="ml-0.5 text-[9px] text-amber-300/80">规划中</span> : null}
                 </NavLink>
               )
             })}
           </nav>
+
+          <details className="relative ml-2 text-[12px]">
+            <summary className="cursor-pointer list-none rounded-lg px-2.5 py-[7px] text-[12px] text-slate-400 hover:bg-white/[0.04] hover:text-slate-200">
+              迁移与旧页面 ▾
+            </summary>
+            <div className="absolute left-0 z-20 mt-1 w-[268px] rounded-lg border border-edge bg-base-900 p-1.5 shadow-xl">
+              {LEGACY_ROUTES.map((route) => (
+                <NavLink
+                  key={route.to}
+                  to={route.to}
+                  className="flex items-center justify-between gap-2 rounded-md px-2 py-1 text-[11.5px] text-slate-300 hover:bg-white/5"
+                >
+                  <span>{route.label}</span>
+                  <span className="mono text-[10px] text-muted">→ {route.replacedBy}</span>
+                </NavLink>
+              ))}
+              <NavLink to="/migration" className="mt-1 flex items-center rounded-md px-2 py-1 text-[11.5px] text-accent-soft hover:bg-white/5">
+                查看迁移说明
+              </NavLink>
+            </div>
+          </details>
 
           <div className="ml-auto flex items-center gap-2.5">
             {providerKind === 'mock' ? (

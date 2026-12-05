@@ -6,17 +6,41 @@ import { WelderDetailPage } from '../pages/WelderDetail'
 import { HistoryPage } from '../pages/History'
 import { DiagnosticsPage } from '../pages/Diagnostics'
 import { ConfigWorkbenchPage } from '../pages/ConfigWorkbench'
+import { EquipmentDetailRoute, EquipmentPage } from '../pages/Equipment'
+import { AnalysisPage } from '../pages/Analysis'
+import { ProductionPage } from '../pages/Production'
+import { GovernancePage } from '../pages/Governance'
+import { CopilotPlannedPage, IntegrationsPlannedPage } from '../pages/Planned'
+import { MigrationPage } from '../pages/Migration'
 
+/**
+ * P012 / W2-1 · 路由表：七工作区 + 迁移说明 + **旧路由兼容**
+ *
+ * 旧路由（/press/:id、/welder/:id、/history、/diagnostics、/config）在迁移期保持可用，
+ * 不做破坏性重定向；新工作区逐步接管（映射见 src/app/workspaces.ts LEGACY_ROUTES）。
+ */
 export default function App() {
   return (
     <Routes>
       <Route element={<AppShell />}>
+        {/* 七工作区 */}
         <Route path="/" element={<OverviewPage />} />
+        <Route path="/equipment" element={<EquipmentPage />} />
+        <Route path="/equipment/:id" element={<EquipmentDetailRoute />} />
+        <Route path="/analysis" element={<AnalysisPage />} />
+        <Route path="/production" element={<ProductionPage />} />
+        <Route path="/governance" element={<GovernancePage />} />
+        <Route path="/integrations" element={<IntegrationsPlannedPage />} />
+        <Route path="/copilot" element={<CopilotPlannedPage />} />
+        <Route path="/migration" element={<MigrationPage />} />
+
+        {/* 旧 Dashboard 路由（迁移期兼容，保持原行为） */}
         <Route path="/press/:id" element={<PressDetailPage />} />
         <Route path="/welder/:id" element={<WelderDetailPage />} />
         <Route path="/history" element={<HistoryPage />} />
         <Route path="/diagnostics" element={<DiagnosticsPage />} />
         <Route path="/config" element={<ConfigWorkbenchPage />} />
+
         <Route path="*" element={<Navigate to="/" replace />} />
       </Route>
     </Routes>

@@ -1,0 +1,94 @@
+/**
+ * P012 / W2-1 · 七工作区导航骨架（信息架构唯一来源）
+ *
+ * 依据：`docs/product/ui-architecture.md` §1、`docs/product/ui-implementation-plan.md` 2.2。
+ * 纪律：
+ *  - 一级导航 = 用户任务（不是技术模块）；设备详情是工作区内对象视图，不占一级导航；
+ *  - 未上线的区明确标注「规划中」，页面只说明依赖，**不展示任何数据**；
+ *  - 旧 Dashboard 路由在迁移期保持可用（见 `LEGACY_ROUTES`），不做破坏性重定向。
+ */
+export type WorkspaceStatus = 'live' | 'planned'
+
+export interface Workspace {
+  key: string
+  to: string
+  label: string
+  /** 路由前缀匹配（用于高亮） */
+  match: string
+  status: WorkspaceStatus
+  /** 计划内的能力说明（未上线区只显示说明，不显示数据） */
+  summary: string
+}
+
+export const WORKSPACES: readonly Workspace[] = [
+  {
+    key: 'overview',
+    to: '/',
+    label: '运行总览',
+    match: '/',
+    status: 'live',
+    summary: '工厂/产线/设备状态、关键指标、异常摘要、OEE 就绪与待办',
+  },
+  {
+    key: 'equipment',
+    to: '/equipment',
+    label: '设备与采集',
+    match: '/equipment',
+    status: 'live',
+    summary: '统一设备模型：端点/点位/实时信号/采集诊断（压力机与焊机只是类型实例）',
+  },
+  {
+    key: 'analysis',
+    to: '/analysis',
+    label: '工艺与分析',
+    match: '/analysis',
+    status: 'live',
+    summary: '事件/周期/阶段历史与正式 OEE 评价、历史评价与 ORIGINAL Replay',
+  },
+  {
+    key: 'production',
+    to: '/production',
+    label: '生产业务',
+    match: '/production',
+    status: 'live',
+    summary: '班次/理想节拍/生产上下文/质量事实录入与周期确认（正式产量唯一入口）',
+  },
+  {
+    key: 'governance',
+    to: '/governance',
+    label: '配置与治理',
+    match: '/governance',
+    status: 'live',
+    summary: '配置草稿/校验/仿真/审批/生效/回滚与运行配置状态',
+  },
+  {
+    key: 'integrations',
+    to: '/integrations',
+    label: '系统集成',
+    match: '/integrations',
+    status: 'planned',
+    summary: '外部来源（MES/QMS/ERPNext）健康、导入收据、对账差异——W2 后续批次',
+  },
+  {
+    key: 'copilot',
+    to: '/copilot',
+    label: 'AI Copilot',
+    match: '/copilot',
+    status: 'planned',
+    summary: '能力发现（只读）与受控只读调用——第二/三批，当前不提供写操作',
+  },
+] as const
+
+/** 迁移期保留的旧路由（旧页面继续可用，不在本批删除） */
+export const LEGACY_ROUTES: readonly { to: string; label: string; replacedBy: string }[] = [
+  { to: '/press/press01', label: '压力机详情（旧）', replacedBy: '/equipment/press01' },
+  { to: '/welder/welder01', label: '对焊机详情（旧）', replacedBy: '/equipment/welder01' },
+  { to: '/history', label: '历史分析（旧）', replacedBy: '/analysis' },
+  { to: '/diagnostics', label: '采集诊断（旧）', replacedBy: '/equipment/diagnostics' },
+  { to: '/config', label: '配置工作台（旧）', replacedBy: '/governance' },
+] as const
+
+export function workspaceByPath(pathname: string): Workspace | undefined {
+  if (pathname === '/') return WORKSPACES[0]
+  return WORKSPACES.find((workspace) => workspace.match !== '/' && pathname.startsWith(workspace.match))
+}
