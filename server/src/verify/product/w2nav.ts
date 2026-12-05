@@ -76,7 +76,8 @@ api.stdout?.on('data', (c: Buffer) => (apiOut += String(c)))
 api.stderr?.on('data', (c: Buffer) => (apiOut += String(c)))
 const ui = spawn(process.execPath, [resolve(ROOT, 'node_modules/vite/bin/vite.js'), '--host', '127.0.0.1', '--port', '5173', '--strictPort'], {
   cwd: ROOT,
-  env: { ...process.env, VITE_DATA_SOURCE: 'live', VITE_API_BASE: API, NODE_ENV: 'development' },
+  // 显式声明旧 Bearer 兼容模式（本套件验证的是导航骨架，API 未启用 Cookie 认证）
+      env: { ...process.env, VITE_DATA_SOURCE: 'live', VITE_API_BASE: API, VITE_LEGACY_AUTH: '1', NODE_ENV: 'development' },
   stdio: ['ignore', 'pipe', 'pipe'],
 })
 children.push(ui)

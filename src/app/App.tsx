@@ -13,6 +13,8 @@ import { GovernancePage } from '../pages/Governance'
 import { CopilotPlannedPage, IntegrationsPlannedPage } from '../pages/Planned'
 import { MigrationPage } from '../pages/Migration'
 import { NotFoundPage } from '../pages/NotFound'
+import { LoginPage } from '../pages/Login'
+import { RequireSession } from '../auth/RequireSession'
 
 /**
  * P012 / W2-1 · 路由表：七工作区 + 迁移说明 + **旧路由兼容**
@@ -23,7 +25,9 @@ import { NotFoundPage } from '../pages/NotFound'
 export default function App() {
   return (
     <Routes>
-      <Route element={<AppShell />}>
+      {/* 登录页不在 AppShell 内（未认证也必须可访问） */}
+      <Route path="/login" element={<LoginPage />} />
+      <Route element={<RequireSession><AppShell /></RequireSession>}>
         {/* 七工作区 */}
         <Route path="/overview" element={<OverviewPage />} />
         {/* 根路由兼容：重定向到正式入口（保留旧书签/旧链接可用） */}

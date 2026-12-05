@@ -1,0 +1,137 @@
+{
+  "generatedAt": "2026-12-05T21:42:45.636Z",
+  "suite": "verify:product.w2login",
+  "origin": "http://127.0.0.1:5173",
+  "api": "http://127.0.0.1:8090",
+  "results": [
+    {
+      "id": "L1",
+      "name": "错误密码被明确拒绝（不是网络故障）",
+      "ok": true,
+      "detail": "错误提示「登录失败」；会话端点 401"
+    },
+    {
+      "id": "L2",
+      "name": "正确密码登录后进入 /overview",
+      "ok": true,
+      "detail": "/overview + /auth/session 200"
+    },
+    {
+      "id": "L3",
+      "name": "顶栏展示真实主体、角色与作用域",
+      "ok": true,
+      "detail": "网页审批人approverpress01, press02, press03, welder01退出"
+    },
+    {
+      "id": "L4",
+      "name": "刷新后会话恢复",
+      "ok": true,
+      "detail": "刷新后仍已认证"
+    },
+    {
+      "id": "L5",
+      "name": "七工作区可进入（未跳登录）",
+      "ok": true,
+      "detail": "9 条路由均未跳登录"
+    },
+    {
+      "id": "L6",
+      "name": "退出后受保护工作区不可访问",
+      "ok": true,
+      "detail": "退出 → 401 → 工作区被拦截"
+    },
+    {
+      "id": "L7",
+      "name": "未认证访问工作区，登录后返回原目标",
+      "ok": true,
+      "detail": "未认证拦截 → 登录后回到 /governance"
+    },
+    {
+      "id": "L8",
+      "name": "低权限主体：治理写接口返回 403，页面不退出登录",
+      "ok": true,
+      "detail": "POST /config/drafts = 403；仍停留在工作区且会话 200"
+    },
+    {
+      "id": "L9",
+      "name": "Live Provider：登录前无受保护请求，登录后启动，退出后停止",
+      "ok": true,
+      "detail": "登录前 0 → 登录后 1 → 退出后新增 0"
+    },
+    {
+      "id": "L10",
+      "name": "认证服务故障与 Cookie 明确关闭可区分",
+      "ok": true,
+      "detail": "不可用态：认证服务不可用；关闭态：503 AUTH_COOKIE_DISABLED"
+    },
+    {
+      "id": "L11",
+      "name": "控制台无阻断性错误",
+      "ok": true,
+      "detail": "Chromium 151.0.7922.34；阻断性错误 0"
+    }
+  ],
+  "shots": [
+    {
+      "id": "01-login-error",
+      "file": "p012-w2-login-01-login-error.png",
+      "note": "错误密码提示"
+    },
+    {
+      "id": "02-overview-logged-in",
+      "file": "p012-w2-login-02-overview-logged-in.png",
+      "note": "登录后运行总览"
+    },
+    {
+      "id": "03-header-identity",
+      "file": "p012-w2-login-03-header-identity.png",
+      "note": "顶栏身份/角色/作用域"
+    },
+    {
+      "id": "04-refreshed",
+      "file": "p012-w2-login-04-refreshed.png",
+      "note": "刷新后仍已认证"
+    },
+    {
+      "id": "05-workspaces",
+      "file": "p012-w2-login-05-workspaces.png",
+      "note": "七工作区可访问"
+    },
+    {
+      "id": "06-logged-out",
+      "file": "p012-w2-login-06-logged-out.png",
+      "note": "退出后回到登录页"
+    },
+    {
+      "id": "07-return-to-target",
+      "file": "p012-w2-login-07-return-to-target.png",
+      "note": "登录后返回原目标 /governance"
+    },
+    {
+      "id": "08-forbidden-kept-session",
+      "file": "p012-w2-login-08-forbidden-kept-session.png",
+      "note": "403 权限不足但保持登录"
+    },
+    {
+      "id": "09-live-lifecycle",
+      "file": "p012-w2-login-09-live-lifecycle.png",
+      "note": "登录后启动 / 退出后停止"
+    },
+    {
+      "id": "10-auth-failure",
+      "file": "p012-w2-login-10-auth-failure.png",
+      "note": "认证失败时未进入工作区"
+    },
+    {
+      "id": "10-auth-unavailable",
+      "file": "p012-w2-login-10-auth-unavailable.png",
+      "note": "认证服务不可用（可重试）"
+    }
+  ],
+  "consoleErrors": [
+    "Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+    "Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+    "Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+    "Failed to load resource: the server responded with a status of 403 (Forbidden)"
+  ]
+}
