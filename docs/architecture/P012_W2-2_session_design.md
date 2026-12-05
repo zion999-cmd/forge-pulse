@@ -125,6 +125,7 @@ setSessionResolver(fn: (db, token, at) => Promise<{ subject: string; sessionId: 
 | --- | --- | --- | --- |
 | 1 | 迁移 `019_platform_session`（`business_password_credential` + `business_session`，SQLite/PG 同源 DDL） | ✅ 已实施 | `verify:p010.db` 28/28、`verify:p005.1` 13/13（含迁移应用） |
 | 2 | `SessionService` + `passwords`（scrypt + 唯一盐、登录限流、签发/校验/撤销、改密、一次性 bootstrap 持久化） | ✅ 已实施 | `verify:p012.w2session` **10/10**；迁移 `020_platform_bootstrap` 单行标记 |
+| 2b | **事务原子性加固**（bootstrap 单事务 + 并发唯一、改密与撤销同事务、异步 scrypt + 有界并发、双维度限流、参数预算） | ✅ 已实施 | `verify:p012.w2session` **16/16**（P11–P16 为故障注入/并发/资源负例） |
 | 3 | `IdentityRepository` 会话桥接（Bearer 与 Cookie 严格分离：显式无效 Bearer 不得回退会话） | ⛔ 未实施 | — |
 | 4 | `/api/v1/auth/{login,session,logout,password}` + Cookie（HttpOnly/Strict/Secure）、CSRF、同源优先 CORS | ⛔ 未实施 | — |
 | 5 | 前端 `/login`、Session Context、顶栏身份与退出；新工作区去手工 Token | ⛔ 未实施 | — |
@@ -158,3 +159,18 @@ Cookie 属性/CSRF/Origin/CORS、前端 `/login` 与会话上下文、`verify:p0
 
 > 提示：本轮服务级测试文件为 `server/src/verify/p012/w2session.ts`（`npm run verify:p012.w2session`），
 > HTTP/浏览器层验证将在接入后**另建** `verify:p012.w2session.http`，避免把服务级结果当成浏览器证据。
+
+
+## 7. 第 2b 步：安全缺陷定点修复（事务原子性 / 异步计算 / 限流）
+
+| 缺陷（审查指出） | 修复 | 断言 |
+| --- | --- | --- |
+| bootstrap 密码写入与一次性标记**不同事务** | `bootstrapAdmin` 改为**单事务**：`INSERT … ON CONFLICT(bootstrap_key) DO NOTHING` **占位**（`changes===0` 即抛 `BootstrapAlreadyDone`）→ 写密码 → 撤销旧会话；任一步异常整体回滚 | **P11**（注入标记插入异常 → 密码与标记**都未留下**，且回滚后可重试成功）、**P12**（双连接并发 → 恰 1 次成功、标记 1 行、密码 1 份） |
+| 改密与会话撤销**不同事务** | `changePassword` / `setPassword` 统一为**单事务**：写密码 + `UPDATE business_session … revoked_at_ms` | **P13**（注入撤销异常 → 抛错、旧密码仍可登录、旧会话仍有效——不存在"改了密码但会话没撤销"） |
+| 请求线程上使用**阻塞式 `scryptSync`** | 新增 `hashPasswordAsync`/`verifyPasswordAsync`（`crypto.scrypt` 回调）、**有界并发**（默认 `FORGEPULSE_SCRYPT_CONCURRENCY=2`、队列 `FORGEPULSE_SCRYPT_QUEUE=32`）；队列饱和 → `ScryptSaturatedError`，登录侧 **fail-closed** 返回 `AUTH_LOGIN_RATE_LIMITED` | **P14**（异步正确、并发上限内全成功、结束后计数归零） |
+| scrypt 参数组合校验不严 | `N` 必须为 2 的幂；`N * r <= 512MiB/128` 内存预算；`keyLen ∈ [32,128]`；`p ≤ 16` | **P16**（N 非 2 的幂 / 超预算 / keyLen 过小 三类均 `PASSWORD_PARAMS_INVALID`） |
+| 限流仅按 `subject+ip` → **换 IP 即绕过** | 双维度独立计数：**账号维度** `sub:<subject>` 与**来源维度** `ip:<ip>` 各自滑动窗口（60s / 5 次），任一命中即限流 | **P8**（第 6 次限流；同 IP 换账号仍限流）、**P15**（6 次全换 IP 仍在第 6 次 `AUTH_LOGIN_RATE_LIMITED`） |
+
+**已知限制（诚实披露）**：限流计数为**进程内**内存态 —— 重启清零、多进程不共享（水平扩容时每个实例各自计数）。生产建议：接入共享计数器（如 PG `login_attempt` 表或 Redis）后再上线多实例；本轮不引入新中间件，已单列遗留项。
+
+**P3 语义说明**：一次性标记是**全局**的（`bootstrap_key='admin'` 单行）。标记已写入后，任何主体再次调用都返回 `AUTH_BOOTSTRAP_ALREADY_DONE`（先查标记的快路径 + 事务内唯一插入双重保证）。

@@ -8,7 +8,7 @@
  *  - 密码长度与资源参数有上限，避免 scrypt 被用作 DoS 放大器；
  *  - **密码与其派生值不进入任何日志/审计 detail**。
  */
-import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto'
+import { randomBytes, scrypt, scryptSync, timingSafeEqual } from 'node:crypto'
 
 export interface ScryptParams {
   N: number
@@ -53,8 +53,104 @@ function assertParams(params: ScryptParams): void {
     params.p >= 1 &&
     params.p <= 16 &&
     params.keyLen >= 32 &&
-    params.keyLen <= 128
-  if (!valid) throw new PasswordPolicyError('PASSWORD_PARAMS_INVALID', 'scrypt 参数越界（N/r/p/keyLen 超出受控区间）')
+    params.keyLen <= 128 &&
+    // N 必须是 2 的幂（scrypt 要求），且 N*r 受内存预算约束（默认上限 512MiB）
+    (params.N & (params.N - 1)) === 0 &&
+    params.N * params.r <= MAX_N_TIMES_R
+  if (!valid) throw new PasswordPolicyError('PASSWORD_PARAMS_INVALID', 'scrypt 参数越界（N/r/p/keyLen/内存预算超出受控区间）')
+}
+
+/** 内存预算上限：N * r * 128 字节 ≤ 512MiB（N=2^20, r=32 即触顶，禁止更大组合） */
+const MAX_N_TIMES_R = (512 * 1024 * 1024) / 128
+
+/* ---------------- 异步路径（禁止在 HTTP 事件循环上阻塞） ---------------- */
+
+/**
+ * 有界并发：scrypt 是 CPU/内存密集操作，必须限制同时在算的请求数，
+ * 避免少量并发登录拖垮服务（DoS 放大器）。
+ */
+const MAX_CONCURRENT_SCRYPT = Number(process.env.FORGEPULSE_SCRYPT_CONCURRENCY ?? 2)
+const MAX_QUEUED_SCRYPT = Number(process.env.FORGEPULSE_SCRYPT_QUEUE ?? 32)
+let running = 0
+const waiters: Array<() => void> = []
+
+export class ScryptSaturatedError extends Error {
+  constructor() {
+    super('密码校验繁忙（有界并发队列已满）')
+    this.name = 'ScryptSaturatedError'
+  }
+}
+
+async function acquire(): Promise<void> {
+  if (running < MAX_CONCURRENT_SCRYPT) {
+    running += 1
+    return
+  }
+  if (waiters.length >= MAX_QUEUED_SCRYPT) throw new ScryptSaturatedError()
+  await new Promise<void>((resolve) => waiters.push(resolve))
+  running += 1
+}
+
+function release(): void {
+  running -= 1
+  const next = waiters.shift()
+  if (next) next()
+}
+
+function scryptAsync(password: string, salt: Buffer, params: ScryptParams): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    scrypt(
+      password,
+      salt,
+      params.keyLen,
+      { N: params.N, r: params.r, p: params.p, maxmem: 256 * 1024 * 1024 },
+      (err, derived) => (err ? reject(err) : resolve(derived)),
+    )
+  })
+}
+
+export async function hashPasswordAsync(
+  password: unknown,
+  params: ScryptParams = DEFAULT_SCRYPT_PARAMS,
+): Promise<PasswordHashRecord> {
+  assertPasswordStrength(password)
+  assertParams(params)
+  const salt = randomBytes(32)
+  await acquire()
+  try {
+    const derived = await scryptAsync(password, salt, params)
+    return { algorithm: 'scrypt', params: { ...params }, salt: salt.toString('base64'), hash: derived.toString('base64') }
+  } finally {
+    release()
+  }
+}
+
+/** 异步校验：**任何异常输入都返回 false**；队列饱和时抛 ScryptSaturatedError（调用方 fail-closed） */
+export async function verifyPasswordAsync(password: unknown, record: PasswordHashRecord | null): Promise<boolean> {
+  if (!record || record.algorithm !== 'scrypt') return false
+  if (typeof password !== 'string' || password.length === 0 || password.length > MAX_PASSWORD_LENGTH) return false
+  try {
+    assertParams(record.params)
+  } catch {
+    return false
+  }
+  const salt = Buffer.from(record.salt, 'base64')
+  const expected = Buffer.from(record.hash, 'base64')
+  if (salt.length === 0 || expected.length !== record.params.keyLen) return false
+  await acquire()
+  try {
+    const derived = await scryptAsync(password, salt, record.params)
+    return derived.length === expected.length && timingSafeEqual(derived, expected)
+  } catch (err) {
+    if (err instanceof ScryptSaturatedError) throw err
+    return false
+  } finally {
+    release()
+  }
+}
+
+export function scryptBudgetState(): { running: number; queued: number; maxConcurrent: number } {
+  return { running, queued: waiters.length, maxConcurrent: MAX_CONCURRENT_SCRYPT }
 }
 
 export function assertPasswordStrength(password: unknown): asserts password is string {

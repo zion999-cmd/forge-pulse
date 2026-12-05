@@ -9,11 +9,11 @@
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { openDatabase } from '../../db/database'
+import { openDatabase, type SqlDatabase } from '../../db/database'
 import { runMigrations } from '../../db/migrations'
 import { IdentityRepository } from '../../business/identity'
 import { SessionService } from '../../auth/session'
-import { hashPassword, verifyPassword, MIN_PASSWORD_LENGTH } from '../../auth/passwords'
+import { hashPassword, verifyPassword, hashPasswordAsync, verifyPasswordAsync, MIN_PASSWORD_LENGTH, scryptBudgetState } from '../../auth/passwords'
 
 const rows: { id: string; name: string; ok: boolean; detail: string }[] = []
 function record(id: string, name: string, ok: boolean, detail: string): void {
@@ -170,34 +170,39 @@ await scenario('P7', '改密：旧密码校验 + 撤销全部会话 + 新密码�
   return `改密成功 → active 会话 0、旧密码失效、新密码可登录、弱密码被策略拒绝`
 })
 
-await scenario('P8', '登录限流（同 subject+ip 连续失败 5 次后拒绝）', async () => {
+await scenario('P8', '登录限流：账号维度与来源维度独立计数（换 IP 不能绕过）', async () => {
   await sessions.setPassword(db, { subject: 'acct:nogrant', password: 'ratelimit-Str0ng-pass', at: T0 + 60 })
-  let last = ''
+  const codes: string[] = []
   for (let i = 0; i < 6; i += 1) {
     const attempt = await sessions.login(db, { subject: 'acct:nogrant', password: 'wrong-password', at: T0 + 61 + i, ip: '192.0.2.10' })
-    last = String(attempt.code)
+    codes.push(String(attempt.code))
   }
-  eq(last, 'AUTH_LOGIN_RATE_LIMITED', '超过阈值必须限流')
-  const otherIp = await sessions.login(db, { subject: 'acct:nogrant', password: 'wrong-password', at: T0 + 62, ip: '192.0.2.11' })
-  eq(otherIp.code, 'AUTH_LOGIN_FAILED', '不同来源不共享限流窗口')
-  return `第 6 次尝试 → AUTH_LOGIN_RATE_LIMITED；换 IP 仍正常判定（窗口按 subject+ip）`
+  assert(codes.slice(0, 5).every((c) => c === 'AUTH_LOGIN_FAILED'), '前 5 次应判定为失败')
+  eq(codes[5], 'AUTH_LOGIN_RATE_LIMITED', '第 6 次必须限流（账号+来源双维度）')
+  const sameIpOtherSubject = await sessions.login(db, { subject: 'acct:admin', password: 'bad-password', at: T0 + 68, ip: '192.0.2.10' })
+  eq(sameIpOtherSubject.code, 'AUTH_LOGIN_RATE_LIMITED', '来源维度：同 IP 换账号仍限流')
+  return `前 5 次 AUTH_LOGIN_FAILED；第 6 次与"同 IP 换账号"均 AUTH_LOGIN_RATE_LIMITED（双维度）`
 })
 
-await scenario('P9', '重启恢复：重新打开数据库后既有会话仍可校验（DB 持久化）', async () => {
-  const issued = await sessions.issue(db, { subject: 'acct:admin', at: T0 + 70, ttlMs: 3_600_000 })
+await scenario('P9', '重启恢复：另开连接/重开数据库后既有会话仍可校验（DB 持久化）', async () => {
+  const restartFile = join(dir, 'restart.sqlite')
+  const first = await openDatabase(restartFile, { migrate: false })
+  await runMigrations(first)
+  const id = new IdentityRepository()
+  await id.createPrincipal(first, { subject: 'acct:admin', displayName: 'admin', kind: 'USER', createdAt: T0 })
+  const svc1 = new SessionService({ identity: id })
+  await svc1.setPassword(first, { subject: 'acct:admin', password: 'restart-Str0ng-pass', at: T0 })
+  const issued = await svc1.issue(first, { subject: 'acct:admin', at: T0 + 70, ttlMs: 3_600_000 })
   assert(issued.value, '签发')
-  await db.close()
-  const reopened = await openDatabase(dbPath, { migrate: false })
-  const service = new SessionService({ identity: new IdentityRepository() })
-  const verified = await service.verify(reopened, { token: issued.value.token, at: T0 + 71 })
+  await first.close()
+  const reopened = await openDatabase(restartFile, { migrate: false })
+  const svc2 = new SessionService({ identity: new IdentityRepository() })
+  const verified = await svc2.verify(reopened, { token: issued.value.token, at: T0 + 71 })
   eq(verified.value?.subject, 'acct:admin', '重启后会话仍有效')
-  await reopened.close()
-  // 重新打开供后续断言使用（保持行数统计正确）
-  const again = await openDatabase(dbPath, { migrate: false })
-  const count = await again.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_session')
+  const count = await reopened.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_session')
   assert(Number(count?.c) > 0, '会话必须持久化在数据库')
-  await again.close()
-  return `关闭并重开数据库后会话仍可校验（tokens 仅摘要入库；重启不清会话）`
+  await reopened.close()
+  return `关闭并重开数据库后会话仍可校验（token 仅摘要入库；重启不清会话）`
 })
 
 await scenario('P10', 'Bearer 认证回归：既有凭据仍可用；未知 Bearer 不被会话接受；凭据脱敏', async () => {
@@ -217,6 +222,147 @@ await scenario('P10', 'Bearer 认证回归：既有凭据仍可用；未知 Bear
   eq(leaked, false, '审计不得包含会话 token/摘要/密码派生值')
   await reopened.close()
   return `Bearer 认证回归通过；未知 Bearer → 拒绝；审计无 token/摘要/密码材料`
+})
+
+/* ---------------- 故障注入 / 并发 负例（A/B/C 修复证据） ---------------- */
+
+function proxyDb(inner: SqlDatabase, opts: { failOn?: RegExp; error?: Error }): SqlDatabase {
+  const wrap = (target: SqlDatabase): SqlDatabase => ({
+    ...target,
+    run: async (sql: string, params?: unknown[]) => {
+      if (opts.failOn?.test(sql)) throw opts.error ?? new Error('injected failure')
+      return target.run(sql, params)
+    },
+    all: (sql: string, params?: unknown[]) => target.all(sql, params),
+    get: (sql: string, params?: unknown[]) => target.get(sql, params),
+    exec: (sql: string) => target.exec(sql),
+    transaction: <T>(fn: (tx: SqlDatabase) => Promise<T>) => target.transaction((tx) => fn(wrap(tx))),
+    readOnly: <T>(fn: (ro: SqlDatabase) => Promise<T>) => target.readOnly(fn),
+    migrate: () => target.migrate(),
+    close: () => target.close(),
+    dialect: target.dialect,
+  })
+  return wrap(inner)
+}
+
+await scenario('P11', 'bootstrap 原子性：标记写入失败时密码必须回滚（无半成品）', async () => {
+  const dbFile = join(dir, 'atomic-bootstrap.sqlite')
+  const fresh = await openDatabase(dbFile, { migrate: false })
+  await runMigrations(fresh)
+  const identity2 = new IdentityRepository()
+  await identity2.createPrincipal(fresh, { subject: 'acct:boot', displayName: 'boot', kind: 'USER', createdAt: T0 })
+  await identity2.grantRole(fresh, { grantId: `g-boot-${T0}`, subject: 'acct:boot', role: 'approver',
+    scopeKind: 'EQUIPMENT', scopeId: 'press01', grantedBy: 'test:admin', grantedAt: T0 })
+  const service = new SessionService({ identity: identity2 })
+  // 故障注入：标记插入失败 → 整个事务回滚
+  const broken = proxyDb(fresh, { failOn: /INSERT INTO platform_bootstrap/, error: new Error('injected: marker insert failed') })
+  let threw = false
+  try {
+    await service.bootstrapAdmin(broken, { subject: 'acct:boot', password: 'atomic-Str0ng-pass', at: T0 })
+  } catch { threw = true }
+  assert(threw, '标记写入失败必须抛出（而不是静默成功）')
+  const cred = await fresh.get('SELECT subject FROM business_password_credential WHERE subject = ?', ['acct:boot'])
+  const marker = await fresh.get("SELECT bootstrap_key FROM platform_bootstrap WHERE bootstrap_key = 'admin'")
+  eq(cred, undefined, '失败后不得留下已设置密码（半成品）')
+  eq(marker, undefined, '失败后不得留下标记')
+  // 同一库上重试仍可成功（失败没有污染一次性状态）
+  const retry = await service.bootstrapAdmin(fresh, { subject: 'acct:boot', password: 'atomic-Str0ng-pass', at: T0 + 1 })
+  eq(retry.ok, true, `回滚后重试应成功（${String(retry.code)}）`)
+  await fresh.close()
+  return `注入标记插入异常 → 抛出且密码/标记均已回滚；同库重试成功（一次性状态未被污染）`
+})
+
+await scenario('P12', '并发初始化：同一进程/双连接并发只能成功一次', async () => {
+  const dbFile = join(dir, 'concurrent-bootstrap.sqlite')
+  const a = await openDatabase(dbFile, { migrate: false })
+  await runMigrations(a)
+  const idA = new IdentityRepository()
+  await idA.createPrincipal(a, { subject: 'acct:race', displayName: 'race', kind: 'USER', createdAt: T0 })
+  await idA.grantRole(a, { grantId: `g-race-${T0}`, subject: 'acct:race', role: 'approver',
+    scopeKind: 'EQUIPMENT', scopeId: 'press01', grantedBy: 'test:admin', grantedAt: T0 })
+  const b = await openDatabase(dbFile, { migrate: false })
+  const svcA = new SessionService({ identity: new IdentityRepository() })
+  const svcB = new SessionService({ identity: new IdentityRepository() })
+  const results = await Promise.allSettled([
+    svcA.bootstrapAdmin(a, { subject: 'acct:race', password: 'race-Str0ng-pass', at: T0 }),
+    svcB.bootstrapAdmin(b, { subject: 'acct:race', password: 'race-Str0ng-pass-2', at: T0 }),
+  ])
+  const settled = results.map((r) => (r.status === 'fulfilled' ? String(r.value.code ?? 'OK') : 'THREW'))
+  const successes = settled.filter((c) => c === 'OK').length
+  eq(successes, 1, `并发初始化成功次数（${settled.join('/')}）`)
+  const markers = await a.all("SELECT bootstrap_key FROM platform_bootstrap WHERE bootstrap_key = 'admin'")
+  eq(markers.length, 1, '标记只能有一行')
+  const creds = await a.all('SELECT subject FROM business_password_credential WHERE subject = ?', ['acct:race'])
+  eq(creds.length, 1, '密码记录只能一份')
+  await a.close(); await b.close()
+  return `双连接并发：恰好 1 次成功（${settled.join('/')}），标记 1 行、密码 1 份`
+})
+
+await scenario('P13', '改密原子性：撤销会话失败 → 密码更新回滚（旧密码与旧会话仍有效）', async () => {
+  const dbFile = join(dir, 'atomic-changepw.sqlite')
+  const fresh = await openDatabase(dbFile, { migrate: false })
+  await runMigrations(fresh)
+  const id = new IdentityRepository()
+  await id.createPrincipal(fresh, { subject: 'acct:rot', displayName: 'rot', kind: 'USER', createdAt: T0 })
+  await id.grantRole(fresh, { grantId: `g-rot-${T0}`, subject: 'acct:rot', role: 'approver',
+    scopeKind: 'EQUIPMENT', scopeId: 'press01', grantedBy: 'test:admin', grantedAt: T0 })
+  const service = new SessionService({ identity: id })
+  await service.setPassword(fresh, { subject: 'acct:rot', password: 'before-Str0ng-pass', at: T0 })
+  const issued = await service.issue(fresh, { subject: 'acct:rot', at: T0 + 1 })
+  assert(issued.value, '签发旧会话')
+  const broken = proxyDb(fresh, { failOn: /UPDATE business_session SET revoked_at_ms/, error: new Error('injected: revoke failed') })
+  let threw = false
+  try {
+    await service.changePassword(broken, { subject: 'acct:rot', currentPassword: 'before-Str0ng-pass', newPassword: 'after-Str0ng-pass', at: T0 + 2 })
+  } catch { threw = true }
+  assert(threw, '撤销失败必须抛出并回滚')
+  const oldStill = await service.login(fresh, { subject: 'acct:rot', password: 'before-Str0ng-pass', at: T0 + 3, ip: '198.51.100.7' })
+  eq(oldStill.ok, true, '回滚后旧密码必须仍然有效')
+  const sessionStill = await service.verify(fresh, { token: issued.value.token, at: T0 + 4 })
+  eq(sessionStill.value?.subject, 'acct:rot', '回滚后旧会话必须仍然有效（未被撤销一半）')
+  await fresh.close()
+  return `注入撤销异常 → 抛出、密码未改（旧密码可登录）、旧会话仍有效（无"改了密码但会话没撤销"的半成品）`
+})
+
+await scenario('P14', '异步 scrypt 与有界并发（不在请求线程上同步阻塞）', async () => {
+  const hash = await hashPasswordAsync('async-Str0ng-pass')
+  eq(await verifyPasswordAsync('async-Str0ng-pass', hash), true, '异步哈希/校验正确')
+  eq(await verifyPasswordAsync('wrong-async-pass', hash), false, '错误密码拒绝')
+  const budget = scryptBudgetState()
+  assert(budget.maxConcurrent >= 1 && budget.maxConcurrent <= 8, '并发上限必须受控')
+  // 自适应并发：maxConcurrent 个并发应全部返回 true（不出现饱和错误）
+  const many = await Promise.all(Array.from({ length: budget.maxConcurrent }, () => verifyPasswordAsync('async-Str0ng-pass', hash)))
+  eq(many.filter(Boolean).length, budget.maxConcurrent, '受控并发内全部校验成功')
+  eq(scryptBudgetState().running, 0, '校验结束后运行计数必须归零（无泄漏）')
+  return `异步 scrypt 正确；并发上限 ${budget.maxConcurrent}；并发校验全部成功且计数归零`
+})
+
+await scenario('P15', '限流不可仅靠换 IP 绕过（账号维度独立计数）', async () => {
+  await sessions.setPassword(db, { subject: 'acct:admin', password: 'rotate-Str0ng-pass-3', at: T0 + 200, revokeSessions: false })
+  const codes: string[] = []
+  for (let i = 0; i < 6; i += 1) {
+    const attempt = await sessions.login(db, { subject: 'acct:admin', password: 'bad-password', at: T0 + 201 + i, ip: `203.0.113.${i + 1}` })
+    codes.push(String(attempt.code))
+  }
+  assert(codes.slice(0, 5).every((c) => c === 'AUTH_LOGIN_FAILED'), '前 5 次应判定为失败')
+  eq(codes[5], 'AUTH_LOGIN_RATE_LIMITED', '每次换 IP 在第 6 次仍必须触发账号维度限流')
+  return `6 次全部换 IP：第 6 次仍 AUTH_LOGIN_RATE_LIMITED（账号维度独立计数）`
+})
+
+await scenario('P16', 'scrypt 参数组合严格校验（N 非 2 的幂 / 内存预算超限拒绝）', async () => {
+  const bad = [
+    { N: 16383, r: 8, p: 1, keyLen: 64 },
+    { N: 1_048_576, r: 32, p: 1, keyLen: 64 },
+    { N: 16_384, r: 8, p: 1, keyLen: 16 },
+  ]
+  const codes: string[] = []
+  for (const params of bad) {
+    try { await hashPasswordAsync('params-Str0ng-pass', params as never); codes.push('OK') } catch (err) { codes.push(String((err as Error & { code?: string }).code ?? 'ERR')) }
+  }
+  assert(codes.every((c) => c === 'PASSWORD_PARAMS_INVALID'), `非法组合必须全部拒绝（实际 ${codes.join('/')}）`)
+  const okHash = await hashPasswordAsync('params-Str0ng-pass')
+  assert(okHash.params.N * okHash.params.r <= (512 * 1024 * 1024) / 128, '默认参数必须在预算内')
+  return `N 非 2 的幂 / N*r 超预算 / keyLen 过小 三类组合均拒绝`
 })
 
 const failed = rows.filter((r) => !r.ok)

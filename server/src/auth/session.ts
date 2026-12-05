@@ -22,8 +22,9 @@ import {
 } from '../business/identity'
 import {
   assertPasswordStrength,
-  hashPassword,
-  verifyPassword,
+  hashPasswordAsync,
+  verifyPasswordAsync,
+  ScryptSaturatedError,
   type PasswordHashRecord,
 } from './passwords'
 
@@ -81,6 +82,12 @@ export interface LoginInput {
   userAgent?: string | null
 }
 
+class BootstrapAlreadyDone extends Error {
+  constructor() {
+    super('bootstrap 已完成')
+  }
+}
+
 export class SessionService {
   private readonly identity: IdentityRepository
   /** 登录失败滑动窗口（进程内；重启清零——重启不影响已签发会话的校验） */
@@ -93,18 +100,24 @@ export class SessionService {
   /* ---------------- 登录 ---------------- */
 
   async login(db: SqlDatabase, input: LoginInput): Promise<SessionResult<IssuedSession>> {
-    const throttleKey = `${input.subject.toLowerCase()}|${input.ip ?? '-'}`
-    if (this.isRateLimited(throttleKey, input.at)) return fail('AUTH_LOGIN_RATE_LIMITED')
+    if (this.isRateLimited(input.subject, input.ip ?? null, input.at)) return fail('AUTH_LOGIN_RATE_LIMITED')
 
     const record = await this.loadPasswordRecord(db, input.subject)
     const principal = await this.identity.findPrincipal(db, input.subject)
+    let passwordOk = false
+    try {
+      passwordOk = await verifyPasswordAsync(input.password, record)
+    } catch (err) {
+      // 有界并发队列饱和 → fail-closed（不因过载放行，也不泄露账号信息）
+      if (err instanceof ScryptSaturatedError) return fail('AUTH_LOGIN_RATE_LIMITED')
+      passwordOk = false
+    }
     // 统一失败语义：账号不存在 / 未设密码 / 密码错误 / 主体禁用 对外都是 AUTH_LOGIN_FAILED（不泄露存在性）
-    const passwordOk = verifyPassword(input.password, record)
     if (!record || !principal || principal.status !== 'ACTIVE' || !passwordOk) {
-      this.recordFailure(throttleKey, input.at)
+      this.recordFailure(input.subject, input.ip ?? null, input.at)
       return fail('AUTH_LOGIN_FAILED')
     }
-    this.failures.delete(throttleKey)
+    this.failures.delete(`sub:${input.subject.toLowerCase()}`)
     const issued = await this.issue(db, {
       subject: principal.subject,
       at: input.at,
@@ -201,18 +214,30 @@ export class SessionService {
     }
     const principal = await this.identity.findPrincipal(db, input.subject)
     if (!principal || principal.status !== 'ACTIVE') return fail('AUTH_BOOTSTRAP_PRINCIPAL_INVALID')
-    const hashed = hashPassword(input.password)
+    const hashed = await hashPasswordAsync(input.password)
+    // 密码写入与（可选）会话撤销**同一事务**：任一步失败整体回滚
     await db.transaction(async (tx) => {
-      await tx.run(
-        `INSERT INTO business_password_credential (subject, algorithm, params_json, salt, hash, created_at_ms, updated_at_ms)
-         VALUES (?,?,?,?,?,?,?)
-         ON CONFLICT(subject) DO UPDATE SET algorithm = excluded.algorithm, params_json = excluded.params_json,
-           salt = excluded.salt, hash = excluded.hash, updated_at_ms = excluded.updated_at_ms`,
-        [principal.subject, hashed.algorithm, JSON.stringify(hashed.params), hashed.salt, hashed.hash, input.at, input.at],
-      )
+      await this.writeCredential(tx, principal.subject, hashed, input.at)
+      if (input.revokeSessions !== false) {
+        await tx.run('UPDATE business_session SET revoked_at_ms = ? WHERE subject = ? AND revoked_at_ms IS NULL', [input.at, principal.subject])
+      }
     })
-    if (input.revokeSessions !== false) await this.revokeAllForSubject(db, { subject: principal.subject, at: input.at })
     return okay({ updated: true as const })
+  }
+
+  private async writeCredential(
+    tx: SqlDatabase,
+    subject: string,
+    hashed: PasswordHashRecord,
+    at: number,
+  ): Promise<void> {
+    await tx.run(
+      `INSERT INTO business_password_credential (subject, algorithm, params_json, salt, hash, created_at_ms, updated_at_ms)
+       VALUES (?,?,?,?,?,?,?)
+       ON CONFLICT(subject) DO UPDATE SET algorithm = excluded.algorithm, params_json = excluded.params_json,
+         salt = excluded.salt, hash = excluded.hash, updated_at_ms = excluded.updated_at_ms`,
+      [subject, hashed.algorithm, JSON.stringify(hashed.params), hashed.salt, hashed.hash, at, at],
+    )
   }
 
   /** 改密：校验旧密码 → 更新 → 撤销该主体全部会话 */
@@ -221,8 +246,27 @@ export class SessionService {
     input: { subject: string; currentPassword: string; newPassword: string; at: number },
   ): Promise<SessionResult<{ updated: true }>> {
     const record = await this.loadPasswordRecord(db, input.subject)
-    if (!verifyPassword(input.currentPassword, record)) return fail('AUTH_LOGIN_FAILED')
-    return this.setPassword(db, { subject: input.subject, password: input.newPassword, at: input.at, revokeSessions: true })
+    let currentOk = false
+    try {
+      currentOk = await verifyPasswordAsync(input.currentPassword, record)
+    } catch {
+      return fail('AUTH_LOGIN_FAILED')
+    }
+    if (!currentOk) return fail('AUTH_LOGIN_FAILED')
+    try {
+      assertPasswordStrength(input.newPassword)
+    } catch {
+      return fail('AUTH_PASSWORD_POLICY')
+    }
+    const principal = await this.identity.findPrincipal(db, input.subject)
+    if (!principal || principal.status !== 'ACTIVE') return fail('AUTH_LOGIN_FAILED')
+    const hashed = await hashPasswordAsync(input.newPassword)
+    // 密码更新 + 撤销全部会话**同一事务**：撤销失败 → 密码更新回滚（旧密码仍有效、旧会话不失效）
+    await db.transaction(async (tx) => {
+      await this.writeCredential(tx, principal.subject, hashed, input.at)
+      await tx.run('UPDATE business_session SET revoked_at_ms = ? WHERE subject = ? AND revoked_at_ms IS NULL', [input.at, principal.subject])
+    })
+    return okay({ updated: true as const })
   }
 
   /* ---------------- 一次性初始化 ---------------- */
@@ -243,13 +287,28 @@ export class SessionService {
     if (!principal || principal.status !== 'ACTIVE') return fail('AUTH_BOOTSTRAP_PRINCIPAL_INVALID')
     const grants = await this.identity.listGrants(db, principal.subject, input.at)
     if (grants.length === 0) return fail('AUTH_BOOTSTRAP_PRINCIPAL_INVALID')
-
-    const setResult = await this.setPassword(db, { subject: principal.subject, password: input.password, at: input.at, revokeSessions: true })
-    if (!setResult.ok) return setResult as unknown as SessionResult<{ subject: string; grants: number }>
-    await db.run(
-      "INSERT INTO platform_bootstrap (bootstrap_key, subject, completed_at_ms, actor_note) VALUES ('admin', ?, ?, ?)",
-      [principal.subject, input.at, 'one-time bootstrap（不含密码材料）'],
-    )
+    try {
+      assertPasswordStrength(input.password)
+    } catch {
+      return fail('AUTH_PASSWORD_POLICY')
+    }
+    const hashed = await hashPasswordAsync(input.password)
+    try {
+      // **单事务**：标记占位（唯一键冲突即失败）→ 写密码 → 撤销旧会话；任一步失败整体回滚，
+      // 不会留下"已设置密码但缺少一次性标记"的半成品，也保证并发初始化只有一次成功。
+      await db.transaction(async (tx) => {
+        const claimed = await tx.run(
+          "INSERT INTO platform_bootstrap (bootstrap_key, subject, completed_at_ms, actor_note) VALUES ('admin', ?, ?, ?) ON CONFLICT(bootstrap_key) DO NOTHING",
+          [principal.subject, input.at, 'one-time bootstrap（不含密码材料）'],
+        )
+        if (Number(claimed.changes) === 0) throw new BootstrapAlreadyDone()
+        await this.writeCredential(tx, principal.subject, hashed, input.at)
+        await tx.run('UPDATE business_session SET revoked_at_ms = ? WHERE subject = ? AND revoked_at_ms IS NULL', [input.at, principal.subject])
+      })
+    } catch (err) {
+      if (err instanceof BootstrapAlreadyDone) return fail('AUTH_BOOTSTRAP_ALREADY_DONE')
+      throw err
+    }
     return okay({ subject: principal.subject, grants: grants.length })
   }
 
@@ -273,13 +332,22 @@ export class SessionService {
     }
   }
 
-  private isRateLimited(key: string, at: number): boolean {
+  private isRateLimited(subject: string, ip: string | null, at: number): boolean {
+    return this.windowHit(`sub:${subject.toLowerCase()}`, at) || this.windowHit(`ip:${ip ?? '-'}`, at)
+  }
+
+  private windowHit(key: string, at: number): boolean {
     const window = (this.failures.get(key) ?? []).filter((ts) => at - ts < LOGIN_WINDOW_MS)
     this.failures.set(key, window)
     return window.length >= LOGIN_MAX_FAILURES
   }
 
-  private recordFailure(key: string, at: number): void {
+  private recordFailure(subject: string, ip: string | null, at: number): void {
+    this.pushFailure(`sub:${subject.toLowerCase()}`, at)
+    this.pushFailure(`ip:${ip ?? '-'}`, at)
+  }
+
+  private pushFailure(key: string, at: number): void {
     const window = (this.failures.get(key) ?? []).filter((ts) => at - ts < LOGIN_WINDOW_MS)
     window.push(at)
     this.failures.set(key, window)
