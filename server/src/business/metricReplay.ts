@@ -240,7 +240,9 @@ export class MetricReplayService {
 
     // ① 只读计算
     const computed = await db.readOnly(async (ro) => {
-      const auth = await this.identity.resolveActorFor(ro, { token: input.token, actor: (input as { actor?: AuthenticatedActor }).actor, at: ((input as { actor?: AuthenticatedActor }).actor?.authenticatedAt ?? input.at), ...(input.runtime ? { runtime: input.runtime } : {}) })
+      const actorIn = (input as { actor?: AuthenticatedActor }).actor
+      const authAt = actorIn?.authenticatedAt ?? input.at
+      const auth = await this.identity.resolveActorFor(ro, { token: input.token, actor: actorIn, at: authAt, ...(input.runtime ? { runtime: input.runtime } : {}) })
       if (!auth.actor) {
         return {
           kind: 'auth' as const,
@@ -557,7 +559,9 @@ export class MetricReplayService {
      * 响应中不得出现任何历史数值、readiness 或摘要。
      */
     const gate = await db.readOnly(async (ro) => {
-      const auth = await this.identity.resolveActorFor(ro, { token: input.token, actor: (input as { actor?: AuthenticatedActor }).actor, at: ((input as { actor?: AuthenticatedActor }).actor?.authenticatedAt ?? input.evaluationAt), ...(input.runtime ? { runtime: input.runtime } : {}) })
+      const actorIn = (input as { actor?: AuthenticatedActor }).actor
+      const authAt = actorIn?.authenticatedAt ?? input.evaluationAt
+      const auth = await this.identity.resolveActorFor(ro, { token: input.token, actor: actorIn, at: authAt, ...(input.runtime ? { runtime: input.runtime } : {}) })
       if (!auth.actor) {
         return { ok: false as const, issues: auth.issues }
       }
@@ -565,7 +569,7 @@ export class MetricReplayService {
         actor: auth.actor,
         action: 'metric.persist',
         equipmentId: input.equipmentId,
-        at: input.evaluationAt,
+        at: authAt,
       })
       if (!decision.ok) {
         return { ok: false as const, issues: decision.issues }

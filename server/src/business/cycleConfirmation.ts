@@ -119,6 +119,11 @@ export interface CycleConfirmationRequest {
   token: string
   /** P012/W2-2：HTTP 层已认证的可信 Actor（Cookie 会话） */
   actor?: AuthenticatedActor
+  /**
+   * 服务端可信认证时刻（`actor.authenticatedAt`）。**仅**用于认证与 `cycle.confirm` 授权判定；
+   * 业务确认时间（`confirmedAt` / 事实生效 / claim 时间）仍为 `at`，不被覆盖。
+   */
+  authAt?: number
   /** 显式确认时刻（不读系统时间） */
   at: number
   /** 确认窗口 `[from, to)` */
@@ -536,12 +541,13 @@ export class CycleConfirmationService {
         }
 
         // 1) B3 认证 + 设备 scope 授权（`cycle.confirm`）
-        const auth = await this.identity.resolveActorFor(exec, { token: request.token, actor: request.actor, at: request.at, ...(request.runtime ? { runtime: request.runtime } : {}) })
+        const authAt = request.authAt ?? request.actor?.authenticatedAt ?? request.at
+        const auth = await this.identity.resolveActorFor(exec, { token: request.token, actor: request.actor, at: authAt, ...(request.runtime ? { runtime: request.runtime } : {}) })
         if (!auth.actor) {
           return { rejected: true as const, code: 'CYCLE_AUTH_FAILED' as const, issues: auth.issues.map(toIssue), actor: null }
         }
         const actor = auth.actor
-        const decision = await this.identity.authorize(exec, { actor, action: 'cycle.confirm', equipmentId: request.equipmentId, at: request.at })
+        const decision = await this.identity.authorize(exec, { actor, action: 'cycle.confirm', equipmentId: request.equipmentId, at: authAt })
         if (!decision.ok) {
           return { rejected: true as const, code: 'CYCLE_AUTH_FAILED' as const, issues: decision.issues.map(toIssue), actor }
         }

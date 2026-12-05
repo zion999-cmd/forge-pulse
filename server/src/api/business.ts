@@ -2015,7 +2015,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     const result = await handlers.cycles.confirm(handlers.db, {
       ...shape.value,
       token,
-      ...(credential.kind === 'session' ? { actor: credential.actor, at: credential.authAt } : {}),
+      ...(credential.kind === 'session' ? { actor: credential.actor, authAt: credential.authAt } : {}),
     })
     // 审计降级标记（成功/失败一致）：作为 writeHead 的一部分写出，绝不写后再 setHeader
     const extraHeaders: Record<string, string> = result.audit.auditDegraded ? { 'x-audit-degraded': '1' } : {}
@@ -2183,7 +2183,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       evaluationId,
       token,
       at: at.value,
-      ...(credential.kind === 'session' ? { actor: credential.actor } : {}),
+      ...(credential.kind === 'session' ? { actor: credential.actor, authAt: credential.authAt } : {}),
     } as never)
     const payload = {
       capability: 'oee.evaluation.replay',
