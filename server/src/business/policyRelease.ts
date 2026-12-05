@@ -13,6 +13,7 @@
 
 import type { SqlDatabase } from '../db/database'
 import { IdentityRepository, type TestGateRuntimeConfig } from '../business/identity'
+import type { AuthenticatedActor } from './identity'
 import { BusinessAuditService, type AuditEntryInput } from '../business/audit'
 import { withFactTransaction, BusinessFactRepository, createNodeDigestProvider } from '../business/factRepository'
 import {
@@ -65,9 +66,23 @@ export class PolicyReleaseService {
   /** 策略历史（追加写的版本序列；只读） */
   async list(
     db: SqlDatabase,
-    input: { token: string; at: number; policyId?: string; runtime?: TestGateRuntimeConfig },
+    input: {
+      token: string
+      at: number
+      /** P012/W2-2：HTTP 层已认证的可信 Actor（Cookie 会话）；与 token 并存 → 拒绝 */
+      actor?: AuthenticatedActor
+      policyId?: string
+      runtime?: TestGateRuntimeConfig
+    },
   ): Promise<{ ok: boolean; code: PolicyReleaseErrorCode | null; policies: Record<string, unknown>[] }> {
-    const auth = await this.identity.authenticate(db, { token: input.token, at: input.at, runtime: input.runtime })
+    // Cookie：认证与授权时刻取服务端可信 authAt；Bearer：保持原 at 语义
+    const authAt = input.actor?.authenticatedAt ?? input.at
+    const auth = await this.identity.resolveActorFor(db, {
+      token: input.token,
+      ...(input.actor !== undefined ? { actor: input.actor } : {}),
+      at: authAt,
+      ...(input.runtime ? { runtime: input.runtime } : {}),
+    })
     if (!auth.actor) return { ok: false, code: 'POLICY_AUTH_FAILED', policies: [] }
     const rows = input.policyId
       ? await db.all<Record<string, unknown>>('SELECT * FROM business_policy WHERE policy_id = ? ORDER BY created_at_ms DESC', [input.policyId])

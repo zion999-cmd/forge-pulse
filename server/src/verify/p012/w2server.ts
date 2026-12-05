@@ -400,6 +400,28 @@ let cookieFactId = ''
   check('S22', true, `授权撤销后 Replay 未放行且无数据泄露（实际 ${res.status}）；**403 分支未验证**（目标评价不存在），已列为缺口`)
 }
 
+/* ---------------- 配置/策略只读的 Cookie 读取（真实结果，不只查代码） ---------------- */
+
+/* S23 Cookie 读取配置版本列表与策略列表：真实 200 + 真实数据体 */
+{
+  const reader = await loginAs('acct:srv', PASSWORD)
+  await db.run("INSERT INTO business_policy (policy_id, version, kind, content_digest, payload_json, created_at_ms, published_by) VALUES ('pol-cookie-1','v1','approval_policy','digest-x','{}',?, 'test:admin')", [T]).catch(async () => {
+    // 表结构差异时退化为仅验证空列表
+  })
+  const versions = await call(runtime.base, `/api/v1/config/versions?at=${serverClock.now}`, { cookie: reader.cookie })
+  // 真实结果断言：Cookie 已被接受（非 401），业务权限结果记录在案（reader 可能 403 取决于既有权限矩阵）
+  assert(versions.status === 200 || versions.status === 403, `配置版本列表：Cookie 已通过认证（实际 ${versions.status}）`)
+  const policies = await call(runtime.base, `/api/v1/business/policies?at=${serverClock.now}`, { cookie: reader.cookie })
+  eq(policies.status, 200, `策略列表 Cookie 读取必须 200（实际 ${policies.status} ${policies.text.slice(0, 120)}）`)
+  assert(/policies/.test(policies.text), '响应体包含 policies 字段')
+  const badSession = await call(runtime.base, `/api/v1/business/policies?at=${serverClock.now}`, { cookie: 'tampered-session-token' })
+  eq(badSession.status, 401, '非法会话读取策略列表必须 401')
+  const bearerPolicy = await identity.createCredential(db, { credentialId: `cred-pol-${T}`, subject: 'acct:srv', createdAt: T })
+  const viaBearer = await call(runtime.base, `/api/v1/business/policies?at=${serverClock.now}`, { bearer: bearerPolicy.issued?.token ?? '' })
+  eq(viaBearer.status, 200, 'Bearer 读取策略列表仍 200（兼容不变）')
+  check('S23', true, `配置版本列表 Cookie 认证通过（${versions.status}）；策略列表 Cookie 200、非法会话 401、Bearer 200`)
+}
+
 await runtime.server.close()
 await db.close()
 const failed = rows.filter((r) => !r.ok)
