@@ -60,7 +60,8 @@
     "verify:product.compare": "tsx server/src/verify/product/compare.ts",
     "verify:product.p012": "tsx server/src/verify/product/p012Shots.ts",
     "verify:product.w2nav": "tsx server/src/verify/product/w2nav.ts",
-    "verify:p012.w1": "tsx server/src/verify/p012/w1.ts"
+    "verify:p012.w1": "tsx server/src/verify/p012/w1.ts",
+    "verify:p012.w2session": "tsx server/src/verify/p012/w2session.ts"
   },
   "dependencies": {
     "echarts": "^6.1.0",

@@ -1132,3 +1132,12 @@ CREATE TABLE IF NOT EXISTS business_session (
 );
 CREATE INDEX IF NOT EXISTS idx_business_session_subject ON business_session (subject);
 CREATE INDEX IF NOT EXISTS idx_business_session_expires ON business_session (expires_at_ms);
+
+-- P012 / W2-2：初始管理员一次性初始化标记（单行；完成后永不重复执行；不含任何密码材料）
+CREATE TABLE IF NOT EXISTS platform_bootstrap (
+  bootstrap_key TEXT PRIMARY KEY,
+  subject TEXT NOT NULL,
+  completed_at_ms BIGINT NOT NULL,
+  actor_note TEXT,
+  CONSTRAINT platform_bootstrap_single CHECK (bootstrap_key = 'admin')
+);

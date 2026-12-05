@@ -124,10 +124,37 @@ setSessionResolver(fn: (db, token, at) => Promise<{ subject: string; sessionId: 
 | 步骤 | 内容 | 状态 | 证据 |
 | --- | --- | --- | --- |
 | 1 | 迁移 `019_platform_session`（`business_password_credential` + `business_session`，SQLite/PG 同源 DDL） | ✅ 已实施 | `verify:p010.db` 28/28、`verify:p005.1` 13/13（含迁移应用） |
-| 2 | `SessionService`（scrypt + 唯一盐、登录限流、会话签发/校验/撤销、改密、bootstrap 一次性持久化） | ⛔ 未实施 | — |
+| 2 | `SessionService` + `passwords`（scrypt + 唯一盐、登录限流、签发/校验/撤销、改密、一次性 bootstrap 持久化） | ✅ 已实施 | `verify:p012.w2session` **10/10**；迁移 `020_platform_bootstrap` 单行标记 |
 | 3 | `IdentityRepository` 会话桥接（Bearer 与 Cookie 严格分离：显式无效 Bearer 不得回退会话） | ⛔ 未实施 | — |
 | 4 | `/api/v1/auth/{login,session,logout,password}` + Cookie（HttpOnly/Strict/Secure）、CSRF、同源优先 CORS | ⛔ 未实施 | — |
 | 5 | 前端 `/login`、Session Context、顶栏身份与退出；新工作区去手工 Token | ⛔ 未实施 | — |
 | 6 | `verify:p012.w2session`（10 类断言 + 负例）+ W1 27 / W2-1 15 回归 | ⛔ 未实施 | — |
 
 > 迁移仅**新增**两表，不影响既有鉴权路径（Bearer 语义未变）；在步骤 3 完成前，任何 Cookie 请求都不会被接受。
+
+
+## 6. 本轮实施详情（SessionService / 密码凭据，内部能力）
+
+**已实现**（`server/src/auth/passwords.ts`、`server/src/auth/session.ts`，迁移 `020_platform_bootstrap`）：
+
+| 能力 | 实现要点 | 证据 |
+| --- | --- | --- |
+| 密码哈希 | `scryptSync`（N=16384, r=8, p=1, keyLen=64），**每用户唯一 32B 随机盐**，参数随行保存 | P1/P2 |
+| 校验 | `timingSafeEqual`；缺失记录/非字符串/超长密码**一律返回 false**（不抛错、不区分原因） | P1 |
+| 长度/资源约束 | 12–256 字符；scrypt 参数受控区间（N 2^10–2^20 且偶数、r≤32、p≤16、keyLen 32–128） | P2 |
+| 会话签发 | `fp_sess_<32B base64url>`，库内**只存 SHA-256 摘要**；TTL 默认 8h（`FORGEPULSE_SESSION_TTL_SECONDS`） | P4 |
+| 会话校验 | 摘要等值 + 常数时间二次比较 → 撤销/过期 → 主体 ACTIVE；命中更新 `last_seen_at_ms` | P5/P6 |
+| 撤销 | 单会话（logout）、按主体全部（改密/禁用）；旧会话立即不可认证 | P5/P7 |
+| 登录失败统一语义 | 账号不存在 / 未设密码 / 密码错误 / 主体禁用 → 均为 `AUTH_LOGIN_FAILED` | P4 |
+| 登录限流 | 进程内滑动窗口（60s / 5 次，按 `subject|ip`），超限 `AUTH_LOGIN_RATE_LIMITED` | P8 |
+| 一次性 bootstrap | `platform_bootstrap` **单行标记**持久化；已完成 → `AUTH_BOOTSTRAP_ALREADY_DONE`（**换主体也不可重复**）；仅对已存在 ACTIVE 且**已有 P010 授权**的主体设置密码，**不自动授予任何角色** | P3 |
+| 重启恢复 | 会话持久化于 DB；关闭并重开数据库后仍可校验 | P9 |
+| 凭据脱敏 | 密码/会话 token 不入库明文、不入审计 detail；审计全文检索 `fp_sess_`/`token_digest`/`hash` 均无命中 | P3/P10 |
+| Bearer 回归 | `identity.authenticate()` 语义未变；**未知 Bearer 仍拒绝**（会话尚未接入 HTTP，不存在回退） | P10 |
+
+**未实现（下一轮）**：Bearer↔Cookie 严格分离桥接（`setSessionResolver`）、`/api/v1/auth/{login,session,logout,password}`、
+Cookie 属性/CSRF/Origin/CORS、前端 `/login` 与会话上下文、`verify:p012.w2session` 的**浏览器 10 类安全断言**（当前 10 项为服务级）、
+以及登录后 W1 27 / W2-1 15 的会话化回归。
+
+> 提示：本轮服务级测试文件为 `server/src/verify/p012/w2session.ts`（`npm run verify:p012.w2session`），
+> HTTP/浏览器层验证将在接入后**另建** `verify:p012.w2session.http`，避免把服务级结果当成浏览器证据。

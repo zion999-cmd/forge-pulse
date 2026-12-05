@@ -294,6 +294,13 @@ export async function runMigrations(
         },
       },
       {
+        version: '020_platform_bootstrap',
+        name: 'P012 W2-2：初始管理员一次性初始化标记（单行表；不含密码材料）——前向新增，不改 019',
+        up: async (d) => {
+          await createTableIfMissing(d, 'platform_bootstrap')
+        },
+      },
+      {
         version: '019_platform_session',
         name: 'P012 W2-2：平台账号密码凭据（scrypt）+ 服务端会话（仅存 token 摘要）——前向新增，不改既有表',
         up: async (d) => {
