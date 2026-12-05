@@ -862,6 +862,27 @@ async function guardWriteCredential(
   return { kind: 'bearer', token: bearerToken(req) ?? '', authAt: credential.authAt }
 }
 
+
+/** P012/W2-2：只读路由的统一凭据参数（Cookie → actor + authAt；Bearer → token + 业务 at） */
+async function readCredentialParams(
+  deps: HandlerDeps,
+  req: IncomingMessage,
+  res: ServerResponse,
+  businessAt: number,
+): Promise<{ ok: false } | { ok: true; params: { token: string; at: number; actor?: AuthenticatedActor } }> {
+  const credential = await resolveBusinessCredential(deps, req, businessAt)
+  if (!credential.ok) {
+    sendError(res, credential.status, 'unauthenticated', credential.issues[0]?.message ?? '必须经真实用户授权', {
+      businessCode: credential.issues[0]?.code,
+    })
+    return { ok: false }
+  }
+  if (credential.kind === 'session') {
+    return { ok: true, params: { token: '', at: credential.authAt, actor: credential.actor } }
+  }
+  return { ok: true, params: { token: bearerToken(req) ?? '', at: businessAt } }
+}
+
 /**
  * 业务路由入口。返回 `true` 表示已处理（含错误响应），`false` 表示非业务路由。
  */
@@ -1275,11 +1296,12 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       sendError(res, 400, 'invalid_argument', at.reason)
       return true
     }
+    const readParams = await readCredentialParams(handlers, req, res, at.value)
+    if (!readParams.ok) return true
     const outcome = await handlers.configWorkbench.listVersions(handlers.db, {
-      token: bearerToken(req) ?? '',
-      at: at.value,
+      ...readParams.params,
       kind: url.searchParams.get('kind') ?? 'plant',
-    })
+    } as never)
     if (!outcome.ok) {
       const mapped = configWorkbenchErrorStatus((outcome.code ?? 'CONFIG_AUTH_FAILED') as ConfigWorkbenchErrorCode)
       sendError(res, mapped.status, mapped.errorCode, outcome.issues[0]?.message ?? '配置版本查询被拒绝', {
@@ -1477,9 +1499,10 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       sendError(res, 400, 'invalid_argument', at.reason)
       return true
     }
+    const readParams = await readCredentialParams(handlers, req, res, at.value)
+    if (!readParams.ok) return true
     const result = await handlers.policyRelease.list(handlers.db, {
-      token: bearerToken(req) ?? '',
-      at: at.value,
+      ...readParams.params,
       ...(url.searchParams.get('policyId') === null ? {} : { policyId: url.searchParams.get('policyId') as string }),
     })
     if (!result.ok) {
