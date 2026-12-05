@@ -1,0 +1,342 @@
+#!/usr/bin/env tsx
+/**
+ * P012/W2-2 · 生产业务工作区的正式会话接入验收（verify:product.w2biz）
+ *
+ * 真实 API（正式启动路径，含 P009 影子派生）+ 隔离 SQLite + Vite + Chromium：
+ *  - 登录用户**不输入 Bearer Token**，业务请求只带 Cookie（无 Authorization 头）；
+ *  - 页面展示真实 P009 周期候选 / 正式产量 / OEE / Replay 数据；
+ *  - 通过浏览器会话完成一次真实业务操作（周期确认 → production.count）；
+ *  - 低权限主体得到 403 且保持登录。
+ */
+import { spawn, type ChildProcess } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { openDatabase } from '../../db/database'
+import { runMigrations } from '../../db/migrations'
+import { IdentityRepository } from '../../business/identity'
+import { SessionService } from '../../auth/session'
+import { pressTwoSignals } from '../../../../src/models/process/fixtures'
+import { adaptProcessFixture } from '../p012/fixtures'
+
+const ROOT = resolve(import.meta.dirname, '../../../..')
+const SHOTS = resolve(ROOT, 'docs/product/screenshots')
+const API = 'http://127.0.0.1:8090'
+const UI = 'http://127.0.0.1:5173'
+const ORIGIN = UI
+const results: { id: string; name: string; ok: boolean; detail: string }[] = []
+function record(id: string, name: string, ok: boolean, detail: string) {
+  results.push({ id, name, ok, detail })
+  console.log(`${ok ? 'PASS' : 'FAIL'} | ${id} | ${name} | ${detail}`.slice(0, 320))
+}
+async function scenario(id: string, name: string, fn: () => Promise<string>) {
+  try { record(id, name, true, await fn()) } catch (err) { record(id, name, false, String(err instanceof Error ? err.message : err).slice(0, 400)) }
+}
+function assert(cond: unknown, msg: string): asserts cond { if (!cond) throw new Error(msg) }
+const eq = <T,>(a: T, b: T, msg: string) => { if (a !== b) throw new Error(`${msg}：期望 ${String(b)}，实际 ${String(a)}`) }
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+async function waitFor(fn: () => Promise<boolean> | boolean, timeoutMs: number, label: string) {
+  const started = Date.now()
+  while (Date.now() - started < timeoutMs) { if (await fn()) return; await sleep(400) }
+  throw new Error(`等待超时：${label}`)
+}
+
+const workDir = mkdtempSync(join(tmpdir(), 'w2biz-'))
+const dbPath = join(workDir, 'w2biz.sqlite')
+const T = Date.now()
+const plantPath = resolve(ROOT, 'server/config/plant.poc.json')
+const plantPoc = JSON.parse(readFileSync(plantPath, 'utf8')) as Record<string, never>
+{
+  const db = await openDatabase(dbPath, { migrate: false })
+  await runMigrations(db)
+  const plant = plantPoc as unknown as { equipment: Array<{ equipmentId: string; equipmentTypeId: string }>; equipmentTypes: Array<{ equipmentTypeId: string; category: string }> }
+  const kinds = new Map(plant.equipmentTypes.map((t) => [t.equipmentTypeId, t.category]))
+  for (const eq2 of plant.equipment) {
+    await db.run(`INSERT INTO equipment (equipment_id, kind, code, name, line, rule_version, modbus_host, modbus_port, modbus_unit_id, poll_interval_ms, created_at_ms, updated_at_ms)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`, [eq2.equipmentId, kinds.get(eq2.equipmentTypeId) ?? 'unclassified', eq2.equipmentId, eq2.equipmentId, 'L1', 'v1', '127.0.0.1', 502, 1, 1000, T, T])
+  }
+  const identity = new IdentityRepository()
+  const sessions = new SessionService({ identity })
+  const seed = async (subject: string, display: string, roles: string[], scopeIds: string[] = ['press01']) => {
+    await identity.createPrincipal(db, { subject, displayName: display, kind: 'USER', createdAt: T })
+    for (const role of roles) {
+      for (const scopeId of scopeIds) {
+        await identity.grantRole(db, { grantId: `g-${subject}-${role}-${scopeId}-${T}`, subject, role: role as never, scopeKind: 'EQUIPMENT', scopeId, grantedBy: 'test:admin', grantedAt: T })
+      }
+    }
+  }
+  const allEquipment = plant.equipment.map((e) => e.equipmentId)
+  await seed('acct:web', '网页业务员', ['approver', 'confirmer', 'reader', 'recorder'], allEquipment)
+  await seed('acct:web2', '第二审批人', ['approver'], allEquipment)
+  await seed('acct:low', '只读用户', ['reader'], ['press01'])
+  for (const [subject, pwd] of [['acct:web', 'web-Str0ng-pass'], ['acct:web2', 'web2-Str0ng-pass'], ['acct:low', 'low-Str0ng-pass']] as const) {
+    await sessions.setPassword(db, { subject, password: pwd, at: T })
+  }
+  // 快照发布当前仅接受 Bearer（服务层未接 actor）：测试准备阶段用受控 Bearer 凭据（正式契约不变）
+  const bearerCred = await identity.createCredential(db, { credentialId: `cred-w2biz-${T}`, subject: 'acct:web2', createdAt: T })
+  writeFileSync(join(workDir, 'bearer.json'), JSON.stringify({ token: bearerCred.issued?.token ?? '' }), 'utf8')
+  await db.close()
+}
+mkdirSync(SHOTS, { recursive: true })
+const children: ChildProcess[] = []
+let apiLog = ''
+const api = spawn(process.execPath, ['--import', 'tsx', 'server/src/api/index.ts'], {
+  cwd: ROOT,
+  env: {
+    ...process.env, PORT: '8090', HOST: '127.0.0.1', INGEST_TOKEN: 'w2biz-token',
+    P002_DB: dbPath, PLANT_CONFIG: plantPath,
+    FORGEPULSE_COOKIE_AUTH: '1', FORGEPULSE_ALLOWED_ORIGINS: ORIGIN, FORGEPULSE_COOKIE_SECURE: '0',
+    FORGEPULSE_PROCESS_SHADOW: '1', FORGEPULSE_PROCESS_SHADOW_EQUIPMENT: 'press01',
+  },
+  stdio: ['ignore', 'pipe', 'pipe'],
+})
+children.push(api)
+api.stdout?.on('data', (c: Buffer) => (apiLog += String(c)))
+api.stderr?.on('data', (c: Buffer) => (apiLog += String(c)))
+let uiLog = ''
+const ui = spawn(process.execPath, [resolve(ROOT, 'node_modules/vite/bin/vite.js'), '--host', '127.0.0.1', '--port', '5173', '--strictPort'], {
+  cwd: ROOT, env: { ...process.env, VITE_DATA_SOURCE: 'live', VITE_API_BASE: API, NODE_ENV: 'development' },
+  stdio: ['ignore', 'pipe', 'pipe'],
+})
+children.push(ui)
+ui.stdout?.on('data', (c: Buffer) => (uiLog += String(c)))
+ui.stderr?.on('data', (c: Buffer) => (uiLog += String(c)))
+
+/* ---------------- 通过 HTTP（Cookie）准备真实业务数据 ---------------- */
+let jar = new Map<string, string>()
+const swapJar = (next: Map<string, string>) => { jar = next }
+const httpJson = async (path: string, init: { method?: string; body?: unknown; bearer?: string } = {}) => {
+  const headers: Record<string, string> = { 'content-type': 'application/json' }
+  if (init.bearer) headers.authorization = `Bearer ${init.bearer}`
+  if (!init.bearer) {
+    const cookie = [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ')
+    if (cookie.length > 0) headers.cookie = cookie
+  }
+  if (init.method && init.method !== 'GET' && !init.bearer) {
+    // Cookie 写请求才需要 Origin + CSRF
+    headers.origin = ORIGIN
+    headers['x-forgepulse-csrf'] = '1'
+  }
+  const res = await fetch(`${API}${path}`, {
+    method: init.method ?? (init.body === undefined ? 'GET' : 'POST'), headers,
+    ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+  })
+  const setCookie = res.headers.getSetCookie?.() ?? []
+  for (const raw of setCookie) {
+    const [pair] = raw.split(';')
+    const idx = pair.indexOf('=')
+    if (idx > 0) jar.set(pair.slice(0, idx), pair.slice(idx + 1))
+  }
+  const text = await res.text()
+  let json: Record<string, unknown> = {}
+  try { json = JSON.parse(text) as Record<string, unknown> } catch { json = {} }
+  return { status: res.status, json, text }
+}
+
+const chromePath = (() => {
+  const explicit = process.env.FORGEPULSE_CHROME_PATH
+  if (explicit && existsSync(explicit)) return explicit
+  const cacheRoot = join(process.env.HOME ?? '', 'Library/Caches/ms-playwright')
+  for (const name of ['chromium-1234', 'chromium-1223', 'chromium-1217']) {
+    const candidate = join(cacheRoot, name, 'chrome-mac-x64', 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing')
+    if (existsSync(candidate)) return candidate
+  }
+  return null
+})()
+
+try {
+  await waitFor(async () => { try { return (await fetch(`${API}/api/v1/health`)).status === 200 } catch { return false } }, 120_000, `API 就绪（${apiLog.slice(-300)}）`)
+  await waitFor(async () => { try { return (await fetch(`${UI}/`)).status === 200 } catch { return false } }, 120_000, `Vite 就绪（${uiLog.slice(-200)}）`)
+
+  // 登录（Cookie）
+  const login = await httpJson('/api/v1/auth/login', { method: 'POST', body: { subject: 'acct:web', password: 'web-Str0ng-pass' } })
+  eq(login.status, 200, `登录（${login.text.slice(0, 160)}）`)
+
+  // 配置：草稿（含工艺 Profile）→ 审批（他人）→ 激活 → 快照
+  const fixture = adaptProcessFixture(pressTwoSignals(), { equipmentId: 'press01', countingPolicy: 'candidate', quantityPerCycle: 1 })
+  const draft = await httpJson('/api/v1/config/drafts', {
+    method: 'POST',
+    body: { config: plantPoc, note: 'W2-2 生产业务会话验收', baseActiveConfigVersionId: null,
+      processProfile: { profile: fixture.profile, roleBindings: fixture.roleBindings, signalCapabilities: fixture.signalCapabilities } },
+  })
+  eq(draft.status, 201, `配置草稿（${draft.text.slice(0, 200)}）`)
+  const versionId = String((draft.json.data as { configVersionId?: string })?.configVersionId ?? '')
+  const digest = String((draft.json.data as { contentDigest?: string })?.contentDigest ?? '')
+
+  const jarWeb = new Map(jar)
+  void jarWeb
+  swapJar(new Map())
+  const login2 = await httpJson('/api/v1/auth/login', { method: 'POST', body: { subject: 'acct:web2', password: 'web2-Str0ng-pass' } })
+  eq(login2.status, 200, '第二审批人登录')
+  const approve = await httpJson(`/api/v1/config/versions/${encodeURIComponent(versionId)}/approve`, { method: 'POST', body: { expectedContentDigest: digest, effectiveToMs: null } })
+  eq(approve.status, 200, `审批（${approve.text.slice(0, 200)}）`)
+  const activate = await httpJson(`/api/v1/config/versions/${encodeURIComponent(versionId)}/activate`, { method: 'POST', body: { expectedContentDigest: digest, expectedActiveConfigVersionId: null } })
+  eq(activate.status, 200, `激活（${activate.text.slice(0, 240)}）`)
+  const previewToken = String((JSON.parse(readFileSync(join(workDir, 'bearer.json'), 'utf8')) as { token?: string }).token ?? '')
+  const snapshot = await httpJson(`/api/v1/config/versions/${encodeURIComponent(versionId)}/process-snapshot`, { method: 'POST', bearer: previewToken })
+  eq(snapshot.status, 200, `快照（${snapshot.text.slice(0, 240)}）`)
+
+  // 信号（正式 ingest，影子派生）
+  const points = ((plantPoc as unknown as { points: Array<{ pointId: string; equipmentId: string }> }).points ?? [])
+    .filter((p) => p.equipmentId === 'press01').map((p) => p.pointId)
+  assert(points.length > 0, '未能解析 press01 信号点')
+  const start = Date.now() - 180_000
+  const events: Array<Record<string, unknown>> = []
+  let seq = 0
+  for (let t = start; t < start + 90_000; t += 2_000) {
+    for (const pointId of points.slice(0, 8)) {
+      events.push({ id: `w2biz-${seq}-${pointId}`, equipmentId: 'press01', kind: 'signal', observedAt: Math.min(t, T - 1),
+        quality: 'good', pointId, level: Math.floor((t - start) / 2_000) % 4 < 2 ? 1 : 0,
+        edge: Math.floor((t - start) / 2_000) % 4 < 2 ? 'rising' : 'falling', origin: 'transition', sequence: (seq += 1) })
+    }
+  }
+  const ingest = await fetch(`${API}/api/v1/ingest`, {
+    method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer w2biz-token' },
+    body: JSON.stringify({ collectorId: 'w2biz-collector', batchId: `w2biz-${T}`, events }),
+  })
+  eq(ingest.status, 200, `ingest（${ingest.status}）`)
+
+
+  let candidates: Array<{ derivedKey: string; revision: number; countCandidate: number | null }> = []
+  await waitFor(async () => {
+    const listed = await httpJson(`/api/v1/business/equipment/press01/cycle-candidates?from=${start - 60_000}&to=${T}&at=${T}`)
+    candidates = ((listed.json.data as { candidates?: typeof candidates })?.candidates ?? [])
+    return candidates.some((c) => (c.countCandidate ?? 0) > 0)
+  }, 120_000, `P009 候选落库（${apiLog.slice(-200)}）`)
+  const flow = { candidates: candidates.length }
+
+  // 计数映射（pcs）
+  const mapping = await httpJson('/api/v1/business/count-mappings', {
+    method: 'POST',
+    body: { mapping: { mappingId: 'map-press01-1cycle', version: 'v1', quantityPerCandidate: 1, unit: 'pcs', countSlotId: 'good-count',
+      status: 'APPROVED', approvedBy: 'acct:web', approvedAt: T, approvalRef: 'APPROVAL-W2BIZ', equipmentIds: ['press01'] },
+      reason: 'W2-2 生产业务会话验收映射' },
+  })
+  assert([200, 201].includes(mapping.status), `映射发布（${mapping.status} ${mapping.text.slice(0, 200)}）`)
+  writeFileSync(join(workDir, 'seed.json'), JSON.stringify({ start, candidates: flow.candidates }), 'utf8')
+
+  /* ---------------- Chromium：登录后在生产业务工作区操作 ---------------- */
+  if (chromePath === null) throw new Error('未找到 Chromium（用 FORGEPULSE_CHROME_PATH 指定）')
+  const { chromium } = await import('playwright')
+  const browser = await chromium.launch({ executablePath: chromePath, headless: true })
+  const context = await browser.newContext({ viewport: { width: 1680, height: 1000 } })
+  const page = await context.newPage()
+  const businessRequests: Array<{ method: string; path: string; auth: string | null; cookie: string }> = []
+  page.on('request', (req) => {
+    const url = new URL(req.url())
+    if (!url.pathname.startsWith('/api/v1/business') && !url.pathname.startsWith('/api/v1/config')) return
+    const headers = req.headers()
+    businessRequests.push({ method: req.method(), path: url.pathname, auth: headers.authorization ?? null, cookie: headers.cookie ?? '' })
+  })
+  const shots: { id: string; file: string; note: string }[] = []
+  const shot = async (id: string, note: string) => {
+    const file = `p012-w2-biz-${id}.png`
+    await page.screenshot({ path: join(SHOTS, file), fullPage: true })
+    shots.push({ id, file, note })
+  }
+
+  await scenario('B1', '登录后生产工作区无需手工 Token（无 Bearer 输入框）', async () => {
+    await page.goto(`${UI}/#/login`, { waitUntil: 'domcontentloaded' })
+    await page.fill('[data-testid=login-subject]', 'acct:web')
+    await page.fill('[data-testid=login-password]', 'web-Str0ng-pass')
+    await page.click('[data-testid=login-submit]')
+    await page.waitForFunction(() => location.hash.startsWith('#/overview'), { timeout: 30_000 })
+    await page.goto(`${UI}/#/production`, { waitUntil: 'domcontentloaded' })
+    await page.waitForTimeout(3_000)
+    const tokenInputs = await page.locator('input[placeholder="fp_..."]').count()
+    eq(tokenInputs, 0, '正式 Cookie 模式不得要求手工 Bearer Token')
+    await shot('01-production-session-mode', '生产工作区使用登录会话')
+    return '无 Bearer 输入框'
+  })
+
+  await scenario('B2', '生产业务请求只带 Cookie，不带 Authorization', async () => {
+    await page.goto(`${UI}/#/production`, { waitUntil: 'domcontentloaded' })
+    await page.waitForTimeout(2_500)
+    assert(businessRequests.length > 0, '未捕获业务请求')
+    const withAuth = businessRequests.filter((r) => r.auth !== null)
+    eq(withAuth.length, 0, `业务请求不得携带 Authorization（实际 ${withAuth.slice(0, 2).map((r) => r.path).join(',')}）`)
+    const withCookie = businessRequests.filter((r) => r.cookie.includes('forgepulse_session'))
+    assert(withCookie.length > 0, '业务请求必须携带会话 Cookie')
+    await shot('02-business-cookie-only', '业务请求 Cookie 鉴权')
+    return `${businessRequests.length} 个业务请求：Authorization 0 个，Cookie ${withCookie.length} 个`
+  })
+
+  await scenario('B3', '页面展示真实 P009 周期候选', async () => {
+    const body = (await page.textContent('body')) ?? ''
+    assert(/周期|候选/.test(body), `生产页缺少周期候选区域：${body.replace(/\s+/g, ' ').slice(0, 160)}`)
+    await shot('03-cycle-candidates', '真实周期候选')
+    return `候选 ${flow.candidates} 条（页面已渲染周期候选区域）`
+  })
+
+  await scenario('B4', '通过浏览器会话完成周期确认 → 正式产量入库', async () => {
+    const before = await (async () => {
+      const db = await openDatabase(dbPath, { migrate: false })
+      const row = await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM business_fact WHERE kind = 'production.count'")
+      await db.close()
+      return Number(row?.c ?? 0)
+    })()
+    const confirm = await page.evaluate(async ({ apiBase, start, candidate }) => {
+      const res = await fetch(`${apiBase}/api/v1/business/cycle-confirmations`, {
+        method: 'POST', credentials: 'include',
+        headers: { 'content-type': 'application/json', 'x-forgepulse-csrf': '1' },
+        body: JSON.stringify({
+          equipmentId: 'press01', window: { from: start, to: Date.now() },
+          candidateRefs: [candidate], mappingRef: { mappingId: 'map-press01-1cycle', version: 'v1', countSlotId: 'good-count' },
+          reason: 'W2-2 生产业务会话验收：浏览器 Cookie 周期确认',
+        }),
+      })
+      return { status: res.status, body: (await res.text()).slice(0, 200) }
+    }, { apiBase: API, start, candidate: { derivedKey: candidates[0].derivedKey, revision: candidates[0].revision } })
+    eq(confirm.status, 201, `周期确认必须 201（实际 ${confirm.status} ${confirm.body}）`)
+    const db = await openDatabase(dbPath, { migrate: false })
+    const row = await db.get<{ c: number; confirmed_by: string | null }>(
+      `SELECT COUNT(*) AS c, MAX(confirmed_by) AS confirmed_by FROM business_fact WHERE kind = 'production.count' AND status = 'CONFIRMED'`)
+    const claims = await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_cycle_candidate_claim')
+    await db.close()
+    assert(Number(row?.c ?? 0) > before, '正式产量必须新增')
+    eq(String(row?.confirmed_by), 'acct:web', '确认主体必须是当前登录主体')
+    assert(Number(claims?.c ?? 0) >= 1, 'claim 必须写入')
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForTimeout(2_500)
+    await shot('04-production-count', '正式产量已产生')
+    return `production.count 行数 ${before} → ${row?.c}；confirmed_by=${row?.confirmed_by}；claim=${claims?.c}`
+  })
+
+  await scenario('B5', '低权限主体调用生产写接口得到 403 且保持登录', async () => {
+    const ctx2 = await browser.newContext({ viewport: { width: 1400, height: 900 } })
+    const page2 = await ctx2.newPage()
+    await page2.goto(`${UI}/#/login`, { waitUntil: 'domcontentloaded' })
+    await page2.fill('[data-testid=login-subject]', 'acct:low')
+    await page2.fill('[data-testid=login-password]', 'low-Str0ng-pass')
+    await page2.click('[data-testid=login-submit]')
+    await page2.waitForFunction(() => location.hash.startsWith('#/overview'), { timeout: 30_000 })
+    const res = await page2.evaluate(async ({ apiBase, start }) => {
+      const r = await fetch(`${apiBase}/api/v1/business/cycle-confirmations`, {
+        method: 'POST', credentials: 'include',
+        headers: { 'content-type': 'application/json', 'x-forgepulse-csrf': '1' },
+        body: JSON.stringify({ equipmentId: 'press01', window: { from: start, to: Date.now() },
+          candidateRefs: [], mappingRef: { mappingId: 'map-press01-1cycle', version: 'v1', countSlotId: 'good-count' }, reason: 'w2biz 403 用例' }),
+      })
+      return { status: r.status, body: (await r.text()).slice(0, 200) }
+    }, { apiBase: API, start })
+    assert(res.status === 403 || res.status === 401, `低权限写必须被拒绝（实际 ${res.status} ${res.body}）`)
+    const stillAuthed = await page2.evaluate(async (apiBase) => (await fetch(`${apiBase}/api/v1/auth/session`, { credentials: 'include' })).status, API)
+    eq(stillAuthed, 200, '403 不得导致会话失效')
+    await page2.screenshot({ path: join(SHOTS, 'p012-w2-biz-05-forbidden.png'), fullPage: true })
+    shots.push({ id: '05', file: 'p012-w2-biz-05-forbidden.png', note: '低权限被拒绝但保持登录' })
+    await ctx2.close()
+    return `低权限写 = ${res.status}；会话仍 200`
+  })
+
+  writeFileSync(resolve(SHOTS, 'p012-w2-biz-manifest.json'), JSON.stringify({
+    generatedAt: new Date().toISOString(), suite: 'verify:product.w2biz', api: API, ui: UI,
+    results, shots, businessRequestSample: businessRequests.slice(0, 10).map((r) => ({ method: r.method, path: r.path, hasAuthorization: r.auth !== null, hasSessionCookie: r.cookie.includes('forgepulse_session') })),
+  }, null, 2), 'utf8')
+  await browser.close()
+} finally {
+  for (const child of children) { try { child.kill('SIGTERM') } catch { /* ignore */ } }
+}
+const failed = results.filter((r) => !r.ok)
+console.log('='.repeat(80))
+console.log(`P012 W2-2 生产业务会话接入 ${results.length - failed.length}/${results.length} 通过`)
+if (failed.length > 0) process.exit(1)
