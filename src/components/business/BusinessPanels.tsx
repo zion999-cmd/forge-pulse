@@ -10,6 +10,7 @@
  * 纪律：缺数据 → 展示 UNKNOWN / INSUFFICIENT_DATA / 错误原因，**不填造指标**。
  */
 
+import { useSession } from '../../auth/SessionContext'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Badge, Empty, Kpi, Panel } from '../ui'
 import {
@@ -100,16 +101,40 @@ function factSummary(fact: BusinessFactDto): string {
   return parts.join(' · ')
 }
 
+/**
+ * P012/W2-2：正式 Cookie 模式下**不再**需要手工 Bearer Token。
+ * - 会话已认证（Cookie 模式）→ token 恒为空串、且**不读不写** `forgepulse.business.token`，
+ *   业务请求经统一 API Client 自动携带 Cookie（+ CSRF）；
+ * - 显式旧 Bearer / Mock 兼容模式 → 保持原有 localStorage 行为，手填 Token 仍可用。
+ */
+export function useBusinessCookieMode(): boolean {
+  const session = useSession()
+  return session.status === 'authenticated'
+}
+
 export function useBusinessToken(): [string, (value: string) => void] {
-  const [token, setToken] = useState<string>(() => localStorage.getItem(TOKEN_KEY) ?? '')
+  const cookieMode = useBusinessCookieMode()
+  // 正式 Cookie 模式：初始化就**不读取** localStorage（防旧 Bearer 混入）；
+  // 旧兼容模式：保持读取既有凭据，不清除用户已有 Token。
+  const [token, setToken] = useState<string>(() => (cookieMode ? '' : (localStorage.getItem(TOKEN_KEY) ?? '')))
   const update = (value: string) => {
+    if (cookieMode) return
     setToken(value)
     localStorage.setItem(TOKEN_KEY, value)
   }
-  return [token, update]
+  // Cookie 模式下不得读取/回传历史 Bearer（避免"混用身份"）
+  return [cookieMode ? '' : token, update]
 }
 
 function TokenInput({ token, onChange }: { token: string; onChange: (value: string) => void }) {
+  const cookieMode = useBusinessCookieMode()
+  if (cookieMode) {
+    return (
+      <div className="text-[11.5px] text-muted" data-testid="business-session-mode">
+        使用当前登录会话（Cookie）执行正式业务操作；权限、职责分离与审计由服务端判定。
+      </div>
+    )
+  }
   return (
     <label className="text-[11.5px] text-muted">
       业务凭据（Bearer Token，仅存本机 localStorage；权限/审计由服务端判定）
@@ -175,6 +200,7 @@ function metricList(evaluation: OeeEvaluationDto | null): { key: string; label: 
 
 export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds: string[]; windowMs?: number }) {
   const [token, setToken] = useBusinessToken()
+  const cookieMode = useBusinessCookieMode()
   const [equipmentId, setEquipmentId] = useState(equipmentIds[0] ?? 'press01')
   const [latest, setLatest] = useState<OeeEvaluationDto | null>(null)
   const [history, setHistory] = useState<OeeEvaluationDto | null>(null)
@@ -196,7 +222,7 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
   }, [windowFromText, windowToText, windowMs])
 
   const load = useCallback(async () => {
-    if (!token) {
+    if (!token && !cookieMode) {
       setMessage('缺少业务凭据：正式 OEE 查询需要认证（fact.read + 设备 scope）')
       return
     }
@@ -373,6 +399,7 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
 
 export function FactPanel({ equipmentId }: { equipmentId: string }) {
   const [token, setToken] = useBusinessToken()
+  const cookieMode = useBusinessCookieMode()
   const [facts, setFacts] = useState<BusinessFactDto[]>([])
   const [message, setMessage] = useState<string | null>(null)
   const [kind, setKind] = useState('production.context')
@@ -387,7 +414,7 @@ export function FactPanel({ equipmentId }: { equipmentId: string }) {
   }, [])
 
   const load = useCallback(async () => {
-    if (!token) {
+    if (!token && !cookieMode) {
       setMessage('缺少业务凭据：业务事实查询需要认证（fact.read + 设备 scope）')
       return
     }
@@ -488,7 +515,7 @@ export function FactPanel({ equipmentId }: { equipmentId: string }) {
         <div className="flex items-end">
           <button
             className="w-full rounded-md border border-edge px-2 py-1.5 text-[11.5px] text-slate-200 hover:bg-white/5 disabled:opacity-40"
-            disabled={busy || token.length === 0}
+            disabled={busy || (!cookieMode && token.length === 0)}
             onClick={() => void submit()}
           >
             提交 DRAFT
@@ -579,11 +606,12 @@ export function FactPanel({ equipmentId }: { equipmentId: string }) {
 
 export function ConfigRuntimeStatus() {
   const [token, setToken] = useBusinessToken()
+  const cookieMode = useBusinessCookieMode()
   const [runtime, setRuntime] = useState<ConfigRuntimeDto | null>(null)
   const [message, setMessage] = useState<string | null>(null)
 
   const load = useCallback(async () => {
-    if (!token) {
+    if (!token && !cookieMode) {
       setMessage('缺少业务凭据：运行配置状态需要认证（fact.read + 设备 scope）')
       return
     }
@@ -787,6 +815,7 @@ const PREP_TEMPLATES: Record<string, string> = {
 
 export function ProductionPrepPanel({ equipmentId }: { equipmentId: string }) {
   const [token, setToken] = useBusinessToken()
+  const cookieMode = useBusinessCookieMode()
   const [kind, setKind] = useState('shift.occurrence')
   const [payloadText, setPayloadText] = useState(PREP_TEMPLATES['shift.occurrence'])
   const [fromMs, setFromMs] = useState('')
@@ -803,7 +832,7 @@ export function ProductionPrepPanel({ equipmentId }: { equipmentId: string }) {
   }, [fromMs, toMs])
 
   const load = useCallback(async () => {
-    if (!token) {
+    if (!token && !cookieMode) {
       setMessage('缺少业务凭据：数据准备需要认证（fact.submit / fact.read + 设备 scope）')
       return
     }
@@ -813,9 +842,10 @@ export function ProductionPrepPanel({ equipmentId }: { equipmentId: string }) {
   }, [equipmentId, token, windowRange.from, windowRange.to])
 
   useEffect(() => {
-    if (token) void load()
+    // 正式 Cookie 模式下 token 为空，但必须照常加载（会话由统一 API Client 携带）
+    if (token.length > 0 || cookieMode) void load()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token])
+  }, [token, cookieMode])
 
   const submit = async () => {
     let payload: Record<string, unknown>
@@ -915,7 +945,7 @@ export function ProductionPrepPanel({ equipmentId }: { equipmentId: string }) {
       <div className="mt-2 flex items-center gap-2">
         <button
           className="rounded-md border border-edge px-2.5 py-1 text-[11.5px] text-slate-200 hover:bg-white/5 disabled:opacity-40"
-          disabled={busy || token.length === 0}
+          disabled={busy || (!cookieMode && token.length === 0)}
           onClick={() => void submit()}
         >
           提交 DRAFT
@@ -957,6 +987,7 @@ export function ProductionPrepPanel({ equipmentId }: { equipmentId: string }) {
 
 export function CycleConfirmationPanel({ equipmentId }: { equipmentId: string }) {
   const [token, setToken] = useBusinessToken()
+  const cookieMode = useBusinessCookieMode()
   const [candidates, setCandidates] = useState<CycleCandidateDto[]>([])
   const [mappings, setMappings] = useState<CountMappingDto[]>([])
   const [rejected, setRejected] = useState<{ derivedKey: string; revision: number; code: string }[]>([])
@@ -972,7 +1003,7 @@ export function CycleConfirmationPanel({ equipmentId }: { equipmentId: string })
   }, [])
 
   const load = useCallback(async () => {
-    if (!token) {
+    if (!token && !cookieMode) {
       setMessage('缺少业务凭据：周期确认需要认证（cycle.confirm + 设备 scope）')
       return
     }
@@ -988,9 +1019,10 @@ export function CycleConfirmationPanel({ equipmentId }: { equipmentId: string })
   }, [equipmentId, token, windowRange.from, windowRange.to])
 
   useEffect(() => {
-    if (token) void load()
+    // 正式 Cookie 模式下 token 为空，但必须照常加载（会话由统一 API Client 携带）
+    if (token.length > 0 || cookieMode) void load()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token])
+  }, [token, cookieMode])
 
   const confirm = async () => {
     const mapping = mappings.find((entry) => `${entry.mappingId}@${entry.version}` === mappingKey)
@@ -1043,6 +1075,7 @@ export function CycleConfirmationPanel({ equipmentId }: { equipmentId: string })
           刷新候选
         </button>
         <select
+          data-testid="cycle-mapping-select"
           className="rounded-md border border-edge bg-base-900 px-2 py-1 text-[11.5px] text-slate-200"
           value={mappingKey}
           onChange={(event) => setMappingKey(event.target.value)}
@@ -1061,8 +1094,9 @@ export function CycleConfirmationPanel({ equipmentId }: { equipmentId: string })
           placeholder="确认理由（写入事实与审计）"
         />
         <button
+          data-testid="cycle-confirm-submit"
           className="rounded-md border border-edge px-2.5 py-1 text-[11.5px] text-slate-200 hover:bg-white/5 disabled:opacity-40"
-          disabled={busy || token.length === 0}
+          disabled={busy || (!cookieMode && token.length === 0)}
           onClick={() => void confirm()}
         >
           确认所选周期（{selected.length}）
@@ -1091,12 +1125,13 @@ export function CycleConfirmationPanel({ equipmentId }: { equipmentId: string })
               </tr>
             </thead>
             <tbody>
-              {candidates.map((candidate) => {
+              {candidates.map((candidate, index) => {
                 const key = `${candidate.derivedKey}@r${candidate.revision}`
                 return (
                   <tr key={key} className="border-t border-edge/60">
                     <td className="px-2 py-1">
                       <input
+                        data-testid={`cycle-candidate-${index}`}
                         type="checkbox"
                         checked={selected.includes(key)}
                         onChange={(event) =>
