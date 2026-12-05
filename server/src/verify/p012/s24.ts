@@ -1,0 +1,338 @@
+#!/usr/bin/env tsx
+/**
+ * P012/W2-2 · S24（WIP）：Cookie 周期确认 → production.count → 唯一 claim → 审计
+ *
+ * 真实链路：配置草稿(含工艺 Profile) → 审批 → 激活 → 工艺快照 → /api/v1/ingest 灌入信号
+ *          → P009 影子派生候选 → 计数映射(pcs) → Cookie 周期确认 201 → DB 断言。
+ * **不伪造** count_candidate / production.count / claim。
+ */
+import { mkdtempSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { openDatabase } from '../../db/database'
+import { runMigrations } from '../../db/migrations'
+import { createApiServer } from '../../api/server'
+import { IdentityRepository } from '../../business/identity'
+import { SessionService } from '../../auth/session'
+import { ConfigRuntimeController, type RuntimeHost } from '../../config/runtime'
+import { ConfigReleaseService } from '../../config/release'
+import { compilePlant } from '../../../../src/models/domain/plantConfig'
+import { IngestionService } from '../../ingest/service'
+import { ShadowQueue } from '../../process/shadowQueue'
+import { createNodeDigestProvider } from '../../business/factRepository'
+import { CountMappingPublisher, SqlCountMappingSource } from '../../business/countMapping'
+import { CycleConfirmationService } from '../../business/cycleConfirmation'
+import { adaptEvents } from '../../../../src/models/process/execution/evidence'
+import { Repository } from '../../db/repository'
+import { pressTwoSignals } from '../../../../src/models/process/fixtures'
+import { adaptProcessFixture } from './fixtures'
+
+const ROOT = resolve(import.meta.dirname, '../../../..')
+const ORIGIN = 'http://127.0.0.1:5199'
+const T = Date.now()
+const dir = mkdtempSync(join(tmpdir(), 's24-'))
+const dbPath = join(dir, 's24.sqlite')
+
+const log = (...args: unknown[]) => console.log(...args)
+function assert(cond: unknown, msg: string): asserts cond {
+  if (!cond) throw new Error(msg)
+}
+function eq<T>(a: T, b: T, msg: string) {
+  if (a !== b) throw new Error(`${msg}：期望 ${String(b)}，实际 ${String(a)}`)
+}
+
+process.env.FORGEPULSE_PROCESS_SHADOW = '1'
+process.env.FORGEPULSE_PROCESS_SHADOW_EQUIPMENT = 'press01'
+process.env.FORGEPULSE_ALLOW_TEST_SUBJECTS = '1'
+
+const db = await openDatabase(dbPath, { migrate: false })
+await runMigrations(db)
+const plantPocRaw = JSON.parse(readFileSync(resolve(ROOT, 'server/config/plant.poc.json'), 'utf8')) as Record<string, unknown>
+const plantPoc = plantPocRaw
+
+// 设备必须真实存在（EQUIPMENT scope 由 DB 校验，不做客户端声明展开）
+
+// plant.poc.json 的 equipment 只有 equipmentTypeId；kind 由 equipmentTypes 映射
+const types = new Map<string, string>(
+  ((plantPocRaw.equipmentTypes as Array<{ equipmentTypeId?: string; category?: string }> | undefined) ?? []).map((t) => [
+    String(t.equipmentTypeId ?? ''),
+    String(t.category ?? 'unclassified'),
+  ]),
+)
+const equipmentSpecs: Array<{ id: string; kind: string }> = ((plantPocRaw.equipment as Array<{ equipmentId?: string; equipmentTypeId?: string }> | undefined) ?? [])
+  .map((e) => ({ id: String(e.equipmentId ?? ''), kind: types.get(String(e.equipmentTypeId ?? '')) ?? 'unclassified' }))
+  .filter((e) => e.id.length > 0)
+assert(equipmentSpecs.length > 0, '无法从 plant.poc.json 解析设备清单')
+for (const spec of equipmentSpecs) {
+  await db.run(
+    `INSERT INTO equipment (equipment_id, kind, code, name, line, rule_version, modbus_host, modbus_port, modbus_unit_id, poll_interval_ms, created_at_ms, updated_at_ms)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [spec.id, spec.kind, spec.id, spec.id, 'L1', 'v1', '127.0.0.1', 502, 1, 1000, T, T],
+  )
+}
+const identity = new IdentityRepository()
+const sessions = new SessionService({ identity })
+
+const subjects: Array<[string, ('approver' | 'confirmer' | 'reader' | 'recorder')[]]> = [
+  ['acct:approver', ['approver']],
+  ['acct:approver2', ['approver']],
+  ['acct:confirmer', ['confirmer']],
+  ['acct:reader', ['reader']],
+]
+const bearer = new Map<string, string>()
+for (const [subject, roles] of subjects) {
+  await identity.createPrincipal(db, { subject, displayName: subject, kind: 'USER', createdAt: T })
+  for (const role of roles) {
+    for (const spec of equipmentSpecs) {
+      await identity.grantRole(db, {
+        grantId: `g-${subject}-${role}-${spec.id}-${T}`, subject, role,
+        scopeKind: 'EQUIPMENT', scopeId: spec.id, grantedBy: 'test:admin', grantedAt: T,
+      })
+    }
+  }
+  const cred = await identity.createCredential(db, { credentialId: `cred-${subject}-${T}`, subject, createdAt: T })
+  assert(cred.issued, `Bearer 凭据 ${subject}`)
+  bearer.set(subject, cred.issued.token)
+}
+await sessions.setPassword(db, { subject: 'acct:confirmer', password: 's24-Str0ng-pass', at: T })
+
+const authConfig = {
+  cookieAuthEnabled: true, allowedOrigins: [ORIGIN], secureCookie: false, cookiePath: '/', ttlSeconds: 3600,
+}
+// 正式运行态宿主：w1 同款装配（内存交换，不做伪造）
+const runtimeHost: RuntimeHost = {
+  swapRuntime: () => undefined,
+  writeCollectorArtifact: (input) => ({
+    configVersionId: input.configVersionId,
+    contentDigest: input.contentDigest,
+    status: 'RELOAD_REQUIRED',
+    generatedAt: Date.now(),
+  }) as never,
+}
+const configRuntime = new ConfigRuntimeController({ host: runtimeHost, now: () => Date.now() })
+// 发布服务必须绑定真实运行态控制器（否则激活不切换运行态 → 快照发布被 409 拒绝）
+const configRelease = new ConfigReleaseService(configRuntime as never, { identity })
+
+const compiled = compilePlant(plantPoc as never, { at: T }) as { equipment: Array<{ config: unknown; ruleTimeline: unknown }> }
+const mainRepo = new Repository(db)
+const timelines = Object.fromEntries(compiled.equipment.map((e) => [(e.config as { id: string }).id, e.ruleTimeline]))
+
+// P009 影子队列（w1 同款装配）：白名单 + 容量，失败在队列内隔离
+const shadowQueue = new ShadowQueue(db, { enabledEquipmentIds: ['press01'], capacity: 32, maxAttempts: 3 })
+const ingestRepo = new Repository(db)
+
+const api = createApiServer({
+  repo: mainRepo as never,
+  service: new IngestionService(mainRepo, compiled.equipment.map((e) => e.config) as never, {
+    defaultCollectorId: 's24-collector',
+    timelines,
+    // 影子派生：按设备过滤证据 → 读该窗口的持久化事件 → 事件时间水位 → submit
+    onFactsCommitted: async (info: { equipmentIds: readonly string[]; events: readonly unknown[]; receivedAt: number }) => {
+      for (const equipmentId of info.equipmentIds) {
+        if (equipmentId !== 'press01') continue
+        const windowFrom = info.receivedAt - 60 * 60_000
+        const windowTo = info.receivedAt
+        const rows = await db.readOnly(async () => ingestRepo.loadEvents({ equipmentId, from: windowFrom, to: windowTo }))
+        if (rows.length === 0) continue
+        const maxObservedAt = rows.reduce((max, row) => Math.max(max, Number((row as { observedAt?: number }).observedAt ?? 0)), 0)
+        await shadowQueue.submit({
+          equipmentId,
+          events: adaptEvents(rows as never),
+          from: windowFrom,
+          to: windowTo,
+          evaluationAt: windowTo,
+          watermark: maxObservedAt > 0 ? maxObservedAt : null,
+          now: windowTo,
+        } as never)
+      }
+    },
+  } as never) as never,
+  // ingest 校验使用真实设备配置（否则 unknown_equipment）
+  configs: compiled.equipment.map((e) => e.config) as never,
+  hub: {} as never,
+  ingest: { token: 's24-ingest-token' }, port: 0, host: '127.0.0.1', db,
+  business: {
+    db, identity, configRuntime, configRelease,
+    // 计数映射发布复用正式 CountMappingPublisher（digest 适配器必须是 sha256Hex）
+    countMappings: new CountMappingPublisher({ identity, digest: createNodeDigestProvider() } as never) as never,
+    // 周期确认必须绑定持久化计数映射来源（否则 CYCLE_MAPPING_SOURCE_UNAVAILABLE）
+    cycles: new CycleConfirmationService({
+      identity,
+      mappingSource: new SqlCountMappingSource({ digest: createNodeDigestProvider() } as never),
+    } as never) as never,
+    auth: { db, identity, sessions, config: authConfig, now: () => Date.now() },
+  } as never,
+  auth: { db, identity, sessions, config: authConfig, now: () => Date.now() },
+})
+const port = await api.listen()
+const base = `http://127.0.0.1:${port}`
+
+async function call(path: string, init: { method?: string; bearer?: string; cookie?: string; body?: unknown; origin?: string; csrf?: boolean } = {}) {
+  const headers: Record<string, string> = { 'content-type': 'application/json' }
+  if (init.bearer) headers.authorization = `Bearer ${init.bearer}`
+  if (init.cookie) headers.cookie = `forgepulse_session=${init.cookie}`
+  if (init.origin) headers.origin = init.origin
+  if (init.csrf) headers['x-forgepulse-csrf'] = '1'
+  const res = await fetch(`${base}${path}`, {
+    method: init.method ?? (init.body === undefined ? 'GET' : 'POST'),
+    headers,
+    ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+  })
+  const text = await res.text()
+  let json: Record<string, unknown> = {}
+  try { json = JSON.parse(text) as Record<string, unknown> } catch { json = {} }
+  return { status: res.status, json, text, headers: res.headers }
+}
+
+/* 1) 配置草稿（含工艺 Profile）→ 审批 → 激活 → 快照 */
+const fixture = adaptProcessFixture(pressTwoSignals(), { equipmentId: 'press01', countingPolicy: 'candidate', quantityPerCycle: 1 })
+const draft = await call('/api/v1/config/drafts', {
+  bearer: bearer.get('acct:approver'),
+  body: {
+    config: plantPoc, note: 'S24 正式产量闭环', baseActiveConfigVersionId: null,
+    processProfile: { profile: fixture.profile, roleBindings: fixture.roleBindings, signalCapabilities: fixture.signalCapabilities },
+  },
+})
+assert(draft.status === 201 || draft.status === 200, `草稿创建失败 ${draft.status} ${draft.text.slice(0, 300)}`)
+const versionId = String((draft.json.data as { configVersionId?: string })?.configVersionId ?? '')
+const digest = String((draft.json.data as { contentDigest?: string })?.contentDigest ?? '')
+const approve = await call(`/api/v1/config/versions/${encodeURIComponent(versionId)}/approve`, {
+  bearer: bearer.get('acct:approver2'), body: { expectedContentDigest: digest, effectiveToMs: null },
+})
+assert(approve.status === 200, `审批失败 ${approve.status} ${approve.text.slice(0, 300)}`)
+const activate = await call(`/api/v1/config/versions/${encodeURIComponent(versionId)}/activate`, {
+  bearer: bearer.get('acct:approver2'), body: { expectedContentDigest: digest, expectedActiveConfigVersionId: null },
+})
+assert(activate.status === 200, `激活失败 ${activate.status} ${activate.text.slice(0, 300)}`)
+const snapshot = await call(`/api/v1/config/versions/${encodeURIComponent(versionId)}/process-snapshot`, {
+  method: 'POST', bearer: bearer.get('acct:approver2'),
+})
+assert(snapshot.status === 200, `快照发布失败 ${snapshot.status} ${snapshot.text.slice(0, 400)}`)
+log('PASS | S24-1 | 配置+快照', versionId.slice(-8))
+
+/* 2) 通过正式 ingest 灌入信号（真实进程内影子派生） */
+// 信号点以 PlantConfig 的 points 为准（equipmentId → pointId），与 ingest 校验一致
+const candidatesPoints = ((plantPocRaw.points as Array<{ pointId?: string; equipmentId?: string }> | undefined) ?? [])
+  .filter((p) => p.equipmentId === 'press01' && typeof p.pointId === 'string')
+  .map((p) => String(p.pointId))
+assert(candidatesPoints.length > 0, '无法从夹具解析信号点 ID')
+const timeline = (fixture as unknown as { effectiveTimeline?: { from: number; to: number }[] }).effectiveTimeline ?? []
+const start = timeline[0]?.from ?? T - 600_000
+const events: Array<Record<string, unknown>> = []
+let seq = 0
+for (let t = start; t < start + 300_000; t += 2_000) {
+  for (const pointId of candidatesPoints.slice(0, 8)) {
+    const high = Math.floor((t - start) / 2_000) % 4 < 2
+    events.push({
+      id: `s24-${randomUUID()}`,
+      equipmentId: 'press01',
+      kind: 'signal',
+      observedAt: Math.min(t, T - 1),
+      quality: 'good',
+      pointId,
+      level: high ? 1 : 0,
+      edge: high ? 'rising' : 'falling',
+      origin: 'transition',
+      sequence: (seq += 1),
+    })
+  }
+}
+const ingest = await call('/api/v1/ingest', { bearer: 's24-ingest-token', body: { collectorId: 's24-collector', batchId: `s24-${T}`, events } })
+assert(ingest.status === 200 || ingest.status === 202, `ingest 失败 ${ingest.status} ${ingest.text.slice(0, 400)}`)
+log('PASS | S24-2 | ingest 已接受事件', String(events.length))
+
+/* 3) 有界等待候选落库 */
+const deadline = Date.now() + 120_000
+let candidates: Array<{ derivedKey: string; revision: number; countCandidate: number | null }> = []
+while (Date.now() < deadline) {
+  const listed = await call(`/api/v1/business/equipment/press01/cycle-candidates?from=${start - 60_000}&to=${T}&at=${T}`, { bearer: bearer.get('acct:reader') })
+  candidates = ((listed.json.data as { candidates?: typeof candidates })?.candidates ?? [])
+  if (candidates.some((c) => (c.countCandidate ?? 0) > 0)) break
+  await new Promise((r) => setTimeout(r, 500))
+}
+assert(candidates.length > 0, 'S24 失败：影子派生未落库候选（检查 process_shadow_job.last_error）')
+log('PASS | S24-3 | 候选落库', `count=${candidates.length}`)
+
+/* 4) 计数映射（pcs） */
+const mapping = await call('/api/v1/business/count-mappings', {
+  bearer: bearer.get('acct:approver'),
+  body: {
+    mapping: {
+      mappingId: 'map-press01-1cycle',
+      version: 'v1',
+      quantityPerCandidate: 1,
+      unit: 'pcs',
+      countSlotId: 'good-count',
+      status: 'APPROVED',
+      approvedBy: 'acct:approver',
+      approvedAt: T,
+      approvalRef: 'S24-APPROVAL',
+      equipmentIds: ['press01'],
+    },
+    reason: 'S24 正式产量映射',
+  },
+})
+assert(mapping.status === 200 || mapping.status === 201, `映射发布失败 ${mapping.status} ${mapping.text.slice(0, 400)}`)
+
+/* 5) Cookie 登录 → 周期确认 201 */
+const login = await call('/api/v1/auth/login', {
+  method: 'POST', origin: ORIGIN, csrf: true,
+  body: { subject: 'acct:confirmer', password: 's24-Str0ng-pass' },
+})
+assert(login.status === 200, `Cookie 登录失败 ${login.status} ${login.text.slice(0, 200)}`)
+const cookie = /forgepulse_session=([^;]+)/.exec(String(login.headers.get('set-cookie') ?? ''))?.[1] ?? ''
+assert(cookie.length > 0, '未获得会话 Cookie')
+const confirm = await call('/api/v1/business/cycle-confirmations', {
+  method: 'POST', origin: ORIGIN, csrf: true, cookie,
+  body: {
+    equipmentId: 'press01',
+    window: { from: start, to: T },
+    candidateRefs: [{ derivedKey: candidates[0].derivedKey, revision: candidates[0].revision }],
+    mappingRef: { mappingId: 'map-press01-1cycle', version: 'v1', countSlotId: 'good-count' },
+    reason: 'S24 Cookie 正式产量确认',
+  },
+})
+eq(confirm.status, 201, `周期确认必须 201（实际 ${confirm.status} ${confirm.text.slice(0, 400)}）`)
+
+/* 6) DB 断言：production.count / claim / 审计 */
+const row = await db.get<{ fact_id: string; status: string; recorded_by: string; confirmed_by: string | null; payload_json: string }>(
+  `SELECT fact_id, status, recorded_by, confirmed_by, payload_json FROM business_fact WHERE kind = 'production.count' AND status = 'CONFIRMED' ORDER BY revision DESC LIMIT 1`,
+)
+assert(row, 'DB：未找到 CONFIRMED production.count')
+const claimRows = await db.all<{ candidate_instance_id: string; fact_id: string; derived_key: string }>(
+  'SELECT candidate_instance_id, fact_id, derived_key FROM business_cycle_candidate_claim ORDER BY candidate_instance_id ASC')
+assert(claimRows.length >= 1, 'DB：claim 未生成')
+const claimKeys = new Set(claimRows.map((r) => r.candidate_instance_id))
+eq(claimKeys.size, claimRows.length, 'DB：同一候选存在重复 claim（唯一性破坏）')
+// 多候选确认共享同一 fact_id（设计如此），唯一性只在候选身份上：这里断言 derived_key 不重复
+const claimDerived = new Set(claimRows.map((r) => r.derived_key))
+eq(claimDerived.size, claimRows.length, 'DB：同一候选被重复 claim')
+const dup = await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact WHERE kind = ?', ['production.count'])
+const audit = await db.get<{ actor: string; scope_equipment_id: string | null }>(
+  "SELECT actor, scope_equipment_id FROM config_audit WHERE operation LIKE '%cycle%' ORDER BY at_ms DESC, audit_id DESC LIMIT 1")
+assert(audit, 'DB：缺少周期确认审计记录')
+eq(String(audit?.actor), 'acct:confirmer', '审计主体必须等于真实确认主体')
+// production.count 由系统聚合写入（recorded_by='system'），确认主体必须由 confirmed_by 或审计证据承载
+const confirmerEvidence = `${String(row?.confirmed_by ?? '')} ${JSON.stringify(row?.payload_json ?? '')} ${String(audit?.actor)}`
+assert(confirmerEvidence.includes('acct:confirmer'), `必须存在可追溯的确认主体证据（confirmed_by/payload/audit）：${confirmerEvidence.slice(0, 200)}`)
+
+/* 7) 重复确认不重复计数 */
+const again = await call('/api/v1/business/cycle-confirmations', {
+  method: 'POST', origin: ORIGIN, csrf: true, cookie,
+  body: {
+    equipmentId: 'press01', window: { from: start, to: T },
+    candidateRefs: [{ derivedKey: candidates[0].derivedKey, revision: candidates[0].revision }],
+    mappingRef: { mappingId: 'map-press01-1cycle', version: 'v1', countSlotId: 'good-count' },
+    reason: 'S24 Cookie 正式产量确认（重复）',
+  },
+})
+const dup2 = await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact WHERE kind = ?', ['production.count'])
+eq(Number(dup2?.c), Number(dup?.c), '重复确认不得新增 production.count')
+const claimRows2 = await db.all<{ candidate_instance_id: string }>('SELECT candidate_instance_id FROM business_cycle_candidate_claim')
+eq(claimRows2.length, claimRows.length, '重复确认不得新增 claim 行')
+eq(new Set(claimRows2.map((r) => r.candidate_instance_id)).size, claimRows2.length, '重复确认后 claim 唯一性仍成立')
+log('PASS | S24-4 | 重复确认幂等', `status=${again.status}`)
+log('PASS | S24 | 正式产量闭环', JSON.stringify({ factId: row?.fact_id, status: row?.status, recordedBy: row?.recorded_by, confirmedBy: row?.confirmed_by, claims: claimRows.length, audit: audit?.actor }))
+await api.close()
+await db.close()
