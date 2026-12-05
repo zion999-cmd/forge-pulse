@@ -228,6 +228,8 @@ try {
     return '未认证拦截 → 登录后回到 /governance'
   })
 
+  const plantText = readFileSync(resolve(ROOT, 'server/config/plant.poc.json'), 'utf8')
+
   await scenario('L8', '低权限主体：治理写接口返回 403，页面不退出登录', async () => {
     await page.click('[data-testid=session-logout]').catch(() => undefined)
     await page.waitForFunction(() => location.hash.startsWith('#/login'), { timeout: 20_000 }).catch(() => undefined)
@@ -235,15 +237,28 @@ try {
     await page.waitForFunction(() => !location.hash.startsWith('#/login'), { timeout: 30_000 })
     await page.goto(`${UI}/#/overview`, { waitUntil: 'domcontentloaded' })
     await page.waitForSelector('[data-testid=session-identity]', { timeout: 30_000 })
-    const status = await page.evaluate(async (apiBase) => {
+    const cookiesForApi = (await context.cookies(API)).map((c) => c.name)
+    const probe = await page.evaluate(async ({ apiBase, plantText }) => {
       const res = await fetch(`${apiBase}/api/v1/config/drafts`, {
         method: 'POST', credentials: 'include',
         headers: { 'content-type': 'application/json', 'x-forgepulse-csrf': '1' },
-        body: JSON.stringify({ config: {}, note: 'w2login 403 用例', baseActiveConfigVersionId: null }),
+        body: JSON.stringify({
+          config: JSON.parse(plantText),
+          note: 'w2login 低权限 403 用例',
+          baseActiveConfigVersionId: null,
+          at: Date.now(),
+        }),
       })
-      return res.status
-    }, API)
-    assert(status === 403, `治理写接口必须 403（实际 ${status}）`)
+      const text = await res.text()
+      return { status: res.status, body: text.slice(0, 400) }
+    }, { apiBase: API, plantText }).catch((err) => ({ status: -1, body: `evaluate 失败：${String(err)}` }))
+    const probeStatus = probe.status
+    const probeBody = probe.body
+    if (probeStatus !== 403) {
+      throw new Error(`治理写接口必须 403（实际 ${probeStatus}）；cookie=${cookiesForApi.join(',') || '(无)'}；body=${probeBody}`)
+    }
+    assert(/forbidden|权限|无权|CONFIG_AUTH_FAILED|AUTH_FORBIDDEN/.test(probeBody), `403 响应必须表示权限不足：${probeBody}`)
+    assert(!/invalid_argument|配置格式|CONFIG_INVALID/.test(probeBody), `403 不得是配置格式错误：${probeBody}`)
     await page.waitForTimeout(1_000)
     assert(page.url().includes('#/overview'), `403 不得触发退出（当前 ${page.url()}）`)
     assert((await sessionStatusOverHttp()) === 200, '403 后会话必须仍然有效')

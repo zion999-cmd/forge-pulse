@@ -462,9 +462,14 @@ if (pendingInfo && effectiveRow) {
   )
 }
 
+// P012/W2-2：认证依赖必须在业务装配**之前**可用（业务路由通过 deps.auth 解析 Cookie 会话）
+const authConfig = authHttpConfigFromEnv()
+const authSessions = new SessionService({ identity: businessIdentity })
+
 const business = {
   db,
   identity: businessIdentity,
+  auth: { db, identity: businessIdentity, sessions: authSessions, config: authConfig, now: () => Date.now() },
   operations: new BusinessOperationsViewService({ facts: businessFacts }),
   cycles: new CycleConfirmationService({
     facts: businessFacts,
@@ -513,8 +518,6 @@ const lifecycle = { readyForTraffic: true as boolean }
  * - 默认 `FORGEPULSE_COOKIE_AUTH` 未设置 → Cookie 认证关闭（auth 接口 503、业务侧拒绝会话凭据）；
  * - 复用现有 IdentityRepository 与 P010 RBAC，不新建权限体系。
  */
-const authConfig = authHttpConfigFromEnv()
-const authSessions = new SessionService({ identity: businessIdentity })
 const api = createApiServer({
   repo,
   service,
