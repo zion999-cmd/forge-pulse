@@ -68,7 +68,13 @@ export function parseCookies(header: string | undefined): Record<string, string>
     if (index <= 0) continue
     const name = part.slice(0, index).trim()
     const value = part.slice(index + 1).trim()
-    if (name.length > 0) out[name] = decodeURIComponent(value)
+    if (name.length === 0) continue
+    try {
+      out[name] = decodeURIComponent(value)
+    } catch {
+      // 非法百分号编码：保留原始值（后续会话校验必然失败 → 受控 401，不抛异常）
+      out[name] = value
+    }
   }
   return out
 }
@@ -150,7 +156,7 @@ export interface CredentialResolution {
 const issue = (code: string, path: string, message: string): AuthzIssue => ({ code, path, message } as AuthzIssue)
 
 export async function resolveCredential(
-  deps: { db: SqlDatabase; identity: IdentityRepository; sessions: SessionService },
+  deps: { db: SqlDatabase; identity: IdentityRepository; sessions: SessionService; cookieAuthEnabled?: boolean },
   req: IncomingMessage,
   at: number,
 ): Promise<CredentialResolution> {
@@ -167,6 +173,10 @@ export async function resolveCredential(
     return { kind: 'bearer', actor: auth.actor, status: 200, issues: [] }
   }
   if (sessionToken !== null) {
+    // 开关关闭时**一律拒绝** Cookie 业务认证（不因历史 Cookie 残留而放行）
+    if (deps.cookieAuthEnabled === false) {
+      return { kind: 'session', actor: null, status: 401, issues: [issue('AUTH_COOKIE_DISABLED', 'cookie', 'Cookie 认证未启用')] }
+    }
     const verified = await deps.sessions.verify(deps.db, { token: sessionToken, at })
     if (!verified.ok || !verified.value) {
       return { kind: 'session', actor: null, status: 401, issues: [sessionFailureIssue(verified.code)] }
@@ -223,9 +233,10 @@ export interface AuthHttpDeps {
 
 const MAX_AUTH_BODY = 8 * 1024
 
-function sendJson(res: ServerResponse, status: number, body: unknown, headers: Record<string, string | string[]> = {}): void {
+function sendJson(res: ServerResponse, status: number, body: unknown, headers: Record<string, string | string[]> = {}): true {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...headers })
   res.end(JSON.stringify(body))
+  return true
 }
 
 async function readBody(req: IncomingMessage): Promise<Record<string, unknown> | null> {
@@ -279,15 +290,15 @@ export async function handleAuthRequest(req: IncomingMessage, res: ServerRespons
   const method = String(req.method ?? 'GET').toUpperCase()
 
   if (path === '/api/v1/auth/login') {
-    if (method !== 'POST') return sendJson(res, 405, { error: { code: 'METHOD_NOT_ALLOWED' } }) as unknown as boolean
+    if (method !== 'POST') return sendJson(res, 405, { error: { code: 'METHOD_NOT_ALLOWED' } })
     const guard = checkOriginAndCsrf(req, config)
-    if (!guard.ok) return sendJson(res, guard.status, { error: { code: guard.code, message: guard.message } }) as unknown as boolean
+    if (!guard.ok) return sendJson(res, guard.status, { error: { code: guard.code, message: guard.message } })
     const body = await readBody(req)
-    if (body === null) return sendJson(res, 400, { error: { code: 'INVALID_BODY' } }) as unknown as boolean
+    if (body === null) return sendJson(res, 400, { error: { code: 'INVALID_BODY' } })
     const subject = typeof body.subject === 'string' ? body.subject : ''
     const password = typeof body.password === 'string' ? body.password : ''
     if (subject.length === 0 || subject.length > 128 || password.length === 0) {
-      return sendJson(res, 401, { error: { code: 'AUTH_LOGIN_FAILED', message: '登录失败' } }) as unknown as boolean
+      return sendJson(res, 401, { error: { code: 'AUTH_LOGIN_FAILED', message: '登录失败' } })
     }
     const at = now()
     const result = await sessions.login(deps.db, {
@@ -299,18 +310,18 @@ export async function handleAuthRequest(req: IncomingMessage, res: ServerRespons
     })
     if (!result.ok || !result.value) {
       const status = result.code === 'AUTH_LOGIN_RATE_LIMITED' ? 429 : 401
-      return sendJson(res, status, { error: { code: result.code ?? 'AUTH_LOGIN_FAILED', message: '登录失败' } }) as unknown as boolean
+      return sendJson(res, status, { error: { code: result.code ?? 'AUTH_LOGIN_FAILED', message: '登录失败' } })
     }
     res.setHeader('set-cookie', serializeSessionCookie(result.value.token, config))
     const profile = await profileOf(identity, deps.db, result.value.subject, at, result.value.expiresAt)
-    return sendJson(res, 200, { data: profile }) as unknown as boolean
+    return sendJson(res, 200, { data: profile })
   }
 
   if (path === '/api/v1/auth/session') {
-    if (method !== 'GET') return sendJson(res, 405, { error: { code: 'METHOD_NOT_ALLOWED' } }) as unknown as boolean
+    if (method !== 'GET') return sendJson(res, 405, { error: { code: 'METHOD_NOT_ALLOWED' } })
     const resolved = await resolveCredential({ db: deps.db, identity, sessions }, req, now())
     if (!resolved.actor) {
-      return sendJson(res, 401, { error: { code: resolved.issues[0]?.code ?? 'AUTH_UNAUTHENTICATED', message: resolved.issues[0]?.message ?? '未认证' } }) as unknown as boolean
+      return sendJson(res, 401, { error: { code: resolved.issues[0]?.code ?? 'AUTH_UNAUTHENTICATED', message: resolved.issues[0]?.message ?? '未认证' } })
     }
     const sessionToken = sessionTokenFromRequest(req)
     let expiresAt = now() + config.ttlSeconds * 1000
@@ -321,30 +332,30 @@ export async function handleAuthRequest(req: IncomingMessage, res: ServerRespons
       if (row) expiresAt = Number(row.expires_at_ms)
     } else {
       const principal = await identity.findPrincipal(deps.db, resolved.actor.subject)
-      if (!principal) return sendJson(res, 401, { error: { code: 'AUTH_UNAUTHENTICATED' } }) as unknown as boolean
+      if (!principal) return sendJson(res, 401, { error: { code: 'AUTH_UNAUTHENTICATED' } })
     }
     const profile = await profileOf(identity, deps.db, resolved.actor.subject, now(), expiresAt)
-    return sendJson(res, 200, { data: { ...profile, credential: resolved.kind } }) as unknown as boolean
+    return sendJson(res, 200, { data: { ...profile, credential: resolved.kind } })
   }
 
   if (path === '/api/v1/auth/logout') {
-    if (method !== 'POST') return sendJson(res, 405, { error: { code: 'METHOD_NOT_ALLOWED' } }) as unknown as boolean
+    if (method !== 'POST') return sendJson(res, 405, { error: { code: 'METHOD_NOT_ALLOWED' } })
     const guard = checkOriginAndCsrf(req, config)
-    if (!guard.ok) return sendJson(res, guard.status, { error: { code: guard.code, message: guard.message } }) as unknown as boolean
+    if (!guard.ok) return sendJson(res, guard.status, { error: { code: guard.code, message: guard.message } })
     const token = sessionTokenFromRequest(req)
     if (token) await sessions.revoke(deps.db, { token, at: now() })
     res.setHeader('set-cookie', serializeClearedCookie(config))
-    return sendJson(res, 200, { data: { loggedOut: true } }) as unknown as boolean
+    return sendJson(res, 200, { data: { loggedOut: true } })
   }
 
   if (path === '/api/v1/auth/password') {
-    if (method !== 'POST') return sendJson(res, 405, { error: { code: 'METHOD_NOT_ALLOWED' } }) as unknown as boolean
+    if (method !== 'POST') return sendJson(res, 405, { error: { code: 'METHOD_NOT_ALLOWED' } })
     const guard = checkOriginAndCsrf(req, config)
-    if (!guard.ok) return sendJson(res, guard.status, { error: { code: guard.code, message: guard.message } }) as unknown as boolean
+    if (!guard.ok) return sendJson(res, guard.status, { error: { code: guard.code, message: guard.message } })
     const resolved = await resolveCredential({ db: deps.db, identity, sessions }, req, now())
-    if (!resolved.actor) return sendJson(res, 401, { error: { code: 'AUTH_UNAUTHENTICATED' } }) as unknown as boolean
+    if (!resolved.actor) return sendJson(res, 401, { error: { code: 'AUTH_UNAUTHENTICATED' } })
     const body = await readBody(req)
-    if (body === null) return sendJson(res, 400, { error: { code: 'INVALID_BODY' } }) as unknown as boolean
+    if (body === null) return sendJson(res, 400, { error: { code: 'INVALID_BODY' } })
     const currentPassword = typeof body.currentPassword === 'string' ? body.currentPassword : ''
     const newPassword = typeof body.newPassword === 'string' ? body.newPassword : ''
     const result = await sessions.changePassword(deps.db, {
@@ -355,11 +366,11 @@ export async function handleAuthRequest(req: IncomingMessage, res: ServerRespons
     })
     if (!result.ok) {
       const status = result.code === 'AUTH_PASSWORD_POLICY' ? 400 : 401
-      return sendJson(res, status, { error: { code: result.code ?? 'AUTH_LOGIN_FAILED', message: '密码修改失败' } }) as unknown as boolean
+      return sendJson(res, status, { error: { code: result.code ?? 'AUTH_LOGIN_FAILED', message: '密码修改失败' } })
     }
     res.setHeader('set-cookie', serializeClearedCookie(config))
-    return sendJson(res, 200, { data: { updated: true, sessionsRevoked: true } }) as unknown as boolean
+    return sendJson(res, 200, { data: { updated: true, sessionsRevoked: true } })
   }
 
-  return sendJson(res, 404, { error: { code: 'NOT_FOUND' } }) as unknown as boolean
+  return sendJson(res, 404, { error: { code: 'NOT_FOUND' } })
 }

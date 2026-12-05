@@ -14,6 +14,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { SqlDatabase } from '../db/database'
 import type { BusinessAction } from './../business/identity'
 import { IdentityRepository, type AuthenticatedActor } from '../business/identity'
+import { checkOriginAndCsrf, resolveCredential, type AuthHttpDeps } from '../auth/http'
+import { SessionService } from '../auth/session'
 import { verifyProcessDerivedRevision } from '../process/derivedIntegrity'
 import {
   BusinessOperationsViewService,
@@ -305,6 +307,8 @@ export const BUSINESS_CAPABILITIES: readonly BusinessCapability[] = [
 /* ------------------------------------------------------------------ */
 
 export interface BusinessApiDeps {
+  /** P012/W2-2：认证依赖（Bearer/Cookie 分离 + CSRF/Origin）；未提供时业务仍为 Bearer-only */
+  auth?: AuthHttpDeps
   db: SqlDatabase
   identity?: IdentityRepository
   operations?: BusinessOperationsViewService
@@ -391,6 +395,43 @@ async function readJson(req: IncomingMessage, limit = 512 * 1024): Promise<{ ok:
   } catch {
     return { ok: false, reason: '请求体不是合法 JSON' }
   }
+}
+
+/** 统一凭据解析：优先使用装配好的 auth（Bearer/Cookie 分离 + CSRF/Origin），否则保留 Bearer-only */
+async function resolveBusinessCredential(
+  deps: HandlerDeps,
+  req: IncomingMessage,
+  at: number,
+): Promise<
+  | { ok: true; actor: AuthenticatedActor; kind: 'bearer' | 'session'; sessionId?: string }
+  | { ok: false; status: 401 | 403; issues: readonly { code: string; path: string; message: string }[] }
+> {
+  if (!deps.auth) {
+    const token = bearerToken(req)
+    if (token === null) {
+      return { ok: false, status: 401, issues: [{ code: 'AUTH_UNAUTHENTICATED', path: 'authorization', message: '缺少 Bearer Token' }] }
+    }
+    const auth = await deps.identity.authenticate(deps.db, { token, at })
+    if (!auth.actor) return { ok: false, status: authStatus(auth.issues), issues: auth.issues }
+    return { ok: true, actor: auth.actor, kind: 'bearer' }
+  }
+  const resolved = await resolveCredential(
+    {
+      db: deps.db,
+      identity: deps.identity,
+      sessions: deps.auth.sessions ?? new SessionService({ identity: deps.identity }),
+      cookieAuthEnabled: deps.auth.config.cookieAuthEnabled,
+    },
+    req,
+    at,
+  )
+  if (!resolved.actor) return { ok: false, status: resolved.status === 401 ? 401 : 403, issues: resolved.issues }
+  // Cookie 来源的**写请求**必须通过 CSRF/Origin 防护
+  if (resolved.kind === 'session' && req.method !== undefined && !['GET', 'HEAD', 'OPTIONS'].includes(String(req.method).toUpperCase())) {
+    const guard = checkOriginAndCsrf(req, deps.auth.config)
+    if (!guard.ok) return { ok: false, status: 403, issues: [{ code: guard.code, path: 'origin', message: guard.message }] }
+  }
+  return { ok: true, actor: resolved.actor, kind: resolved.kind === 'session' ? 'session' : 'bearer', ...(resolved.sessionId ? { sessionId: resolved.sessionId } : {}) }
 }
 
 function bearerToken(req: IncomingMessage): string | null {
@@ -709,26 +750,24 @@ interface HandlerDeps {
     effectiveAt: (db: SqlDatabase, equipmentId: string, at: number) => Promise<unknown | null>
   }
   now: () => number
+  /** P012/W2-2：统一凭据解析（Bearer/Cookie 严格分离）。未提供时退化为原 Bearer-only 行为 */
+  auth?: AuthHttpDeps
 }
 
 async function authorizeRead(
   deps: HandlerDeps,
   input: { req: IncomingMessage; equipmentId: string; at: number },
 ): Promise<{ ok: true; actor: AuthenticatedActor } | { ok: false; status: 401 | 403; issues: readonly { code: string; path: string; message: string }[] }> {
-  const token = bearerToken(input.req)
-  if (token === null) {
-    return { ok: false, status: 401, issues: [{ code: 'AUTH_UNAUTHENTICATED', path: 'authorization', message: '缺少 Bearer Token' }] }
-  }
-  const auth = await deps.identity.authenticate(deps.db, { token, at: input.at })
-  if (!auth.actor) return { ok: false, status: authStatus(auth.issues), issues: auth.issues }
+  const resolved = await resolveBusinessCredential(deps, input.req, input.at)
+  if (!resolved.ok) return { ok: false, status: resolved.status, issues: resolved.issues }
   const decision = await deps.identity.authorize(deps.db, {
-    actor: auth.actor,
+    actor: resolved.actor,
     action: 'fact.read',
     equipmentId: input.equipmentId,
     at: input.at,
   })
   if (!decision.ok) return { ok: false, status: authStatus(decision.issues), issues: decision.issues }
-  return { ok: true, actor: auth.actor }
+  return { ok: true, actor: resolved.actor }
 }
 
 const READ_ROUTES: readonly { suffix: string; capability: (typeof BUSINESS_CAPABILITIES)[number]; run: (deps: HandlerDeps, query: OperationsQuery) => Promise<Record<string, unknown>> }[] = [
@@ -795,6 +834,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
   const handlers: HandlerDeps = {
     db: deps.db,
     identity,
+    ...(deps.auth ? { auth: deps.auth } : {}),
     operations: deps.operations ?? new BusinessOperationsViewService(),
     cycles: deps.cycles ?? new CycleConfirmationService({ identity }),
     metrics: deps.metrics ?? new MetricEvaluationService({ identity }),
@@ -818,9 +858,11 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
 
   // ---------------- W7-R01：受控业务事实录入（提交 / 修订 / 确认 / 拒绝 / 查询） ----------------
   if (path === `${PREFIX}/facts` && req.method === 'POST') {
-    const token = bearerToken(req)
-    if (token === null) {
-      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：业务录入必须经真实用户授权')
+    const credential = await resolveBusinessCredential(handlers, req, handlers.now())
+    if (!credential.ok) {
+      sendError(res, credential.status, 'unauthenticated', credential.issues[0]?.message ?? '业务录入必须经真实用户授权', {
+        businessCode: credential.issues[0]?.code,
+      })
       return true
     }
     const body = await readJson(req)
@@ -834,7 +876,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       return true
     }
     const at = shape.value.at === null ? handlers.now() : shape.value.at
-    const result = await handlers.factEntry.submit(handlers.db, { token, at, fact: shape.value.fact })
+    const result = await handlers.factEntry.submit(handlers.db, { token: bearerToken(req) ?? '', ...(credential.actor ? { actor: credential.actor } : {}), at, fact: shape.value.fact })
     return finishFactEntry(res, result, result.idempotentReplay ? 200 : 201)
   }
 
@@ -843,9 +885,11 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       sendError(res, 405, 'invalid_argument', '事实操作仅支持 POST')
       return true
     }
-    const token = bearerToken(req)
-    if (token === null) {
-      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：事实操作必须经真实用户授权')
+    const credential = await resolveBusinessCredential(handlers, req, handlers.now())
+    if (!credential.ok) {
+      sendError(res, credential.status, 'unauthenticated', credential.issues[0]?.message ?? '事实操作必须经真实用户授权', {
+        businessCode: credential.issues[0]?.code,
+      })
       return true
     }
     const action = path.endsWith('/revise') ? 'revise' : path.endsWith('/confirm') ? 'confirm' : 'reject'
@@ -877,7 +921,8 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
         return true
       }
       const result = await handlers.factEntry.revise(handlers.db, {
-        token,
+        token: bearerToken(req) ?? '',
+        ...(credential.actor ? { actor: credential.actor } : {}),
         at,
         chainFactId: factId,
         expectedRevision,
@@ -894,7 +939,8 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       return true
     }
     const result = await handlers.factEntry.decide(handlers.db, {
-      token,
+      token: bearerToken(req) ?? '',
+      ...(credential.actor ? { actor: credential.actor } : {}),
       at,
       chainFactId: factId,
       reason: raw.reason,
@@ -919,6 +965,13 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       sendError(res, 400, 'invalid_argument', at.reason)
       return true
     }
+    const listCredential = await resolveBusinessCredential(handlers, req, at.value)
+    if (!listCredential.ok) {
+      sendError(res, listCredential.status, 'unauthenticated', listCredential.issues[0]?.message ?? '事实查询必须经真实用户授权', {
+        businessCode: listCredential.issues[0]?.code,
+      })
+      return true
+    }
     const kindsParam = url.searchParams.get('kinds')
     const kinds = kindsParam === null || kindsParam.length === 0 ? undefined : kindsParam.split(',').map((entry) => entry.trim()).filter((entry) => entry.length > 0)
     const result = await handlers.factEntry.listIn(handlers.db, {
@@ -926,6 +979,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       window: window.value,
       at: at.value,
       token: bearerToken(req) ?? '',
+      ...(listCredential.ok && listCredential.actor ? { actor: listCredential.actor } : {}),
       ...(kinds === undefined ? {} : { kinds: kinds as never }),
     })
     if (!result.ok) {

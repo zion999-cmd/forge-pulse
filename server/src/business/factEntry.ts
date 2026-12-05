@@ -21,7 +21,7 @@ import {
   withFactTransaction,
   type FactHistoryEntry,
 } from './factRepository'
-import { IdentityRepository, type TestGateRuntimeConfig } from './identity'
+import { IdentityRepository, type AuthzIssue, type AuthenticatedActor, type TestGateRuntimeConfig } from './identity'
 import { BusinessAuditService } from './audit'
 import { canonicalStringify } from '../../../src/models/process/canonical'
 import type { BusinessFactEnvelope, DigestProvider, FactKind } from '../../../src/models/operations'
@@ -226,9 +226,18 @@ export class BusinessFactEntryService {
 
   /* ---------------- 提交（DRAFT） ---------------- */
 
+  /** P012/W2-2：Cookie 会话已由 HTTP 层签发 actor → 此处只接受 brand actor，不再二次信任 token */
+  private async authOf(
+    db: SqlDatabase,
+    input: { token?: string; actor?: unknown; at: number; runtime?: TestGateRuntimeConfig },
+  ): Promise<{ actor: AuthenticatedActor | null; issues: readonly AuthzIssue[] }> {
+    if (input.actor) return { actor: input.actor as AuthenticatedActor, issues: [] }
+    return this.identity.authenticate(db, { token: input.token ?? '', at: input.at, ...(input.runtime ? { runtime: input.runtime } : {}) })
+  }
+
   async submit(
     db: SqlDatabase,
-    input: { token: string; at: number; runtime?: TestGateRuntimeConfig; fact: FactSubmitInput },
+    input: { token: string; actor?: AuthenticatedActor; at: number; runtime?: TestGateRuntimeConfig; fact: FactSubmitInput },
   ): Promise<FactEntryResult> {
     const operation = FACT_AUDIT_OPERATION.submit
     if (!ENTRY_FACT_KINDS.includes(input.fact.kind)) {
@@ -256,7 +265,7 @@ export class BusinessFactEntryService {
       outcome = await withFactTransaction(db, async (tx) => {
         const exec = tx.db
         // ① 认证（actor 的 subject 是唯一可信的 recordedBy 来源）
-        const auth = await this.identity.authenticate(exec, { token: input.token, at: input.at, runtime: input.runtime })
+        const auth = await this.authOf(exec, input as { token?: string; actor?: unknown; at: number; runtime?: TestGateRuntimeConfig })
         if (!auth.actor) return { rejected: true as const, code: 'FACT_ENTRY_AUTH_FAILED' as const, issues: auth.issues.map(toIssue) }
         const actor = auth.actor
         // ② B3 写授权（DRAFT、recordedBy=actor、confirmedBy=null、recordedBy 与 actor 一致）
@@ -436,6 +445,7 @@ export class BusinessFactEntryService {
     db: SqlDatabase,
     input: {
       token: string
+      actor?: AuthenticatedActor
       at: number
       chainFactId: string
       expectedRevision: number
@@ -460,7 +470,7 @@ export class BusinessFactEntryService {
     try {
       outcome = await withFactTransaction(db, async (tx) => {
         const exec = tx.db
-        const auth = await this.identity.authenticate(exec, { token: input.token, at: input.at, runtime: input.runtime })
+        const auth = await this.authOf(exec, input as { token?: string; actor?: unknown; at: number; runtime?: TestGateRuntimeConfig })
         if (!auth.actor) return { rejected: true as const, code: 'FACT_ENTRY_AUTH_FAILED' as const, issues: auth.issues.map(toIssue) }
         const actor = auth.actor
         const decision = await this.identity.authorizeWrite({
@@ -559,7 +569,7 @@ export class BusinessFactEntryService {
 
   async decide(
     db: SqlDatabase,
-    input: { token: string; at: number; chainFactId: string; reason: string; decision: 'CONFIRMED' | 'REJECTED'; runtime?: TestGateRuntimeConfig },
+    input: { token: string; actor?: AuthenticatedActor; at: number; chainFactId: string; reason: string; decision: 'CONFIRMED' | 'REJECTED'; runtime?: TestGateRuntimeConfig },
   ): Promise<FactEntryResult> {
     const operation = input.decision === 'CONFIRMED' ? FACT_AUDIT_OPERATION.confirm : FACT_AUDIT_OPERATION.reject
     const head = await this.readHead(db, input.chainFactId)
@@ -574,7 +584,7 @@ export class BusinessFactEntryService {
     try {
       outcome = await withFactTransaction(db, async (tx) => {
         const exec = tx.db
-        const auth = await this.identity.authenticate(exec, { token: input.token, at: input.at, runtime: input.runtime })
+        const auth = await this.authOf(exec, input as { token?: string; actor?: unknown; at: number; runtime?: TestGateRuntimeConfig })
         if (!auth.actor) return { rejected: true as const, code: 'FACT_ENTRY_AUTH_FAILED' as const, issues: auth.issues.map(toIssue) }
         const actor = auth.actor
         // B3：确认/拒绝以库内真值为准（链尾 DRAFT、设备一致、recordedBy≠actor）
@@ -683,9 +693,9 @@ export class BusinessFactEntryService {
   }
 
   /** 供 HTTP 层在已认证上下文内调用（避免重复认证） */
-  async listIn(db: SqlDatabase, input: FactQueryInput & { token?: string }): Promise<FactQueryResult> {
+  async listIn(db: SqlDatabase, input: FactQueryInput & { token?: string; actor?: AuthenticatedActor }): Promise<FactQueryResult> {
     const empty: FactQueryResult = { ok: false, code: null, issues: [], facts: [] }
-    const auth = await this.identity.authenticate(db, { token: input.token ?? '', at: input.at })
+    const auth = await this.authOf(db, input as { token?: string; actor?: unknown; at: number })
     if (!auth.actor) return { ...empty, code: 'FACT_ENTRY_AUTH_FAILED', issues: auth.issues.map(toIssue) }
     const decision = await this.identity.authorize(db, { actor: auth.actor, action: 'fact.read', equipmentId: input.equipmentId, at: input.at })
     if (!decision.ok) return { ...empty, code: 'FACT_ENTRY_AUTH_FAILED', issues: decision.issues.map(toIssue) }

@@ -129,7 +129,8 @@ setSessionResolver(fn: (db, token, at) => Promise<{ subject: string; sessionId: 
 | 3 | `IdentityRepository.authenticateSessionSubject()` 会话桥接 + `resolveCredential()`（Bearer/Cookie 严格分离、双凭据拒绝、无效 Bearer 不降级） | ✅ 已实施（HTTP 边界） | `verify:p012.w2http` T3 |
 | 4 | `/api/v1/auth/{login,session,logout,password}` + Cookie（HttpOnly/Strict/Secure）+ CSRF/Origin + CORS 白名单 | ✅ 已实施（默认**关闭**，`FORGEPULSE_COOKIE_AUTH=1` 才启用） | `verify:p012.w2http` T1/T2/T5/T6/T9/T10 |
 | 5 | 前端 `/login`、Session Context、顶栏身份与退出；新工作区去手工 Token | ⛔ 未实施 | — |
-| 5b | 业务处理器全面改用 `resolveCredential()`（当前仅 HTTP 边界 + 新端点用 Cookie；`business.ts` 事实录入仍走 Bearer） | ⛔ 未实施 | — |
+| 5b | 业务读取 + 事实录入/修订/确认/拒绝/查询接入 `resolveBusinessCredential()`（Bearer 兼容 + Cookie + CSRF/Origin） | ✅ 已实施 | `verify:p012.w2server` S1/S3/S6；`verify:p012.w1` 27/27 |
+| 5c | 计数确认 / OEE / Replay 等其余业务路径的 Cookie 化（当前仍 Bearer 主导，未逐一验证） | ⛔ 未完成 | — |
 | 6 | `verify:p012.w2session`（10 类断言 + 负例）+ W1 27 / W2-1 15 回归 | ⛔ 未实施 | — |
 
 > 迁移仅**新增**两表，不影响既有鉴权路径（Bearer 语义未变）；在步骤 3 完成前，任何 Cookie 请求都不会被接受。
@@ -219,3 +220,40 @@ Cookie：`HttpOnly; SameSite=Strict; Path=<config>; Max-Age=<ttl>[; Secure]`。
 2. 前端 `/login`、Session Context、顶栏身份与退出未实施；
 3. 浏览器端到端（登录 → 七工作区 → 周期确认 → 产量 → OEE → Replay → 退出）未实施；
 4. 限流仍为**进程内**计数（多实例需共享计数器）。
+
+
+## 9. 第 4 步：正式装配与业务 API 贯通（基线 `ddb373d`）
+
+### 9.1 三项阻断修复
+
+| 阻断 | 修复 | 证据 |
+| --- | --- | --- |
+| 正式 `api/index.ts` 未装配 auth | `authHttpConfigFromEnv()` + `SessionService({identity: businessIdentity})` 在**正式启动路径**装配；配置非法直接抛错（拒绝启动）；同一实例同时注入 `createApiServer({auth})` 与 `business.auth` | S1（`createApiServer` 登录/会话/业务读取）、S5（配置错误抛错） |
+| `handleAuthRequest()` 返回 `undefined` | `sendJson()` 改为返回 `true`，所有分支 `return sendJson(...)`；已处理请求明确终止，不再进入后续路由/错误处理 | S1（响应为单份完整 JSON，无二次写入） |
+| OPTIONS 使用通配 CORS | OPTIONS 统一走 `applyCorsHeaders()`：仅可信来源获得 `ACAO + allow-credentials + allow-methods`；未授权来源**无任何** CORS 授权 | S2（可信 204+ACAO+credentials；恶意来源无 ACAO/credentials） |
+
+### 9.2 业务 API 接线
+
+- 新增 `resolveBusinessCredential()`：Bearer/Cookie 严格分离、双凭据拒绝、无效 Bearer 不降级；**Cookie 写请求**（非 GET/HEAD/OPTIONS）额外强制 Origin+CSRF，失败 403。
+- `authorizeRead()` 与事实录入（submit/revise/decide/listIn）改用统一解析；`FactEntryService` 新增受控 `actor?` 入参（**只接受 brand actor**，`token` 仍保留用于 Bearer 兼容）。
+- `FORGEPULSE_COOKIE_AUTH` 关闭时，`resolveCredential()` 对任何 Cookie 一律返回 `AUTH_COOKIE_DISABLED`（401），业务接口不接受会话（S4）。
+- Collector / 外部集成 / 既有 Bearer 客户端：`authorization` 路径与 `factEntry` 的 token 语义保持不变（`verify:p010.b3` 29/29、`verify:p011.w3`、`verify:p012.w1` 27/27）。
+
+### 9.3 验证
+
+| 套件 | 结果 |
+| --- | --- |
+| `verify:p012.w2server`（**真实 `createApiServer()`**） | **6/6**：S1 正式装配登录/会话/业务读取 + 无效 Bearer 401 + 双凭据 401 + 无二次写入；S2 OPTIONS 白名单；S3 Cookie 写缺 CSRF/伪造 Origin 403；S4 关闭时 503/401；S5 配置错误拒绝启动；S6 退出后旧 Cookie 在业务 API 失效 |
+| `verify:p012.w2http` | 10/10 |
+| `verify:p012.w2session` | 16/16 |
+| `verify:p010.b3` | 29/29 |
+| `verify:p012.w1` | 27/27 PASS |
+| lint / tsc -b / typecheck:server / build | 通过 |
+
+### 9.4 仍未完成（不得声称 W2-2 完成）
+
+1. **计数确认 / OEE / Replay / 配置治理**等业务路径仍以 Bearer 为主，Cookie 仅在读与事实录入已验证（`5c`）；
+2. **未验证**"登录后用 Cookie 经正式 API 完成周期确认并取得正式产量事实"的完整链路（需 P009 快照/映射/窗口准备）；
+3. 前端 `/login`、Session Context、顶栏身份、`401 → 登录` 引导与退出；
+4. 浏览器端到端（登录 → 七工作区 → 周期确认 → 产量 → OEE → Replay → 退出）与截图；
+5. 限流仍为进程内计数；`Secure` 在测试环境由配置显式关闭（生产强制为 true）。

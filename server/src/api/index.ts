@@ -7,6 +7,8 @@ import { loadPlant } from '../domain/plant'
 import { PlantRepository } from '../db/plantRepository'
 import { EventHub } from './hub'
 import { createApiServer } from './server'
+import { authHttpConfigFromEnv } from '../auth/http'
+import { SessionService } from '../auth/session'
 import { createLogger, log, setRootLogger } from '../observability/logger'
 import { buildConfigSnapshot } from '../replay/engine'
 import { ShadowQueue } from '../process/shadowQueue'
@@ -505,6 +507,14 @@ const business = {
 }
 
 const lifecycle = { readyForTraffic: true as boolean }
+/**
+ * P012/W2-2：正式装配认证依赖。
+ * - `authHttpConfigFromEnv()` 在配置非法时**抛错**（拒绝启动），不做静默降级；
+ * - 默认 `FORGEPULSE_COOKIE_AUTH` 未设置 → Cookie 认证关闭（auth 接口 503、业务侧拒绝会话凭据）；
+ * - 复用现有 IdentityRepository 与 P010 RBAC，不新建权限体系。
+ */
+const authConfig = authHttpConfigFromEnv()
+const authSessions = new SessionService({ identity: businessIdentity })
 const api = createApiServer({
   repo,
   service,
@@ -520,6 +530,7 @@ const api = createApiServer({
   },
   replaySnapshotFactory: () => ({ configSnapshot: replaySnapshot, configVersionId: replayConfigVersionId }),
   business,
+  auth: { db, identity: businessIdentity, sessions: authSessions, config: authConfig, now: () => Date.now() },
 })
 const actual = await api.listen()
 logApi.info('lifecycle.started', 'API 已启动', {

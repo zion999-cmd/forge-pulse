@@ -153,7 +153,14 @@ export function createApiServer(opts: ApiServerOptions) {
 
     try {
       if (req.method === 'OPTIONS') {
-        res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' })
+        // 预检同样只按可信来源白名单授权；未授权来源**不**获得任何 ACAO/credentials
+        applyCorsHeaders(req, res, authConfig)
+        const allowed = res.getHeader('access-control-allow-origin') !== undefined
+        if (allowed) {
+          res.setHeader('access-control-allow-methods', 'GET, POST, OPTIONS')
+          res.setHeader('access-control-max-age', '600')
+        }
+        res.writeHead(204)
         res.end()
         return
       }
