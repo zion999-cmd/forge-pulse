@@ -175,17 +175,28 @@ try {
   const previewToken = String((JSON.parse(readFileSync(join(workDir, 'bearer.json'), 'utf8')) as { token?: string }).token ?? '')
   const snapshot = await httpJson(`/api/v1/config/versions/${encodeURIComponent(versionId)}/process-snapshot`, { method: 'POST', bearer: previewToken })
   eq(snapshot.status, 200, `快照（${snapshot.text.slice(0, 240)}）`)
+  // 候选读取使用业务账号（web 有 reader）；web2 仅审批
+  swapJar(jarWeb)
 
   // 信号（正式 ingest，影子派生）
   const points = ((plantPoc as unknown as { points: Array<{ pointId: string; equipmentId: string }> }).points ?? [])
     .filter((p) => p.equipmentId === 'press01').map((p) => p.pointId)
   assert(points.length > 0, '未能解析 press01 信号点')
-  const start = Date.now() - 180_000
+  // 事件必须落在快照生效之后（P009 以快照区间裁剪证据）；不使用夹具的历史 timeline
+  const snapshotFrom = await (async () => {
+    const db2 = await openDatabase(dbPath, { migrate: false })
+    const row = await db2.get<{ effective_from_ms: number }>("SELECT effective_from_ms FROM process_snapshot WHERE equipment_id = 'press01' ORDER BY effective_from_ms DESC LIMIT 1")
+    await db2.close()
+    return Number(row?.effective_from_ms ?? Date.now())
+  })()
+  const nowMs = Date.now()
+  const start = Math.max(snapshotFrom + 1_000, nowMs - 240_000)
+  const span = Math.max(30_000, nowMs - 1_000 - start)
   const events: Array<Record<string, unknown>> = []
   let seq = 0
-  for (let t = start; t < start + 90_000; t += 2_000) {
+  for (let t = start; t < start + span; t += 2_000) {
     for (const pointId of points.slice(0, 8)) {
-      events.push({ id: `w2biz-${seq}-${pointId}`, equipmentId: 'press01', kind: 'signal', observedAt: Math.min(t, T - 1),
+      events.push({ id: `w2biz-${seq}-${pointId}`, equipmentId: 'press01', kind: 'signal', observedAt: Math.min(t, Date.now() - 500),
         quality: 'good', pointId, level: Math.floor((t - start) / 2_000) % 4 < 2 ? 1 : 0,
         edge: Math.floor((t - start) / 2_000) % 4 < 2 ? 'rising' : 'falling', origin: 'transition', sequence: (seq += 1) })
     }
@@ -202,7 +213,16 @@ try {
     const listed = await httpJson(`/api/v1/business/equipment/press01/cycle-candidates?from=${start - 60_000}&to=${T}&at=${T}`)
     candidates = ((listed.json.data as { candidates?: typeof candidates })?.candidates ?? [])
     return candidates.some((c) => (c.countCandidate ?? 0) > 0)
-  }, 120_000, `P009 候选落库（${apiLog.slice(-200)}）`)
+  }, 120_000, 'P009 候选落库').catch(async (err) => {
+    const db2 = await openDatabase(dbPath, { migrate: false })
+    const job = await db2.get<Record<string, unknown>>('SELECT status, last_error, window_from_ms, window_to_ms, watermark_ms, derived_count FROM process_shadow_job ORDER BY created_at_ms DESC LIMIT 1').catch(() => undefined)
+    const snap = await db2.get<Record<string, unknown>>("SELECT snapshot_id, effective_from_ms, effective_to_ms FROM process_snapshot WHERE equipment_id = 'press01' ORDER BY effective_from_ms DESC LIMIT 1").catch(() => undefined)
+    const ev = await db2.get<Record<string, unknown>>("SELECT MIN(observed_at_ms) AS minAt, MAX(observed_at_ms) AS maxAt, COUNT(*) AS c FROM signal_event WHERE equipment_id = 'press01'").catch(() => undefined)
+    const derived = await db2.get<{ c: number }>("SELECT COUNT(*) AS c FROM process_derived_revision WHERE equipment_id = 'press01'").catch(() => undefined)
+    await db2.close()
+    const listed = await httpJson(`/api/v1/business/equipment/press01/cycle-candidates?from=${start - 60_000}&to=${Date.now()}&at=${Date.now()}`)
+    throw new Error(`${String(err)} | shadow_job=${JSON.stringify(job)} | snapshot=${JSON.stringify(snap)} | events=${JSON.stringify(ev)} | derived=${String(derived?.c)} | candidatesHTTP=${listed.status} ${listed.text.slice(0, 200)}`)
+  })
   const flow = { candidates: candidates.length }
 
   // 计数映射（pcs）

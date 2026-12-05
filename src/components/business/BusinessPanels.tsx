@@ -113,8 +113,10 @@ export function useBusinessCookieMode(): boolean {
 }
 
 export function useBusinessToken(): [string, (value: string) => void] {
-  const [token, setToken] = useState<string>(() => localStorage.getItem(TOKEN_KEY) ?? '')
   const cookieMode = useBusinessCookieMode()
+  // 正式 Cookie 模式：初始化就**不读取** localStorage（防旧 Bearer 混入）；
+  // 旧兼容模式：保持读取既有凭据，不清除用户已有 Token。
+  const [token, setToken] = useState<string>(() => (cookieMode ? '' : (localStorage.getItem(TOKEN_KEY) ?? '')))
   const update = (value: string) => {
     if (cookieMode) return
     setToken(value)

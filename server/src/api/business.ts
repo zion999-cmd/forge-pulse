@@ -1870,10 +1870,13 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       sendError(res, 400, 'invalid_argument', at.reason)
       return true
     }
-    const credential = await guardWriteCredential(handlers, req, res)
-    if (credential === null) return true
-    const token = credential.token
-    const auth = await handlers.identity.authenticate(handlers.db, { token, at: at.value })
+    // 只读接口：不得走写请求守卫（CSRF/Origin 只针对 Cookie 写请求）
+    const readParams = await readCredentialParams(handlers, req, res, at.value)
+    if (!readParams.ok) return true
+    const token = readParams.params.token
+    const auth = readParams.params.actor
+      ? { actor: readParams.params.actor, issues: [] as const }
+      : await handlers.identity.authenticate(handlers.db, { token, at: at.value })
     if (!auth.actor) {
       sendError(res, 401, 'unauthenticated', '认证失败：主体无效或已禁用', {
         businessCode: 'AUTH_UNAUTHENTICATED',
