@@ -170,6 +170,16 @@ export interface OeeEvaluationRequest {
   /** 显式评价时刻（Replay 纪律：不得使用当前时间） */
   evaluationAt: number
   token: string
+  /**
+   * P012/W2-2：HTTP 层已认证的**可信 Actor**（Cookie 会话）。
+   * 只接受本模块签发且快照未篡改的对象；与 `token` 并存 → 拒绝（不回退）。
+   */
+  actor?: AuthenticatedActor
+  /**
+   * 服务端可信认证时刻（`actor.authenticatedAt`）。认证与**权限判定**使用它，
+   * 评价窗口与 `evaluationAt` 的业务语义保持不变。
+   */
+  authAt?: number
   /** 策略引用（只引用，不带内容） */
   policyRefs?: EvaluationPolicyRefs
   /** 是否请求使用估算（只能在存在持久化估算策略时才可能成立 → 目前恒拒绝） */
@@ -578,9 +588,17 @@ export class MetricEvaluationService {
         // ① 认证 + 授权（正式评价需 `metric.persist`；只读预览只需设备读权限）
         //    只读预览可由**已授权**的上层（W6 Gateway，已完成 B3 认证与对象级授权）传入 preAuthorized actor，
         //    避免"已授权还要有凭据"的重复校验；actor 带 B3 私有 brand，无法被外部伪造。
+        // 认证时刻：Cookie 会话必须用**服务端可信 authAt**（客户端 evaluationAt 不得影响授权）；
+        // Bearer 路径保持原语义（at = evaluationAt）。
+        const authAt = request.actor !== undefined ? (request.authAt ?? request.actor.authenticatedAt) : request.evaluationAt
         const auth = options.preAuthorized !== undefined
           ? { actor: options.preAuthorized, issues: [] as const }
-          : await this.identity.authenticate(exec, { token: request.token, at: request.evaluationAt, runtime: request.runtime })
+          : await this.identity.resolveActorFor(exec, {
+              token: request.token,
+              ...(request.actor !== undefined ? { actor: request.actor } : {}),
+              at: authAt,
+              ...(request.runtime ? { runtime: request.runtime } : {}),
+            })
         if (!auth.actor) {
           return { rejected: true as const, code: 'METRIC_AUTH_FAILED' as const, issues: auth.issues.map(toIssue) }
         }
@@ -591,7 +609,7 @@ export class MetricEvaluationService {
               actor,
               action: mode === 'persist' ? 'metric.persist' : 'fact.read',
               equipmentId: request.equipmentId,
-              at: request.evaluationAt,
+              at: authAt,
             })
         if (!decision.ok) {
           return { rejected: true as const, code: 'METRIC_AUTH_FAILED' as const, issues: decision.issues.map(toIssue) }
@@ -1060,7 +1078,7 @@ export class MetricEvaluationService {
       audit: { operation: METRIC_PERSIST_OPERATION, auditId: null, auditDegraded: false },
     }
     return db.readOnly(async (ro) => {
-      const auth = await this.identity.resolveActorFor(ro, { token: input.token, actor: (input as { actor?: AuthenticatedActor }).actor, at: input.at, ...(input.runtime ? { runtime: input.runtime } : {}) })
+      const auth = await this.identity.resolveActorFor(ro, { token: input.token, actor: (input as { actor?: AuthenticatedActor }).actor, at: ((input as { actor?: AuthenticatedActor }).actor?.authenticatedAt ?? input.at), ...(input.runtime ? { runtime: input.runtime } : {}) })
       if (!auth.actor) {
         return { ...empty, code: 'METRIC_AUTH_FAILED', issues: auth.issues.map(toIssue) }
       }

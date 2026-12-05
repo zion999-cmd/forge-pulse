@@ -823,6 +823,45 @@ function cycleConfirmationDto(result: Awaited<ReturnType<CycleConfirmationServic
   }
 }
 
+
+/**
+ * P012/W2-2：受保护写路由的统一前置。
+ * 返回 `null` 表示**已写出错误响应**（调用方直接 return true）；
+ * 否则返回凭据结果：Cookie 路径带受控 actor 与服务端 authAt，Bearer 路径等价于原行为。
+ */
+function handlersNow(deps: HandlerDeps): number {
+  return (deps.now ?? (() => Date.now()))()
+}
+
+async function guardWriteCredential(
+  deps: HandlerDeps,
+  req: IncomingMessage,
+  res: ServerResponse,
+): Promise<
+  | null
+  | { kind: 'bearer'; token: string; actor?: never; authAt: number }
+  | { kind: 'session'; token: ''; actor: AuthenticatedActor; authAt: number }
+> {
+  if (deps.auth && sessionTokenFromRequest(req) !== null) {
+    const guard = checkOriginAndCsrf(req, deps.auth.config)
+    if (!guard.ok) {
+      sendError(res, guard.status, 'forbidden', guard.message, { businessCode: guard.code })
+      return null
+    }
+  }
+  const credential = await resolveBusinessCredential(deps, req, handlersNow(deps))
+  if (!credential.ok) {
+    sendError(res, credential.status, 'unauthenticated', credential.issues[0]?.message ?? '必须经真实用户授权', {
+      businessCode: credential.issues[0]?.code,
+    })
+    return null
+  }
+  if (credential.kind === 'session') {
+    return { kind: 'session', token: '', actor: credential.actor, authAt: credential.authAt }
+  }
+  return { kind: 'bearer', token: bearerToken(req) ?? '', authAt: credential.authAt }
+}
+
 /**
  * 业务路由入口。返回 `true` 表示已处理（含错误响应），`false` 表示非业务路由。
  */
@@ -1959,11 +1998,9 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
   }
 
   if (path === `${PREFIX}/cycle-confirmations` && req.method === 'POST') {
-    const token = bearerToken(req)
-    if (token === null) {
-      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：正式产量必须经真实用户授权')
-      return true
-    }
+    const credential = await guardWriteCredential(handlers, req, res)
+    if (credential === null) return true
+    const token = credential.token
     const body = await readJson(req)
     if (!body.ok) {
       sendError(res, 400, 'invalid_argument', body.reason)
@@ -1975,7 +2012,11 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       sendError(res, 400, 'invalid_argument', shape.reason)
       return true
     }
-    const result = await handlers.cycles.confirm(handlers.db, { ...shape.value, token })
+    const result = await handlers.cycles.confirm(handlers.db, {
+      ...shape.value,
+      token,
+      ...(credential.kind === 'session' ? { actor: credential.actor, at: credential.authAt } : {}),
+    })
     // 审计降级标记（成功/失败一致）：作为 writeHead 的一部分写出，绝不写后再 setHeader
     const extraHeaders: Record<string, string> = result.audit.auditDegraded ? { 'x-audit-degraded': '1' } : {}
     if (result.ok) {
@@ -2013,11 +2054,9 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
 
   // ---------------- OEE 正式评价（写） ----------------
   if (path === `${PREFIX}/oee-evaluations` && req.method === 'POST') {
-    const token = bearerToken(req)
-    if (token === null) {
-      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：正式 OEE 评价必须经真实用户授权')
-      return true
-    }
+    const credential = await guardWriteCredential(handlers, req, res)
+    if (credential === null) return true
+    const token = credential.token
     const body = await readJson(req)
     if (!body.ok) {
       sendError(res, 400, 'invalid_argument', body.reason)
@@ -2028,7 +2067,11 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       sendError(res, 400, 'invalid_argument', shape.reason)
       return true
     }
-    const result = await handlers.metrics.evaluate(handlers.db, { ...shape.value, token })
+    const result = await handlers.metrics.evaluate(handlers.db, {
+      ...shape.value,
+      token,
+      ...(credential.kind === 'session' ? { actor: credential.actor, authAt: credential.authAt } : {}),
+    })
     if (result.ok) {
       sendOk(
         res,
@@ -2088,9 +2131,19 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       sendError(res, 400, 'invalid_argument', at.reason)
       return true
     }
+    const readCredential = await resolveBusinessCredential(handlers, req, at.value)
+    if (!readCredential.ok) {
+      sendError(res, readCredential.status, 'unauthenticated', readCredential.issues[0]?.message ?? '必须经真实用户授权', {
+        businessCode: readCredential.issues[0]?.code,
+      })
+      return true
+    }
+    const readParams = readCredential.kind === 'session'
+      ? { token: '', actor: readCredential.actor, at: readCredential.authAt }
+      : { token: bearerToken(req) ?? '', at: at.value }
     const result = isHistory
-      ? await handlers.metrics.history(handlers.db, { equipmentId, window: window.value, at: at.value, token: bearerToken(req) ?? '' })
-      : await handlers.metrics.latest(handlers.db, { equipmentId, window: window.value, at: at.value, token: bearerToken(req) ?? '' })
+      ? await handlers.metrics.history(handlers.db, { equipmentId, window: window.value, ...readParams })
+      : await handlers.metrics.latest(handlers.db, { equipmentId, window: window.value, ...readParams })
     if (result.ok) {
       sendOk(res, 200, {
         capability: isHistory ? 'oee.evaluation.history' : 'oee.evaluation.latest',
@@ -2117,17 +2170,21 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       sendError(res, 400, 'invalid_argument', '缺少 evaluationId')
       return true
     }
-    const token = bearerToken(req)
-    if (token === null) {
-      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：重放需真实身份与设备 scope 授权')
-      return true
-    }
+    const credential = await guardWriteCredential(handlers, req, res)
+    if (credential === null) return true
+    const token = credential.token
     const at = parseAt(url, now)
     if (!at.ok) {
       sendError(res, 400, 'invalid_argument', at.reason)
       return true
     }
-    const result = await handlers.replays.replayOriginal(handlers.db, { evaluationId, token, at: at.value })
+    // ORIGINAL Replay：只读计算。Cookie 会话用服务端 authAt 认证，业务 at 语义不变（Replay 纪律）。
+    const result = await handlers.replays.replayOriginal(handlers.db, {
+      evaluationId,
+      token,
+      at: at.value,
+      ...(credential.kind === 'session' ? { actor: credential.actor } : {}),
+    } as never)
     const payload = {
       capability: 'oee.evaluation.replay',
       evaluationId: result.evaluationId,
