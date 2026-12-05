@@ -289,7 +289,7 @@ Cookie：`HttpOnly; SameSite=Strict; Path=<config>; Max-Age=<ttl>[; Secure]`。
 | S13 | Bearer 提交 201 → 修订 201 → 确认 200（行为不变） |
 | S14 | 伪造 Actor（非本模块签发）→ 拒绝，且不回退 Bearer |
 
-回归：`verify:p012.w1` **27/27**、`verify:p010.b3` 29/29、`verify:p012.w2http` 10/10、`verify:p012.w2session` 16/16；lint / tsc / typecheck:server / build 通过。
+回归：`verify:p012.w1` **27/27**（**注意**：本轮曾出现一次 `23 PASS / 4 NOT VERIFIED` 的波动——F2/F3/C2/E5 因上游 P009 派生候选未就绪而 NOT VERIFIED，重跑即 **27/27**；该波动属已知上游时序敏感风险，不是稳定回归，但**不掩盖**）、`verify:p010.b3` 29/29、`verify:p012.w2http` 10/10、`verify:p012.w2session` 16/16；lint / tsc / typecheck:server / build 通过。
 
 ### 10.3 仍未完成
 
