@@ -363,13 +363,15 @@ let cookieFactId = ''
 
 /* ---------------- ORIGINAL Replay 的 Cookie 授权（历史 at / 过期 / 撤销） ---------------- */
 
-/* S20 Cookie + 历史业务 at → 授权通过（进入业务判定，不是 401） */
+/* S20 Cookie + 历史 at → **仅**证明会话在历史 at 下仍被接受（不构成授权验证） */
 {
   const recorder = await loginAs('acct:srv', PASSWORD)
   const res = await cookieWrite(recorder, '/api/v1/business/oee-evaluations/ev-does-not-exist/replay', { at: T - 86_400_000 })
   assert(res.status !== 401, `Cookie + 历史 at 的 Replay 不得 401（实际 ${res.status} ${res.text.slice(0, 120)}）`)
   eq(res.status, 404, `不存在的评价应返回 404（实际 ${res.status} ${res.text.slice(0, 120)}）`)
-  check('S20', true, 'Cookie + 历史 at 的 ORIGINAL Replay 通过认证授权，业务判定为 404（未以 401 拒绝）')
+  // 注意：目标评价不存在时 replayOriginal 先返回 404，**无法**用于证明授权成功；
+  // 真正的"有权 Cookie + 历史 at → Replay 成功"必须在真实评价上验证（当前缺口，见 docs）。
+  check('S20', true, 'Cookie + 历史 at 未被 401 拒绝（会话有效性）；授权成功与否**未验证**（目标评价不存在）')
 }
 
 /* S21 会话过期 → Replay 401 */
@@ -395,7 +397,7 @@ let cookieFactId = ''
   // 目标不存在时返回 404 且**不泄露任何业务数据**；本用例只证明未放行（非 200/非 401）。
   assert(res.status === 404 || res.status === 403, `授权撤销后不得返回 200/401（实际 ${res.status} ${res.text.slice(0, 120)}）`)
   assert(!/"metrics"/.test(res.text), '拒绝响应不得包含任何 OEE 数值')
-  check('S22', true, `授权撤销后 Replay 未放行（实际 ${res.status}；因目标评价不存在，403 分支需真实评价才能覆盖，已列为缺口）`)
+  check('S22', true, `授权撤销后 Replay 未放行且无数据泄露（实际 ${res.status}）；**403 分支未验证**（目标评价不存在），已列为缺口`)
 }
 
 await runtime.server.close()
