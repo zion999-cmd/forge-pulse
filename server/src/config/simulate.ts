@@ -134,7 +134,7 @@ export class ConfigSimulationService {
       ? [...input.version.equipmentIds]
       : plant.equipment.map((entry) => entry.equipmentId)
     for (const equipmentId of equipmentIds) {
-      const decision = await this.identity.authorize(db, { actor: auth.actor, action: 'fact.read', equipmentId, at: input.at })
+      const decision = await this.identity.authorize(db, { actor: auth.actor, action: 'fact.read', equipmentId, at: ((input as { actor?: AuthenticatedActor }).actor?.authenticatedAt ?? input.at) })
       if (!decision.ok) return failure('CONFIG_SCOPE_INSUFFICIENT', `主体 ${auth.actor.subject} 无权仿真设备 ${equipmentId}`)
     }
     const evaluationAt = input.evaluationAt ?? input.toMs

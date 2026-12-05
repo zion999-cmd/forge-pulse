@@ -226,7 +226,7 @@ export class ConfigReleaseService {
 
     const equipmentIds = equipmentIdsOf(version.payload)
     for (const equipmentId of equipmentIds) {
-      const decision = await this.identity.authorize(db, { actor, action: 'policy.publish', equipmentId, at: input.at })
+      const decision = await this.identity.authorize(db, { actor, action: 'policy.publish', equipmentId, at: ((input as { actor?: AuthenticatedActor }).actor?.authenticatedAt ?? input.at) })
       if (!decision.ok) {
         return {
           ...fail('CONFIG_SCOPE_INSUFFICIENT', `主体 ${actor.subject} 无权审批设备 ${equipmentId} 的配置`),
@@ -361,7 +361,7 @@ export class ConfigReleaseService {
 
     const equipmentIds = equipmentIdsOf(existing.payload)
     for (const equipmentId of equipmentIds) {
-      const decision = await this.identity.authorize(db, { actor, action: 'policy.publish', equipmentId, at: input.at })
+      const decision = await this.identity.authorize(db, { actor, action: 'policy.publish', equipmentId, at: ((input as { actor?: AuthenticatedActor }).actor?.authenticatedAt ?? input.at) })
       if (!decision.ok) {
         return {
           ...fail('CONFIG_SCOPE_INSUFFICIENT', `主体 ${actor.subject} 无权发布设备 ${equipmentId} 的配置`),
@@ -957,7 +957,7 @@ export class ConfigReleaseService {
     }
     const equipmentIds = equipmentIdsOf(source.payload)
     for (const equipmentId of equipmentIds) {
-      const decision = await this.identity.authorize(db, { actor, action: 'policy.publish', equipmentId, at: input.at })
+      const decision = await this.identity.authorize(db, { actor, action: 'policy.publish', equipmentId, at: ((input as { actor?: AuthenticatedActor }).actor?.authenticatedAt ?? input.at) })
       if (!decision.ok) {
         return {
           ...fail('CONFIG_SCOPE_INSUFFICIENT', `主体 ${actor.subject} 无权在设备 ${equipmentId} 上回滚配置`),

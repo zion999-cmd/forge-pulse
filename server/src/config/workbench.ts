@@ -316,7 +316,7 @@ export class ConfigWorkbenchService {
       return fail('CONFIG_INVALID', [{ severity: 'error', code: 'CONFIG_INVALID', message: '配置必须至少包含一台设备' }])
     }
     for (const equipmentId of equipmentIds) {
-      const decision = await this.identity.authorize(db, { actor, action: 'policy.publish', equipmentId, at: input.at })
+      const decision = await this.identity.authorize(db, { actor, action: 'policy.publish', equipmentId, at: ((input as { actor?: AuthenticatedActor }).actor?.authenticatedAt ?? input.at) })
       if (!decision.ok) {
         return fail('CONFIG_SCOPE_INSUFFICIENT', [
           { severity: 'error', code: 'CONFIG_SCOPE_INSUFFICIENT', message: `主体 ${actor.subject} 无权在设备 ${equipmentId} 上写入配置草稿`, path: 'config.equipment' },
@@ -447,7 +447,7 @@ export class ConfigWorkbenchService {
       if (payload === null) continue
       // 读取权限：需要配置涉及的每一台设备的 `fact.read`
       for (const entry of payload.equipment ?? []) {
-        const decision = await this.identity.authorize(db, { actor: auth.actor, action: 'fact.read', equipmentId: entry.equipmentId, at: input.at })
+        const decision = await this.identity.authorize(db, { actor: auth.actor, action: 'fact.read', equipmentId: entry.equipmentId, at: ((input as { actor?: AuthenticatedActor }).actor?.authenticatedAt ?? input.at) })
         if (!decision.ok) {
           return { ok: false, code: 'CONFIG_SCOPE_INSUFFICIENT', issues: decision.issues.map(toIssue), versions: [] }
         }
@@ -495,7 +495,7 @@ export class ConfigWorkbenchService {
       return { ok: false, code: 'CONFIG_INVALID', issues: [{ severity: 'error', code: 'CONFIG_INVALID', message: '版本载荷不可解析' }], version: null }
     }
     for (const entry of payload.equipment ?? []) {
-      const decision = await this.identity.authorize(db, { actor: auth.actor, action: 'fact.read', equipmentId: entry.equipmentId, at: input.at })
+      const decision = await this.identity.authorize(db, { actor: auth.actor, action: 'fact.read', equipmentId: entry.equipmentId, at: ((input as { actor?: AuthenticatedActor }).actor?.authenticatedAt ?? input.at) })
       if (!decision.ok) return { ok: false, code: 'CONFIG_SCOPE_INSUFFICIENT', issues: decision.issues.map(toIssue), version: null }
     }
     const digest = await this.digestOf(db, payload)
