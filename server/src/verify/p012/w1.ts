@@ -27,6 +27,7 @@ import { ConfigReleaseService } from '../../config/release'
 import { ConfigWorkbenchService } from '../../config/workbench'
 import { ConfigRuntimeController, type RuntimeHost } from '../../config/runtime'
 import { pressTwoSignals } from '../../../../src/models/process/fixtures'
+import { adaptProcessFixture } from './fixtures'
 
 const ROOT = resolve(import.meta.dirname, '../../../..')
 const SHOTS = resolve(ROOT, 'docs/product/screenshots')
@@ -503,14 +504,12 @@ try {
     // 该样例 profile 的周期声明为 countingPolicy='none'（P009 据此**正确地**给出 count_candidate=null）。
     // 本用例要验证"正式产量"链路，因此显式声明为可计数周期（candidate + quantityPerCycle=1）——
     // 这是**配置/Profile 声明**的选择，不是修改 P009 判定规则。
-    const fixture = {
-      profile: {
-        ...rawFixture.profile,
-        cycles: rawFixture.profile.cycles.map((cycle) => ({ ...cycle, countingPolicy: 'candidate' as const, quantityPerCycle: 1 })),
-      },
-      roleBindings: rawFixture.roleBindings.map((b) => ({ ...b, equipmentId: 'press01' })),
-      signalCapabilities: rawFixture.signalCapabilities.map((c) => ({ ...c, equipmentId: 'press01' })),
-    }
+    // 夹具适配统一走 fixtures.ts（设备 ID 替换 + 可计数周期声明），语义与原内联实现一致
+    const fixture = adaptProcessFixture(rawFixture, {
+      equipmentId: 'press01',
+      countingPolicy: 'candidate',
+      quantityPerCycle: 1,
+    })
     const dbBase = await openDatabase(dbPath, { migrate: false })
     const baseRow = await dbBase.get<{ config_version_id: string }>("SELECT config_version_id FROM config_version WHERE status = 'active' ORDER BY activated_at_ms DESC LIMIT 1")
     await dbBase.close()
