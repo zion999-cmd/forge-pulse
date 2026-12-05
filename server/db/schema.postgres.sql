@@ -1105,3 +1105,30 @@ CREATE TABLE IF NOT EXISTS business_cycle_candidate_claim (
 );
 CREATE INDEX IF NOT EXISTS idx_business_cycle_candidate_claim_derived ON business_cycle_candidate_claim (derived_key);
 CREATE INDEX IF NOT EXISTS idx_business_cycle_candidate_claim_fact ON business_cycle_candidate_claim (fact_id);
+
+-- P012 / W2-2：平台账号密码凭据（scrypt + 每用户唯一盐；禁止明文/普通 SHA-256）
+CREATE TABLE IF NOT EXISTS business_password_credential (
+  subject TEXT PRIMARY KEY,
+  algorithm TEXT NOT NULL,
+  params_json TEXT NOT NULL,
+  salt TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  created_at_ms BIGINT NOT NULL,
+  updated_at_ms BIGINT NOT NULL,
+  CONSTRAINT business_password_credential_algo CHECK (algorithm IN ('scrypt'))
+);
+
+-- P012 / W2-2：服务端会话（只存 session token 的 SHA-256 摘要；过期/撤销即失效）
+CREATE TABLE IF NOT EXISTS business_session (
+  session_id TEXT PRIMARY KEY,
+  subject TEXT NOT NULL,
+  token_digest TEXT NOT NULL UNIQUE,
+  issued_at_ms BIGINT NOT NULL,
+  expires_at_ms BIGINT NOT NULL,
+  revoked_at_ms BIGINT,
+  last_seen_at_ms BIGINT,
+  user_agent_hash TEXT,
+  client_ip_hash TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_business_session_subject ON business_session (subject);
+CREATE INDEX IF NOT EXISTS idx_business_session_expires ON business_session (expires_at_ms);

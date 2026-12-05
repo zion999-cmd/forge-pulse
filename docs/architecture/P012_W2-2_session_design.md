@@ -1,6 +1,7 @@
 # P012 / W2-2 · 平台账号与服务端会话 Cookie —— As-Is 核查与最小实施方案
 
-> **状态：核查与设计完成，代码实现与浏览器验证尚未开始。**
+> **状态：第 1 步（迁移 019：两张表）已实施并通过 SQLite/PG 迁移回归；
+> 会话服务、auth API、Cookie/CSRF、前端登录与 Chromium 验证**尚未实施**。**
 > 本文只记录**事实**（现有代码）与**待实施的最小增量**，不代表功能已交付。
 > 会话/密码属于安全敏感面，未附完整验证前不得合并为"已实现"。
 
@@ -116,3 +117,17 @@ setSessionResolver(fn: (db, token, at) => Promise<{ subject: string; sessionId: 
 - 因此**不得**把 W2-2 记为"已实现/已验收"；后续实施需按 §2.1→§2.5 顺序提交，并在同一提交内附 Chromium 证据与负例结果。
 
 > 待办负责人：Pi（下一轮实施）／审查：ChatGPT。禁止在未完成 §2.5 全部断言前宣布通过。
+
+
+## 5. 实施进度（滚动更新）
+
+| 步骤 | 内容 | 状态 | 证据 |
+| --- | --- | --- | --- |
+| 1 | 迁移 `019_platform_session`（`business_password_credential` + `business_session`，SQLite/PG 同源 DDL） | ✅ 已实施 | `verify:p010.db` 28/28、`verify:p005.1` 13/13（含迁移应用） |
+| 2 | `SessionService`（scrypt + 唯一盐、登录限流、会话签发/校验/撤销、改密、bootstrap 一次性持久化） | ⛔ 未实施 | — |
+| 3 | `IdentityRepository` 会话桥接（Bearer 与 Cookie 严格分离：显式无效 Bearer 不得回退会话） | ⛔ 未实施 | — |
+| 4 | `/api/v1/auth/{login,session,logout,password}` + Cookie（HttpOnly/Strict/Secure）、CSRF、同源优先 CORS | ⛔ 未实施 | — |
+| 5 | 前端 `/login`、Session Context、顶栏身份与退出；新工作区去手工 Token | ⛔ 未实施 | — |
+| 6 | `verify:p012.w2session`（10 类断言 + 负例）+ W1 27 / W2-1 15 回归 | ⛔ 未实施 | — |
+
+> 迁移仅**新增**两表，不影响既有鉴权路径（Bearer 语义未变）；在步骤 3 完成前，任何 Cookie 请求都不会被接受。

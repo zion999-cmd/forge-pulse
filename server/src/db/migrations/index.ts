@@ -294,6 +294,15 @@ export async function runMigrations(
         },
       },
       {
+        version: '019_platform_session',
+        name: 'P012 W2-2：平台账号密码凭据（scrypt）+ 服务端会话（仅存 token 摘要）——前向新增，不改既有表',
+        up: async (d) => {
+          for (const table of ['business_password_credential', 'business_session']) {
+            await createTableIfMissing(d, table)
+          }
+        },
+      },
+      {
         version: '018_integration_receipts',
         name: 'P011 W4：外部集成导入收据 + 对账运行摘要（幂等/重试/诊断；不建第二套事实账本）',
         up: async (d) => {
