@@ -270,8 +270,10 @@ export class BusinessFactEntryService {
         const actor = auth.actor
         // ② B3 写授权（DRAFT、recordedBy=actor、confirmedBy=null、recordedBy 与 actor 一致）
         const decision = await this.identity.authorizeWrite({
+          // 已持有受控 Actor 时不再透传 Bearer（避免身份歧义；actor 已通过 brand 校验）
+          token: actor ? '' : input.token,
+          ...(actor ? { actor } : {}),
           db: exec,
-          token: input.token,
           at: input.at,
           action: 'fact.submit',
           equipmentId: input.fact.equipmentId,
@@ -474,8 +476,10 @@ export class BusinessFactEntryService {
         if (!auth.actor) return { rejected: true as const, code: 'FACT_ENTRY_AUTH_FAILED' as const, issues: auth.issues.map(toIssue) }
         const actor = auth.actor
         const decision = await this.identity.authorizeWrite({
+          // 已持有受控 Actor 时不再透传 Bearer（避免身份歧义；actor 已通过 brand 校验）
+          token: actor ? '' : input.token,
+          ...(actor ? { actor } : {}),
           db: exec,
-          token: input.token,
           at: input.at,
           action: 'fact.revise',
           equipmentId: current.equipmentId,
@@ -589,8 +593,10 @@ export class BusinessFactEntryService {
         const actor = auth.actor
         // B3：确认/拒绝以库内真值为准（链尾 DRAFT、设备一致、recordedBy≠actor）
         const decision = await this.identity.authorizeWrite({
+          // 已持有受控 Actor 时不再透传 Bearer（避免身份歧义；actor 已通过 brand 校验）
+          token: actor ? '' : input.token,
+          ...(actor ? { actor } : {}),
           db: exec,
-          token: input.token,
           at: input.at,
           action: input.decision === 'CONFIRMED' ? 'fact.confirm' : 'fact.reject',
           equipmentId: current.equipmentId,

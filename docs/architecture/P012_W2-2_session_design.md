@@ -257,3 +257,41 @@ Cookie：`HttpOnly; SameSite=Strict; Path=<config>; Max-Age=<ttl>[; Secure]`。
 3. 前端 `/login`、Session Context、顶栏身份、`401 → 登录` 引导与退出；
 4. 浏览器端到端（登录 → 七工作区 → 周期确认 → 产量 → OEE → Replay → 退出）与截图；
 5. 限流仍为进程内计数；`Secure` 在测试环境由配置显式关闭（生产强制为 true）。
+
+
+## 10. 第 5 步：Cookie 写入授权闭环（基线 `e7f1a6b`）
+
+### 10.1 契约修复：受控 Actor 进入 `authorizeWrite()`
+
+**缺陷**：Cookie 认证得到 actor 后，`FactEntryService.submit/revise/decide` 仍以空 Bearer token 调 `authorizeWrite()` 二次认证 → Cookie 写入必然失败。
+
+**修复**（不取消二次鉴权、不信任客户端 `subject`）：
+
+| 变更 | 语义 |
+| --- | --- |
+| `authorizeWrite({ actor? })` | 提供 `actor` 时**必须**通过 `actorSnapshotOf()`（brand + WeakSet + 快照一致性）校验；未通过 → `AUTH_UNAUTHENTICATED` 拒绝，**不回退 token** |
+| `actor` 与 `token` 同时存在 | 直接拒绝（`AUTH_FORBIDDEN`「不得同时使用 Bearer 与已认证 Actor」），避免身份歧义 |
+| 未提供 `actor` | 完全保留原 Bearer 认证路径（`authenticate(token)`） |
+| `factEntry` | 持有受控 actor 时 `token` 置空（不透传），`authorizeWrite` 只走 actor 路径；设备归属、权限矩阵、职责分离、事务边界、审计全部不变 |
+| HTTP 层 | Cookie 写请求 CSRF/Origin **先于请求体解析**；认证 `at` 与业务 `at` 对齐（P010 要求 `actor.authenticatedAt === at`） |
+
+### 10.2 真实 `createApiServer()` + 真实 DB 验证（`verify:p012.w2server` **14/14**）
+
+| 用例 | 断言 |
+| --- | --- |
+| S1 | Cookie 业务查询 **严格 200**（不再是 `!=401`），响应单份 JSON 无二次写入；无效 Bearer 401；双凭据 401 |
+| S7 | Cookie 提交 → **201**；`business_fact` 行 `status=DRAFT / recorded_by=acct:srv / equipment_id=press01`；`config_audit.actor` 含 `acct:srv` |
+| S8 | 同主体（即使另授 confirmer）自确认 → **403 职责分离**；DB 链头仍 DRAFT、`confirmed_by` 为空 |
+| S9 | 独立 confirmer 确认 → **200**；DB 新 revision `CONFIRMED`、`confirmed_by=acct:conf`（服务端决定，非客户端声称） |
+| S10 | reader 写入 403；跨设备写入 403 且 DB 无 `welder01` 事实 |
+| S11 | 篡改 Cookie / 过期会话 / 撤销后写入均 **401**；DB 仅保留 S7 的 1 条事实 |
+| S12 | 缺 CSRF 403、恶意 Origin 403、Bearer+Cookie 401；DB 计数不变 |
+| S13 | Bearer 提交 201 → 修订 201 → 确认 200（行为不变） |
+| S14 | 伪造 Actor（非本模块签发）→ 拒绝，且不回退 Bearer |
+
+回归：`verify:p012.w1` **27/27**、`verify:p010.b3` 29/29、`verify:p012.w2http` 10/10、`verify:p012.w2session` 16/16；lint / tsc / typecheck:server / build 通过。
+
+### 10.3 仍未完成
+
+周期确认（`cycle.confirm`）与正式产量的 Cookie 链路、OEE 评价/历史/ORIGINAL Replay 的 Cookie 接入、配置治理 Cookie 接入、
+前端 `/login` 与 Session Context、Chromium 端到端；限流仍为进程内计数。

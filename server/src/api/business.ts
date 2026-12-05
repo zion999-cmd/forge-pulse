@@ -14,7 +14,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { SqlDatabase } from '../db/database'
 import type { BusinessAction } from './../business/identity'
 import { IdentityRepository, type AuthenticatedActor } from '../business/identity'
-import { checkOriginAndCsrf, resolveCredential, type AuthHttpDeps } from '../auth/http'
+import { checkOriginAndCsrf, resolveCredential, sessionTokenFromRequest, type AuthHttpDeps } from '../auth/http'
 import { SessionService } from '../auth/session'
 import { verifyProcessDerivedRevision } from '../process/derivedIntegrity'
 import {
@@ -858,25 +858,36 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
 
   // ---------------- W7-R01：受控业务事实录入（提交 / 修订 / 确认 / 拒绝 / 查询） ----------------
   if (path === `${PREFIX}/facts` && req.method === 'POST') {
-    const credential = await resolveBusinessCredential(handlers, req, handlers.now())
+    // Cookie 写请求：CSRF/Origin 必须先于任何请求体解析/校验（401/403 优先，且不消费业务逻辑）
+    if (sessionTokenFromRequest(req) !== null && handlers.auth) {
+      const guard = checkOriginAndCsrf(req, handlers.auth.config)
+      if (!guard.ok) {
+        sendError(res, guard.status, 'forbidden', guard.message, { businessCode: guard.code })
+        return true
+      }
+    }
+    const parsedEarly = await readJson(req)
+    if (!parsedEarly.ok) {
+      sendError(res, 400, 'invalid_argument', parsedEarly.reason)
+      return true
+    }
+    const shapeEarly = validateFactSubmitPayload((parsedEarly.body ?? {}) as Record<string, unknown>)
+    if (!shapeEarly.ok) {
+      sendError(res, 400, 'invalid_argument', shapeEarly.reason)
+      return true
+    }
+    // P010 要求 actor.authenticatedAt 与判定时刻一致：认证必须使用**与业务操作相同的 at**
+    const atEarly = shapeEarly.value.at === null ? handlers.now() : shapeEarly.value.at
+    const credential = await resolveBusinessCredential(handlers, req, atEarly)
     if (!credential.ok) {
       sendError(res, credential.status, 'unauthenticated', credential.issues[0]?.message ?? '业务录入必须经真实用户授权', {
         businessCode: credential.issues[0]?.code,
       })
       return true
     }
-    const body = await readJson(req)
-    if (!body.ok) {
-      sendError(res, 400, 'invalid_argument', body.reason)
-      return true
-    }
-    const shape = validateFactSubmitPayload((body.body ?? {}) as Record<string, unknown>)
-    if (!shape.ok) {
-      sendError(res, 400, 'invalid_argument', shape.reason)
-      return true
-    }
-    const at = shape.value.at === null ? handlers.now() : shape.value.at
-    const result = await handlers.factEntry.submit(handlers.db, { token: bearerToken(req) ?? '', ...(credential.actor ? { actor: credential.actor } : {}), at, fact: shape.value.fact })
+    const shape = shapeEarly
+    const at = atEarly
+    const result = await handlers.factEntry.submit(handlers.db, { token: bearerToken(req) ?? '', ...(credential.kind === 'session' && credential.actor ? { actor: credential.actor } : {}), at, fact: shape.value.fact })
     return finishFactEntry(res, result, result.idempotentReplay ? 200 : 201)
   }
 
@@ -885,7 +896,16 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       sendError(res, 405, 'invalid_argument', '事实操作仅支持 POST')
       return true
     }
-    const credential = await resolveBusinessCredential(handlers, req, handlers.now())
+    // 先解析请求体取得业务 at：P010 要求 actor.authenticatedAt 与之保持一致
+    const earlyBody = await readJson(req)
+    if (!earlyBody.ok) {
+      sendError(res, 400, 'invalid_argument', earlyBody.reason)
+      return true
+    }
+    const rawEarly = (earlyBody.body ?? {}) as Record<string, unknown>
+    const atEarlyRaw = Number(rawEarly.at)
+    const atForAuth = Number.isFinite(atEarlyRaw) && atEarlyRaw > 0 ? atEarlyRaw : handlers.now()
+    const credential = await resolveBusinessCredential(handlers, req, atForAuth)
     if (!credential.ok) {
       sendError(res, credential.status, 'unauthenticated', credential.issues[0]?.message ?? '事实操作必须经真实用户授权', {
         businessCode: credential.issues[0]?.code,
@@ -899,11 +919,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       sendError(res, 400, 'invalid_argument', '缺少 factId')
       return true
     }
-    const body = await readJson(req)
-    if (!body.ok) {
-      sendError(res, 400, 'invalid_argument', body.reason)
-      return true
-    }
+    const body = earlyBody
     const raw = (body.body ?? {}) as Record<string, unknown>
     const at = raw.at === undefined ? handlers.now() : Number(raw.at)
     if (!Number.isFinite(at)) {
@@ -922,7 +938,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       }
       const result = await handlers.factEntry.revise(handlers.db, {
         token: bearerToken(req) ?? '',
-        ...(credential.actor ? { actor: credential.actor } : {}),
+        ...(credential.kind === 'session' && credential.actor ? { actor: credential.actor } : {}),
         at,
         chainFactId: factId,
         expectedRevision,
@@ -940,7 +956,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     }
     const result = await handlers.factEntry.decide(handlers.db, {
       token: bearerToken(req) ?? '',
-      ...(credential.actor ? { actor: credential.actor } : {}),
+      ...(credential.kind === 'session' && credential.actor ? { actor: credential.actor } : {}),
       at,
       chainFactId: factId,
       reason: raw.reason,
@@ -979,7 +995,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       window: window.value,
       at: at.value,
       token: bearerToken(req) ?? '',
-      ...(listCredential.ok && listCredential.actor ? { actor: listCredential.actor } : {}),
+      ...(listCredential.ok && listCredential.kind === 'session' ? { actor: listCredential.actor } : {}),
       ...(kinds === undefined ? {} : { kinds: kinds as never }),
     })
     if (!result.ok) {

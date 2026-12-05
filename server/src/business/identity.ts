@@ -784,7 +784,13 @@ export class IdentityRepository {
    */
   async authorizeWrite(input: {
     db: SqlDatabase
+    /** Bearer 路径（未提供 actor 时生效；保留原语义） */
     token: string
+    /**
+     * P012/W2-2：HTTP 层已认证的**可信 Actor**（Cookie 会话 → `authenticateSessionSubject()` 签发）。
+     * 只有通过 `actorSnapshotOf()` 校验的真实签发对象可用；伪造/篡改 → 直接拒绝，**不回退 token**。
+     */
+    actor?: AuthenticatedActor
     at: number
     action: Extract<BusinessAction, 'fact.submit' | 'fact.revise' | 'fact.confirm' | 'fact.reject' | 'policy.publish' | 'metric.persist' | 'cycle.confirm'>
     /** 提交/修订的目标设备；confirm/reject 时仅用于与库内真值核对 */
@@ -801,9 +807,33 @@ export class IdentityRepository {
     inTransaction?: boolean
   }): Promise<AuthzDecision> {
     const run = async (db: SqlDatabase): Promise<AuthzDecision> => {
-      const auth = await this.authenticate(db, { token: input.token, at: input.at, runtime: input.runtime })
-      if (!auth.actor) return { ok: false, actor: null, via: null, issues: auth.issues }
-      const actor = auth.actor
+      let actor: AuthenticatedActor
+      if (input.actor !== undefined) {
+        // 受控 Actor 路径：必须是通过本模块签发的真实对象（brand + 快照一致性）
+        const snapshot = actorSnapshotOf(input.actor)
+        if (!snapshot) {
+          return {
+            ok: false,
+            actor: null,
+            via: null,
+            issues: [{ code: 'AUTH_UNAUTHENTICATED', path: 'actor', message: '不可信的认证主体（未由本模块签发或被篡改），拒绝写入' }],
+          }
+        }
+        // Actor 与 Bearer 同时提供时，不得形成身份歧义：必须完全一致
+        if (typeof input.token === 'string' && input.token.length > 0) {
+          return {
+            ok: false,
+            actor: null,
+            via: null,
+            issues: [{ code: 'AUTH_FORBIDDEN', path: 'actor', message: '不得同时使用 Bearer 与已认证 Actor' }],
+          }
+        }
+        actor = input.actor
+      } else {
+        const auth = await this.authenticate(db, { token: input.token, at: input.at, runtime: input.runtime })
+        if (!auth.actor) return { ok: false, actor: null, via: null, issues: auth.issues }
+        actor = auth.actor
+      }
 
       // ---------- confirm / reject：目标以数据库真值为准（F03/F04） ----------
       if (input.action === 'fact.confirm' || input.action === 'fact.reject') {

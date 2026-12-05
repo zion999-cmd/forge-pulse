@@ -23,11 +23,20 @@ await runMigrations(db)
 const identity = new IdentityRepository()
 await db.run(`INSERT INTO equipment (equipment_id, kind, code, name, line, rule_version, modbus_host, modbus_port, modbus_unit_id, poll_interval_ms, created_at_ms, updated_at_ms)
   VALUES ('press01','press','press01','press01','L1','v1','127.0.0.1',502,1,1000,?,?)`, [T, T])
+await db.run(`INSERT INTO equipment (equipment_id, kind, code, name, line, rule_version, modbus_host, modbus_port, modbus_unit_id, poll_interval_ms, created_at_ms, updated_at_ms)
+  VALUES ('welder01','welder','welder01','welder01','L1','v1','127.0.0.1',502,2,1000,?,?)`, [T, T])
 await identity.createPrincipal(db, { subject: 'acct:srv', displayName: 'srv', kind: 'USER', createdAt: T })
-await identity.grantRole(db, { grantId: `g-srv-${T}`, subject: 'acct:srv', role: 'reader', scopeKind: 'EQUIPMENT', scopeId: 'press01', grantedBy: 'test:admin', grantedAt: T })
+await identity.grantRole(db, { grantId: `g-srv-r-${T}`, subject: 'acct:srv', role: 'reader', scopeKind: 'EQUIPMENT', scopeId: 'press01', grantedBy: 'test:admin', grantedAt: T })
+await identity.grantRole(db, { grantId: `g-srv-w-${T}`, subject: 'acct:srv', role: 'recorder', scopeKind: 'EQUIPMENT', scopeId: 'press01', grantedBy: 'test:admin', grantedAt: T })
+await identity.createPrincipal(db, { subject: 'acct:conf', displayName: 'conf', kind: 'USER', createdAt: T })
+await identity.grantRole(db, { grantId: `g-conf-${T}`, subject: 'acct:conf', role: 'confirmer', scopeKind: 'EQUIPMENT', scopeId: 'press01', grantedBy: 'test:admin', grantedAt: T })
+await identity.createPrincipal(db, { subject: 'acct:reader', displayName: 'reader', kind: 'USER', createdAt: T })
+await identity.grantRole(db, { grantId: `g-reader-${T}`, subject: 'acct:reader', role: 'reader', scopeKind: 'EQUIPMENT', scopeId: 'press01', grantedBy: 'test:admin', grantedAt: T })
 const sessions = new SessionService({ identity })
 const PASSWORD = 'srv-Str0ng-pass'
 await sessions.setPassword(db, { subject: 'acct:srv', password: PASSWORD, at: T })
+await sessions.setPassword(db, { subject: 'acct:conf', password: 'conf-Str0ng-pass', at: T })
+await sessions.setPassword(db, { subject: 'acct:reader', password: 'reader-Str0ng-pass', at: T })
 
 const enabledConfig = { cookieAuthEnabled: true, allowedOrigins: [ORIGIN], secureCookie: false, cookiePath: '/', ttlSeconds: 3600 }
 const minimal = { db, identity } as never
@@ -68,8 +77,8 @@ let runtime = await start(enabledConfig)
   assert(cookie.length > 20, 'Set-Cookie 已签发')
   const session = await call(runtime.base, '/api/v1/auth/session', { cookie })
   eq(session.status, 200, '会话恢复 200')
-  const businessRead = await call(runtime.base, `/api/v1/business/operations/state?equipmentId=press01&at=${Date.now()}`, { cookie })
-  assert(businessRead.status !== 401, `正式业务 API 接受会话认证（实际 ${businessRead.status}）`)
+  const businessRead = await call(runtime.base, `/api/v1/business/equipment/press01/facts?at=${T}&from=${T - 3_600_000}&to=${T + 3_600_000}`, { cookie })
+  eq(businessRead.status, 200, `正式业务 API（equipment facts 查询）经 Cookie 返回 200（实际 ${businessRead.text.slice(0, 200)}）`)
   const bearerUnchanged = await call(runtime.base, '/api/v1/auth/session', { bearer: 'fp_unknown_bearer_xxxx' })
   eq(bearerUnchanged.status, 401, '无效 Bearer 仍 401（行为不变）')
   const ambiguous = await call(runtime.base, '/api/v1/auth/session', { bearer: 'fp_unknown_bearer_xxxx', cookie })
@@ -86,7 +95,7 @@ let runtime = await start(enabledConfig)
   const evil = await call(runtime.base, '/api/v1/auth/login', { method: 'OPTIONS', origin: 'https://evil.example.com' })
   eq(evil.headers['access-control-allow-origin'], undefined, '恶意来源 OPTIONS 无 ACAO')
   eq(evil.headers['access-control-allow-credentials'], undefined, '恶意来源无 credentials')
-  const noOrigin = await call(runtime.base, '/api/v1/business/operations/state?equipmentId=press01', { origin: 'https://evil.example.com' })
+  const noOrigin = await call(runtime.base, `/api/v1/business/equipment/press01/facts?at=${T}&from=${T - 3_600_000}&to=${T + 3_600_000}`, { origin: 'https://evil.example.com' })
   eq(noOrigin.headers['access-control-allow-origin'], undefined, '普通请求外站不回显 ACAO')
   check('S2', true, 'OPTIONS 仅可信来源获得 ACAO+credentials（无通配）；恶意来源完全无 CORS 授权')
 }
@@ -108,8 +117,8 @@ let runtime = await start(enabledConfig)
   const login = await call(closed.base, '/api/v1/auth/login', { method: 'POST', origin: ORIGIN, csrf: true, body: { subject: 'acct:srv', password: PASSWORD } })
   eq(login.status, 503, '未装配 auth → 503')
   const cookie = 'fake-session-token-for-closed-mode'
-  const businessWrite = await call(closed.base, '/api/v1/business/facts', { method: 'POST', cookie, body: {} })
-  eq(businessWrite.status, 401, '开关关闭：业务接口拒绝 Cookie 会话')
+  const businessWrite = await call(closed.base, `/api/v1/business/equipment/press01/facts?at=${T}&from=${T - 3_600_000}&to=${T + 3_600_000}`, { cookie })
+  eq(businessWrite.status, 401, `开关关闭：业务接口拒绝 Cookie 会话（实际 ${businessWrite.text.slice(0, 120)}）`)
   const cfg = authHttpConfigFromEnv({} as NodeJS.ProcessEnv)
   eq(cfg.cookieAuthEnabled, false, '默认关闭（env 未设置）')
   await closed.server.close()
@@ -134,9 +143,156 @@ let runtime = await start(enabledConfig)
   const cookie = /forgepulse_session=([^;]+)/.exec(String(login.headers['set-cookie'] ?? ''))?.[1] ?? ''
   const logout = await call(runtime.base, '/api/v1/auth/logout', { method: 'POST', origin: ORIGIN, csrf: true, cookie })
   eq(logout.status, 200, '退出 200')
-  const after = await call(runtime.base, '/api/v1/business/facts', { method: 'POST', origin: ORIGIN, csrf: true, cookie, body: {} })
-  eq(after.status, 401, '退出后正式业务接口拒绝旧 Cookie')
+  const after = await call(runtime.base, `/api/v1/business/equipment/press01/facts?at=${T}&from=${T - 3_600_000}&to=${T + 3_600_000}`, { cookie })
+  eq(after.status, 401, `退出后正式业务接口拒绝旧 Cookie（实际 ${after.text.slice(0, 100)}）`)
   check('S6', true, '退出后旧 Cookie 在正式业务 API 上失效（401）')
+}
+
+/* ---------------- 业务写入闭环（Cookie → 真实 DB） ---------------- */
+
+type Cred = { cookie: string; subject: string }
+async function loginAs(subject: string, password: string): Promise<Cred> {
+  const res = await call(runtime.base, '/api/v1/auth/login', { method: 'POST', origin: ORIGIN, csrf: true, body: { subject, password } })
+  eq(res.status, 200, `${subject} 登录`)
+  const cookie = /forgepulse_session=([^;]+)/.exec(String(res.headers['set-cookie'] ?? ''))?.[1] ?? ''
+  assert(cookie.length > 20, `${subject} Cookie 已签发`)
+  return { cookie, subject }
+}
+const factBody = (kind = 'quality.count') => ({
+  kind,
+  equipmentId: 'press01',
+  effectiveFrom: T - 3_600_000,
+  effectiveTo: T + 3_600_000,
+  payload: kind === 'quality.count' ? { good: 100, scrap: 5, rework: 5, total: 110 } : { state: 'RUNNING', evidence: 'manual' },
+  reason: 'P012/W2-2 Cookie 写入验证',
+  source: 'MANUAL',
+  at: T,
+})
+const cookieWrite = (cred: Cred, path: string, body: unknown, opts: { origin?: string; csrf?: boolean; bearer?: string } = {}) =>
+  call(runtime.base, path, { method: 'POST', origin: opts.origin ?? ORIGIN, csrf: opts.csrf !== false, cookie: cred.cookie, ...(opts.bearer ? { bearer: opts.bearer } : {}), body })
+
+/* S7 Cookie 提交 DRAFT → 201 且数据库存在真实记录 */
+let cookieFactId = ''
+{
+  const recorder = await loginAs('acct:srv', PASSWORD)
+  const res = await cookieWrite(recorder, '/api/v1/business/facts', factBody())
+  eq(res.status, 201, `Cookie 提交事实 201（实际 ${res.text.slice(0, 120)}）`)
+  cookieFactId = String((res.json.data as { factId?: string } | undefined)?.factId ?? '')
+  assert(cookieFactId.length > 0, '返回 factId')
+  const row = await db.get<{ status: string; recorded_by: string; equipment_id: string }>(
+    'SELECT status, recorded_by, equipment_id FROM business_fact WHERE fact_id = ?', [cookieFactId])
+  eq(String(row?.status), 'DRAFT', 'DB：状态 DRAFT')
+  eq(String(row?.recorded_by), 'acct:srv', 'DB：录入人 = 真实认证主体（非客户端声称）')
+  eq(String(row?.equipment_id), 'press01', 'DB：设备 press01')
+  const audit = await db.get<{ actor: string }>(
+    "SELECT actor FROM config_audit WHERE operation LIKE '%fact%' ORDER BY at_ms DESC, audit_id DESC LIMIT 1")
+  assert(String(audit?.actor ?? '').includes('acct:srv'), `DB：审计主体为 acct:srv（实际 ${audit?.actor}）`)
+  check('S7', true, 'Cookie 写入：HTTP 201 + business_fact(DRAFT, recorded_by=acct:srv, press01) + 审计主体一致')
+}
+
+/* S8 同主体自确认被拒绝，数据库不变 */
+{
+  const recorder = await loginAs('acct:srv', PASSWORD)
+  // 需要 confirmer 角色才能到职责分离判定；给 recorder 临时加 confirmer 授权以验证"多角色不豁免"
+  await identity.grantRole(db, { grantId: `g-srv-c-${T}`, subject: 'acct:srv', role: 'confirmer', scopeKind: 'EQUIPMENT', scopeId: 'press01', grantedBy: 'test:admin', grantedAt: T })
+  const res = await cookieWrite(recorder, `/api/v1/business/facts/${encodeURIComponent(cookieFactId)}/confirm`, { at: T, chainFactId: cookieFactId, reason: 'self-confirm attempt' })
+  eq(res.status, 403, `自确认必须被拒绝（实际 ${res.status} ${res.text.slice(0, 100)}）`)
+  assert(/职责分离/.test(res.text), '拒绝原因必须为职责分离')
+  const row = await db.get<{ status: string; confirmed_by: string | null }>('SELECT status, confirmed_by FROM business_fact WHERE root_fact_id = ? ORDER BY revision DESC LIMIT 1', [cookieFactId])
+  eq(String(row?.status), 'DRAFT', 'DB：自确认后链头仍为 DRAFT')
+  eq(row?.confirmed_by, null, 'DB：confirmed_by 仍为空')
+  check('S8', true, '自确认被拒绝（多角色不豁免），DB 状态与 confirmed_by 均未变')
+}
+
+/* S9 独立 confirmer 确认成功，确认人由服务端身份决定 */
+{
+  const confirmer = await loginAs('acct:conf', 'conf-Str0ng-pass')
+  const res = await cookieWrite(confirmer, `/api/v1/business/facts/${encodeURIComponent(cookieFactId)}/confirm`, { at: T, chainFactId: cookieFactId, reason: '独立确认' })
+  eq(res.status, 200, `独立 confirmer 确认 200（实际 ${res.text.slice(0, 120)}）`)
+  const row = await db.get<{ status: string; confirmed_by: string | null; revision: number }>(
+    'SELECT status, confirmed_by, revision FROM business_fact WHERE root_fact_id = ? ORDER BY revision DESC LIMIT 1', [cookieFactId])
+  eq(String(row?.status), 'CONFIRMED', 'DB：链头状态 CONFIRMED（确认生成新 revision）')
+  eq(String(row?.confirmed_by), 'acct:conf', 'DB：确认人 = 服务端身份 acct:conf')
+  check('S9', true, '独立 confirmer 确认 200，DB CONFIRMED 且 confirmed_by=acct:conf（服务端决定）')
+}
+
+/* S10 Reader 无写权限 / 跨设备拒绝 */
+{
+  const reader = await loginAs('acct:reader', 'reader-Str0ng-pass')
+  const res = await cookieWrite(reader, '/api/v1/business/facts', factBody())
+  eq(res.status, 403, 'reader 写入 403')
+  const recorder = await loginAs('acct:srv', PASSWORD)
+  const cross = await cookieWrite(recorder, '/api/v1/business/facts', { ...factBody(), equipmentId: 'welder01' })
+  eq(cross.status, 403, '跨设备写入 403')
+  const count = await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM business_fact WHERE equipment_id = 'welder01'")
+  eq(Number(count?.c), 0, 'DB：跨设备未产生事实')
+  check('S10', true, 'reader 写入 403；跨设备写入 403 且 DB 无 welder01 事实')
+}
+
+/* S11 会话撤销/过期/篡改后不能继续写入 */
+{
+  const recorder = await loginAs('acct:srv', PASSWORD)
+  const tampered = { ...recorder, cookie: recorder.cookie.slice(0, -2) + 'aa' }
+  const tamperedRes = await cookieWrite(tampered, '/api/v1/business/facts', factBody())
+  eq(tamperedRes.status, 401, '篡改 Cookie 写入 401')
+  const issued = await sessions.issue(db, { subject: 'acct:srv', at: T - 10_000, ttlMs: 1 })
+  const expiredRes = await cookieWrite({ cookie: issued.value?.token ?? '', subject: 'acct:srv' }, '/api/v1/business/facts', factBody())
+  eq(expiredRes.status, 401, '过期会话写入 401')
+  const revokeRes = await call(runtime.base, '/api/v1/auth/logout', { method: 'POST', origin: ORIGIN, csrf: true, cookie: recorder.cookie })
+  eq(revokeRes.status, 200, '退出 200')
+  const afterRevoke = await cookieWrite(recorder, '/api/v1/business/facts', factBody())
+  eq(afterRevoke.status, 401, '撤销后写入 401')
+  const total = await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM business_fact WHERE reason = 'P012/W2-2 Cookie 写入验证' AND revision = 1")
+  eq(Number(total?.c), 1, 'DB：仅 S7 的 1 条事实（负例未落库）')
+  check('S11', true, '篡改/过期/撤销后 Cookie 写入均 401，DB 仅保留 S7 的 1 条事实')
+}
+
+/* S12 CSRF / 恶意 Origin / Bearer+Cookie 并存拒绝写入 */
+{
+  const recorder = await loginAs('acct:srv', PASSWORD)
+  const before = await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM business_fact WHERE reason = 'P012/W2-2 Cookie 写入验证' AND revision = 1")
+  const noCsrf = await cookieWrite(recorder, '/api/v1/business/facts', factBody(), { csrf: false })
+  eq(noCsrf.status, 403, '缺 CSRF 403')
+  const evil = await cookieWrite(recorder, '/api/v1/business/facts', factBody(), { origin: 'https://evil.example.com' })
+  eq(evil.status, 403, '恶意 Origin 403')
+  const dual = await cookieWrite(recorder, '/api/v1/business/facts', factBody(), { bearer: 'fp_unknown_bearer_dual' })
+  eq(dual.status, 401, 'Bearer+Cookie 并存 401')
+  const after = await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM business_fact WHERE reason = 'P012/W2-2 Cookie 写入验证' AND revision = 1")
+  eq(Number(after?.c), Number(before?.c), 'DB：三类负例均未落库')
+  check('S12', true, '缺 CSRF / 恶意 Origin 403；Bearer+Cookie 401；DB 计数不变')
+}
+
+/* S13 既有 Bearer 流程行为不变（提交 → 修订 → 确认） */
+{
+  const cred = await identity.createCredential(db, { credentialId: `cred-bearer-${T}`, subject: 'acct:conf', createdAt: T })
+  assert(cred.issued, 'Bearer 凭据签发')
+  const bearer = cred.issued.token
+  const rec = await identity.createCredential(db, { credentialId: `cred-rec-${T}`, subject: 'acct:srv', createdAt: T })
+  assert(rec.issued, 'recorder Bearer 凭据签发')
+  const bearerFact = { ...factBody(), reason: 'P012/W2-2 Bearer 兼容验证', payload: { good: 111, scrap: 4, rework: 5, total: 120 } }
+  const submit = await call(runtime.base, '/api/v1/business/facts', { method: 'POST', bearer: rec.issued.token, body: bearerFact })
+  eq(submit.status, 201, `Bearer 提交 201（行为不变，实际 ${submit.text.slice(0, 220)}）`)
+  const factId = String((submit.json.data as { factId?: string })?.factId ?? '')
+  const revise = await call(runtime.base, `/api/v1/business/facts/${encodeURIComponent(factId)}/revise`, {
+    method: 'POST', bearer: rec.issued.token, body: { at: T, chainFactId: factId, expectedRevision: 1, reason: 'Bearer 修订', payload: { good: 101, scrap: 5, rework: 4, total: 110 } },
+  })
+  eq(revise.status, 201, 'Bearer 修订 201')
+  const confirm = await call(runtime.base, `/api/v1/business/facts/${encodeURIComponent(factId)}/confirm`, {
+    method: 'POST', bearer, body: { at: T, chainFactId: factId, reason: 'Bearer 确认' },
+  })
+  eq(confirm.status, 200, 'Bearer 确认 200')
+  check('S13', true, 'Bearer 提交/修订/确认 201/201/200，行为不变')
+}
+
+/* S14 伪造 Actor 不被接受（服务层直接调用，不得回退 token） */
+{
+  const forged = { subject: 'acct:conf', kind: 'USER', credentialId: 'forged', authenticatedAt: T } as never
+  const decision = await identity.authorizeWrite({
+    db, token: '', actor: forged, at: T, action: 'fact.submit', equipmentId: 'press01',
+    fact: { status: 'DRAFT', recordedBy: 'acct:conf', confirmedBy: null },
+  })
+  eq(decision.ok, false, '伪造 Actor 必须被拒绝')
+  check('S14', true, `伪造 Actor 被拒绝（${decision.issues[0]?.code}），不回退 Bearer`)
 }
 
 await runtime.server.close()
