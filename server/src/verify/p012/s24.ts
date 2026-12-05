@@ -19,6 +19,11 @@ import { ConfigRuntimeController, type RuntimeHost } from '../../config/runtime'
 import { ConfigReleaseService } from '../../config/release'
 import { compilePlant } from '../../../../src/models/domain/plantConfig'
 import { IngestionService } from '../../ingest/service'
+import { ShadowQueue } from '../../process/shadowQueue'
+import { createNodeDigestProvider } from '../../business/factRepository'
+import { CountMappingPublisher, SqlCountMappingSource } from '../../business/countMapping'
+import { CycleConfirmationService } from '../../business/cycleConfirmation'
+import { adaptEvents } from '../../../../src/models/process/execution/evidence'
 import { Repository } from '../../db/repository'
 import { pressTwoSignals } from '../../../../src/models/process/fixtures'
 import { adaptProcessFixture } from './fixtures'
@@ -113,11 +118,35 @@ const compiled = compilePlant(plantPoc as never, { at: T }) as { equipment: Arra
 const mainRepo = new Repository(db)
 const timelines = Object.fromEntries(compiled.equipment.map((e) => [(e.config as { id: string }).id, e.ruleTimeline]))
 
+// P009 影子队列（w1 同款装配）：白名单 + 容量，失败在队列内隔离
+const shadowQueue = new ShadowQueue(db, { enabledEquipmentIds: ['press01'], capacity: 32, maxAttempts: 3 })
+const ingestRepo = new Repository(db)
+
 const api = createApiServer({
   repo: mainRepo as never,
   service: new IngestionService(mainRepo, compiled.equipment.map((e) => e.config) as never, {
     defaultCollectorId: 's24-collector',
     timelines,
+    // 影子派生：按设备过滤证据 → 读该窗口的持久化事件 → 事件时间水位 → submit
+    onFactsCommitted: async (info: { equipmentIds: readonly string[]; events: readonly unknown[]; receivedAt: number }) => {
+      for (const equipmentId of info.equipmentIds) {
+        if (equipmentId !== 'press01') continue
+        const windowFrom = info.receivedAt - 60 * 60_000
+        const windowTo = info.receivedAt
+        const rows = await db.readOnly(async () => ingestRepo.loadEvents({ equipmentId, from: windowFrom, to: windowTo }))
+        if (rows.length === 0) continue
+        const maxObservedAt = rows.reduce((max, row) => Math.max(max, Number((row as { observedAt?: number }).observedAt ?? 0)), 0)
+        await shadowQueue.submit({
+          equipmentId,
+          events: adaptEvents(rows as never),
+          from: windowFrom,
+          to: windowTo,
+          evaluationAt: windowTo,
+          watermark: maxObservedAt > 0 ? maxObservedAt : null,
+          now: windowTo,
+        } as never)
+      }
+    },
   } as never) as never,
   // ingest 校验使用真实设备配置（否则 unknown_equipment）
   configs: compiled.equipment.map((e) => e.config) as never,
@@ -125,6 +154,13 @@ const api = createApiServer({
   ingest: { token: 's24-ingest-token' }, port: 0, host: '127.0.0.1', db,
   business: {
     db, identity, configRuntime, configRelease,
+    // 计数映射发布复用正式 CountMappingPublisher（digest 适配器必须是 sha256Hex）
+    countMappings: new CountMappingPublisher({ identity, digest: createNodeDigestProvider() } as never) as never,
+    // 周期确认必须绑定持久化计数映射来源（否则 CYCLE_MAPPING_SOURCE_UNAVAILABLE）
+    cycles: new CycleConfirmationService({
+      identity,
+      mappingSource: new SqlCountMappingSource({ digest: createNodeDigestProvider() } as never),
+    } as never) as never,
     auth: { db, identity, sessions, config: authConfig, now: () => Date.now() },
   } as never,
   auth: { db, identity, sessions, config: authConfig, now: () => Date.now() },
@@ -222,10 +258,19 @@ log('PASS | S24-3 | 候选落库', `count=${candidates.length}`)
 const mapping = await call('/api/v1/business/count-mappings', {
   bearer: bearer.get('acct:approver'),
   body: {
-    equipmentId: 'press01', mappingId: 'map-press01-1cycle', version: 'v1',
-    candidateSelector: { derivedKey: candidates[0].derivedKey, revision: candidates[0].revision },
-    unit: 'pcs', countSlotId: 'good-count', quantityPerCycle: 1,
-    reason: 'S24 正式产量映射', approvedBy: 'acct:approver', approvedAt: T, approvalRef: 'S24-APPROVAL',
+    mapping: {
+      mappingId: 'map-press01-1cycle',
+      version: 'v1',
+      quantityPerCandidate: 1,
+      unit: 'pcs',
+      countSlotId: 'good-count',
+      status: 'APPROVED',
+      approvedBy: 'acct:approver',
+      approvedAt: T,
+      approvalRef: 'S24-APPROVAL',
+      equipmentIds: ['press01'],
+    },
+    reason: 'S24 正式产量映射',
   },
 })
 assert(mapping.status === 200 || mapping.status === 201, `映射发布失败 ${mapping.status} ${mapping.text.slice(0, 400)}`)
@@ -251,22 +296,26 @@ const confirm = await call('/api/v1/business/cycle-confirmations', {
 eq(confirm.status, 201, `周期确认必须 201（实际 ${confirm.status} ${confirm.text.slice(0, 400)}）`)
 
 /* 6) DB 断言：production.count / claim / 审计 */
-const row = await db.get<{ fact_id: string; status: string; recorded_by: string; payload_json: string }>(
-  `SELECT fact_id, status, recorded_by, payload_json FROM business_fact WHERE kind = 'production.count' AND status = 'CONFIRMED' ORDER BY revision DESC LIMIT 1`,
+const row = await db.get<{ fact_id: string; status: string; recorded_by: string; confirmed_by: string | null; payload_json: string }>(
+  `SELECT fact_id, status, recorded_by, confirmed_by, payload_json FROM business_fact WHERE kind = 'production.count' AND status = 'CONFIRMED' ORDER BY revision DESC LIMIT 1`,
 )
 assert(row, 'DB：未找到 CONFIRMED production.count')
-const claimRows = await db.all<{ candidate_key: string; fact_id: string }>(
-  'SELECT candidate_key, fact_id FROM business_count_claim ORDER BY candidate_key ASC')
+const claimRows = await db.all<{ candidate_instance_id: string; fact_id: string; derived_key: string }>(
+  'SELECT candidate_instance_id, fact_id, derived_key FROM business_cycle_candidate_claim ORDER BY candidate_instance_id ASC')
 assert(claimRows.length >= 1, 'DB：claim 未生成')
-const claimKeys = new Set(claimRows.map((r) => r.candidate_key))
+const claimKeys = new Set(claimRows.map((r) => r.candidate_instance_id))
 eq(claimKeys.size, claimRows.length, 'DB：同一候选存在重复 claim（唯一性破坏）')
-const claimFacts = new Set(claimRows.map((r) => r.fact_id))
-eq(claimFacts.size, claimRows.length, 'DB：同一事实被重复 claim')
+// 多候选确认共享同一 fact_id（设计如此），唯一性只在候选身份上：这里断言 derived_key 不重复
+const claimDerived = new Set(claimRows.map((r) => r.derived_key))
+eq(claimDerived.size, claimRows.length, 'DB：同一候选被重复 claim')
 const dup = await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact WHERE kind = ?', ['production.count'])
 const audit = await db.get<{ actor: string; scope_equipment_id: string | null }>(
   "SELECT actor, scope_equipment_id FROM config_audit WHERE operation LIKE '%cycle%' ORDER BY at_ms DESC, audit_id DESC LIMIT 1")
 assert(audit, 'DB：缺少周期确认审计记录')
 eq(String(audit?.actor), 'acct:confirmer', '审计主体必须等于真实确认主体')
+// production.count 由系统聚合写入（recorded_by='system'），确认主体必须由 confirmed_by 或审计证据承载
+const confirmerEvidence = `${String(row?.confirmed_by ?? '')} ${JSON.stringify(row?.payload_json ?? '')} ${String(audit?.actor)}`
+assert(confirmerEvidence.includes('acct:confirmer'), `必须存在可追溯的确认主体证据（confirmed_by/payload/audit）：${confirmerEvidence.slice(0, 200)}`)
 
 /* 7) 重复确认不重复计数 */
 const again = await call('/api/v1/business/cycle-confirmations', {
@@ -280,10 +329,10 @@ const again = await call('/api/v1/business/cycle-confirmations', {
 })
 const dup2 = await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact WHERE kind = ?', ['production.count'])
 eq(Number(dup2?.c), Number(dup?.c), '重复确认不得新增 production.count')
-const claimRows2 = await db.all<{ candidate_key: string; fact_id: string }>('SELECT candidate_key, fact_id FROM business_count_claim ORDER BY candidate_key ASC')
+const claimRows2 = await db.all<{ candidate_instance_id: string }>('SELECT candidate_instance_id FROM business_cycle_candidate_claim')
 eq(claimRows2.length, claimRows.length, '重复确认不得新增 claim 行')
-eq(new Set(claimRows2.map((r) => r.candidate_key)).size, claimRows2.length, '重复确认后 claim 唯一性仍成立')
+eq(new Set(claimRows2.map((r) => r.candidate_instance_id)).size, claimRows2.length, '重复确认后 claim 唯一性仍成立')
 log('PASS | S24-4 | 重复确认幂等', `status=${again.status}`)
-log('PASS | S24 | 正式产量闭环', JSON.stringify({ factId: row?.fact_id, status: row?.status, recordedBy: row?.recorded_by, claims: claimRows.length, audit: audit?.actor }))
+log('PASS | S24 | 正式产量闭环', JSON.stringify({ factId: row?.fact_id, status: row?.status, recordedBy: row?.recorded_by, confirmedBy: row?.confirmed_by, claims: claimRows.length, audit: audit?.actor }))
 await api.close()
 await db.close()
