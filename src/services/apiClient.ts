@@ -39,6 +39,25 @@ export interface RequestOptions {
   signal?: AbortSignal
 }
 
+type UnauthorizedHandler = () => void
+const unauthorizedHandlers = new Set<UnauthorizedHandler>()
+let lastNotifiedAt = 0
+
+/** 订阅"业务 API 401"（会话失效）：登录/会话接口自身不触发，避免循环 */
+export function onUnauthorized(handler: UnauthorizedHandler): () => void {
+  unauthorizedHandlers.add(handler)
+  return () => unauthorizedHandlers.delete(handler)
+}
+
+function notifyUnauthorized(path: string, status: number): void {
+  if (status !== 401) return
+  if (path.startsWith('/api/v1/auth/')) return
+  const now = Date.now()
+  if (now - lastNotifiedAt < 500) return
+  lastNotifiedAt = now
+  for (const handler of unauthorizedHandlers) handler()
+}
+
 export function classifyFailure(status: number): ApiFailureKind {
   if (status === 401) return 'unauthorized'
   if (status === 403) return 'forbidden'
@@ -61,7 +80,8 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
     const response = await fetch(`${getApiBase()}${path}`, {
       method,
       headers,
-      credentials: 'include',
+      // Cookie 会话需要 include；显式 Bearer（旧集成/桌面客户端）**不得**自动携带浏览器 Cookie
+      credentials: options.token ? 'omit' : 'include',
       ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
       signal: controller.signal,
     })
@@ -74,6 +94,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
     }
     const envelope = parsed as { data?: unknown; error?: { message?: string; code?: string; details?: { businessCode?: string; codes?: string[]; reasons?: string[] } } } | null
     if (response.ok) return { ok: true, status: response.status, data: (envelope?.data ?? null) as T, error: null }
+    notifyUnauthorized(path, response.status)
     return {
       ok: false,
       status: response.status,

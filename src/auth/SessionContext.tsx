@@ -7,7 +7,7 @@
  * - 前端不缓存 Token/密码；角色与作用域**只**来自后端响应，不做推断。
  */
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
-import { apiRequest } from '../services/apiClient'
+import { apiRequest, onUnauthorized } from '../services/apiClient'
 import { startDataProvider, stopDataProvider, isMockProvider } from '../app/store'
 import { isLegacyModeExplicit } from './mode'
 
@@ -77,8 +77,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       return
     }
     setProfile(null)
-    if (res.status === 503) {
-      // 服务端未启用 Cookie 认证（默认关闭）：兼容模式由显式配置决定，不在守卫里自动放开正式模式
+    // 仅**明确**的 AUTH_COOKIE_DISABLED 才视为"服务端未启用 Cookie 认证"；普通 503 属于服务不可用
+    if (res.status === 503 && (res.error?.businessCode === 'AUTH_COOKIE_DISABLED' || /AUTH_COOKIE_DISABLED/.test(res.error?.message ?? ''))) {
       setStatus('disabled')
       setErrorMessage(res.error?.message ?? null)
       return
@@ -95,6 +95,15 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     void refresh()
   }, [refresh])
+
+  // 业务 API 401 → 统一失效（避免各页面各自处理；403 不触发，保持登录态并展示权限不足）
+  useEffect(() => {
+    return onUnauthorized(() => {
+      setStatus((prev) => (prev === 'authenticated' ? 'anonymous' : prev))
+      setProfile((prev) => (prev === null ? prev : null))
+      stopDataProvider()
+    })
+  }, [])
 
   // 受保护数据请求只在**已认证**时运行；未认证/退出/会话失效立即停止（Mock 演示模式不受影响）
   useEffect(() => {
