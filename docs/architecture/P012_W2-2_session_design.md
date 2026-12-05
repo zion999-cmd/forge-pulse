@@ -1,0 +1,118 @@
+# P012 / W2-2 · 平台账号与服务端会话 Cookie —— As-Is 核查与最小实施方案
+
+> **状态：核查与设计完成，代码实现与浏览器验证尚未开始。**
+> 本文只记录**事实**（现有代码）与**待实施的最小增量**，不代表功能已交付。
+> 会话/密码属于安全敏感面，未附完整验证前不得合并为"已实现"。
+
+## 1. As-Is 核查（依据代码，非推断）
+
+| 关注点 | 现状 | 出处 |
+| --- | --- | --- |
+| 主体 | `business_principal(subject, display_name, kind, status, created_at_ms[, disabled_at_ms])`；`status` 需 `ACTIVE` 才能使用 | `server/src/db/migrations/index.ts`（013 `P010_W5A_IDENTITY_TABLES`）、`identity.ts#findPrincipal` |
+| 凭据 | `business_credential(credential_id, subject, token_digest, token_bits, created_at_ms, revoked_at_ms, expires_at_ms)`；**只存 SHA-256 摘要**，明文仅签发时返回一次 | `identity.ts#createCredential`、`digestToken` |
+| 角色/作用域 | `business_role_grant(subject, role, scope_kind, scope_id, granted_by, granted_at_ms, revoked_at_ms)`；角色 `reader/recorder/confirmer/approver`；作用域 `EQUIPMENT/LINE`（`PLANT` 按 D-07 默认拒绝） | `identity.ts`、P010 B3 |
+| 认证入口 | `IdentityRepository.authenticate(db,{token,at})`：按 token 摘要等值查找 → 常数时间二次校验 → 吊销/过期 → 主体 `ACTIVE` → `test:*` 双闸门 → `issueActor()`；**没有任何会话/Cookie 分支** | `identity.ts:434-495` |
+| 授权入口 | `identity.authorize(db,{actor,action,equipmentId,at})`，动作集 `fact.read/submit/revise/confirm/reject`、`policy.publish`、`metric.persist`、`cycle.confirm`、`audit.backfill` | `identity.ts:38-47`、`authorize()` |
+| HTTP 认证读取 | 仅 `bearerToken(req)` 解析 `Authorization: Bearer …`（`server/src/api/business.ts:396`）；**无 Cookie 解析** | `business.ts` |
+| CORS | 业务接口响应统一补 `access-control-allow-origin: *`（`server.ts:742-744`），预检 `allow-headers: *` | `server.ts:153` |
+| 密码 | **无任何密码凭据表/哈希实现**（当前只有平台签发的高熵 Bearer Token） | 全仓检索 `password` 无业务实现 |
+| 前端凭据 | 业务面板与配置工作台各自维护 `localStorage` 键：`forgepulse.business.token`（`BusinessPanels.tsx:35`）、`forgepulse.config.token`（`ConfigWorkbench:31`）；无登录页、无会话状态 | 前端源码 |
+| 审计 | `config_audit`（含 `operation/result/detail/actor/scope_equipment_id`）+ `BusinessAuditService`；业务事实/配置/策略均有同事务审计 | `business/audit.ts`、P010 B4 |
+| 迁移约定 | 迁移表按 `version` 排序、全部**前向新增**（`createTableIfMissing` / `addColumnIfMissing`），当前最新 `018_integration_receipts` | `db/migrations/index.ts` |
+
+**结论（As-Is）**：平台身份与 RBAC 已完备，**缺少的只有"交互式密码凭据 + 服务端会话"这两层**；其余（角色、作用域、职责分离、审计）可直接复用，
+无需、也不得新建平行主体体系。
+
+## 2. 待实施的最小增量（未开始编码）
+
+### 2.1 迁移 `019_platform_session`
+
+```sql
+-- 仅前向新增；不改既有表
+business_password_credential(
+  subject TEXT PRIMARY KEY REFERENCES business_principal(subject),
+  algorithm TEXT NOT NULL,          -- 'scrypt'（唯一允许值）
+  params_json TEXT NOT NULL,        -- {N,r,p,keyLen}
+  salt TEXT NOT NULL,               -- 每用户唯一（base64，32B）
+  hash TEXT NOT NULL,               -- scrypt 派生结果（base64）
+  created_at_ms BIGINT NOT NULL, updated_at_ms BIGINT NOT NULL
+)
+business_session(
+  session_id TEXT PRIMARY KEY,
+  subject TEXT NOT NULL,
+  token_digest TEXT NOT NULL UNIQUE,  -- SHA-256(session token)，**不存明文**
+  issued_at_ms BIGINT NOT NULL,
+  expires_at_ms BIGINT NOT NULL,
+  revoked_at_ms BIGINT,
+  user_agent_hash TEXT,               -- 仅诊断用，不含原文
+  created_ip_hash TEXT                -- 仅诊断用
+)
+```
+- 会话 Token：`randomBytes(32)` → base64url；库内只存 `sha256` 摘要（沿用 `digestToken`）。
+- 密码：`crypto.scrypt(password, salt, 64, {N:16384, r:8, p:1})`（Node 标准库，无新依赖）；**禁止明文/SHA-256 直存**；
+  校验用 `timingSafeEqual`，失败返回统一 `AUTH_LOGIN_FAILED`（不泄露主体是否存在）。
+
+### 2.2 `IdentityRepository` 会话桥接（复用同一 RBAC，不新建授权）
+
+```ts
+// identity.ts：可选注入，未注入时行为与现在完全一致
+setSessionResolver(fn: (db, token, at) => Promise<{ subject: string; sessionId: string } | null>): void
+// authenticate() 内：凭据表未命中 → 尝试 sessionResolver
+// 命中后仍走既有流程（主体 ACTIVE / test:* 双闸门 / issueActor({credentialId: `session:<id>`})）
+```
+> 这样**所有既有业务服务（`factEntry`/`cycleConfirmation`/`release`/`metricEvaluation`…）无需改动**即可接受会话凭据；
+> 角色、作用域、职责分离的判定仍在 `authorize()`，不产生第二套权限。
+
+### 2.3 HTTP 接口与 Cookie
+
+| 接口 | 方法 | 说明 |
+| --- | --- | --- |
+| `/api/v1/auth/login` | POST `{subject,password}` | 成功：200 + `Set-Cookie: fp_session=…; HttpOnly; SameSite=Strict; Path=/; Max-Age=<TTL>[; Secure]`；失败：401 `AUTH_LOGIN_FAILED`（统一文案）+ 审计 `auth.login/failure` |
+| `/api/v1/auth/session` | GET | 200 `{subject, kind, roles, scopes, expiresAt}`；无会话/失效 401 |
+| `/api/v1/auth/logout` | POST | 立即 `revoked_at_ms=now` 并 `Set-Cookie` 清空；返回 204 |
+| `/api/v1/auth/password` | POST（受权主体改密） | 仅本人 + 当前密码校验；写审计 |
+
+- Cookie：`HttpOnly`、`SameSite=Strict`、`Path=/`、`Secure` 当请求经 HTTPS 或 `FORGEPULSE_COOKIE_SECURE=1`；
+  `Max-Age = FORGEPULSE_SESSION_TTL_SECONDS`（默认 8h）；服务端另存 `expires_at_ms`，过期/撤销即失效。
+- **不接受客户端声明的 `subject`/角色**：`login` 只按密码校验；业务请求只按 Cookie 摘要解析主体。
+- **CSRF**：Cookie 认证的**非幂等方法**（POST/PUT/PATCH/DELETE）必须带 `x-forgepulse-csrf: 1` 且 `Origin` 属于
+  `FORGEPULSE_ALLOWED_ORIGINS`（默认同源）；否则 403 `AUTH_CSRF_REQUIRED` / `AUTH_ORIGIN_REJECTED`。
+  CORS 不再对业务接口使用 `*`（改为回显允许来源，`Access-Control-Allow-Credentials: true`）。
+- **保留 Bearer**：Collector / 外部集成 / 迁移期继续用 Bearer；Cookie 只用于人机会话。
+- **初始管理员**：仅在"表中无任何密码凭据"时接受 `FORGEPULSE_BOOTSTRAP_ADMIN_SUBJECT` + `FORGEPULSE_BOOTSTRAP_ADMIN_PASSWORD`
+  一次性写入（写审计 `auth.bootstrap`，日志只记 subject 与结果）；**仓库内无默认密码**，未设置则跳过并打印提示。
+- **重启行为**：会话存 DB → 重启后仍有效（与持久化一致）；改密/禁用主体时批量 `revoke` 该主体全部会话。
+- 禁用主体：`authenticate` 已有 `AUTH_PRINCIPAL_DISABLED`；会话解析后同样走该检查，禁用即失效（另加 session 撤销）。
+
+### 2.4 前端
+
+- 新增 `/login`（`src/pages/Login`）、`useSession()`（`src/app/store.ts`）；`AppShell` 顶栏展示主体/角色/作用域 + 退出按钮。
+- 受保护 API 统一 `credentials: 'include'` + `x-forgepulse-csrf: 1`；`401` → 跳登录，`403` → 显示"已认证但无权限"。
+- 新工作区（`/production`、`/governance`、业务面板）**移除 Token 输入**；旧页面（`/config`、`/press/:id` 兼容入口）在迁移期保留 Token 路径，但标注"旧入口，迁移期兼容"。
+- 按钮隐藏仅作体验优化，**授权仍由服务端判定**。
+
+### 2.5 验证计划（10 项，Chromium + API + DB）
+
+1. 正确账号密码登录成功（Cookie 出现且 `HttpOnly`）；2. 错误密码/禁用主体/不存在账号 → 401 且文案一致；
+3. `document.cookie` 读不到会话（HttpOnly）；4. 刷新保持会话；把 `expires_at_ms` 改到过去 → 401；
+5. 退出后旧 Cookie 401；6. reader 执行 confirmer/approver 动作 → 403；7. 跨设备作用域 → 403；
+8. 提交者自确认 → 403（既有职责分离）；9. 伪造 `Origin`/缺 CSRF 头的写请求 → 403；10. 登录后完成 W1 周期确认（不再手工 Token）。
+回归：`verify:p012.w1` 27 项、`verify:product.w2nav` 15 项、`lint`/`tsc`/`build`。
+
+## 3. 风险与回滚
+
+| 风险 | 控制 |
+| --- | --- |
+| 会话固定/泄露 | 登录即签发新随机 Token；库内只存摘要；HttpOnly+Strict；退出/禁用/改密即撤销 |
+| CSRF | 非幂等方法强制自定义头 + Origin 校验；CORS 由 `*` 收敛为白名单（需同步改 `server.ts:740-744`） |
+| 迁移影响既有鉴权 | 迁移只**新增**两表；`sessionResolver` 未注入时行为不变，可一键回退 |
+| 初始密码泄露 | 仅一次性 bootstrap（无默认值、写审计、失败不落密码），未配置则跳过 |
+| 与既有测试冲突 | 既有 `verify:*` 全部使用 Bearer；新增会话测试独立脚本，不修改既有断言 |
+
+## 4. 当前状态（必须如实说明）
+
+- ✅ 已完成：As-Is 核查（上表）、最小增量设计与验证计划。
+- ⛔ **未完成**：迁移 019、`SessionService`、`/auth/*` 接口、Cookie/CSRF 策略、前端登录与会话上下文、10 项 Chromium 验证。
+- 因此**不得**把 W2-2 记为"已实现/已验收"；后续实施需按 §2.1→§2.5 顺序提交，并在同一提交内附 Chromium 证据与负例结果。
+
+> 待办负责人：Pi（下一轮实施）／审查：ChatGPT。禁止在未完成 §2.5 全部断言前宣布通过。
