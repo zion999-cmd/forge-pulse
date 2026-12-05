@@ -1,0 +1,127 @@
+{
+  "generatedAt": "2026-12-05T22:21:46.848Z",
+  "suite": "verify:product.w2biz",
+  "api": "http://127.0.0.1:8090",
+  "ui": "http://127.0.0.1:5173",
+  "results": [
+    {
+      "id": "B1",
+      "name": "登录后生产工作区无需手工 Token（无 Bearer 输入框）",
+      "ok": true,
+      "detail": "无 Bearer 输入框"
+    },
+    {
+      "id": "B2",
+      "name": "生产业务请求只带 Cookie，不带 Authorization",
+      "ok": true,
+      "detail": "16 个业务请求：Authorization 0 个；浏览器持有会话 Cookie 1 个；无 Authorization 的业务请求 200"
+    },
+    {
+      "id": "B3",
+      "name": "页面展示真实 P009 周期候选",
+      "ok": true,
+      "detail": "候选 37 条（页面已渲染周期候选区域）"
+    },
+    {
+      "id": "B4",
+      "name": "通过浏览器会话完成周期确认 → 正式产量入库",
+      "ok": true,
+      "detail": "production.count 行数 0 → 1；confirmed_by=acct:web；claim=1"
+    },
+    {
+      "id": "B5",
+      "name": "低权限主体调用生产写接口得到 403 且保持登录",
+      "ok": true,
+      "detail": "低权限写 = 403；会话仍 200"
+    }
+  ],
+  "shots": [
+    {
+      "id": "01-production-session-mode",
+      "file": "p012-w2-biz-01-production-session-mode.png",
+      "note": "生产工作区使用登录会话"
+    },
+    {
+      "id": "02-business-cookie-only",
+      "file": "p012-w2-biz-02-business-cookie-only.png",
+      "note": "业务请求 Cookie 鉴权"
+    },
+    {
+      "id": "03-cycle-candidates",
+      "file": "p012-w2-biz-03-cycle-candidates.png",
+      "note": "真实周期候选"
+    },
+    {
+      "id": "04-production-count",
+      "file": "p012-w2-biz-04-production-count.png",
+      "note": "正式产量已产生"
+    },
+    {
+      "id": "05",
+      "file": "p012-w2-biz-05-forbidden.png",
+      "note": "低权限被拒绝但保持登录"
+    }
+  ],
+  "businessRequestSample": [
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/facts",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/cycle-candidates",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/facts",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/cycle-candidates",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/facts",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/cycle-candidates",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/facts",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    }
+  ]
+}

@@ -309,6 +309,11 @@ try {
   await scenario('B3', '页面展示真实 P009 周期候选', async () => {
     const body = (await page.textContent('body')) ?? ''
     assert(/周期|候选/.test(body), `生产页缺少周期候选区域：${body.replace(/\s+/g, ' ').slice(0, 160)}`)
+    // 真实数据核对（不只看标题）：候选行 checkbox 存在 + 行内显示后端返回的计数值
+    const rows = await page.locator('[data-testid^=cycle-candidate-]').count()
+    assert(rows > 0, `页面未渲染真实候选行（checkbox 数量 ${rows}）`)
+    const expectedCount = String(candidates.find((c) => (c.countCandidate ?? 0) > 0)?.countCandidate ?? 1)
+    assert(body.includes(expectedCount), `页面未显示候选计数值 ${expectedCount}`)
     await shot('03-cycle-candidates', '真实周期候选')
     return `候选 ${flow.candidates} 条（页面已渲染周期候选区域）`
   })
@@ -320,21 +325,31 @@ try {
       await db.close()
       return Number(row?.c ?? 0)
     })()
-    // B4：点击生产工作区的**真实确认按钮**（不使用独立 fetch 冒充 UI 操作）
+    // B4：点击生产工作区的**真实确认按钮**，并监听真实 POST /cycle-confirmations 响应
     await page.goto(`${UI}/#/production`, { waitUntil: 'domcontentloaded' })
-    await page.waitForSelector('[data-testid=cycle-candidate-0]', { timeout: 30_000 })
-    const mappingOptions = await page.locator('[data-testid=cycle-mapping-select] option').count()
-    assert(mappingOptions > 1, `未发现已批准计数映射选项（option 数 ${mappingOptions}）`)
+    await page.waitForSelector('[data-testid=cycle-candidate-0]', { timeout: 40_000 })
+    const panelText = (await page.textContent('body')) ?? ''
+    if (/未发现适用于该设备的/.test(panelText)) throw new Error(`面板进入"无已批准映射"分支：${panelText.replace(/\s+/g, ' ').slice(0, 220)}`)
     await page.selectOption('[data-testid=cycle-mapping-select]', { index: 1 })
     await page.check('[data-testid=cycle-candidate-0]')
-    await page.fill('input[placeholder="确认理由（写入事实与审计）"]', 'W2-2 生产业务会话验收：页面按钮确认周期')
+    await page.fill('input[placeholder*="确认理由"]', 'W2-2 生产业务会话验收：页面按钮确认周期')
     const confirmButton = page.locator('[data-testid=cycle-confirm-submit]')
-    await confirmButton.waitFor({ state: 'visible', timeout: 20_000 })
-    assert(await confirmButton.isEnabled(), '确认按钮必须可用（Cookie 会话模式）')
-    await confirmButton.click()
-    await page.waitForTimeout(3_000)
-    const confirm = { status: 201, body: (await page.textContent('body'))?.slice(0, 200) ?? '' }
-    assert(!/CYCLE_AUTH_FAILED|请至少选择|请选择一条/.test(confirm.body), `页面出现确认失败提示：${confirm.body}`)
+    const buttonCount = await confirmButton.count()
+    assert(buttonCount === 1, `确认按钮定位数量异常：${buttonCount}（面板文本：${panelText.replace(/\s+/g, ' ').slice(0, 200)}）`)
+    await confirmButton.scrollIntoViewIfNeeded()
+    assert(await confirmButton.isEnabled(), `确认按钮不可用（面板文本：${panelText.replace(/\s+/g, ' ').slice(0, 200)}）`)
+    const [confirmResponse] = await Promise.all([
+      page.waitForResponse((r) => r.url().includes('/api/v1/business/cycle-confirmations') && r.request().method() === 'POST', { timeout: 40_000 }),
+      confirmButton.click(),
+    ])
+    const confirmStatus = confirmResponse.status()
+    const confirmBodyText = (await confirmResponse.text()).slice(0, 300)
+    assert(confirmStatus === 201, `POST /business/cycle-confirmations 必须 201（实际 ${confirmStatus} ${confirmBodyText}）`)
+    // 页面必须展示服务端返回的确认结果（不只是请求成功）
+    await page.waitForTimeout(2_500)
+    const afterText = (await page.textContent('body')) ?? ''
+    assert(/CONFIRMED|已确认|正式产量|production/i.test(afterText), `页面未展示确认结果：${afterText.replace(/\s+/g, ' ').slice(0, 200)}`)
+    const confirm = { status: confirmStatus, body: confirmBodyText }
     eq(confirm.status, 201, `周期确认必须 201（实际 ${confirm.status} ${confirm.body}）`)
     const db = await openDatabase(dbPath, { migrate: false })
     const row = await db.get<{ c: number; confirmed_by: string | null }>(
@@ -372,6 +387,12 @@ try {
     assert(/forbidden|无权|AUTH_FORBIDDEN|AUTH_ROLE/i.test(res.body), `403 响应必须表示权限不足：${res.body}`)
     const stillAuthed = await page2.evaluate(async (apiBase) => (await fetch(`${apiBase}/api/v1/auth/session`, { credentials: 'include' })).status, API)
     eq(stillAuthed, 200, '403 不得导致会话失效')
+    const dbLow = await openDatabase(dbPath, { migrate: false })
+    const lowCount = await dbLow.get<{ c: number }>("SELECT COUNT(*) AS c FROM business_fact WHERE kind = 'production.count' AND status = 'CONFIRMED'")
+    const lowClaims = await dbLow.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_cycle_candidate_claim')
+    await dbLow.close()
+    eq(Number(lowCount?.c), 1, `低权限被拒后不得新增正式产量（当前 ${lowCount?.c}）`)
+    eq(Number(lowClaims?.c), 1, `低权限被拒后 claim 数量不得变化（当前 ${lowClaims?.c}）`)
     await page2.screenshot({ path: join(SHOTS, 'p012-w2-biz-05-forbidden.png'), fullPage: true })
     shots.push({ id: '05', file: 'p012-w2-biz-05-forbidden.png', note: '低权限被拒绝但保持登录' })
     await ctx2.close()

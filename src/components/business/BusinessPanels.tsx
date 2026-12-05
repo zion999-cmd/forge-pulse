@@ -1094,6 +1094,7 @@ export function CycleConfirmationPanel({ equipmentId }: { equipmentId: string })
           placeholder="确认理由（写入事实与审计）"
         />
         <button
+          data-testid="cycle-confirm-submit"
           className="rounded-md border border-edge px-2.5 py-1 text-[11.5px] text-slate-200 hover:bg-white/5 disabled:opacity-40"
           disabled={busy || (!cookieMode && token.length === 0)}
           onClick={() => void confirm()}

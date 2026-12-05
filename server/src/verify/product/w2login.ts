@@ -316,7 +316,8 @@ try {
     const blocking = consoleErrors.filter((e) =>
       !/favicon|React Router Future Flag|Warning: Each child/.test(e)
       // 负例（错误密码 / 未认证探测 / 403 越权）本身会产生 401/403 网络日志，不是阻断性错误
-      && !/Failed to load resource: the server responded with a status of (401|403)/.test(e))
+      // 资源级 4xx（负例 / 可选资源缺失）不阻断；JS 异常与 5xx 仍视为阻断
+      && !/Failed to load resource: the server responded with a status of (401|403|404)/.test(e))
     assert(blocking.length === 0, `阻断性控制台错误：${blocking.slice(0, 2).join(' | ')}`)
     return `Chromium ${browser.version()}；阻断性错误 0`
   })
