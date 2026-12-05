@@ -1,4 +1,5 @@
 import { apiRequest } from './apiClient'
+import { getApiBase as baseGet, setApiBase as baseSet } from './apiBase'
 
 /**
  * P011 W3 · 正式后端 API 客户端（Dashboard 唯一正式数据入口）
@@ -9,15 +10,13 @@ import { apiRequest } from './apiClient'
  *  - 超时（默认 8s）与网络中断返回 `ok:false`，调用方不得用 Mock 数据兜底。
  */
 
-let API_BASE =
-  (import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_API_BASE ?? 'http://127.0.0.1:8090'
 
 /** 运行时改写 API 基址（仅用于验证/嵌入场景；浏览器产品运行使用 VITE_API_BASE） */
 export function setApiBase(base: string): void {
-  API_BASE = base.replace(/\/+$/, '')
+  baseSet(base)
 }
 
-export const getApiBase = (): string => API_BASE
+export const getApiBase = (): string => baseGet()
 
 export interface ApiResult<T> {
   ok: boolean
@@ -358,7 +357,7 @@ export function openEventStream(input: {
   const cursor = input.since ? `&cursor=${encodeURIComponent(input.since)}` : ''
   void (async () => {
     try {
-      const response = await fetch(`${API_BASE}/api/v1/stream?${cursor.replace(/^&/, '')}`, {
+      const response = await fetch(`${baseGet()}/api/v1/stream?${cursor.replace(/^&/, '')}`, {
         headers: { accept: 'text/event-stream' },
         signal: controller.signal,
       })

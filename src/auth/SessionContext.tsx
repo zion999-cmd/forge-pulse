@@ -8,6 +8,8 @@
  */
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { apiRequest } from '../services/apiClient'
+import { startDataProvider, stopDataProvider, isMockProvider } from '../app/store'
+import { isLegacyModeExplicit } from './mode'
 
 export interface SessionRole {
   role: string
@@ -75,15 +77,15 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       return
     }
     setProfile(null)
+    if (res.status === 503) {
+      // 服务端未启用 Cookie 认证（默认关闭）：兼容模式由显式配置决定，不在守卫里自动放开正式模式
+      setStatus('disabled')
+      setErrorMessage(res.error?.message ?? null)
+      return
+    }
     if (res.error?.kind === 'network' || res.error?.kind === 'server') {
       setStatus('unavailable')
       setErrorMessage(res.error?.message ?? '会话状态不可用')
-      return
-    }
-    if (res.status === 503) {
-      // 服务端未启用 Cookie 认证（默认关闭）：保留旧 Bearer/演示模式可用性，不引导登录
-      setStatus('disabled')
-      setErrorMessage(res.error?.message ?? null)
       return
     }
     setStatus('anonymous')
@@ -93,6 +95,15 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     void refresh()
   }, [refresh])
+
+  // 受保护数据请求只在**已认证**时运行；未认证/退出/会话失效立即停止（Mock 演示模式不受影响）
+  useEffect(() => {
+    if (isMockProvider()) return
+    // 已认证 → 启动；显式旧兼容模式（服务端未启用 Cookie 认证）→ 保持既有 Bearer/Mock 行为
+    const legacyAllowed = (status === 'disabled' || status === 'unavailable') && isLegacyModeExplicit()
+    if (status === 'authenticated' || legacyAllowed) startDataProvider()
+    else stopDataProvider()
+  }, [status])
 
   const login = useCallback(async (subject: string, password: string) => {
     const res = await apiRequest<SessionProfile>('/api/v1/auth/login', { method: 'POST', body: { subject, password } })
@@ -114,6 +125,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     setProfile(null)
     setStatus('anonymous')
     setErrorMessage(null)
+    stopDataProvider()
   }, [])
 
   const value = useMemo<SessionState>(

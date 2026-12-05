@@ -5,7 +5,30 @@ import type { ProviderSnapshot } from '../models/types'
 
 /** 数据源工厂：未来接入真实采集服务时，仅需在此替换 Provider 实现 */
 export const dataProvider = createDataProvider()
-dataProvider.start()
+/**
+ * P012 / W2-2：受保护数据（Live）**不得**在模块初始化时启动——
+ * 未认证状态下发受保护业务请求会泄露"有人在线"并产生 401 噪声。
+ * 由会话生命周期驱动：authenticated → start（幂等）；anonymous/退出 → stop。
+ * 显式 Mock 演示模式保持原有行为（无受保护请求，直接启动）。
+ */
+export const isMockProvider = (): boolean => !(dataProvider instanceof LiveEquipmentProvider)
+let providerStarted = false
+export function startDataProvider(): void {
+  if (providerStarted) return
+  dataProvider.start()
+  providerStarted = true
+}
+export function stopDataProvider(): void {
+  if (!providerStarted) return
+  const stoppable = dataProvider as unknown as { stop?: () => void; dispose?: () => void }
+  if (typeof stoppable.stop === 'function') stoppable.stop()
+  else if (typeof stoppable.dispose === 'function') stoppable.dispose()
+  providerStarted = false
+}
+export const isDataProviderStarted = (): boolean => providerStarted
+
+// Mock 演示模式：保持既有"页面打开即演示"的行为
+if (isMockProvider()) startDataProvider()
 
 /**
  * 演示控制仅在**显式 Mock 模式**下可用；Live 模式下为 null（不得用类型断言冒充有效控制器）。

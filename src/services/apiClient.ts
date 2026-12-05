@@ -9,7 +9,7 @@
  *  - 严格区分 401（未认证）/ 403（权限不足）/ 网络故障 / 服务端 5xx；
  *  - 不在 localStorage/sessionStorage 保存密码或会话 Token。
  */
-const API_BASE = (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_API_BASE ?? ''
+import { getApiBase } from './apiBase'
 
 export const CSRF_HEADER = 'x-forgepulse-csrf'
 
@@ -58,7 +58,7 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
     if (options.body !== undefined) headers['content-type'] = 'application/json'
     // Cookie 会话的写请求必须带 CSRF 头（服务端对 Cookie 写请求强制校验）
     if (!options.token && method !== 'GET') headers[CSRF_HEADER] = '1'
-    const response = await fetch(`${API_BASE}${path}`, {
+    const response = await fetch(`${getApiBase()}${path}`, {
       method,
       headers,
       credentials: 'include',

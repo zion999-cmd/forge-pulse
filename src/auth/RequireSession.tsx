@@ -9,6 +9,7 @@
 import type { ReactNode } from 'react'
 import { Navigate, useLocation } from 'react-router-dom'
 import { useSession } from './SessionContext'
+import { isLegacyModeExplicit } from './mode'
 
 export function RequireSession({ children }: { children: ReactNode }) {
   const session = useSession()
@@ -25,6 +26,32 @@ export function RequireSession({ children }: { children: ReactNode }) {
   }
   if (session.status === 'anonymous') {
     return <Navigate to="/login" replace state={{ from: `${location.pathname}${location.search}` }} />
+  }
+  // 显式旧兼容模式下，认证服务不可用不阻塞（该模式本就不依赖 Cookie 会话）；
+  // 正式模式（未声明 legacy）仍必须显示不可用并重试，绝不自动放行。
+  if (session.status === 'unavailable' && !isLegacyModeExplicit()) {
+    // 认证服务故障：如实报错并提供重试，**不**静默进入正式工作区
+    return (
+      <div className="login-page" data-testid="session-unavailable">
+        <div className="login-card">
+          <h1>认证服务不可用</h1>
+          <p className="muted">{session.errorMessage ?? '无法连接认证服务'}</p>
+          <button type="button" data-testid="session-retry" onClick={() => void session.refresh()}>
+            重试
+          </button>
+        </div>
+      </div>
+    )
+  }
+  if (session.status === 'disabled' && !isLegacyModeExplicit()) {
+    return (
+      <div className="login-page" data-testid="session-disabled">
+        <div className="login-card">
+          <h1>平台会话未启用</h1>
+          <p className="muted">服务端未启用 Cookie 认证。正式工作区在会话启用前不可访问。</p>
+        </div>
+      </div>
+    )
   }
   return <>{children}</>
 }
