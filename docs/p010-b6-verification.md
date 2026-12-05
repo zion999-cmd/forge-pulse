@@ -1,10 +1,10 @@
 # P010 W5-B6 验证记录（周期候选确认 → 正式 production.count · B6-R01 整改后）
 
-- 执行时间：2026-12-04T20:44:00.337Z
+- 执行时间：2026-12-05T20:12:59.645Z
 - 命令：`npm run verify:p010.b6`
 - 结果：**29/29 通过，0 失败**
 - 范围：`server/src/business/cycleConfirmation.ts`（`CycleConfirmationService` + `ProcessDerivedCycleCandidateSource` + `CountMappingSource` 契约）、`server/src/process/derivedIntegrity.ts`（P009 派生完整性权威校验，被 `runner.ts` 复用）
-- 数据库：PG `forgepulse_test`（隔离 schema `b6_iso_82864f`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**
+- 数据库：PG `forgepulse_test`（隔离 schema `b6_iso_d1a2c7`，结束销毁）+ 临时 SQLite；**未触碰生产库/共享 public**
 - 入口护栏：只读探测 current_database() → 严格 `forgepulse_test` → 才建 schema/迁移（探测 1、建 schema 1、迁移 2）
 
 ## 多候选修复（迁移 015）交付要点

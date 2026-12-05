@@ -16,7 +16,7 @@
 import { createHash } from 'node:crypto'
 import type { SqlDatabase } from '../db/database'
 import { Repository } from '../db/repository'
-import { IdentityRepository, type TestGateRuntimeConfig } from '../business/identity'
+import { IdentityRepository, type TestGateRuntimeConfig, type AuthenticatedActor } from '../business/identity'
 import { ConfigAuditRepository } from '../replay/repository'
 import { computeWithRuleTimeline } from '../domain/engine'
 import { newId } from '../observability/logger'
@@ -120,7 +120,10 @@ export class ConfigSimulationService {
       persistAudit?: boolean
     },
   ): Promise<SimulationResult> {
-    const auth = await this.identity.authenticate(db, { token: input.token, at: input.at, runtime: input.runtime })
+    const actorIn = (input as { actor?: AuthenticatedActor }).actor
+    // Cookie 会话：认证与授权使用服务端可信 authAt（= actor.authenticatedAt）；Bearer 保持原 at
+    const authAt = actorIn?.authenticatedAt ?? input.at
+    const auth = await this.identity.resolveActorFor(db, { token: input.token, actor: actorIn, at: authAt, ...(input.runtime ? { runtime: input.runtime } : {}) })
     if (!auth.actor) return failure('CONFIG_AUTH_FAILED', '认证失败：仿真需要可验证的认证主体')
     const plant = input.version.payload
     if (!plant) return failure('CONFIG_STATUS_INVALID', '版本载荷不可解析')

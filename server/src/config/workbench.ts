@@ -15,7 +15,7 @@
  */
 
 import type { SqlDatabase } from '../db/database'
-import { IdentityRepository, type TestGateRuntimeConfig } from '../business/identity'
+import { IdentityRepository, type TestGateRuntimeConfig, type AuthenticatedActor } from '../business/identity'
 import { ConfigAuditRepository } from '../replay/repository'
 import { newId } from '../observability/logger'
 import { createHash } from 'node:crypto'
@@ -298,7 +298,10 @@ export class ConfigWorkbenchService {
       ...extra,
     })
 
-    const auth = await this.identity.authenticate(db, { token: input.token, at: input.at, runtime: input.runtime })
+    const actorIn = (input as { actor?: AuthenticatedActor }).actor
+    // Cookie 会话：认证与授权使用服务端可信 authAt（= actor.authenticatedAt）；Bearer 保持原 at
+    const authAt = actorIn?.authenticatedAt ?? input.at
+    const auth = await this.identity.resolveActorFor(db, { token: input.token, actor: actorIn, at: authAt, ...(input.runtime ? { runtime: input.runtime } : {}) })
     if (!auth.actor) return fail('CONFIG_AUTH_FAILED', auth.issues.map(toIssue))
     const actor = auth.actor
 
@@ -428,7 +431,10 @@ export class ConfigWorkbenchService {
     db: SqlDatabase,
     input: { token: string; at: number; kind?: string; runtime?: TestGateRuntimeConfig },
   ): Promise<{ ok: boolean; code: ConfigWorkbenchErrorCode | null; issues: readonly ConfigIssue[]; versions: readonly ConfigVersionDto[] }> {
-    const auth = await this.identity.authenticate(db, { token: input.token, at: input.at, runtime: input.runtime })
+    const actorIn = (input as { actor?: AuthenticatedActor }).actor
+    // Cookie 会话：认证与授权使用服务端可信 authAt（= actor.authenticatedAt）；Bearer 保持原 at
+    const authAt = actorIn?.authenticatedAt ?? input.at
+    const auth = await this.identity.resolveActorFor(db, { token: input.token, actor: actorIn, at: authAt, ...(input.runtime ? { runtime: input.runtime } : {}) })
     if (!auth.actor) return { ok: false, code: 'CONFIG_AUTH_FAILED', issues: auth.issues.map(toIssue), versions: [] }
     const kind = input.kind ?? 'plant'
     const rows = await db.all<Record<string, unknown>>(
@@ -472,7 +478,10 @@ export class ConfigWorkbenchService {
     db: SqlDatabase,
     input: { token: string; at: number; configVersionId: string; runtime?: TestGateRuntimeConfig },
   ): Promise<{ ok: boolean; code: ConfigWorkbenchErrorCode | null; issues: readonly ConfigIssue[]; version: ConfigVersionDto | null }> {
-    const auth = await this.identity.authenticate(db, { token: input.token, at: input.at, runtime: input.runtime })
+    const actorIn = (input as { actor?: AuthenticatedActor }).actor
+    // Cookie 会话：认证与授权使用服务端可信 authAt（= actor.authenticatedAt）；Bearer 保持原 at
+    const authAt = actorIn?.authenticatedAt ?? input.at
+    const auth = await this.identity.resolveActorFor(db, { token: input.token, actor: actorIn, at: authAt, ...(input.runtime ? { runtime: input.runtime } : {}) })
     if (!auth.actor) return { ok: false, code: 'CONFIG_AUTH_FAILED', issues: auth.issues.map(toIssue), version: null }
     const row = await db.get<Record<string, unknown>>(
       'SELECT config_version_id, kind, version, status, payload, issues, created_at_ms, activated_at_ms, note FROM config_version WHERE config_version_id = ?',

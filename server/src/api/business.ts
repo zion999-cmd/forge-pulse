@@ -1077,11 +1077,9 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
   const snapshotMatch = /^\/api\/v1\/config\/versions\/([^/]+)\/process-snapshot$/.exec(path)
   if (snapshotMatch && req.method === 'POST') {
     const configVersionId = decodeURIComponent(snapshotMatch[1])
-    const token = bearerToken(req)
-    if (token === null) {
-      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：工艺快照发布必须经真实用户授权')
-      return true
-    }
+    const credential = await guardWriteCredential(handlers, req, res)
+    if (credential === null) return true
+    const token = credential.token
     const at = handlers.now()
     const version = await handlers.configRelease.getVersion(handlers.db, configVersionId)
     if (!version) {
@@ -1225,11 +1223,9 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
   }
 
   if (path === '/api/v1/config/drafts' && req.method === 'POST') {
-    const token = bearerToken(req)
-    if (token === null) {
-      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：配置草稿写入必须经真实用户授权')
-      return true
-    }
+    const credential = await guardWriteCredential(handlers, req, res)
+    if (credential === null) return true
+    const token = credential.token
     const body = await readJson(req)
     if (!body.ok) {
       sendError(res, 400, 'invalid_argument', body.reason)
@@ -1325,11 +1321,9 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
   if (integrationMatch) {
     const source = decodeURIComponent(integrationMatch[1])
     const action = integrationMatch[2]
-    const token = bearerToken(req)
-    if (token === null) {
-      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：外部集成必须使用已注册的来源主体凭据')
-      return true
-    }
+    const credential = await guardWriteCredential(handlers, req, res)
+    if (credential === null) return true
+    const token = credential.token
     const at = parseAt(url, handlers.now)
     if (!at.ok) {
       sendError(res, 400, 'invalid_argument', at.reason)
@@ -1405,11 +1399,9 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
   }
 
   if (path === '/api/v1/integrations/reconcile' && req.method === 'POST') {
-    const token = bearerToken(req)
-    if (token === null) {
-      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：对账需来源主体凭据')
-      return true
-    }
+    const credential = await guardWriteCredential(handlers, req, res)
+    if (credential === null) return true
+    const token = credential.token
     const body = await readJson(req)
     if (!body.ok) {
       sendError(res, 400, 'invalid_argument', body.reason)
@@ -1444,11 +1436,9 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
 
   // ---------------- P011 W2 · D-C-1：既有业务策略最小受控发布 ----------------
   if (path === `${PREFIX}/policies/publish` && req.method === 'POST') {
-    const token = bearerToken(req)
-    if (token === null) {
-      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：策略发布必须经真实用户授权')
-      return true
-    }
+    const credential = await guardWriteCredential(handlers, req, res)
+    if (credential === null) return true
+    const token = credential.token
     const body = await readJson(req)
     if (!body.ok) {
       sendError(res, 400, 'invalid_argument', body.reason)
@@ -1531,11 +1521,9 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
   if (releaseMatch && req.method === 'POST') {
     const configVersionId = decodeURIComponent(releaseMatch[1])
     const action = releaseMatch[2]
-    const token = bearerToken(req)
-    if (token === null) {
-      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：配置审批/生效/回滚/仿真必须经真实用户授权')
-      return true
-    }
+    const credential = await guardWriteCredential(handlers, req, res)
+    if (credential === null) return true
+    const token = credential.token
     if (action === 'simulate' && url.searchParams.get('fromMs') === null) {
       const body = await readJson(req)
       if (!body.ok) {
@@ -1829,11 +1817,9 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       sendError(res, 400, 'invalid_argument', at.reason)
       return true
     }
-    const token = bearerToken(req)
-    if (token === null) {
-      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：候选与映射发现需要认证')
-      return true
-    }
+    const credential = await guardWriteCredential(handlers, req, res)
+    if (credential === null) return true
+    const token = credential.token
     const auth = await handlers.identity.authenticate(handlers.db, { token, at: at.value })
     if (!auth.actor) {
       sendError(res, 401, 'unauthenticated', '认证失败：主体无效或已禁用', {
@@ -1941,11 +1927,9 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
    * 不实现策略管理后台（列表/编辑/删除），仅发布。
    */
   if (path === `${PREFIX}/count-mappings` && req.method === 'POST') {
-    const token = bearerToken(req)
-    if (token === null) {
-      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：计数映射发布必须经真实用户授权')
-      return true
-    }
+    const credential = await guardWriteCredential(handlers, req, res)
+    if (credential === null) return true
+    const token = credential.token
     const body = await readJson(req)
     if (!body.ok) {
       sendError(res, 400, 'invalid_argument', body.reason)
@@ -2229,11 +2213,9 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
 
   // ---------------- OEE 当前重评（R-C2，追加 revision） ----------------
   if (path === `${PREFIX}/oee-evaluations/re-evaluate` && req.method === 'POST') {
-    const token = bearerToken(req)
-    if (token === null) {
-      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：当前重评必须经真实用户授权')
-      return true
-    }
+    const credential = await guardWriteCredential(handlers, req, res)
+    if (credential === null) return true
+    const token = credential.token
     const body = await readJson(req)
     if (!body.ok) {
       sendError(res, 400, 'invalid_argument', body.reason)

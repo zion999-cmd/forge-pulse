@@ -187,7 +187,10 @@ export class ConfigReleaseService {
       runtime?: TestGateRuntimeConfig
     },
   ): Promise<ReleaseIssues> {
-    const auth = await this.identity.authenticate(db, { token: input.token, at: input.at, runtime: input.runtime })
+    const actorIn = (input as { actor?: AuthenticatedActor }).actor
+    // Cookie 会话：认证与授权使用服务端可信 authAt（= actor.authenticatedAt）；Bearer 保持原 at
+    const authAt = actorIn?.authenticatedAt ?? input.at
+    const auth = await this.identity.resolveActorFor(db, { token: input.token, actor: actorIn, at: authAt, ...(input.runtime ? { runtime: input.runtime } : {}) })
     if (!auth.actor) {
       return { ...fail('CONFIG_AUTH_FAILED', '认证失败：审批主体必须由 B3 认证'), issues: auth.issues.map(toIssue) }
     }
@@ -314,7 +317,10 @@ export class ConfigReleaseService {
       runtime?: TestGateRuntimeConfig
     },
   ): Promise<ReleaseIssues> {
-    const auth = await this.identity.authenticate(db, { token: input.token, at: input.at, runtime: input.runtime })
+    const actorIn = (input as { actor?: AuthenticatedActor }).actor
+    // Cookie 会话：认证与授权使用服务端可信 authAt（= actor.authenticatedAt）；Bearer 保持原 at
+    const authAt = actorIn?.authenticatedAt ?? input.at
+    const auth = await this.identity.resolveActorFor(db, { token: input.token, actor: actorIn, at: authAt, ...(input.runtime ? { runtime: input.runtime } : {}) })
     if (!auth.actor) {
       return { ...fail('CONFIG_AUTH_FAILED', '认证失败：发布主体必须由 B3 认证'), issues: auth.issues.map(toIssue) }
     }
@@ -928,7 +934,10 @@ export class ConfigReleaseService {
       runtime?: TestGateRuntimeConfig
     },
   ): Promise<ReleaseIssues> {
-    const auth = await this.identity.authenticate(db, { token: input.token, at: input.at, runtime: input.runtime })
+    const actorIn = (input as { actor?: AuthenticatedActor }).actor
+    // Cookie 会话：认证与授权使用服务端可信 authAt（= actor.authenticatedAt）；Bearer 保持原 at
+    const authAt = actorIn?.authenticatedAt ?? input.at
+    const auth = await this.identity.resolveActorFor(db, { token: input.token, actor: actorIn, at: authAt, ...(input.runtime ? { runtime: input.runtime } : {}) })
     if (!auth.actor) {
       return { ...fail('CONFIG_AUTH_FAILED', '认证失败：回滚主体必须由 B3 认证'), issues: auth.issues.map(toIssue) }
     }

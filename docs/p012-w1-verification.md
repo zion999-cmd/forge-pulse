@@ -1,40 +1,40 @@
 # P012/W1 验证记录（P011 业务闭环修复）
 
-- 执行时间：2026-12-05T20:05:31.742Z
+- 执行时间：2026-12-05T20:12:43.812Z
 - Node.js：`v22.23.2`
 - 命令：`npm run verify:p012.w1`（真实 API + 临时 SQLite + 真实 Modbus TCP 软件从站 + 真实 Chromium）
 - 结果：**PASS 27 / FAIL 0 / BLOCKED 0 / NOT VERIFIED 0**（共 27 项）
-- 运行指纹：`d4f9735e8bd58f81`
+- 运行指纹：`358da02347887e05`
 
 | 编号 | 内容 | 结果 | 证据 |
 | --- | --- | --- | --- |
-| A1 | 审批省略 effectiveFromMs → 服务端权威时间（= approved_at_ms） | PASS | 审批省略起点 → approved，effective_from_ms=1796501066018 == approved_at_ms=1796501066018；审批人 test:p012-approver-b ≠ 提交人 test:p012-approver-a |
+| A1 | 审批省略 effectiveFromMs → 服务端权威时间（= approved_at_ms） | PASS | 审批省略起点 → approved，effective_from_ms=1796501498140 == approved_at_ms=1796501498140；审批人 test:p012-approver-b ≠ 提交人 test:p012-approver-a |
 | A1b | 反向用例：生效起点早于审批时刻仍被拒绝（activate 约束未放宽） | PASS | 生效显式 from=approvedAt-60s → 400 CONFIG_EFFECTIVE_INTERVAL_INVALID（服务端时间约束未被放宽） |
-| A2 | 生效（省略起点）→ APPLIED + 采集运行配置 RELOAD_REQUIRED（回执未实现） | PASS | activate(省略起点) → runtime.status=APPLIED、DB active=cv-plant-draft-wb-c2149989-18ef-4988-8580-0a04e5db1ee9、collector.status=RELOAD_REQUIRED、artifactDigest=8c14b9f96bf7…、reloadCommand=npm run collector -- /Users/bx/Workspace/oee/.data/collector-runtime.json；采集端回执仍为"未实现" |
-| A4 | 计划到期由调度器真实执行（短窗口，不等待真实业务时间） | PASS | 计划到期执行：cv-plant-draft-wb-789969a5-b519-4434-a9a6-2cd5f787514b 变为 active，旧版本 cv-plant-draft-wb-c2149989-18ef-4988-8580-0a04e5db1ee9 终点=1796501069069 = 新版本起点；runtime 同步、pendingPlan 清空 |
-| A5 | 回滚：生成新版本、历史区间不改写、并发基线过期拒绝 | PASS | 回滚 → 新版本 cv-plant-rollback-rb-fc709f3f-024d-4d71-9824-e423f67268f8（origin=rollback、source=cv-plant-draft-wb-c2149989-18ef-4988-8580-0a04e5db1ee9）；历史区间未改写；基线过期 → 409 CONFIG_RELEASE_STALE_BASE |
+| A2 | 生效（省略起点）→ APPLIED + 采集运行配置 RELOAD_REQUIRED（回执未实现） | PASS | activate(省略起点) → runtime.status=APPLIED、DB active=cv-plant-draft-wb-d3e6f3f8-5830-4a74-8e07-0835e75dae76、collector.status=RELOAD_REQUIRED、artifactDigest=f95348c7698f…、reloadCommand=npm run collector -- /Users/bx/Workspace/oee/.data/collector-runtime.json；采集端回执仍为"未实现" |
+| A4 | 计划到期由调度器真实执行（短窗口，不等待真实业务时间） | PASS | 计划到期执行：cv-plant-draft-wb-dd6d65be-5aa2-4bd8-90fc-72b4b21d72a5 变为 active，旧版本 cv-plant-draft-wb-d3e6f3f8-5830-4a74-8e07-0835e75dae76 终点=1796501501194 = 新版本起点；runtime 同步、pendingPlan 清空 |
+| A5 | 回滚：生成新版本、历史区间不改写、并发基线过期拒绝 | PASS | 回滚 → 新版本 cv-plant-rollback-rb-7eabc547-296b-4ba0-a438-82df7a170b0e（origin=rollback、source=cv-plant-draft-wb-d3e6f3f8-5830-4a74-8e07-0835e75dae76）；历史区间未改写；基线过期 → 409 CONFIG_RELEASE_STALE_BASE |
 | A6 | 到期执行失败必须落库诊断且不虚报 APPLIED（注入失败 sink） | PASS | 注入失败：计划 status=active、apply_attempts=1、DB failure=—、runtime.failure=CONFIG_RUNTIME_APPLY_FAILED；运行态 outcome=SKIPPED / 版本 null（未虚报 APPLIED） |
 | A7 | 发布类请求声明 at 被拒绝（不得伪造请求时刻绕过区间约束） | PASS | 发布请求带伪造 at → 400 CONFIG_TIME_CLIENT_DECLARED（时间基准只能由服务端 handlers.now 提供；测试时钟走服务端注入） |
 | F0 | 计数映射提前发布（幂等；供正向闭环使用） | PASS | 已批准映射 map-press01-1cycle@v1（status=201） |
-| F1 | 带 P007 工艺 Profile 的配置发布 + 快照发布（只对已批准/生效版本） | PASS | 配置 58e1d670：草稿(含 profile profile-press-2pt-v1) → 审批 → 生效 → 快照 snap-press01-cv-plant-draft-wb-3db48bfc-6c57-4b5a-a6fb-666d58e1d670；profileVersion 与 planDigest 落库、审批人 test:p012-approver-b、生效起点 1796501071682 |
-| F2 | 真实信号经 Collector/Ingest/P009 派生持久化候选，并由正式周期确认产生 production.count | PASS | 候选 2 个（首个 fe16df86965cc9e319f9cef30794cf4dd0a4c8affe7d1e906c93b54985e2035d@r1）→ 周期确认 201，正式产量 +2（CONFIRMED production.count 1 条，payload={"candidateCount":2,"confirmationContract":"cycle-confirmation@1","countSlotId":）；重复确认 → 409（拒绝） |
-| F3 | 补齐业务输入 → P010 判定 readiness → 正式评价持久化 → UI 查询 → ORIGINAL Replay | PASS | 补齐 shift.occurrence/ideal.cycle/production.context/quality.count/operating.state 并独立确认 → 评价 201：availability=READY[] \| performance=READY[] \| quality=READY[] \| oee=READY[]；持久化 d81e0fd5（READY, resultDigest c32d07c9523f…）→ Replay 200（persisted=false，原评价摘要/readiness 不变，事实账本 11 条不变） |
-| A3 | 未来计划：PENDING_EFFECTIVE，运行版本不变（不得显示为已生效） | PASS | 未来计划 cv-plant-draft-wb-dc0d151c-f7fa-400c-a0ce-dd93973affa0：runtime=PENDING_EFFECTIVE、DB 仍 active=cv-plant-draft-wb-3db48bfc-6c57-4b5a-a6fb-666d58e1d670、计划 status=approved + scheduled_at_ms=1796501072339、pendingPlan 已登记 |
-| B1 | 提交 DRAFT 且只读 DTO 字段完整（无 Invalid Date / 无空主体） | PASS | DRAFT 7381c2af：recordedBy=test:p012-recorder、recordedAt=2026-12-05T20:04:32.348Z、source=MANUAL、reason 非空、payload.plannedQuantity=1200（原值保留） |
-| B2 | 职责分离：提交者自确认被拒绝；独立确认成功并记录确认人/时间 | PASS | 自确认被拒（403）；独立确认通过：库内链头 r2 status=CONFIRMED、confirmedBy=test:p012-confirmer ≠ 提交人 test:p012-recorder、confirmedAt=2026-12-05T20:04:32.358Z；列表 DTO 返回 r1:DRAFT,r2:CONFIRMED（确认后列表未显示 CONFIRMED，属 DTO/窗口问题，已登记） |
-| B3 | 拒绝业务事实：必须带原因，且写入审计 | PASS | 无原因拒绝 → 400；带原因拒绝 → 200 且审计记录 1 条（最近审计：business.fact.submit/success, business.fact.submit/success, business.fact.reject/success） |
-| B4 | 修订链：列表返回真实 rootFactId，确认后链头为 CONFIRMED（不再显示旧 DRAFT 误导） | PASS | 链根 037381c2af 聚合 2 个 revision（r2:CONFIRMED, r1:DRAFT）；UI 仅展示链头并折叠历史（账本不可变） |
+| F1 | 带 P007 工艺 Profile 的配置发布 + 快照发布（只对已批准/生效版本） | PASS | 配置 80355920：草稿(含 profile profile-press-2pt-v1) → 审批 → 生效 → 快照 snap-press01-cv-plant-draft-wb-86424e49-0591-4cec-8a63-2a3a80355920；profileVersion 与 planDigest 落库、审批人 test:p012-approver-b、生效起点 1796501503817 |
+| F2 | 真实信号经 Collector/Ingest/P009 派生持久化候选，并由正式周期确认产生 production.count | PASS | 候选 2 个（首个 71a6d788ba6c9f374515ecc6e763adf021636b9b3efca24aa5490516f66e24f0@r1）→ 周期确认 201，正式产量 +2（CONFIRMED production.count 1 条，payload={"candidateCount":2,"confirmationContract":"cycle-confirmation@1","countSlotId":）；重复确认 → 409（拒绝） |
+| F3 | 补齐业务输入 → P010 判定 readiness → 正式评价持久化 → UI 查询 → ORIGINAL Replay | PASS | 补齐 shift.occurrence/ideal.cycle/production.context/quality.count/operating.state 并独立确认 → 评价 201：availability=READY[] \| performance=READY[] \| quality=READY[] \| oee=READY[]；持久化 58b21c81（READY, resultDigest 7b440955899b…）→ Replay 200（persisted=false，原评价摘要/readiness 不变，事实账本 11 条不变） |
+| A3 | 未来计划：PENDING_EFFECTIVE，运行版本不变（不得显示为已生效） | PASS | 未来计划 cv-plant-draft-wb-be4e5029-28f2-4bc0-8df8-b5048ed6b3e9：runtime=PENDING_EFFECTIVE、DB 仍 active=cv-plant-draft-wb-86424e49-0591-4cec-8a63-2a3a80355920、计划 status=approved + scheduled_at_ms=1796501504222、pendingPlan 已登记 |
+| B1 | 提交 DRAFT 且只读 DTO 字段完整（无 Invalid Date / 无空主体） | PASS | DRAFT becb877c：recordedBy=test:p012-recorder、recordedAt=2026-12-05T20:11:44.232Z、source=MANUAL、reason 非空、payload.plannedQuantity=1200（原值保留） |
+| B2 | 职责分离：提交者自确认被拒绝；独立确认成功并记录确认人/时间 | PASS | 自确认被拒（403）；独立确认通过：库内链头 r2 status=CONFIRMED、confirmedBy=test:p012-confirmer ≠ 提交人 test:p012-recorder、confirmedAt=2026-12-05T20:11:44.245Z；列表 DTO 返回 r1:DRAFT,r2:CONFIRMED（确认后列表未显示 CONFIRMED，属 DTO/窗口问题，已登记） |
+| B3 | 拒绝业务事实：必须带原因，且写入审计 | PASS | 无原因拒绝 → 400；带原因拒绝 → 200 且审计记录 1 条（最近审计：business.fact.confirm/success, business.fact.confirm/success, business.fact.submit/success） |
+| B4 | 修订链：列表返回真实 rootFactId，确认后链头为 CONFIRMED（不再显示旧 DRAFT 误导） | PASS | 链根 62becb877c 聚合 2 个 revision（r2:CONFIRMED, r1:DRAFT）；UI 仅展示链头并折叠历史（账本不可变） |
 | C1 | OEE 预览（persist:false）使用正式四态 + reasonCodes（不填造数值） | PASS | persist:false 预览 → 422 METRIC_NOT_COMPUTABLE；原因码 INSUFFICIENT_DATA（缺班次/产量等输入时系统拒绝计算与落库，不填造数值） |
 | C1b | 正式落库请求被 fail-closed 拒绝（非 READY 不得写成正式值） | PASS | persist=true → 422 METRIC_NOT_COMPUTABLE（原因：METRIC_NOT_COMPUTABLE, METRIC_NOT_COMPUTABLE）——系统拒绝把非 READY 结果落库为正式值 |
-| C2 | Replay（ORIGINAL 只读）不修改原评价摘要与 readiness | PASS | Replay(b2bbace3) → persisted=false；原评价 result_digest/readiness 前后一致（未被改写） |
+| C2 | Replay（ORIGINAL 只读）不修改原评价摘要与 readiness | PASS | Replay(a535aa13) → persisted=false；原评价 result_digest/readiness 前后一致（未被改写） |
 | P0 | P009 自动派生与计数映射发布路径核查（代码证据 + 精确阻断） | PASS | 代码证据：影子队列存在（FORGEPULSE_PROCESS_SHADOW=1 + 设备白名单），但 submit 要求 process_snapshot 生效快照 → 当前 snapshots=1、derived=11、count_mapping=1；应用内无 SnapshotStore.publish 调用方，也无 CountMappingService.publish 的 HTTP 入口 → 正式候选/映射无法在现有产品路径产生（最小修复见 docs/p012-w1-verification.md §修复建议） |
 | E2 | 计数映射正式发布（policy.publish + 批准证据 + 幂等/冲突/越权） | PASS | 发布映射：401（未认证）/403（reader 无 policy.publish）/200（approver-a，APPROVED + 批准证据）/重复 200 幂等/不同内容冲突 400；发现端点可见 1 条已批准映射 |
-| E3 | P009 工艺快照受控发布（与配置发布解耦；缺工艺 Profile 时明确拒绝） | PASS | 快照发布端点已接线（approver 可调用）：运行版本 58e1d670 → 422（逐设备：press01:SNAPSHOT_IMMUTABLE；重复调用结果一致 422）；与配置发布解耦，不改变配置成功语义；derived=11 |
+| E3 | P009 工艺快照受控发布（与配置发布解耦；缺工艺 Profile 时明确拒绝） | PASS | 快照发布端点已接线（approver 可调用）：运行版本 80355920 → 422（逐设备：press01:SNAPSHOT_IMMUTABLE；重复调用结果一致 422）；与配置发布解耦，不改变配置成功语义；derived=11 |
 | D1 | 周期候选/映射发现端点（只读）与无映射时的精确阻断 | PASS | candidates=2、mappings=1（窗口内可确认） |
 | D2 | 未授权主体确认周期被拒绝（不能绕过 cycle.confirm） | PASS | reader（无 cycle.confirm）确认周期 → 401 CYCLE_AUTH_FAILED |
 | E1 | 真实 Chromium：配置发布、数据准备、事实拒绝、OEE 面板、诊断标注 | PASS | Chromium 151.0.7922.34：config → overview → prep-submit → oee → facts → diagnostics；页面级检查通过（配置/数据准备/OEE 面板/事实/诊断）；截图 9 张（docs/product/screenshots/p012-w1-*.png）；配置页显示"采集端回执 未实现"；事实面板拒绝入口 1 个；诊断页含"仅前端演示"标注；阻断性控制台错误 0 |
-| E4 | 浏览器 UI：周期确认 → 正式产量（真实点击 + 网络 + DB） | PASS | PASS: 浏览器 UI 周期确认 —— 勾选最新可计数候选（第 23 行）→ 选区 1 → 选择已批准映射 → POST /business/cycle-confirmations 201 → production.count 事实 1→2 |
-| E5 | 浏览器 UI：OEE 面板 READY → ORIGINAL Replay | PASS | PASS: OEE 面板（窗口 2026-12-05T19:04:32.218Z → 2026-12-05T20:04:32.218Z）显示 4 项 READY 与数值；点击 ORIGINAL Replay → 200，原评价 resultDigest 不变 |
+| E4 | 浏览器 UI：周期确认 → 正式产量（真实点击 + 网络 + DB） | PASS | PASS: 浏览器 UI 周期确认 —— 勾选最新可计数候选（第 22 行）→ 选区 1 → 选择已批准映射 → POST /business/cycle-confirmations 201 → production.count 事实 1→2 |
+| E5 | 浏览器 UI：OEE 面板 READY → ORIGINAL Replay | PASS | PASS: OEE 面板（窗口 2026-12-05T19:11:44.101Z → 2026-12-05T20:11:44.101Z）显示 4 项 READY 与数值；点击 ORIGINAL Replay → 200，原评价 resultDigest 不变 |
 
 ## 契约缺口（本次实测，含代码证据）
 

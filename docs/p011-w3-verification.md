@@ -1,9 +1,9 @@
 # P011 W3 验证记录（Dashboard 正式业务化）
 
-- 执行时间：2026-12-05T19:25:07.996Z
+- 执行时间：2026-12-05T20:13:05.225Z
 - 命令：`npm run verify:p011.w3`
 - 结果：**9/9 通过，0 失败**
-- 运行指纹：`f817622763af6aa6`（由本次运行结果计算）
+- 运行指纹：`b2d41093eef10ec9`（由本次运行结果计算）
 - 环境：真实 API 进程（端口 18410、临时 SQLite）+ 真 Modbus TCP 模拟从站（18431–18432–18433–18434）+ 正式 Collector
 - 性质：W3 交付（LiveEquipmentProvider + 五页面正式接线 + 业务面板）；未开发 W4 外部集成
 
@@ -15,7 +15,7 @@
 | B | W3-3 | LiveEquipmentProvider 以正式 API 构建快照（设备/状态/事件/周期） | PASS | Provider：live 快照 4 台设备、press01 通信 online、周期来自后端（welder01:1）且 cycleKey 与后端一致、事件来自 /events + /stream；事件实际来源保持 UNKNOWN（不推断） |
 | B | W3-9 | 周期/阶段与正式 API 一致（页面读取同一后端派生结果） | PASS | 周期 1 条（含分段）与 welder01 阶段 1 条来自后端；Provider 周期 cycleKey 与后端一致 |
 | B | W3-6 | 业务事实：DRAFT → 独立确认；权限与职责分离负例；页面只调用业务 API | PASS | 业务事实：reader 403、recorder DRAFT 201、同主体确认被拒（403）、独立 confirmer 确认 200、查询可见；页面仅调用业务 API（无直接写库） |
-| B | W3-7 | OEE：缺事实时返回四态 readiness + reasonCodes（前端不计算） | PASS | OEE：未认证评价被拒（400）；页面展示后端 readiness/reasonCodes 并使用 INSUFFICIENT_DATA，前端无 A/P/Q 计算 |
+| B | W3-7 | OEE：缺事实时返回四态 readiness + reasonCodes（前端不计算） | PASS | OEE：未认证评价被拒（401）；页面展示后端 readiness/reasonCodes 并使用 INSUFFICIENT_DATA，前端无 A/P/Q 计算 |
 | B | W3-8 | 配置发布状态：版本/摘要/区间/待执行计划/失败诊断/Collector 状态分别展示 | PASS | 运行态含 10 个字段（source/version/digest/区间/pendingPlan/failure/collector=NOT_APPLICABLE）；页面分别展示待执行计划、失败诊断与 Collector 重载状态，不合并为"已全部生效" |
 | B | W3-4 | 正式后端不可用：离线状态 + 真实错误，不显示 Mock 数据 | PASS | 离线：status=offline、lastError=无法连接正式后端：fetch failed…、模式仍 live、快照设备 0（未用 Mock 填充）；页面展示离线横幅 |
 
