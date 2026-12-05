@@ -1,3 +1,5 @@
+import { apiRequest } from './apiClient'
+
 /**
  * P011 W3 · 正式后端 API 客户端（Dashboard 唯一正式数据入口）
  *
@@ -35,58 +37,27 @@ interface CallOptions {
 }
 
 export async function apiCall<T>(path: string, options: CallOptions = {}): Promise<ApiResult<T>> {
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? 8_000)
-  const onAbort = () => controller.abort()
-  options.signal?.addEventListener('abort', onAbort)
-  try {
-    const headers: Record<string, string> = {}
-    if (options.token) headers.authorization = `Bearer ${options.token}`
-    if (options.body !== undefined) headers['content-type'] = 'application/json'
-    const response = await fetch(`${API_BASE}${path}`, {
-      method: options.method ?? 'GET',
-      headers,
-      ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
-      signal: controller.signal,
-    })
-    const text = await response.text()
-    let parsed: unknown = null
-    try {
-      parsed = text.length === 0 ? null : JSON.parse(text)
-    } catch {
-      parsed = null
-    }
-    const envelope = parsed as { data?: unknown; error?: { message?: string; details?: { businessCode?: string; codes?: string[]; reasons?: string[] } } } | null
-    if (response.ok) {
-      return { ok: true, status: response.status, data: (envelope?.data ?? null) as T, error: null, network: false }
-    }
-    return {
-      ok: false,
-      status: response.status,
-      data: (envelope?.data ?? null) as T,
-      error: {
-        message: envelope?.error?.message ?? `HTTP ${response.status}`,
-        ...(envelope?.error?.details?.businessCode ? { businessCode: envelope.error.details.businessCode } : {}),
-        ...(envelope?.error?.details?.codes ? { codes: envelope.error.details.codes } : {}),
-        ...(envelope?.error?.details?.reasons ? { reasons: envelope.error.details.reasons } : {}),
-      },
-      network: false,
-    }
-  } catch (err) {
-    return {
-      ok: false,
-      status: 0,
-      data: null,
-      error: { message: `无法连接正式后端：${err instanceof Error ? err.message : String(err)}` },
-      network: true,
-    }
-  } finally {
-    clearTimeout(timeout)
-    options.signal?.removeEventListener('abort', onAbort)
+  // 统一走 apiClient：浏览器 Cookie 会话（credentials: include + CSRF）；传 token 时保持 Bearer 兼容
+  const res = await apiRequest<T>(path, {
+    ...(options.method === undefined ? {} : { method: options.method }),
+    ...(options.body === undefined ? {} : { body: options.body }),
+    ...(options.token === undefined ? {} : { token: options.token }),
+    ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  })
+  return {
+    ok: res.ok,
+    status: res.status,
+    data: res.data,
+    error: res.error === null ? null : {
+      message: res.error.message,
+      ...(res.error.businessCode ? { businessCode: res.error.businessCode } : {}),
+      ...(res.error.codes ? { codes: res.error.codes } : {}),
+      ...(res.error.reasons ? { reasons: res.error.reasons } : {}),
+    },
+    network: res.error?.kind === 'network',
   }
 }
-
-/* ---------------- 契约类型（与后端 DTO 对齐，按需裁剪） ---------------- */
 
 export interface HealthDto {
   equipment: { equipmentId: string; commStatus: string; phase: string; quality: string; lastEventAt?: { epochMs: number } | null }[]

@@ -134,7 +134,17 @@ export function applyCorsHeaders(req: IncomingMessage, res: ServerResponse, conf
     )
     res.setHeader('access-control-expose-headers', 'x-request-id, x-trace-id')
   } else if (!config.cookieAuthEnabled) {
-    // 未启用 Cookie 认证时保留既有 `*` 只读语义（无浏览器凭据，不构成凭证泄露）
+    // 未启用 Cookie 认证（旧 Bearer/演示模式）：服务端不信任任何 Cookie，
+    // 因此对请求来源回显 Origin 并允许浏览器发送凭据**不会**形成凭证式授权；
+    // 有 Origin 时不能再用 `*`（浏览器会拒绝 credentials 请求）。
+    if (origin !== null) {
+      res.setHeader('access-control-allow-origin', origin)
+      res.setHeader('vary', 'origin')
+      res.setHeader('access-control-allow-credentials', 'true')
+      res.setHeader('access-control-allow-headers', `authorization, content-type, x-request-id, x-trace-id, last-event-id, ${CSRF_HEADER}`)
+      res.setHeader('access-control-expose-headers', 'x-request-id, x-trace-id')
+      return
+    }
     res.setHeader('access-control-allow-origin', '*')
     res.setHeader('access-control-allow-headers', 'authorization, content-type, x-request-id, x-trace-id, last-event-id')
     res.setHeader('access-control-expose-headers', 'x-request-id, x-trace-id')

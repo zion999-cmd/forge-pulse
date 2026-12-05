@@ -7,6 +7,8 @@ import { PageErrorBoundary } from './ErrorBoundary'
 import { useNow } from '../hooks/useNow'
 import { formatClockSpan, formatTime } from '../services/format'
 import { LEGACY_ROUTES, WORKSPACES, isWorkspaceActive } from '../app/workspaces'
+import { useSession } from '../auth/SessionContext'
+import { useNavigate } from 'react-router-dom'
 
 /**
  * P012 / W2-1：一级导航 = 七工作区（来自 `src/app/workspaces.ts` 单一来源）；
@@ -30,6 +32,11 @@ export function AppShell() {
   const setDemoPanelOpen = useAppStore((s) => s.setDemoPanelOpen)
   const location = useLocation()
   const now = useNow(1000)
+  const session = useSession()
+  const navigate = useNavigate()
+  // 身份、角色与作用域一律来自后端 `/api/v1/auth/session`，前端不推断、不伪造
+  const scopes = [...new Set((session.profile?.roles ?? []).map((r) => r.scopeId ?? r.scopeKind))]
+  const roles = [...new Set((session.profile?.roles ?? []).map((r) => r.role))]
 
   const online = snapshot.equipment.filter((e) => e.state.commStatus === 'online').length
   const total = snapshot.equipment.length
@@ -56,6 +63,34 @@ export function AppShell() {
               </div>
             </div>
           </div>
+
+          {session.status === 'authenticated' && session.profile !== null ? (
+            <div className="ml-3 flex min-w-0 items-center gap-2" data-testid="session-identity">
+              <span className="truncate text-[12px] text-slate-200" title={session.profile.subject}>
+                {session.profile.displayName ?? session.profile.subject}
+              </span>
+              {roles.length > 0 ? <span className="text-[11px] text-muted">{roles.join('/')}</span> : null}
+              {scopes.length > 0 ? (
+                <span className="truncate text-[11px] text-muted" title={scopes.join(', ')}>
+                  {scopes.join(', ')}
+                </span>
+              ) : null}
+              <button
+                type="button"
+                data-testid="session-logout"
+                className="rounded-md px-2 py-1 text-[11.5px] text-slate-300 hover:bg-white/[0.06]"
+                onClick={() => {
+                  void session.logout().then(() => navigate('/login', { replace: true }))
+                }}
+              >
+                退出
+              </button>
+            </div>
+          ) : session.status === 'disabled' || session.status === 'unavailable' ? (
+            <div className="ml-3 text-[11px] text-muted" data-testid="session-unavailable">
+              {session.status === 'disabled' ? '未启用平台会话（旧 Bearer 模式）' : '会话服务不可用'}
+            </div>
+          ) : null}
 
           <nav className="ml-2 flex min-w-0 items-center gap-0.5 overflow-x-auto">
             {WORKSPACES.map((item) => {
