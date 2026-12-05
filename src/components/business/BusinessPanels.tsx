@@ -842,9 +842,10 @@ export function ProductionPrepPanel({ equipmentId }: { equipmentId: string }) {
   }, [equipmentId, token, windowRange.from, windowRange.to])
 
   useEffect(() => {
-    if (token) void load()
+    // 正式 Cookie 模式下 token 为空，但必须照常加载（会话由统一 API Client 携带）
+    if (token.length > 0 || cookieMode) void load()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token])
+  }, [token, cookieMode])
 
   const submit = async () => {
     let payload: Record<string, unknown>
@@ -1018,9 +1019,10 @@ export function CycleConfirmationPanel({ equipmentId }: { equipmentId: string })
   }, [equipmentId, token, windowRange.from, windowRange.to])
 
   useEffect(() => {
-    if (token) void load()
+    // 正式 Cookie 模式下 token 为空，但必须照常加载（会话由统一 API Client 携带）
+    if (token.length > 0 || cookieMode) void load()
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token])
+  }, [token, cookieMode])
 
   const confirm = async () => {
     const mapping = mappings.find((entry) => `${entry.mappingId}@${entry.version}` === mappingKey)
@@ -1073,6 +1075,7 @@ export function CycleConfirmationPanel({ equipmentId }: { equipmentId: string })
           刷新候选
         </button>
         <select
+          data-testid="cycle-mapping-select"
           className="rounded-md border border-edge bg-base-900 px-2 py-1 text-[11.5px] text-slate-200"
           value={mappingKey}
           onChange={(event) => setMappingKey(event.target.value)}
@@ -1121,12 +1124,13 @@ export function CycleConfirmationPanel({ equipmentId }: { equipmentId: string })
               </tr>
             </thead>
             <tbody>
-              {candidates.map((candidate) => {
+              {candidates.map((candidate, index) => {
                 const key = `${candidate.derivedKey}@r${candidate.revision}`
                 return (
                   <tr key={key} className="border-t border-edge/60">
                     <td className="px-2 py-1">
                       <input
+                        data-testid={`cycle-candidate-${index}`}
                         type="checkbox"
                         checked={selected.includes(key)}
                         onChange={(event) =>

@@ -459,6 +459,15 @@ function authStatus(issues: readonly { code: string }[]): 401 | 403 {
   return unauthenticated ? 401 : 403
 }
 
+/**
+ * P010 语义：`CYCLE_AUTH_FAILED` 可能来自①认证失败（缺/无效凭据 → 401）或②授权失败（角色/作用域/职责分离 → 403）。
+ * 仅依据结构化 issue codes 区分，不放宽任何判定。
+ */
+export function businessAuthFailureStatus(issues: readonly { code: string }[]): { status: 401 | 403; errorCode: ApiErrorCode } {
+  const authorization = issues.some((issue) => ['AUTH_FORBIDDEN', 'AUTH_SCOPE_FORBIDDEN', 'AUTH_SCOPE_UNRESOLVABLE', 'AUTH_ROLE_AMBIGUOUS', 'AUTH_DUTY_SEPARATION', 'AUTH_ACTOR_MISMATCH', 'AUTH_TARGET_MISMATCH', 'AUTH_TARGET_STATE_INVALID'].includes(issue.code))
+  return authorization ? { status: 403, errorCode: 'forbidden' } : { status: 401, errorCode: 'unauthenticated' }
+}
+
 /** 业务确认错误码 → HTTP 状态（稳定映射，供 Dashboard/Copilot 复用） */
 export function businessErrorStatus(code: CycleConfirmationErrorCode): { status: number; errorCode: ApiErrorCode } {
   switch (code) {
@@ -1883,15 +1892,21 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       })
       return true
     }
+    // P010 一致：Cookie 会话用服务端可信 authAt 授权；Bearer 保持原查询时刻语义
+    const authAt = readParams.params.actor ? readParams.params.actor.authenticatedAt : at.value
     const decision = await handlers.identity.authorize(handlers.db, {
       actor: auth.actor,
       action: 'fact.read',
       equipmentId,
-      at: at.value,
+      at: authAt,
     })
     if (!decision.ok) {
+      // 记录结构化原因（便于定位"角色/作用域/时刻不一致"），不回显敏感信息
       sendError(res, 403, 'forbidden', `主体 ${auth.actor.subject} 无权读取设备 ${equipmentId} 的生产候选`, {
         businessCode: 'AUTH_FORBIDDEN',
+        codes: decision.issues.map((issue) => issue.code),
+        paths: decision.issues.map((issue) => issue.path),
+        reasons: decision.issues.map((issue) => issue.message),
       })
       return true
     }
@@ -2073,7 +2088,9 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       )
       return true
     }
-    const mapped = businessErrorStatus(result.code as CycleConfirmationErrorCode)
+    const mapped = result.code === 'CYCLE_AUTH_FAILED'
+      ? businessAuthFailureStatus(result.issues ?? [])
+      : businessErrorStatus(result.code as CycleConfirmationErrorCode)
     sendError(
       res,
       mapped.status,

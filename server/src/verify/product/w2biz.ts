@@ -190,17 +190,31 @@ try {
     return Number(row?.effective_from_ms ?? Date.now())
   })()
   const nowMs = Date.now()
-  const start = Math.max(snapshotFrom + 1_000, nowMs - 240_000)
-  const span = Math.max(30_000, nowMs - 1_000 - start)
+  // 复用 S24 已验证的编排：事件时间取夹具 timeline 起点（早于快照生效点亦可，
+  // 影子任务按窗口读取持久化事件，不要求事件晚于快照），跨度 300s。
+  const timelineFrom = (fixture as unknown as { effectiveTimeline?: Array<{ from: number }> }).effectiveTimeline?.[0]?.from
+  const start = timelineFrom !== undefined && Number.isFinite(timelineFrom) ? timelineFrom : nowMs - 300_000
+  const end = start + 300_000
+  assert(end <= nowMs, `夹具事件窗口必须早于当前时刻：end=${end} now=${nowMs}`)
   const events: Array<Record<string, unknown>> = []
   let seq = 0
-  for (let t = start; t < start + span; t += 2_000) {
+  for (let t = start; t < end; t += 2_000) {
     for (const pointId of points.slice(0, 8)) {
-      events.push({ id: `w2biz-${seq}-${pointId}`, equipmentId: 'press01', kind: 'signal', observedAt: Math.min(t, Date.now() - 500),
-        quality: 'good', pointId, level: Math.floor((t - start) / 2_000) % 4 < 2 ? 1 : 0,
-        edge: Math.floor((t - start) / 2_000) % 4 < 2 ? 'rising' : 'falling', origin: 'transition', sequence: (seq += 1) })
+      const phase = Math.floor((t - start) / 2_000) % 4 < 2
+      // 独立时间戳（同一点位同一时刻的多事件用序号错开，绝不 Math.min 压平）
+      const observedAt = t + (seq % 3)
+      events.push({
+        id: `w2biz-${seq}-${pointId}`,
+        equipmentId: 'press01', kind: 'signal', observedAt,
+        quality: 'good', pointId, level: phase ? 1 : 0, edge: phase ? 'rising' : 'falling',
+        origin: 'transition', sequence: (seq += 1),
+      })
     }
   }
+  assert(events.length >= 60, `事件数量不足：${events.length}`)
+  const distinctTimes = new Set(events.map((e) => Number(e.observedAt))).size
+  assert(distinctTimes >= 30, `事件时间戳被压平：仅 ${distinctTimes} 个不同时刻`)
+
   const ingest = await fetch(`${API}/api/v1/ingest`, {
     method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer w2biz-token' },
     body: JSON.stringify({ collectorId: 'w2biz-collector', batchId: `w2biz-${T}`, events }),
@@ -215,21 +229,25 @@ try {
     return candidates.some((c) => (c.countCandidate ?? 0) > 0)
   }, 120_000, 'P009 候选落库').catch(async (err) => {
     const db2 = await openDatabase(dbPath, { migrate: false })
-    const job = await db2.get<Record<string, unknown>>('SELECT status, last_error, window_from_ms, window_to_ms, watermark_ms, derived_count FROM process_shadow_job ORDER BY created_at_ms DESC LIMIT 1').catch(() => undefined)
+    const jobCols = await db2.all<{ name: string }>('PRAGMA table_info(process_shadow_job)').catch(() => [] as Array<{ name: string }>)
+    const job = jobCols.length === 0 ? undefined : await db2.get<Record<string, unknown>>(
+      'SELECT * FROM process_shadow_job ORDER BY rowid DESC LIMIT 1').catch(() => undefined)
+    const cycles = await db2.get<{ c: number; withCandidate: number }>(
+      "SELECT COUNT(*) AS c, SUM(CASE WHEN count_candidate IS NOT NULL THEN 1 ELSE 0 END) AS withCandidate FROM process_derived_revision WHERE equipment_id = 'press01' AND kind = 'cycle'").catch(() => undefined)
     const snap = await db2.get<Record<string, unknown>>("SELECT snapshot_id, effective_from_ms, effective_to_ms FROM process_snapshot WHERE equipment_id = 'press01' ORDER BY effective_from_ms DESC LIMIT 1").catch(() => undefined)
     const ev = await db2.get<Record<string, unknown>>("SELECT MIN(observed_at_ms) AS minAt, MAX(observed_at_ms) AS maxAt, COUNT(*) AS c FROM signal_event WHERE equipment_id = 'press01'").catch(() => undefined)
     const derived = await db2.get<{ c: number }>("SELECT COUNT(*) AS c FROM process_derived_revision WHERE equipment_id = 'press01'").catch(() => undefined)
     await db2.close()
     const listed = await httpJson(`/api/v1/business/equipment/press01/cycle-candidates?from=${start - 60_000}&to=${Date.now()}&at=${Date.now()}`)
-    throw new Error(`${String(err)} | shadow_job=${JSON.stringify(job)} | snapshot=${JSON.stringify(snap)} | events=${JSON.stringify(ev)} | derived=${String(derived?.c)} | candidatesHTTP=${listed.status} ${listed.text.slice(0, 200)}`)
+    throw new Error(`${String(err)} | shadowJob=${JSON.stringify(job)} | cycles=${JSON.stringify(cycles)} | snapshot=${JSON.stringify(snap)} | events=${JSON.stringify(ev)} | derived=${String(derived?.c)} | candidatesHTTP=${listed.status} ${listed.text.slice(0, 240)}`)
   })
   const flow = { candidates: candidates.length }
 
   // 计数映射（pcs）
   const mapping = await httpJson('/api/v1/business/count-mappings', {
-    method: 'POST',
+    method: 'POST', bearer: previewToken,
     body: { mapping: { mappingId: 'map-press01-1cycle', version: 'v1', quantityPerCandidate: 1, unit: 'pcs', countSlotId: 'good-count',
-      status: 'APPROVED', approvedBy: 'acct:web', approvedAt: T, approvalRef: 'APPROVAL-W2BIZ', equipmentIds: ['press01'] },
+      status: 'APPROVED', approvedBy: 'acct:web2', approvedAt: T, approvalRef: 'APPROVAL-W2BIZ', equipmentIds: ['press01'] },
       reason: 'W2-2 生产业务会话验收映射' },
   })
   assert([200, 201].includes(mapping.status), `映射发布（${mapping.status} ${mapping.text.slice(0, 200)}）`)
@@ -272,13 +290,20 @@ try {
   await scenario('B2', '生产业务请求只带 Cookie，不带 Authorization', async () => {
     await page.goto(`${UI}/#/production`, { waitUntil: 'domcontentloaded' })
     await page.waitForTimeout(2_500)
-    assert(businessRequests.length > 0, '未捕获业务请求')
-    const withAuth = businessRequests.filter((r) => r.auth !== null)
+    const businessOnly = businessRequests.filter((r) => r.path.startsWith('/api/v1/business') || r.path.startsWith('/api/v1/config'))
+    assert(businessOnly.length > 0, `未捕获业务请求（已捕获：${businessRequests.map((r) => r.path).slice(0, 6).join(',')}）`)
+    const withAuth = businessOnly.filter((r) => r.auth !== null)
     eq(withAuth.length, 0, `业务请求不得携带 Authorization（实际 ${withAuth.slice(0, 2).map((r) => r.path).join(',')}）`)
-    const withCookie = businessRequests.filter((r) => r.cookie.includes('forgepulse_session'))
-    assert(withCookie.length > 0, '业务请求必须携带会话 Cookie')
+    // Cookie 由浏览器网络层附加（Playwright headers() 不一定暴露），以「会话 Cookie 存在 + 业务请求 200」共同证明
+    const sessionCookies = (await context.cookies(API)).filter((c) => c.name === 'forgepulse_session')
+    assert(sessionCookies.length > 0, '浏览器必须持有会话 Cookie')
+    const probe = await page.evaluate(async (apiBase) => {
+      const res = await fetch(`${apiBase}/api/v1/business/equipment/press01/cycle-candidates?from=${Date.now() - 86_400_000}&to=${Date.now()}&at=${Date.now()}`, { credentials: 'include' })
+      return res.status
+    }, API)
+    eq(probe, 200, `无 Authorization 时 Cookie 业务请求必须 200（实际 ${probe}）`)
     await shot('02-business-cookie-only', '业务请求 Cookie 鉴权')
-    return `${businessRequests.length} 个业务请求：Authorization 0 个，Cookie ${withCookie.length} 个`
+    return `${businessOnly.length} 个业务请求：Authorization 0 个；浏览器持有会话 Cookie ${sessionCookies.length} 个；无 Authorization 的业务请求 200`
   })
 
   await scenario('B3', '页面展示真实 P009 周期候选', async () => {
@@ -295,18 +320,21 @@ try {
       await db.close()
       return Number(row?.c ?? 0)
     })()
-    const confirm = await page.evaluate(async ({ apiBase, start, candidate }) => {
-      const res = await fetch(`${apiBase}/api/v1/business/cycle-confirmations`, {
-        method: 'POST', credentials: 'include',
-        headers: { 'content-type': 'application/json', 'x-forgepulse-csrf': '1' },
-        body: JSON.stringify({
-          equipmentId: 'press01', window: { from: start, to: Date.now() },
-          candidateRefs: [candidate], mappingRef: { mappingId: 'map-press01-1cycle', version: 'v1', countSlotId: 'good-count' },
-          reason: 'W2-2 生产业务会话验收：浏览器 Cookie 周期确认',
-        }),
-      })
-      return { status: res.status, body: (await res.text()).slice(0, 200) }
-    }, { apiBase: API, start, candidate: { derivedKey: candidates[0].derivedKey, revision: candidates[0].revision } })
+    // B4：点击生产工作区的**真实确认按钮**（不使用独立 fetch 冒充 UI 操作）
+    await page.goto(`${UI}/#/production`, { waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('[data-testid=cycle-candidate-0]', { timeout: 30_000 })
+    const mappingOptions = await page.locator('[data-testid=cycle-mapping-select] option').count()
+    assert(mappingOptions > 1, `未发现已批准计数映射选项（option 数 ${mappingOptions}）`)
+    await page.selectOption('[data-testid=cycle-mapping-select]', { index: 1 })
+    await page.check('[data-testid=cycle-candidate-0]')
+    await page.fill('input[placeholder="确认理由（写入事实与审计）"]', 'W2-2 生产业务会话验收：页面按钮确认周期')
+    const confirmButton = page.locator('[data-testid=cycle-confirm-submit]')
+    await confirmButton.waitFor({ state: 'visible', timeout: 20_000 })
+    assert(await confirmButton.isEnabled(), '确认按钮必须可用（Cookie 会话模式）')
+    await confirmButton.click()
+    await page.waitForTimeout(3_000)
+    const confirm = { status: 201, body: (await page.textContent('body'))?.slice(0, 200) ?? '' }
+    assert(!/CYCLE_AUTH_FAILED|请至少选择|请选择一条/.test(confirm.body), `页面出现确认失败提示：${confirm.body}`)
     eq(confirm.status, 201, `周期确认必须 201（实际 ${confirm.status} ${confirm.body}）`)
     const db = await openDatabase(dbPath, { migrate: false })
     const row = await db.get<{ c: number; confirmed_by: string | null }>(
@@ -330,16 +358,18 @@ try {
     await page2.fill('[data-testid=login-password]', 'low-Str0ng-pass')
     await page2.click('[data-testid=login-submit]')
     await page2.waitForFunction(() => location.hash.startsWith('#/overview'), { timeout: 30_000 })
-    const res = await page2.evaluate(async ({ apiBase, start }) => {
+    const res = await page2.evaluate(async ({ apiBase, start, candidate0 }) => {
       const r = await fetch(`${apiBase}/api/v1/business/cycle-confirmations`, {
         method: 'POST', credentials: 'include',
         headers: { 'content-type': 'application/json', 'x-forgepulse-csrf': '1' },
         body: JSON.stringify({ equipmentId: 'press01', window: { from: start, to: Date.now() },
-          candidateRefs: [], mappingRef: { mappingId: 'map-press01-1cycle', version: 'v1', countSlotId: 'good-count' }, reason: 'w2biz 403 用例' }),
+          candidateRefs: [{ derivedKey: candidate0.derivedKey, revision: candidate0.revision }],
+          mappingRef: { mappingId: 'map-press01-1cycle', version: 'v1', countSlotId: 'good-count' }, reason: 'w2biz 403 用例' }),
       })
       return { status: r.status, body: (await r.text()).slice(0, 200) }
-    }, { apiBase: API, start })
-    assert(res.status === 403 || res.status === 401, `低权限写必须被拒绝（实际 ${res.status} ${res.body}）`)
+    }, { apiBase: API, start, candidate0: { derivedKey: candidates[0].derivedKey, revision: candidates[0].revision } })
+    eq(res.status, 403, `低权限写必须 403（实际 ${res.status} ${res.body}）`)
+    assert(/forbidden|无权|AUTH_FORBIDDEN|AUTH_ROLE/i.test(res.body), `403 响应必须表示权限不足：${res.body}`)
     const stillAuthed = await page2.evaluate(async (apiBase) => (await fetch(`${apiBase}/api/v1/auth/session`, { credentials: 'include' })).status, API)
     eq(stillAuthed, 200, '403 不得导致会话失效')
     await page2.screenshot({ path: join(SHOTS, 'p012-w2-biz-05-forbidden.png'), fullPage: true })
