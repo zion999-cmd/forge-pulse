@@ -6,7 +6,7 @@ import { DemoConsole } from './DemoConsole'
 import { PageErrorBoundary } from './ErrorBoundary'
 import { useNow } from '../hooks/useNow'
 import { formatClockSpan, formatTime } from '../services/format'
-import { LEGACY_ROUTES, WORKSPACES } from '../app/workspaces'
+import { LEGACY_ROUTES, WORKSPACES, isWorkspaceActive } from '../app/workspaces'
 
 /**
  * P012 / W2-1：一级导航 = 七工作区（来自 `src/app/workspaces.ts` 单一来源）；
@@ -37,8 +37,7 @@ export function AppShell() {
   const anomalies = snapshot.equipment.reduce((a, e) => a + e.stats.anomalies, 0)
   const events = snapshot.equipment.reduce((a, e) => a + e.stats.signalEvents, 0)
 
-  const isActive = (match: string) =>
-    match === '/' ? location.pathname === '/' : location.pathname.startsWith(match)
+  const isActive = (workspace: (typeof WORKSPACES)[number]) => isWorkspaceActive(workspace, location.pathname)
 
   return (
     <div className="flex min-h-screen flex-col">
@@ -60,7 +59,7 @@ export function AppShell() {
 
           <nav className="ml-2 flex min-w-0 items-center gap-0.5 overflow-x-auto">
             {WORKSPACES.map((item) => {
-              const active = isActive(item.match)
+              const active = isActive(item)
               return (
                 <NavLink
                   key={item.to}

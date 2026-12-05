@@ -12,6 +12,7 @@ import { ProductionPage } from '../pages/Production'
 import { GovernancePage } from '../pages/Governance'
 import { CopilotPlannedPage, IntegrationsPlannedPage } from '../pages/Planned'
 import { MigrationPage } from '../pages/Migration'
+import { NotFoundPage } from '../pages/NotFound'
 
 /**
  * P012 / W2-1 · 路由表：七工作区 + 迁移说明 + **旧路由兼容**
@@ -24,7 +25,9 @@ export default function App() {
     <Routes>
       <Route element={<AppShell />}>
         {/* 七工作区 */}
-        <Route path="/" element={<OverviewPage />} />
+        <Route path="/overview" element={<OverviewPage />} />
+        {/* 根路由兼容：重定向到正式入口（保留旧书签/旧链接可用） */}
+        <Route path="/" element={<Navigate to="/overview" replace />} />
         <Route path="/equipment" element={<EquipmentPage />} />
         <Route path="/equipment/:id" element={<EquipmentDetailRoute />} />
         <Route path="/analysis" element={<AnalysisPage />} />
@@ -41,7 +44,8 @@ export default function App() {
         <Route path="/diagnostics" element={<DiagnosticsPage />} />
         <Route path="/config" element={<ConfigWorkbenchPage />} />
 
-        <Route path="*" element={<Navigate to="/" replace />} />
+        {/* 未知路由：显式 404 页面（不静默冒充业务页面） */}
+        <Route path="*" element={<NotFoundPage />} />
       </Route>
     </Routes>
   )

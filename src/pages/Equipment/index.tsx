@@ -7,6 +7,7 @@
 import { Link, useParams } from 'react-router-dom'
 import { useSnapshot } from '../../app/store'
 import { Badge, Empty, Panel } from '../../components/ui'
+import { formatTime } from '../../services/format'
 import { PressDetailPage } from '../PressDetail'
 import { WelderDetailPage } from '../WelderDetail'
 
@@ -66,8 +67,44 @@ export function EquipmentDetailRoute() {
     )
   }
   if (runtime.config.kind === 'welder') return <WelderDetailPage />
-  // 压力机与未归类设备都进入压力机式设备视图（未归类设备不产生周期，由页面自身说明）
-  return <PressDetailPage />
+  if (runtime.config.kind === 'press') return <PressDetailPage />
+  // 未归类设备（第三类，如清洗槽）：**不得复用压力机工艺视图**，只展示设备信息与采集状态
+  return <UnclassifiedEquipmentView runtime={runtime} />
+}
+
+function UnclassifiedEquipmentView({ runtime }: { runtime: NonNullable<ReturnType<typeof useSnapshot>['equipment'][number]> }) {
+  return (
+    <div className="grid gap-3">
+      <Panel
+        title={`${runtime.config.name}（${runtime.config.code}）`}
+        right={
+          <div className="flex items-center gap-1.5">
+            <Badge tone="muted">未归类设备</Badge>
+            <Badge tone={runtime.state.commStatus === 'offline' ? 'danger' : 'ok'}>
+              {runtime.state.commStatus === 'offline' ? '通信中断' : '在线'}
+            </Badge>
+          </div>
+        }
+      >
+        <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11.5px] text-amber-200">
+          该设备尚未绑定可分析的工艺规则（A09b DEFERRED）：<b>不展示动作、周期或工艺结论</b>。
+          采集与诊断可用；如需进入分析，需在配置中绑定工艺规则并走审批发布（不在本批范围）。
+        </div>
+        <table className="mt-2 w-full text-[12px]">
+          <tbody>
+            <tr className="border-t border-edge/60"><td className="w-[140px] px-2 py-1 text-muted">设备类型</td><td className="px-2 py-1">未归类（无工艺 Profile）</td></tr>
+            <tr className="border-t border-edge/60"><td className="px-2 py-1 text-muted">通信状态</td><td className="px-2 py-1">{runtime.state.commStatus}（最近通信 {typeof runtime.state.lastCommAt === 'number' ? formatTime(runtime.state.lastCommAt) : '—'}）</td></tr>
+            <tr className="border-t border-edge/60"><td className="px-2 py-1 text-muted">数据质量</td><td className="px-2 py-1">{runtime.state.quality}</td></tr>
+            <tr className="border-t border-edge/60"><td className="px-2 py-1 text-muted">采集点位</td><td className="px-2 py-1">{runtime.points.length} 个（原始电平，不参与工艺识别）</td></tr>
+            <tr className="border-t border-edge/60"><td className="px-2 py-1 text-muted">工艺周期</td><td className="px-2 py-1">不适用（未绑定规则 → 不产生周期）</td></tr>
+          </tbody>
+        </table>
+        <div className="mt-2 text-[10.5px] text-muted">
+          采集诊断请前往 <Link className="text-accent-soft hover:underline" to="/equipment/diagnostics">/equipment/diagnostics</Link>。
+        </div>
+      </Panel>
+    </div>
+  )
 }
 
 import { DiagnosticsPage } from '../Diagnostics'

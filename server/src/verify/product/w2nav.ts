@@ -10,7 +10,7 @@
  *  - 控制台无阻断性错误；生成截图 docs/product/screenshots/p012-w2-*.png。
  */
 import { spawn, type ChildProcess } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -43,7 +43,19 @@ mkdirSync(SHOTS, { recursive: true })
  * 启动 API + Vite（不经 demoStack：本批只验证**前端导航与旧路由兼容**，
  * 采集链路已由 p011.w5 / p012.w1 覆盖；避免 demoStack 的就绪探测与验证目标耦合）。
  */
-const dbPath = join(mkdtempSync(join(tmpdir(), 'w2nav-')), 'w2nav.sqlite')
+const workDir = mkdtempSync(join(tmpdir(), 'w2nav-'))
+const dbPath = join(workDir, 'w2nav.sqlite')
+// 在 POC 配置基础上追加"未归类设备"（washer01）：无工艺规则绑定 → 编译为 unclassified（A09b 边界）
+const plantBase = JSON.parse(readFileSync(resolve(ROOT, 'server/config/plant.poc.json'), 'utf8')) as Record<string, any[]>
+plantBase.equipmentTypes.push({ equipmentTypeId: 'type-washer', code: 'washer', name: '清洗槽', category: 'washer' })
+plantBase.equipment.push({ equipmentId: 'washer01', equipmentTypeId: 'type-washer', code: 'WSH-01', name: '清洗槽 01', status: 'active' })
+plantBase.endpoints.push({ endpointId: 'ep-washer01', collectorId: 'collector-poc', protocol: 'modbus-tcp', host: '127.0.0.1', port: 15999, unitId: 41, pollIntervalMs: 200, timeoutMs: 1000, status: 'active', note: 'W2-1 未归类设备边界用例' })
+plantBase.points.push(
+  { pointId: 'washer01.di01', equipmentId: 'washer01', code: 'DI-01', name: '加注开始', signalType: 'boolean', role: 'cycle-start', verified: false, metadata: { sensorName: '液位开关' } },
+  { pointId: 'washer01.di02', equipmentId: 'washer01', code: 'DI-02', name: '液位', signalType: 'boolean', role: 'cycle-end', verified: false, metadata: { sensorName: '液位开关 2' } },
+)
+const plantPath = join(workDir, 'plant.w2nav.json')
+writeFileSync(plantPath, JSON.stringify(plantBase, null, 2), 'utf8')
 const children: ChildProcess[] = []
 const api = spawn(process.execPath, ['--import', 'tsx', 'server/src/api/index.ts'], {
   cwd: ROOT,
@@ -53,7 +65,7 @@ const api = spawn(process.execPath, ['--import', 'tsx', 'server/src/api/index.ts
     HOST: '127.0.0.1',
     INGEST_TOKEN: 'w2nav-token',
     P002_DB: dbPath,
-    FORGEPULSE_DEMO_SEED: '1',
+    PLANT_CONFIG: plantPath,
     FORGEPULSE_ALLOW_TEST_SUBJECTS: '1',
   },
   stdio: ['ignore', 'pipe', 'pipe'],
@@ -170,6 +182,93 @@ try {
     }
     await page.screenshot({ path: join(SHOTS, 'p012-w2-10-legacy-config.png'), fullPage: true })
     return `旧路由 5/5 可用（/press/:id、/welder/:id、/history、/diagnostics、/config）`
+  })
+
+  await scenario('N10', '正式 #/overview + 根路由兼容 + 高亮', async () => {
+    await page.goto(`${UI}/#/overview`, { waitUntil: 'domcontentloaded' })
+    await page.waitForTimeout(3_000)
+    const body = (await page.textContent('body')) ?? ''
+    if (!/设备总览|运行总览/.test(body)) throw new Error('/overview 未渲染运行总览')
+    const activeOverview = await page.locator('nav a', { hasText: '运行总览' }).first().getAttribute('class')
+    if (!(activeOverview ?? '').includes('bg-accent/15')) throw new Error('/overview 时"运行总览"未高亮')
+    await page.goto(`${UI}/#/`, { waitUntil: 'domcontentloaded' })
+    await page.waitForTimeout(3_000)
+    if (!/#\/overview/.test(page.url())) throw new Error(`根路由未重定向到 /overview（实际 ${page.url()}）`)
+    const activeAfterRedirect = await page.locator('nav a', { hasText: '运行总览' }).first().getAttribute('class')
+    if (!(activeAfterRedirect ?? '').includes('bg-accent/15')) throw new Error('根路由重定向后"运行总览"未高亮')
+    await page.screenshot({ path: join(SHOTS, 'p012-w2-11-overview-route.png'), fullPage: true })
+    return `#/overview 渲染并高亮；#/ 重定向到 #/overview 且高亮保持一致；截图 p012-w2-11-overview-route.png`
+  })
+
+  await scenario('N11', '刷新 + 浏览器前进/后退保持正确页面', async () => {
+    await page.goto(`${UI}/#/equipment`, { waitUntil: 'domcontentloaded' })
+    await page.waitForTimeout(2_000)
+    await page.goto(`${UI}/#/analysis`, { waitUntil: 'domcontentloaded' })
+    await page.waitForTimeout(2_000)
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForTimeout(2_500)
+    if (!/历史/.test((await page.textContent('body')) ?? '')) throw new Error('刷新后未停留在 /analysis')
+    await page.goBack()
+    await page.waitForTimeout(2_500)
+    if (!/#\/equipment/.test(page.url())) throw new Error(`后退未回到 /equipment（实际 ${page.url()}）`)
+    await page.goForward()
+    await page.waitForTimeout(2_500)
+    if (!/#\/analysis/.test(page.url())) throw new Error(`前进未回到 /analysis（实际 ${page.url()}）`)
+    return `刷新停留在当前路由；后退 → /equipment、前进 → /analysis 均正确`
+  })
+
+  await scenario('N12', '未知路由与未知设备显式提示（不冒充业务页面）', async () => {
+    await page.goto(`${UI}/#/no-such-workspace`, { waitUntil: 'domcontentloaded' })
+    await page.waitForTimeout(2_500)
+    const body = (await page.textContent('body')) ?? ''
+    if (!/页面不存在/.test(body)) throw new Error(`未知路由必须显示"页面不存在"（实际首 120 字：${body.replace(/\s+/g, ' ').slice(0, 120)}）`)
+    await page.screenshot({ path: join(SHOTS, 'p012-w2-12-not-found.png'), fullPage: true })
+    await page.goto(`${UI}/#/equipment/ghost-device`, { waitUntil: 'domcontentloaded' })
+    await page.waitForTimeout(2_500)
+    const deviceBody = (await page.textContent('body')) ?? ''
+    if (!/未找到设备/.test(deviceBody)) throw new Error('未知设备必须显示"未找到设备"')
+    return `未知路由 → "页面不存在"；未知设备 → "未找到设备"；截图 p012-w2-12-not-found.png`
+  })
+
+  await scenario('N13', '未归类设备不复用压力机工艺视图', async () => {
+    await page.goto(`${UI}/#/equipment/washer01`, { waitUntil: 'domcontentloaded' })
+    await page.waitForTimeout(3_000)
+    const body = (await page.textContent('body')) ?? ''
+    if (!/未归类设备/.test(body)) throw new Error('未归类设备页必须标注"未归类设备"')
+    if (!/不展示动作、周期或工艺结论/.test(body)) throw new Error('未归类设备页必须声明不展示工艺结论')
+    for (const forbidden of ['开始下压', '周期记录', '阶段分解', '下压段耗时']) {
+      if (body.includes(forbidden)) throw new Error(`未归类设备不得出现压力机工艺内容「${forbidden}」`)
+    }
+    await page.screenshot({ path: join(SHOTS, 'p012-w2-13-unclassified.png'), fullPage: true })
+    return `washer01 显示设备信息/采集状态，明确"未绑定工艺规则"，且不含压力机动作/周期/阶段内容；截图 p012-w2-13-unclassified.png`
+  })
+
+  await scenario('N14', '窄屏（820×900）导航可访问且不遮挡关键操作', async () => {
+    await page.setViewportSize({ width: 820, height: 900 })
+    await page.goto(`${UI}/#/overview`, { waitUntil: 'domcontentloaded' })
+    await page.waitForTimeout(3_000)
+    await page.locator('nav a', { hasText: '设备与采集' }).first().click()
+    await page.waitForTimeout(2_500)
+    if (!/#\/equipment/.test(page.url())) throw new Error('窄屏下无法通过导航进入 设备与采集')
+    await page.screenshot({ path: join(SHOTS, 'p012-w2-14-narrow.png'), fullPage: false })
+    await page.setViewportSize({ width: 1680, height: 1000 })
+    return `820×900 下导航可点击进入 /equipment；截图 p012-w2-14-narrow.png`
+  })
+
+  await scenario('N15', 'Live API 离线不回退 Mock（页面如实报错）', async () => {
+    await page.goto(`${UI}/#/overview`, { waitUntil: 'domcontentloaded' })
+    await page.waitForTimeout(2_500)
+    const apiChild = children[0]
+    try { apiChild?.kill('SIGTERM') } catch { /* gone */ }
+    await waitFor(async () => (await http(`${API}/api/v1/health`)) === 0, 20_000, 'API 端口关闭')
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await page.waitForTimeout(6_000)
+    const body = (await page.textContent('body')) ?? ''
+    if (!/正式数据源离线|正式数据源降级/.test(body)) throw new Error(`离线时必须显示正式数据源离线提示（首 160 字：${body.replace(/\s+/g, ' ').slice(0, 160)}）`)
+    if (!/页面不显示 Mock/.test(body)) throw new Error('离线提示必须声明"页面不显示 Mock"')
+    if (/演示模式 · Mock 数据/.test(body)) throw new Error('离线时不得切换到 Mock 数据源')
+    await page.screenshot({ path: join(SHOTS, 'p012-w2-15-live-offline.png'), fullPage: false })
+    return `停止 API 后页面显示"正式数据源离线…页面不显示 Mock 数据"，未回退 Mock；截图 p012-w2-15-live-offline.png`
   })
 
   await scenario('N9', '控制台无阻断性错误', async () => {

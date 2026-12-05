@@ -23,9 +23,9 @@ export interface Workspace {
 export const WORKSPACES: readonly Workspace[] = [
   {
     key: 'overview',
-    to: '/',
+    to: '/overview',
     label: '运行总览',
-    match: '/',
+    match: '/overview',
     status: 'live',
     summary: '工厂/产线/设备状态、关键指标、异常摘要、OEE 就绪与待办',
   },
@@ -81,6 +81,7 @@ export const WORKSPACES: readonly Workspace[] = [
 
 /** 迁移期保留的旧路由（旧页面继续可用，不在本批删除） */
 export const LEGACY_ROUTES: readonly { to: string; label: string; replacedBy: string }[] = [
+  { to: '/', label: '根路由（旧）', replacedBy: '/overview' },
   { to: '/press/press01', label: '压力机详情（旧）', replacedBy: '/equipment/press01' },
   { to: '/welder/welder01', label: '对焊机详情（旧）', replacedBy: '/equipment/welder01' },
   { to: '/history', label: '历史分析（旧）', replacedBy: '/analysis' },
@@ -88,7 +89,13 @@ export const LEGACY_ROUTES: readonly { to: string; label: string; replacedBy: st
   { to: '/config', label: '配置工作台（旧）', replacedBy: '/governance' },
 ] as const
 
+/** 工作区高亮：`/overview` 为正式入口，`/`（兼容入口）也归属运行总览 */
+export function isWorkspaceActive(workspace: Workspace, pathname: string): boolean {
+  if (workspace.key === 'overview') return pathname === '/' || pathname.startsWith('/overview')
+  return pathname === workspace.match || pathname.startsWith(`${workspace.match}/`)
+}
+
 export function workspaceByPath(pathname: string): Workspace | undefined {
-  if (pathname === '/') return WORKSPACES[0]
-  return WORKSPACES.find((workspace) => workspace.match !== '/' && pathname.startsWith(workspace.match))
+  if (pathname === '/' || pathname.startsWith('/overview')) return WORKSPACES[0]
+  return WORKSPACES.find((workspace) => workspace.key !== 'overview' && isWorkspaceActive(workspace, pathname))
 }

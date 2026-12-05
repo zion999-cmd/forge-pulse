@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-05T10:43:05.873Z",
+  "generatedAt": "2026-12-05T15:42:05.311Z",
   "node": "v22.23.2",
   "ui": "http://127.0.0.1:5173",
   "shots": [
@@ -61,6 +61,42 @@
       "name": "旧 Dashboard 路由在迁移期保持可用（5 条）",
       "ok": true,
       "detail": "旧路由 5/5 可用（/press/:id、/welder/:id、/history、/diagnostics、/config）"
+    },
+    {
+      "id": "N10",
+      "name": "正式 #/overview + 根路由兼容 + 高亮",
+      "ok": true,
+      "detail": "#/overview 渲染并高亮；#/ 重定向到 #/overview 且高亮保持一致；截图 p012-w2-11-overview-route.png"
+    },
+    {
+      "id": "N11",
+      "name": "刷新 + 浏览器前进/后退保持正确页面",
+      "ok": true,
+      "detail": "刷新停留在当前路由；后退 → /equipment、前进 → /analysis 均正确"
+    },
+    {
+      "id": "N12",
+      "name": "未知路由与未知设备显式提示（不冒充业务页面）",
+      "ok": true,
+      "detail": "未知路由 → \"页面不存在\"；未知设备 → \"未找到设备\"；截图 p012-w2-12-not-found.png"
+    },
+    {
+      "id": "N13",
+      "name": "未归类设备不复用压力机工艺视图",
+      "ok": true,
+      "detail": "washer01 显示设备信息/采集状态，明确\"未绑定工艺规则\"，且不含压力机动作/周期/阶段内容；截图 p012-w2-13-unclassified.png"
+    },
+    {
+      "id": "N14",
+      "name": "窄屏（820×900）导航可访问且不遮挡关键操作",
+      "ok": true,
+      "detail": "820×900 下导航可点击进入 /equipment；截图 p012-w2-14-narrow.png"
+    },
+    {
+      "id": "N15",
+      "name": "Live API 离线不回退 Mock（页面如实报错）",
+      "ok": true,
+      "detail": "停止 API 后页面显示\"正式数据源离线…页面不显示 Mock 数据\"，未回退 Mock；截图 p012-w2-15-live-offline.png"
     },
     {
       "id": "N9",
