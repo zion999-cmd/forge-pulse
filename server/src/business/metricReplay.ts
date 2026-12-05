@@ -219,13 +219,25 @@ export class MetricReplayService {
    *
    * 计算结束后在**独立写入事务**记录 `business.metric.replay`（失败仅 `auditDegraded`，不影响结论）。
    */
-  async replayOriginal(db: SqlDatabase, input: { evaluationId: string; token: string; at: number; runtime?: TestGateRuntimeConfig }): Promise<ReplayResult> {
+  async replayOriginal(db: SqlDatabase, input: {
+    evaluationId: string
+    token: string
+    at: number
+    runtime?: TestGateRuntimeConfig
+    /** P012/W2-2：HTTP 层已认证的可信 Actor（Cookie 会话） */
+    actor?: AuthenticatedActor
+    /** 服务端可信认证时刻（= actor.authenticatedAt）；业务 at 仍用于 Replay 语义 */
+    authAt?: number
+  }): Promise<ReplayResult> {
     const unrecoverable: { kind: string; ref: string; reason: string }[] = []
-    const empty = (code: ReplayErrorCode | null, message?: string): ReplayResult => ({
+    /** 顶层 code 保持兼容；**原始结构化 issues** 一并透出，供 HTTP 区分 401/403 */
+    const empty = (code: ReplayErrorCode | null, message?: string, structured?: readonly { code: string; path?: string; message: string }[]): ReplayResult => ({
       ok: false,
       code,
       verdict: 'IRRECOVERABLE',
-      issues: message === undefined ? [] : [{ code: code ?? 'METRIC_REPLAY_INPUT_UNAVAILABLE', path: 'evaluationId', message }],
+      issues: structured !== undefined
+        ? structured.map((issue) => ({ code: issue.code, path: issue.path ?? 'evaluationId', message: issue.message }))
+        : message === undefined ? [] : [{ code: code ?? 'METRIC_REPLAY_INPUT_UNAVAILABLE', path: 'evaluationId', message }],
       evaluationId: input.evaluationId,
       equipmentId: null,
       metricKey: null,
@@ -247,7 +259,7 @@ export class MetricReplayService {
         return {
           kind: 'auth' as const,
           actor: null,
-          result: empty('METRIC_AUTH_FAILED', auth.issues.map((issue) => `${issue.code}: ${issue.message}`).join('；')),
+          result: empty('METRIC_AUTH_FAILED', undefined, auth.issues),
         }
       }
       const row = await ro.get<EvaluationRow>(
@@ -266,7 +278,7 @@ export class MetricReplayService {
         return {
           kind: 'auth' as const,
           actor: auth.actor,
-          result: empty('METRIC_AUTH_FAILED', decision.issues.map((issue) => `${issue.code}: ${issue.message}`).join('；')),
+          result: empty('METRIC_AUTH_FAILED', undefined, decision.issues),
         }
       }
 
