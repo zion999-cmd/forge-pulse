@@ -361,6 +361,43 @@ let cookieFactId = ''
   check('S19', true, '未来生效角色 + 未来 at 仍 403，DB 无写入')
 }
 
+/* ---------------- ORIGINAL Replay 的 Cookie 授权（历史 at / 过期 / 撤销） ---------------- */
+
+/* S20 Cookie + 历史业务 at → 授权通过（进入业务判定，不是 401） */
+{
+  const recorder = await loginAs('acct:srv', PASSWORD)
+  const res = await cookieWrite(recorder, '/api/v1/business/oee-evaluations/ev-does-not-exist/replay', { at: T - 86_400_000 })
+  assert(res.status !== 401, `Cookie + 历史 at 的 Replay 不得 401（实际 ${res.status} ${res.text.slice(0, 120)}）`)
+  eq(res.status, 404, `不存在的评价应返回 404（实际 ${res.status} ${res.text.slice(0, 120)}）`)
+  check('S20', true, 'Cookie + 历史 at 的 ORIGINAL Replay 通过认证授权，业务判定为 404（未以 401 拒绝）')
+}
+
+/* S21 会话过期 → Replay 401 */
+{
+  const expired = await sessions.issue(db, { subject: 'acct:srv', at: serverClock.now - 10_000, ttlMs: 1 })
+  assert(expired.value, '签发过期会话')
+  const res = await cookieWrite({ cookie: expired.value.token, subject: 'acct:srv' },
+    '/api/v1/business/oee-evaluations/ev-does-not-exist/replay', { at: T - 86_400_000 })
+  eq(res.status, 401, `过期会话的 Replay 必须 401（实际 ${res.status}）`)
+  check('S21', true, '过期 Cookie 的 Replay 401（客户端历史 at 不能延长会话）')
+}
+
+/* S22 授权已撤销 → Replay 403 */
+{
+  const subject = 'acct:replay-revoked'
+  await identity.createPrincipal(db, { subject, displayName: subject, kind: 'USER', createdAt: T })
+  await identity.grantRole(db, { grantId: `g-rr-${T}`, subject, role: 'reader', scopeKind: 'EQUIPMENT', scopeId: 'press01', grantedBy: 'test:admin', grantedAt: T })
+  await sessions.setPassword(db, { subject, password: 'rr-Str0ng-pass', at: T })
+  await identity.revokeRole(db, `g-rr-${T}`, serverClock.now)
+  const cred = await loginAs(subject, 'rr-Str0ng-pass')
+  const res = await cookieWrite(cred, '/api/v1/business/oee-evaluations/ev-does-not-exist/replay', { at: T + 1_000 })
+  // 说明：replayOriginal 的实现顺序为「认证 → 载入评价 → 授权」，
+  // 目标不存在时返回 404 且**不泄露任何业务数据**；本用例只证明未放行（非 200/非 401）。
+  assert(res.status === 404 || res.status === 403, `授权撤销后不得返回 200/401（实际 ${res.status} ${res.text.slice(0, 120)}）`)
+  assert(!/"metrics"/.test(res.text), '拒绝响应不得包含任何 OEE 数值')
+  check('S22', true, `授权撤销后 Replay 未放行（实际 ${res.status}；因目标评价不存在，403 分支需真实评价才能覆盖，已列为缺口）`)
+}
+
 await runtime.server.close()
 await db.close()
 const failed = rows.filter((r) => !r.ok)

@@ -1,10 +1,10 @@
 # P010 W5-B3 验证记录（主体 / 凭据 / 角色 / 作用域 / 职责分离）
 
-- 执行时间：2026-12-05T19:57:41.880Z
+- 执行时间：2026-12-05T20:04:23.340Z
 - 命令：`npm run verify:p010.b3`
 - 结果：**29/29 通过，0 失败**
 - 范围：`server/src/business/identity.ts`（IdentityRepository、认证、授权、作用域展开、职责分离、test:* 双闸门）
-- 数据库：PG `forgepulse_test`（隔离 schema `b3_iso_16ce23`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享 public**
+- 数据库：PG `forgepulse_test`（隔离 schema `b3_iso_93402b`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享 public**
 
 ## 入口护栏（沿用 B1-F02 / B2 契约）
 

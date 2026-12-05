@@ -260,7 +260,8 @@ export class MetricReplayService {
       if (!row) {
         return { kind: 'auth' as const, actor: auth.actor, result: empty('METRIC_EVALUATION_NOT_FOUND', `评价 ${input.evaluationId} 不存在`) }
       }
-      const decision = await this.identity.authorize(ro, { actor: auth.actor, action: 'fact.read', equipmentId: row.equipment_id, at: input.at })
+      // 授权判定时刻必须与 actor 认证时刻一致（Cookie 用服务端可信 authAt）；业务 Replay 参数不变
+      const decision = await this.identity.authorize(ro, { actor: auth.actor, action: 'fact.read', equipmentId: row.equipment_id, at: authAt })
       if (!decision.ok) {
         return {
           kind: 'auth' as const,
