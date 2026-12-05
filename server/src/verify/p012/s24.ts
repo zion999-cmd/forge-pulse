@@ -15,6 +15,11 @@ import { runMigrations } from '../../db/migrations'
 import { createApiServer } from '../../api/server'
 import { IdentityRepository } from '../../business/identity'
 import { SessionService } from '../../auth/session'
+import { ConfigRuntimeController, type RuntimeHost } from '../../config/runtime'
+import { ConfigReleaseService } from '../../config/release'
+import { compilePlant } from '../../../../src/models/domain/plantConfig'
+import { IngestionService } from '../../ingest/service'
+import { Repository } from '../../db/repository'
 import { pressTwoSignals } from '../../../../src/models/process/fixtures'
 import { adaptProcessFixture } from './fixtures'
 
@@ -38,8 +43,11 @@ process.env.FORGEPULSE_ALLOW_TEST_SUBJECTS = '1'
 
 const db = await openDatabase(dbPath, { migrate: false })
 await runMigrations(db)
-// 设备必须真实存在（EQUIPMENT scope 由 DB 校验，不做客户端声明展开）
 const plantPocRaw = JSON.parse(readFileSync(resolve(ROOT, 'server/config/plant.poc.json'), 'utf8')) as Record<string, unknown>
+const plantPoc = plantPocRaw
+
+// 设备必须真实存在（EQUIPMENT scope 由 DB 校验，不做客户端声明展开）
+
 // plant.poc.json 的 equipment 只有 equipmentTypeId；kind 由 equipmentTypes 映射
 const types = new Map<string, string>(
   ((plantPocRaw.equipmentTypes as Array<{ equipmentTypeId?: string; category?: string }> | undefined) ?? []).map((t) => [
@@ -87,10 +95,38 @@ await sessions.setPassword(db, { subject: 'acct:confirmer', password: 's24-Str0n
 const authConfig = {
   cookieAuthEnabled: true, allowedOrigins: [ORIGIN], secureCookie: false, cookiePath: '/', ttlSeconds: 3600,
 }
+// 正式运行态宿主：w1 同款装配（内存交换，不做伪造）
+const runtimeHost: RuntimeHost = {
+  swapRuntime: () => undefined,
+  writeCollectorArtifact: (input) => ({
+    configVersionId: input.configVersionId,
+    contentDigest: input.contentDigest,
+    status: 'RELOAD_REQUIRED',
+    generatedAt: Date.now(),
+  }) as never,
+}
+const configRuntime = new ConfigRuntimeController({ host: runtimeHost, now: () => Date.now() })
+// 发布服务必须绑定真实运行态控制器（否则激活不切换运行态 → 快照发布被 409 拒绝）
+const configRelease = new ConfigReleaseService(configRuntime as never, { identity })
+
+const compiled = compilePlant(plantPoc as never, { at: T }) as { equipment: Array<{ config: unknown; ruleTimeline: unknown }> }
+const mainRepo = new Repository(db)
+const timelines = Object.fromEntries(compiled.equipment.map((e) => [(e.config as { id: string }).id, e.ruleTimeline]))
+
 const api = createApiServer({
-  repo: {} as never, service: {} as never, configs: [], hub: {} as never,
+  repo: mainRepo as never,
+  service: new IngestionService(mainRepo, compiled.equipment.map((e) => e.config) as never, {
+    defaultCollectorId: 's24-collector',
+    timelines,
+  } as never) as never,
+  // ingest 校验使用真实设备配置（否则 unknown_equipment）
+  configs: compiled.equipment.map((e) => e.config) as never,
+  hub: {} as never,
   ingest: { token: 's24-ingest-token' }, port: 0, host: '127.0.0.1', db,
-  business: { db, identity, auth: { db, identity, sessions, config: authConfig, now: () => Date.now() } } as never,
+  business: {
+    db, identity, configRuntime, configRelease,
+    auth: { db, identity, sessions, config: authConfig, now: () => Date.now() },
+  } as never,
   auth: { db, identity, sessions, config: authConfig, now: () => Date.now() },
 })
 const port = await api.listen()
@@ -114,7 +150,6 @@ async function call(path: string, init: { method?: string; bearer?: string; cook
 }
 
 /* 1) 配置草稿（含工艺 Profile）→ 审批 → 激活 → 快照 */
-const plantPoc = plantPocRaw
 const fixture = adaptProcessFixture(pressTwoSignals(), { equipmentId: 'press01', countingPolicy: 'candidate', quantityPerCycle: 1 })
 const draft = await call('/api/v1/config/drafts', {
   bearer: bearer.get('acct:approver'),
@@ -134,15 +169,17 @@ const activate = await call(`/api/v1/config/versions/${encodeURIComponent(versio
   bearer: bearer.get('acct:approver2'), body: { expectedContentDigest: digest, expectedActiveConfigVersionId: null },
 })
 assert(activate.status === 200, `激活失败 ${activate.status} ${activate.text.slice(0, 300)}`)
-const snapshot = await call(`/api/v1/config/versions/${encodeURIComponent(versionId)}/process-snapshot`, { bearer: bearer.get('acct:approver2') })
+const snapshot = await call(`/api/v1/config/versions/${encodeURIComponent(versionId)}/process-snapshot`, {
+  method: 'POST', bearer: bearer.get('acct:approver2'),
+})
 assert(snapshot.status === 200, `快照发布失败 ${snapshot.status} ${snapshot.text.slice(0, 400)}`)
 log('PASS | S24-1 | 配置+快照', versionId.slice(-8))
 
 /* 2) 通过正式 ingest 灌入信号（真实进程内影子派生） */
-const pointIds = fixture.signalCapabilities.flatMap((cap) => (cap as unknown as { points?: Array<{ pointId: string }> }).points ?? [])
-  .map((p) => p.pointId)
-const rolePointIds = fixture.roleBindings.flatMap((rb) => (rb as unknown as { pointIds?: string[] }).pointIds ?? [])
-const candidatesPoints = [...new Set([...pointIds, ...rolePointIds])]
+// 信号点以 PlantConfig 的 points 为准（equipmentId → pointId），与 ingest 校验一致
+const candidatesPoints = ((plantPocRaw.points as Array<{ pointId?: string; equipmentId?: string }> | undefined) ?? [])
+  .filter((p) => p.equipmentId === 'press01' && typeof p.pointId === 'string')
+  .map((p) => String(p.pointId))
 assert(candidatesPoints.length > 0, '无法从夹具解析信号点 ID')
 const timeline = (fixture as unknown as { effectiveTimeline?: { from: number; to: number }[] }).effectiveTimeline ?? []
 const start = timeline[0]?.from ?? T - 600_000
@@ -158,7 +195,8 @@ for (let t = start; t < start + 300_000; t += 2_000) {
       observedAt: Math.min(t, T - 1),
       quality: 'good',
       pointId,
-      value: high ? 1 : 0,
+      level: high ? 1 : 0,
+      edge: high ? 'rising' : 'falling',
       origin: 'transition',
       sequence: (seq += 1),
     })
@@ -217,10 +255,18 @@ const row = await db.get<{ fact_id: string; status: string; recorded_by: string;
   `SELECT fact_id, status, recorded_by, payload_json FROM business_fact WHERE kind = 'production.count' AND status = 'CONFIRMED' ORDER BY revision DESC LIMIT 1`,
 )
 assert(row, 'DB：未找到 CONFIRMED production.count')
-const claims = await db.all<{ c: number }>('SELECT COUNT(*) AS c FROM business_count_claim')
-assert(Number(claims[0]?.c ?? 0) >= 1, 'DB：claim 未生成')
+const claimRows = await db.all<{ candidate_key: string; fact_id: string }>(
+  'SELECT candidate_key, fact_id FROM business_count_claim ORDER BY candidate_key ASC')
+assert(claimRows.length >= 1, 'DB：claim 未生成')
+const claimKeys = new Set(claimRows.map((r) => r.candidate_key))
+eq(claimKeys.size, claimRows.length, 'DB：同一候选存在重复 claim（唯一性破坏）')
+const claimFacts = new Set(claimRows.map((r) => r.fact_id))
+eq(claimFacts.size, claimRows.length, 'DB：同一事实被重复 claim')
 const dup = await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact WHERE kind = ?', ['production.count'])
-const audit = await db.get<{ actor: string }>("SELECT actor FROM config_audit WHERE operation LIKE '%cycle%' ORDER BY at_ms DESC, audit_id DESC LIMIT 1")
+const audit = await db.get<{ actor: string; scope_equipment_id: string | null }>(
+  "SELECT actor, scope_equipment_id FROM config_audit WHERE operation LIKE '%cycle%' ORDER BY at_ms DESC, audit_id DESC LIMIT 1")
+assert(audit, 'DB：缺少周期确认审计记录')
+eq(String(audit?.actor), 'acct:confirmer', '审计主体必须等于真实确认主体')
 
 /* 7) 重复确认不重复计数 */
 const again = await call('/api/v1/business/cycle-confirmations', {
@@ -234,7 +280,10 @@ const again = await call('/api/v1/business/cycle-confirmations', {
 })
 const dup2 = await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact WHERE kind = ?', ['production.count'])
 eq(Number(dup2?.c), Number(dup?.c), '重复确认不得新增 production.count')
+const claimRows2 = await db.all<{ candidate_key: string; fact_id: string }>('SELECT candidate_key, fact_id FROM business_count_claim ORDER BY candidate_key ASC')
+eq(claimRows2.length, claimRows.length, '重复确认不得新增 claim 行')
+eq(new Set(claimRows2.map((r) => r.candidate_key)).size, claimRows2.length, '重复确认后 claim 唯一性仍成立')
 log('PASS | S24-4 | 重复确认幂等', `status=${again.status}`)
-log('PASS | S24 | 正式产量闭环', JSON.stringify({ factId: row?.fact_id, status: row?.status, recordedBy: row?.recorded_by, claims: claims[0]?.c, audit: audit?.actor }))
+log('PASS | S24 | 正式产量闭环', JSON.stringify({ factId: row?.fact_id, status: row?.status, recordedBy: row?.recorded_by, claims: claimRows.length, audit: audit?.actor }))
 await api.close()
 await db.close()
