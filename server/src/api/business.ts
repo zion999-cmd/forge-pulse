@@ -403,9 +403,12 @@ async function resolveBusinessCredential(
   req: IncomingMessage,
   at: number,
 ): Promise<
-  | { ok: true; actor: AuthenticatedActor; kind: 'bearer' | 'session'; sessionId?: string }
+  | { ok: true; actor: AuthenticatedActor; kind: 'bearer' | 'session'; sessionId?: string; authAt: number }
   | { ok: false; status: 401 | 403; issues: readonly { code: string; path: string; message: string }[] }
 > {
+  // **服务端可信认证时刻**：Cookie 的会话有效性、主体状态与权限判定只能用它；
+  // 客户端提供的时间（businessAt）只用于业务事实窗口/Replay，绝不能影响认证。
+  const authAt = deps.now ? deps.now() : Date.now()
   if (!deps.auth) {
     const token = bearerToken(req)
     if (token === null) {
@@ -413,7 +416,7 @@ async function resolveBusinessCredential(
     }
     const auth = await deps.identity.authenticate(deps.db, { token, at })
     if (!auth.actor) return { ok: false, status: authStatus(auth.issues), issues: auth.issues }
-    return { ok: true, actor: auth.actor, kind: 'bearer' }
+    return { ok: true, actor: auth.actor, kind: 'bearer', authAt: auth.actor.authenticatedAt }
   }
   const resolved = await resolveCredential(
     {
@@ -423,7 +426,7 @@ async function resolveBusinessCredential(
       cookieAuthEnabled: deps.auth.config.cookieAuthEnabled,
     },
     req,
-    at,
+    authAt,
   )
   if (!resolved.actor) return { ok: false, status: resolved.status === 401 ? 401 : 403, issues: resolved.issues }
   // Cookie 来源的**写请求**必须通过 CSRF/Origin 防护
@@ -431,7 +434,13 @@ async function resolveBusinessCredential(
     const guard = checkOriginAndCsrf(req, deps.auth.config)
     if (!guard.ok) return { ok: false, status: 403, issues: [{ code: guard.code, path: 'origin', message: guard.message }] }
   }
-  return { ok: true, actor: resolved.actor, kind: resolved.kind === 'session' ? 'session' : 'bearer', ...(resolved.sessionId ? { sessionId: resolved.sessionId } : {}) }
+  return {
+    ok: true,
+    actor: resolved.actor,
+    kind: resolved.kind === 'session' ? 'session' : 'bearer',
+    authAt: resolved.actor.authenticatedAt,
+    ...(resolved.sessionId ? { sessionId: resolved.sessionId } : {}),
+  }
 }
 
 function bearerToken(req: IncomingMessage): string | null {
@@ -764,7 +773,8 @@ async function authorizeRead(
     actor: resolved.actor,
     action: 'fact.read',
     equipmentId: input.equipmentId,
-    at: input.at,
+    // P010 要求 authenticatedAt 与判定时刻一致；Cookie 会话用服务端可信 authAt
+    at: resolved.kind === 'session' ? resolved.authAt : input.at,
   })
   if (!decision.ok) return { ok: false, status: authStatus(decision.issues), issues: decision.issues }
   return { ok: true, actor: resolved.actor }
@@ -887,7 +897,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     }
     const shape = shapeEarly
     const at = atEarly
-    const result = await handlers.factEntry.submit(handlers.db, { token: bearerToken(req) ?? '', ...(credential.kind === 'session' && credential.actor ? { actor: credential.actor } : {}), at, fact: shape.value.fact })
+    const result = await handlers.factEntry.submit(handlers.db, { token: bearerToken(req) ?? '', ...(credential.kind === 'session' && credential.actor ? { actor: credential.actor } : {}), at, authAt: credential.authAt, fact: shape.value.fact })
     return finishFactEntry(res, result, result.idempotentReplay ? 200 : 201)
   }
 
@@ -939,6 +949,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       const result = await handlers.factEntry.revise(handlers.db, {
         token: bearerToken(req) ?? '',
         ...(credential.kind === 'session' && credential.actor ? { actor: credential.actor } : {}),
+        authAt: credential.authAt,
         at,
         chainFactId: factId,
         expectedRevision,
@@ -996,6 +1007,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       at: at.value,
       token: bearerToken(req) ?? '',
       ...(listCredential.ok && listCredential.kind === 'session' ? { actor: listCredential.actor } : {}),
+      ...(listCredential.ok ? { authAt: listCredential.authAt } : {}),
       ...(kinds === undefined ? {} : { kinds: kinds as never }),
     })
     if (!result.ok) {

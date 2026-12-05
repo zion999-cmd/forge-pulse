@@ -295,3 +295,36 @@ Cookie：`HttpOnly; SameSite=Strict; Path=<config>; Max-Age=<ttl>[; Secure]`。
 
 周期确认（`cycle.confirm`）与正式产量的 Cookie 链路、OEE 评价/历史/ORIGINAL Replay 的 Cookie 接入、配置治理 Cookie 接入、
 前端 `/login` 与 Session Context、Chromium 端到端；限流仍为进程内计数。
+
+
+## 11. 第 6 步：认证时钟安全（authAt 与 businessAt 分离）
+
+### 11.1 契约
+
+| 概念 | 来源 | 用途 |
+| --- | --- | --- |
+| `authAt` | **服务端可信时钟**（`handlers.now()`），绝不来自请求 | 会话有效性（过期/撤销）、主体状态、`AuthenticatedActor.authenticatedAt`、角色生效区间与 `authorize()` 判定时刻 |
+| `businessAt` | 业务契约（请求 `at`、窗口 `from/to`、Replay 参数） | 事实生效区间、数据窗口、Replay 语义；**不得**参与认证 |
+
+实现要点：
+
+- `resolveBusinessCredential()` 内部固定 `const authAt = deps.now()`，`SessionService.verify()` 与 `authenticateSessionSubject()` 都用它；客户端 `at` 不再传入解析器。
+- `FactEntryService` 的授权调用一律使用 `actor.authenticatedAt`（== `authAt`）：`authorizeWrite({at: actor.authenticatedAt})`、`listIn` 的 `authorize(...)` 同理；业务 `at` 仍用于 `recordedAt`/生效区间。
+- `authorizeRead()` 对 Cookie 来源使用 `resolved.authAt`，Bearer 来源保持原 `input.at`（不改既有 Bearer 契约）。
+- 历史事实时间与 Replay 窗口保持原值（S17 断言 `effective_from_ms/to_ms` 精确保留）。
+
+### 11.2 安全回归（真实 `createApiServer()` + DB + 可控服务端时钟）`verify:p012.w2server` **18/18**
+
+| 用例 | 结果 |
+| --- | --- |
+| S15/S16 | **过期 Cookie + 过去 at → 401**；**过期 Cookie + 未来 at → 401**；DB 无写入 → 客户端时间无法延长会话 |
+| S17 | 有效 Cookie + 历史业务时间 → **201**；DB `effective_from_ms = 请求值`、`effective_to_ms = 请求值`（未被替换为当前时间） |
+| S18 | 角色已撤销 + at 落在撤销前 → **403**（授权按 authAt，不按业务时间） |
+| S19 | 角色未来生效 + 未来 at → **403**，DB 无写入 |
+
+回归：`verify:p012.w1` **27/27**、`verify:p010.b3` 29/29、`w2http` 10/10、`w2session` 16/16；lint / tsc / build 通过。
+
+### 11.3 仍未完成
+
+`cycle.confirm` 与正式 `production.count` 的 Cookie 链路、OEE/历史/ORIGINAL Replay 的 Cookie 接入、配置治理（审批/发布/回滚/审计查询）Cookie 接入、
+前端 `/login` 与 Session Context、401/403 处理、Chromium 端到端；限流仍为进程内计数。

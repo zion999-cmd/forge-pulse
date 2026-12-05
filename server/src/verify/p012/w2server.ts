@@ -38,6 +38,7 @@ await sessions.setPassword(db, { subject: 'acct:srv', password: PASSWORD, at: T 
 await sessions.setPassword(db, { subject: 'acct:conf', password: 'conf-Str0ng-pass', at: T })
 await sessions.setPassword(db, { subject: 'acct:reader', password: 'reader-Str0ng-pass', at: T })
 
+const serverClock = { now: Date.now() }
 const enabledConfig = { cookieAuthEnabled: true, allowedOrigins: [ORIGIN], secureCookie: false, cookiePath: '/', ttlSeconds: 3600 }
 const minimal = { db, identity } as never
 
@@ -45,8 +46,8 @@ async function start(config: typeof enabledConfig | null): Promise<{ server: Ret
   const api = createApiServer({
     repo: minimal, service: minimal, configs: [], hub: minimal, ingest: { token: 'verify-token' },
     port: 0, host: '127.0.0.1', db,
-    business: { db, identity, ...(config ? { auth: { db, identity, sessions, config, now: () => Date.now() } } : {}) } as never,
-    ...(config ? { auth: { db, identity, sessions, config, now: () => Date.now() } } : {}),
+    business: { db, identity, ...(config ? { auth: { db, identity, sessions, config, now: () => serverClock.now } } : {}) } as never,
+    ...(config ? { auth: { db, identity, sessions, config, now: () => serverClock.now } } : {}),
   })
   const port = await api.listen()
   return { server: api, base: `http://127.0.0.1:${port}` }
@@ -197,7 +198,7 @@ let cookieFactId = ''
   await identity.grantRole(db, { grantId: `g-srv-c-${T}`, subject: 'acct:srv', role: 'confirmer', scopeKind: 'EQUIPMENT', scopeId: 'press01', grantedBy: 'test:admin', grantedAt: T })
   const res = await cookieWrite(recorder, `/api/v1/business/facts/${encodeURIComponent(cookieFactId)}/confirm`, { at: T, chainFactId: cookieFactId, reason: 'self-confirm attempt' })
   eq(res.status, 403, `自确认必须被拒绝（实际 ${res.status} ${res.text.slice(0, 100)}）`)
-  assert(/职责分离/.test(res.text), '拒绝原因必须为职责分离')
+  assert(/职责分离/.test(res.text), `拒绝原因必须为职责分离（实际 ${res.text.slice(0, 200)}）`)
   const row = await db.get<{ status: string; confirmed_by: string | null }>('SELECT status, confirmed_by FROM business_fact WHERE root_fact_id = ? ORDER BY revision DESC LIMIT 1', [cookieFactId])
   eq(String(row?.status), 'DRAFT', 'DB：自确认后链头仍为 DRAFT')
   eq(row?.confirmed_by, null, 'DB：confirmed_by 仍为空')
@@ -293,6 +294,71 @@ let cookieFactId = ''
   })
   eq(decision.ok, false, '伪造 Actor 必须被拒绝')
   check('S14', true, `伪造 Actor 被拒绝（${decision.issues[0]?.code}），不回退 Bearer`)
+}
+
+/* ---------------- 认证时钟安全（authAt vs businessAt） ---------------- */
+
+/* S15/S16 过期 Cookie：无论客户端给过去还是未来 at 都必须 401 */
+{
+  const expired = await sessions.issue(db, { subject: 'acct:srv', at: serverClock.now - 10_000, ttlMs: 1 })
+  assert(expired.value, '签发已过期会话')
+  const cred = { cookie: expired.value.token, subject: 'acct:srv' }
+  const past = await cookieWrite(cred, '/api/v1/business/facts', { ...factBody(), at: T - 86_400_000, reason: 'S15 past at' })
+  eq(past.status, 401, `过期 Cookie + 过去 at → 401（实际 ${past.status} ${past.text.slice(0, 80)}）`)
+  const future = await cookieWrite(cred, '/api/v1/business/facts', { ...factBody(), at: serverClock.now + 86_400_000, reason: 'S16 future at' })
+  eq(future.status, 401, `过期 Cookie + 未来 at → 401（实际 ${future.status} ${future.text.slice(0, 80)}）`)
+  const leaked = await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM business_fact WHERE reason IN ('S15 past at','S16 future at')")
+  eq(Number(leaked?.c), 0, 'DB：过期会话未写入任何事实')
+  check('S15/S16', true, '过期 Cookie + 过去/未来 at 均 401，DB 无写入（客户端时间不能延长会话）')
+}
+
+/* S17 有效 Cookie + 历史业务时间：认证正常且业务时间被正确保留 */
+{
+  const recorder = await loginAs('acct:srv', PASSWORD)
+  const from = T - 7_200_000
+  const to = T - 3_600_000
+  const res = await cookieWrite(recorder, '/api/v1/business/facts', {
+    ...factBody(), effectiveFrom: from, effectiveTo: to, at: T - 5_400_000, reason: 'S17 historical business time',
+  })
+  eq(res.status, 201, `有效 Cookie + 历史 at → 201（实际 ${res.status} ${res.text.slice(0, 120)}）`)
+  const factId = String((res.json.data as { factId?: string })?.factId ?? '')
+  const row = await db.get<{ effective_from_ms: number; effective_to_ms: number | null; recorded_at_ms: number }>(
+    'SELECT effective_from_ms, effective_to_ms, recorded_at_ms FROM business_fact WHERE fact_id = ?', [factId])
+  eq(Number(row?.effective_from_ms), from, 'DB：effective_from_ms 保留客户端业务时间')
+  eq(Number(row?.effective_to_ms), to, 'DB：effective_to_ms 保留客户端业务时间')
+  check('S17', true, '有效 Cookie + 历史业务时间：201，DB effective_from/to 精确保留（未被替换为当前时间）')
+}
+
+/* S18 角色已撤销 + 历史 at（撤销前授权曾有效）→ 403 */
+{
+  const subject = 'acct:revoked'
+  await identity.createPrincipal(db, { subject, displayName: subject, kind: 'USER', createdAt: T })
+  await identity.grantRole(db, { grantId: `g-rev-${T}`, subject, role: 'recorder', scopeKind: 'EQUIPMENT', scopeId: 'press01', grantedBy: 'test:admin', grantedAt: T })
+  await sessions.setPassword(db, { subject, password: 'revoked-Str0ng-pass', at: T })
+  await identity.revokeRole(db, `g-rev-${T}`, serverClock.now)
+  const cred = await loginAs(subject, 'revoked-Str0ng-pass')
+  const res = await cookieWrite(cred, '/api/v1/business/facts', {
+    ...factBody(), at: T + 1_000, reason: 'S18 revoked role past at',
+  })
+  eq(res.status, 403, `角色已撤销 + 历史 at → 403（实际 ${res.status} ${res.text.slice(0, 120)}）`)
+  check('S18', true, '角色撤销后即使 at 落在撤销前也 403（授权以服务端 authAt 判定）')
+}
+
+/* S19 未生效角色 + 未来 at → 403（客户端不能提前使用未来授权） */
+{
+  const subject = 'acct:future'
+  await identity.createPrincipal(db, { subject, displayName: subject, kind: 'USER', createdAt: T })
+  await identity.grantRole(db, { grantId: `g-fut-${T}`, subject, role: 'recorder', scopeKind: 'EQUIPMENT', scopeId: 'press01',
+    grantedBy: 'test:admin', grantedAt: serverClock.now + 86_400_000 })
+  await sessions.setPassword(db, { subject, password: 'future-Str0ng-pass', at: T })
+  const cred = await loginAs(subject, 'future-Str0ng-pass')
+  const res = await cookieWrite(cred, '/api/v1/business/facts', {
+    ...factBody(), at: serverClock.now + 90_000_000, reason: 'S19 future grant future at',
+  })
+  eq(res.status, 403, `未生效角色 + 未来 at → 403（实际 ${res.status} ${res.text.slice(0, 120)}）`)
+  const count = await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM business_fact WHERE reason IN ('S18 revoked role past at','S19 future grant future at')")
+  eq(Number(count?.c), 0, 'DB：两类越权均未写入')
+  check('S19', true, '未来生效角色 + 未来 at 仍 403，DB 无写入')
 }
 
 await runtime.server.close()

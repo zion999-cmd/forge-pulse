@@ -237,7 +237,7 @@ export class BusinessFactEntryService {
 
   async submit(
     db: SqlDatabase,
-    input: { token: string; actor?: AuthenticatedActor; at: number; runtime?: TestGateRuntimeConfig; fact: FactSubmitInput },
+    input: { token: string; actor?: AuthenticatedActor; at: number; authAt?: number; runtime?: TestGateRuntimeConfig; fact: FactSubmitInput },
   ): Promise<FactEntryResult> {
     const operation = FACT_AUDIT_OPERATION.submit
     if (!ENTRY_FACT_KINDS.includes(input.fact.kind)) {
@@ -274,7 +274,7 @@ export class BusinessFactEntryService {
           token: actor ? '' : input.token,
           ...(actor ? { actor } : {}),
           db: exec,
-          at: input.at,
+          at: actor.authenticatedAt,
           action: 'fact.submit',
           equipmentId: input.fact.equipmentId,
           fact: { status: 'DRAFT', recordedBy: actor.subject, confirmedBy: null },
@@ -449,6 +449,7 @@ export class BusinessFactEntryService {
       token: string
       actor?: AuthenticatedActor
       at: number
+      authAt?: number
       chainFactId: string
       expectedRevision: number
       payload?: Record<string, unknown>
@@ -480,7 +481,7 @@ export class BusinessFactEntryService {
           token: actor ? '' : input.token,
           ...(actor ? { actor } : {}),
           db: exec,
-          at: input.at,
+          at: actor.authenticatedAt,
           action: 'fact.revise',
           equipmentId: current.equipmentId,
           fact: { status: 'DRAFT', recordedBy: actor.subject, confirmedBy: null },
@@ -573,7 +574,7 @@ export class BusinessFactEntryService {
 
   async decide(
     db: SqlDatabase,
-    input: { token: string; actor?: AuthenticatedActor; at: number; chainFactId: string; reason: string; decision: 'CONFIRMED' | 'REJECTED'; runtime?: TestGateRuntimeConfig },
+    input: { token: string; actor?: AuthenticatedActor; at: number; authAt?: number; chainFactId: string; reason: string; decision: 'CONFIRMED' | 'REJECTED'; runtime?: TestGateRuntimeConfig },
   ): Promise<FactEntryResult> {
     const operation = input.decision === 'CONFIRMED' ? FACT_AUDIT_OPERATION.confirm : FACT_AUDIT_OPERATION.reject
     const head = await this.readHead(db, input.chainFactId)
@@ -597,7 +598,7 @@ export class BusinessFactEntryService {
           token: actor ? '' : input.token,
           ...(actor ? { actor } : {}),
           db: exec,
-          at: input.at,
+          at: actor.authenticatedAt,
           action: input.decision === 'CONFIRMED' ? 'fact.confirm' : 'fact.reject',
           equipmentId: current.equipmentId,
           fact: { status: current.status, recordedBy: current.recordedBy, confirmedBy: actor.subject },
@@ -703,7 +704,12 @@ export class BusinessFactEntryService {
     const empty: FactQueryResult = { ok: false, code: null, issues: [], facts: [] }
     const auth = await this.authOf(db, input as { token?: string; actor?: unknown; at: number })
     if (!auth.actor) return { ...empty, code: 'FACT_ENTRY_AUTH_FAILED', issues: auth.issues.map(toIssue) }
-    const decision = await this.identity.authorize(db, { actor: auth.actor, action: 'fact.read', equipmentId: input.equipmentId, at: input.at })
+    const decision = await this.identity.authorize(db, {
+      actor: auth.actor,
+      action: 'fact.read',
+      equipmentId: input.equipmentId,
+      at: auth.actor.authenticatedAt,
+    })
     if (!decision.ok) return { ...empty, code: 'FACT_ENTRY_AUTH_FAILED', issues: decision.issues.map(toIssue) }
     const loaded = await this.facts.loadWindow(db, {
       equipmentId: input.equipmentId,
