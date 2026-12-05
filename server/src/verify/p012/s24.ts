@@ -98,13 +98,16 @@ for (const [subject, roles] of subjects) {
 }
 await sessions.setPassword(db, { subject: 'acct:confirmer', password: 's24-Str0ng-pass', at: T })
 await sessions.setPassword(db, { subject: 'acct:reader', password: 'reader-Str0ng-pass', at: T })
+await sessions.setPassword(db, { subject: 'acct:approver', password: 'approver-Str0ng-pass', at: T })
+await sessions.setPassword(db, { subject: 'acct:approver2', password: 'approver2-Str0ng-pass', at: T })
 
 const authConfig = {
   cookieAuthEnabled: true, allowedOrigins: [ORIGIN], secureCookie: false, cookiePath: '/', ttlSeconds: 3600,
 }
 // 正式运行态宿主：w1 同款装配（内存交换，不做伪造）
+const runtimeState = { equipmentIds: [] as string[] }
 const runtimeHost: RuntimeHost = {
-  swapRuntime: () => undefined,
+  swapRuntime: (input) => { runtimeState.equipmentIds = input.configs.map((c) => c.id) },
   writeCollectorArtifact: (input) => ({
     configVersionId: input.configVersionId,
     contentDigest: input.contentDigest,
@@ -473,6 +476,96 @@ log('PASS | S26 | ORIGINAL Replay', `verdict=${String(verdict)} persisted=${Stri
   const allowed = await cookieWrite(reader, `/api/v1/business/oee-evaluations/${encodeURIComponent(evaluationId)}/replay`, { at: T })
   eq(allowed.status, 200, '有权 Cookie 对照必须 200')
   log('PASS | S27 | 权限矩阵', '200 / 撤权 403 / 跨设备 403 / 过期 401（均无数据泄露）')
+}
+
+/* ---------------- S28：配置治理 Cookie 正反例 + 版本详情/运行状态 ---------------- */
+{
+  const approver = await loginAs('acct:approver', 'approver-Str0ng-pass')
+  const approver2 = await loginAs('acct:approver2', 'approver2-Str0ng-pass')
+  const reader = await loginAs('acct:reader', 'reader-Str0ng-pass')
+
+  // 校验（Cookie）
+  const validate = await cookieWrite(approver, '/api/v1/config/validate', { config: plantPoc })
+  eq(validate.status, 200, `Cookie 配置校验必须 200（实际 ${validate.status} ${validate.text.slice(0, 200)}）`)
+
+  // 草稿（Cookie）→ 职责分离：reader 无 approver 角色 → 403
+  const forbiddenDraft = await cookieWrite(reader, '/api/v1/config/drafts', { config: plantPoc, note: 'S28 reader', baseActiveConfigVersionId: null })
+  eq(forbiddenDraft.status, 403, `reader 创建草稿必须 403（实际 ${forbiddenDraft.status}）`)
+
+  const draft2 = await cookieWrite(approver, '/api/v1/config/drafts', {
+    config: plantPoc, note: 'S28 Cookie 治理闭环', baseActiveConfigVersionId: versionId,
+  })
+  assert([200, 201].includes(draft2.status), `Cookie 草稿创建（${draft2.status} ${draft2.text.slice(0, 300)}）`)
+  const v2 = String((draft2.json.data as { configVersionId?: string })?.configVersionId ?? '')
+  const d2 = String((draft2.json.data as { contentDigest?: string })?.contentDigest ?? '')
+
+  // 模拟（Cookie）
+  const simulate = await cookieWrite(approver, `/api/v1/config/versions/${encodeURIComponent(v2)}/simulate`, {
+    fromMs: T - 600_000, toMs: T, sampleIntervalMs: 60_000,
+  })
+  assert([200, 201].includes(simulate.status), `Cookie 模拟（${simulate.status} ${simulate.text.slice(0, 240)}）`)
+
+  // 自审批 → 拒绝（职责分离）
+  const selfApprove = await cookieWrite(approver, `/api/v1/config/versions/${encodeURIComponent(v2)}/approve`, { expectedContentDigest: d2, effectiveToMs: null })
+  eq(selfApprove.status, 403, `提交者自审批必须 403（实际 ${selfApprove.status} ${selfApprove.text.slice(0, 160)}）`)
+
+  // 独立审批 → 激活（Cookie）
+  const approve2 = await cookieWrite(approver2, `/api/v1/config/versions/${encodeURIComponent(v2)}/approve`, { expectedContentDigest: d2, effectiveToMs: null })
+  eq(approve2.status, 200, `独立审批必须 200（实际 ${approve2.status} ${approve2.text.slice(0, 200)}）`)
+  const activeNow = await db.get<{ config_version_id: string }>("SELECT config_version_id FROM config_version WHERE status = 'active'")
+  const activate2 = await cookieWrite(approver2, `/api/v1/config/versions/${encodeURIComponent(v2)}/activate`, {
+    expectedContentDigest: d2, expectedActiveConfigVersionId: activeNow?.config_version_id ?? null,
+  })
+  eq(activate2.status, 200, `激活必须 200（实际 ${activate2.status} ${activate2.text.slice(0, 200)}）`)
+
+  // 版本详情（Cookie）
+  const detail = await call(`/api/v1/config/versions/${encodeURIComponent(v2)}?at=${T}`, { cookie: approver.cookie })
+  eq(detail.status, 200, `Cookie 版本详情必须 200（实际 ${detail.status} ${detail.text.slice(0, 200)}）`)
+  const activeRow = await db.get<{ status: string }>('SELECT status FROM config_version WHERE config_version_id = ?', [v2])
+  eq(String(activeRow?.status), 'active', 'DB：新版本必须为 active')
+
+  // 运行状态（Cookie，整份返回语义）
+  const runtimeRes = await call(`/api/v1/config/runtime?at=${T}`, { cookie: approver.cookie })
+  eq(runtimeRes.status, 200, `Cookie 运行状态必须 200（实际 ${runtimeRes.status} ${runtimeRes.text.slice(0, 200)}）`)
+  // 仅 press01 权限的主体（用于验证运行状态"整份拒绝"语义）
+  await identity.createPrincipal(db, { subject: 'acct:partial', displayName: 'partial', kind: 'USER', createdAt: T })
+  await identity.grantRole(db, { grantId: `g-partial-${T}`, subject: 'acct:partial', role: 'reader',
+    scopeKind: 'EQUIPMENT', scopeId: 'press01', grantedBy: 'test:admin', grantedAt: T })
+  await sessions.setPassword(db, { subject: 'acct:partial', password: 'partial-Str0ng-pass', at: T })
+  const partial = await loginAs('acct:partial', 'partial-Str0ng-pass')
+  const runtimeReader = await call(`/api/v1/config/runtime?at=${T}`, { cookie: partial.cookie })
+  // 整份拒绝语义：只要运行态含"该主体无权"的设备就必须整体 403；若运行态无设备（空清单）则放行且不得泄露任何设备
+  if (runtimeReader.status === 403) {
+    assert(!/equipmentIds|configVersionId/.test(runtimeReader.text), '运行状态拒绝响应不得泄露设备/版本清单')
+  } else {
+    eq(runtimeReader.status, 200, `运行状态只允许 200/403（实际 ${runtimeReader.status}）`)
+    const ids = ((runtimeReader.json.data as { runtime?: { equipmentIds?: string[] } })?.runtime?.equipmentIds ?? [])
+    eq(ids.length, 0, `部分权限主体放行时运行态不得包含任何设备（实际 ${ids.join(',')}）`)
+  }
+  const approverIds = ((runtimeRes.json.data as { runtime?: { equipmentIds?: string[] } })?.runtime?.equipmentIds ?? [])
+  assert(approverIds.length > 0, `有全部设备权限的 approver 必须看到运行态设备清单（实际 ${approverIds.join(',')}）`)
+
+  // 过期会话 → 401
+  const expired2 = await sessions.issue(db, { subject: 'acct:approver', at: serverClock.now - 10_000, ttlMs: 1 })
+  const expiredDetail = await call(`/api/v1/config/versions/${encodeURIComponent(v2)}?at=${T}`, { cookie: expired2.value?.token ?? '' })
+  eq(expiredDetail.status, 401, `过期会话读版本详情必须 401（实际 ${expiredDetail.status}）`)
+
+  // 回滚（Cookie，独立审批人）
+  const activeForRollback = await db.get<{ config_version_id: string }>("SELECT config_version_id FROM config_version WHERE status = 'active'")
+  const rollback = await cookieWrite(approver2, `/api/v1/config/versions/${encodeURIComponent(v2)}/rollback`, {
+    expectedContentDigest: d2,
+    expectedActiveConfigVersionId: activeForRollback?.config_version_id ?? null,
+    reason: 'S28 Cookie 回滚验证',
+  })
+  assert([200, 201].includes(rollback.status), `Cookie 回滚（${rollback.status} ${rollback.text.slice(0, 240)}）`)
+  const rolledBack = await db.get<{ origin: string }>('SELECT origin FROM config_version ORDER BY created_at_ms DESC LIMIT 1')
+  eq(String(rolledBack?.origin), 'rollback', 'DB：回滚必须产生 origin=rollback 的新版本')
+
+  // Bearer 兼容：版本详情仍 200
+  const bearerDetail = await call(`/api/v1/config/versions/${encodeURIComponent(v2)}?at=${T}`, { bearer: bearer.get('acct:approver') })
+  eq(bearerDetail.status, 200, 'Bearer 读版本详情仍 200（兼容不变）')
+
+  log('PASS | S28 | 配置治理 Cookie 闭环', 'validate/draft/simulate/审批(自审 403)/激活/版本详情/运行状态(部分权限 403)/过期 401/回滚/Bearer 兼容')
 }
 
 await api.close()

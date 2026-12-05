@@ -1281,6 +1281,8 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     const baseActiveConfigVersionId = raw.baseActiveConfigVersionId === null ? null : String(raw.baseActiveConfigVersionId)
     const outcome = await handlers.configWorkbench.saveDraft(handlers.db, {
       token,
+      // Cookie 会话：把受控 actor 与真实业务 at 一起下传（服务层用 actor.authenticatedAt 认证/授权）
+      ...(credential.kind === 'session' ? { actor: credential.actor, authAt: credential.authAt } : {}),
       at,
       config: raw.config as never,
       note: raw.note,
@@ -1333,11 +1335,12 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       sendError(res, 400, 'invalid_argument', at.reason)
       return true
     }
+    const readParams = await readCredentialParams(handlers, req, res, at.value)
+    if (!readParams.ok) return true
     const outcome = await handlers.configWorkbench.getVersion(handlers.db, {
-      token: bearerToken(req) ?? '',
-      at: at.value,
+      ...readParams.params,
       configVersionId,
-    })
+    } as never)
     if (!outcome.ok) {
       const mapped = configWorkbenchErrorStatus((outcome.code ?? 'CONFIG_VERSION_NOT_FOUND') as ConfigWorkbenchErrorCode)
       sendError(res, mapped.status, mapped.errorCode, outcome.issues[0]?.message ?? '配置版本不可读', {
@@ -1532,18 +1535,30 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       sendError(res, 400, 'invalid_argument', at.reason)
       return true
     }
-    const token = bearerToken(req)
-    const auth = await identity.authenticate(handlers.db, { token: token ?? '', at: at.value })
-    if (!auth.actor) {
-      sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：运行配置状态需要认证')
-      return true
+    const readParams = await readCredentialParams(handlers, req, res, at.value)
+    if (!readParams.ok) return true
+    // Cookie：使用受控 actor（认证时刻=服务端 authAt）；Bearer：按原语义用 token 认证
+    let actor = readParams.params.actor ?? null
+    if (!actor) {
+      const auth = await identity.authenticate(handlers.db, { token: readParams.params.token, at: at.value })
+      if (!auth.actor) {
+        sendError(res, 401, 'unauthenticated', '缺少 Bearer Token：运行配置状态需要认证')
+        return true
+      }
+      actor = auth.actor
     }
+    const authAt = actor.authenticatedAt
     const state = handlers.configRuntime.describe()
-    // 读取权限：当前运行配置涉及每台设备的 fact.read
+    // 读取权限：当前运行配置涉及每台设备的 fact.read（**整份返回**语义保持不变：任一设备无权即整体 403）
     for (const equipmentId of state.equipmentIds) {
-      const decision = await identity.authorize(handlers.db, { actor: auth.actor, action: 'fact.read', equipmentId, at: at.value })
+      const decision = await identity.authorize(handlers.db, {
+        actor,
+        action: 'fact.read',
+        equipmentId,
+        at: authAt,
+      })
       if (!decision.ok) {
-        sendError(res, 403, 'forbidden', `主体 ${auth.actor.subject} 无权读取设备 ${equipmentId} 的运行配置`)
+        sendError(res, 403, 'forbidden', `主体 ${actor?.subject ?? ''} 无权读取设备 ${equipmentId} 的运行配置`)
         return true
       }
     }
@@ -1584,6 +1599,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       }
       const result = await handlers.configSimulation.simulate(handlers.db, {
         token,
+        ...(credential.kind === 'session' ? { actor: credential.actor } : {}),
         at,
         version,
         fromMs,
@@ -1638,6 +1654,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       }
       const outcome = await handlers.configRelease.approve(handlers.db, {
         token,
+        ...(credential.kind === 'session' ? { actor: credential.actor } : {}),
         at,
         configVersionId,
         expectedContentDigest,
@@ -1661,6 +1678,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       const idempotencyKey = typeof raw.idempotencyKey === 'string' ? raw.idempotencyKey : (req.headers['idempotency-key'] as string | undefined)
       const common = {
         token,
+        ...(credential.kind === 'session' ? { actor: credential.actor } : {}),
         at,
         configVersionId,
         expectedContentDigest,
