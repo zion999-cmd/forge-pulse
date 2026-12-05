@@ -2224,9 +2224,9 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     const headers: Record<string, string> = result.audit.auditDegraded ? { 'x-audit-degraded': '1' } : {}
     if (result.verdict === 'IRRECOVERABLE') {
       // P010：认证失败 401，授权失败（角色/作用域/职责分离）403 —— 按 issue codes 区分，不放宽判定
+      // 只依据**结构化 issue codes**（不再匹配中文消息文本）
       const authzIssues = result.issues.filter((issue) =>
-        ['AUTH_FORBIDDEN', 'AUTH_SCOPE_FORBIDDEN', 'AUTH_SCOPE_UNRESOLVABLE', 'AUTH_ROLE_AMBIGUOUS', 'AUTH_DUTY_SEPARATION'].includes(issue.code)
-        || /职责分离|缺少 .*所需角色|无权|作用域不可解析/.test(issue.message))
+        ['AUTH_FORBIDDEN', 'AUTH_SCOPE_FORBIDDEN', 'AUTH_SCOPE_UNRESOLVABLE', 'AUTH_ROLE_AMBIGUOUS', 'AUTH_DUTY_SEPARATION'].includes(issue.code))
       const mapped = (result.code === 'METRIC_AUTH_FAILED' || authzIssues.length > 0
         ? metricAuthFailureStatus(result.issues.length > 0 ? result.issues : authzIssues)
         : replayErrorStatus((result.code ?? 'METRIC_REPLAY_INPUT_UNAVAILABLE') as ReplayErrorCode))
