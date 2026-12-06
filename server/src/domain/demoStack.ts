@@ -236,7 +236,14 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
       // 用户明明看到 Vite 已 ready 却被告知"Dashboard 未监听"。
       const vite = spawn('npm', ['run', 'dev', '--', '--host', '127.0.0.1', '--port', String(uiPort), '--strictPort'], {
         cwd: root,
-        env: { ...process.env, VITE_DATA_SOURCE: 'live', VITE_API_BASE: `http://127.0.0.1:${apiPort}` },
+        env: {
+          ...process.env,
+          VITE_DATA_SOURCE: 'live',
+          VITE_API_BASE: `http://127.0.0.1:${apiPort}`,
+          // 本地演示栈不启用平台账号（无 Cookie 认证）：显式声明旧兼容模式，
+          // 否则前端守卫会提示"平台会话未启用"并挡在登录流程外。
+          VITE_LEGACY_AUTH: '1',
+        },
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: true,
       })

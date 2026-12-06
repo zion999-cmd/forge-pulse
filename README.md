@@ -11,7 +11,29 @@
 ```bash
 npm ci
 npm run demo          # 模拟从站 → Collector → API → Dashboard（一条命令）
-# 就绪后打开：http://127.0.0.1:5273（演示栈默认端口：API 8190 / UI 5273）
+# 就绪后打开：http://127.0.0.1:5273（演示栈默认端口：API 8190 / UI 5273；无需登录）
+
+## 快速启动（两种方式，别混用）
+
+| 场景 | 命令 | 登录 |
+| --- | --- | --- |
+| 本地演示（模拟从站 + 采集器 + API + 页面） | `npm run demo` | **不需要**（前端以 `VITE_LEGACY_AUTH=1` 兼容模式启动） |
+| 正式/准正式（平台账号 + Cookie 会话） | 见下 | 需要，账号由 `seed-admin` 初始化 |
+
+正式方式（单实例 Docker 部署，HTTPS + Cookie）：
+
+```bash
+cd deploy && cp .env.example .env    # 填 POSTGRES_PASSWORD / INGEST_TOKEN / PUBLIC_ORIGIN
+./scripts/up.sh
+API_CID="$(source scripts/lib.sh && require_running api)"
+docker exec -e SEED_ADMIN_SUBJECT=acct:admin -e SEED_ADMIN_PASSWORD='<强口令>' \
+  -e SEED_ADMIN_EQUIPMENT='press01,press02,press03,welder01' \
+  "$API_CID" npx tsx deploy/scripts/seed-admin.ts
+# 打开 https://<服务器>:8443 → 用上面账号登录
+```
+
+仅前端联调（本机 API 未启用 Cookie 认证时）：启动 Vite 需带 `VITE_LEGACY_AUTH=1`，
+否则页面会提示「平台会话未启用」——这是**预期**的安全默认（见 `src/auth/RequireSession.tsx`）。
 ```
 
 `npm run demo` 会启动并串联四个组件（**仅编排既有程序，无 Mock 回退**）：

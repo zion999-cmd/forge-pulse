@@ -48,7 +48,15 @@ export function RequireSession({ children }: { children: ReactNode }) {
       <div className="login-page" data-testid="session-disabled">
         <div className="login-card">
           <h1>平台会话未启用</h1>
-          <p className="muted">服务端未启用 Cookie 认证。正式工作区在会话启用前不可访问。</p>
+          <p className="muted">
+            服务端未启用 Cookie 认证（<span className="mono">FORGEPULSE_COOKIE_AUTH</span> 未设为 1）。
+            正式工作区在会话启用前不可访问。
+          </p>
+          <ul className="muted" style={{ textAlign: 'left', fontSize: 12, lineHeight: 1.7 }}>
+            <li>本地演示：<span className="mono">npm run demo</span>（前端以 <span className="mono">VITE_LEGACY_AUTH=1</span> 启动，无需登录）</li>
+            <li>正式使用：服务端设置 <span className="mono">FORGEPULSE_COOKIE_AUTH=1</span> + <span className="mono">FORGEPULSE_ALLOWED_ORIGINS</span>，并初始化平台账号（<span className="mono">seed-admin</span>）</li>
+            <li>仅前端联调（无账号）：启动 Vite 时带 <span className="mono">VITE_LEGACY_AUTH=1</span></li>
+          </ul>
         </div>
       </div>
     )
