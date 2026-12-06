@@ -1,0 +1,108 @@
+/**
+ * P012 收官 · Demo 自动会话（方案 B）
+ *
+ * 复用既有 `SessionService` / `IdentityRepository` / Cookie 通道，**不新增免认证业务网关**。
+ *
+ * 允许条件（必须全部满足，任一不满足 → 拒绝，且绝不退回免认证访问）：
+ *  1) 显式声明演示环境：`FORGEPULSE_DEMO_AUTO_SESSION=1`
+ *  2) 隔离演示库：`FORGEPULSE_DEMO_ISOLATED=1`
+ *  3) 非生产：`NODE_ENV !== 'production'`
+ *  4) 请求来自回环地址
+ *  5) Cookie 认证已启用（否则无法签发会话）
+ */
+import type { IncomingMessage } from 'node:http'
+import type { SqlDatabase } from '../db/database'
+import { IdentityRepository } from '../business/identity'
+import type { SessionService } from './session'
+
+export const DEMO_SUBJECT = 'acct:demo-viewer'
+
+export interface DemoSessionDecision {
+  allowed: boolean
+  code?: 'DEMO_AUTO_SESSION_DISABLED' | 'DEMO_NOT_ISOLATED' | 'DEMO_PRODUCTION_REFUSED' | 'DEMO_NON_LOOPBACK' | 'DEMO_COOKIE_AUTH_REQUIRED'
+  message?: string
+}
+
+export function demoSessionDecision(
+  env: NodeJS.ProcessEnv = process.env,
+  remoteAddress: string | undefined = undefined,
+  cookieAuthEnabled = false,
+): DemoSessionDecision {
+  if (env.FORGEPULSE_DEMO_AUTO_SESSION !== '1') return { allowed: false, code: 'DEMO_AUTO_SESSION_DISABLED', message: '未启用演示自动会话' }
+  if (env.FORGEPULSE_DEMO_ISOLATED !== '1') return { allowed: false, code: 'DEMO_NOT_ISOLATED', message: '非隔离演示库，拒绝自动会话' }
+  if (env.NODE_ENV === 'production') return { allowed: false, code: 'DEMO_PRODUCTION_REFUSED', message: '生产环境拒绝演示自动会话' }
+  if (!cookieAuthEnabled) return { allowed: false, code: 'DEMO_COOKIE_AUTH_REQUIRED', message: 'Cookie 认证未启用' }
+  if (remoteAddress !== undefined && !isLoopback(remoteAddress)) {
+    return { allowed: false, code: 'DEMO_NON_LOOPBACK', message: '非回环地址，拒绝自动会话' }
+  }
+  return { allowed: true }
+}
+
+export function isLoopback(address: string): boolean {
+  const value = address.trim().toLowerCase()
+  return value === '::1' || value === '127.0.0.1' || value.startsWith('127.') || value === '::ffff:127.0.0.1' || value.startsWith('::ffff:127.')
+}
+
+/** 演示主体需要的只读权限（最小集：读取设备、事实、派生与评价） */
+const DEMO_ROLES = ['reader'] as const
+
+/**
+ * 幂等确保演示主体存在并具备**只读**授权：
+ *  - 主体已存在则跳过创建（不修改已有主体状态）；
+ *  - 授权按 (subject, role, scope) 去重，仅授予 EQUIPMENT scope；
+ *  - 不授予任何写角色（recorder/confirmer/approver 等），演示会话无法写入事实或配置。
+ */
+export async function ensureDemoPrincipal(
+  db: SqlDatabase,
+  options: { identity?: IdentityRepository; equipmentIds: readonly string[]; at: number },
+): Promise<{ created: boolean; grants: number }> {
+  const identity = options.identity ?? new IdentityRepository()
+  const existing = await identity.findPrincipal(db, DEMO_SUBJECT)
+  let created = false
+  if (!existing) {
+    const result = await identity.createPrincipal(db, { subject: DEMO_SUBJECT, displayName: '演示只读账号', kind: 'USER', createdAt: options.at })
+    if (!result.ok) throw new Error(`演示主体创建失败：${result.issues.map((issue) => issue.code).join(',')}`)
+    created = true
+  }
+  let grants = 0
+  for (const role of DEMO_ROLES) {
+    for (const equipmentId of options.equipmentIds) {
+      const grantId = `demo-grant-${role}-${equipmentId}`
+      const row = await db.get<{ grant_id: string }>('SELECT grant_id FROM business_role_grant WHERE grant_id = ?', [grantId])
+      if (row) continue
+      try {
+        await identity.grantRole(db, {
+          grantId,
+          subject: DEMO_SUBJECT,
+          role,
+          scopeKind: 'EQUIPMENT',
+          scopeId: equipmentId,
+          grantedBy: 'demo:auto-session',
+          grantedAt: options.at,
+        })
+        grants += 1
+      } catch (error) {
+        // 角色名不被识别时会抛错：明确上报，不静默降级为"无授权"
+        throw new Error(`演示授权失败 role=${role} equipment=${equipmentId}：${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+  }
+  return { created, grants }
+}
+
+export async function issueDemoSession(
+  deps: { db: SqlDatabase; identity: IdentityRepository; sessions: SessionService; now: () => number },
+  req: IncomingMessage,
+  equipmentIds: readonly string[],
+): Promise<{ ok: true; subject: string; token: string; expiresAt: number } | { ok: false; code: string; message: string }> {
+  const at = deps.now()
+  await ensureDemoPrincipal(deps.db, { identity: deps.identity, equipmentIds, at })
+  const issued = await deps.sessions.issue(deps.db, {
+    subject: DEMO_SUBJECT,
+    at,
+    ip: String(req.socket.remoteAddress ?? ''),
+    userAgent: String(req.headers['user-agent'] ?? ''),
+  })
+  if (!issued.ok || !issued.value) return { ok: false, code: issued.code ?? 'AUTH_SESSION_ISSUE_FAILED', message: '演示会话签发失败' }
+  return { ok: true, subject: issued.value.subject, token: issued.value.token, expiresAt: issued.value.expiresAt }
+}

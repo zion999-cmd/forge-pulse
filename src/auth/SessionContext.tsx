@@ -7,6 +7,7 @@
  * - 前端不缓存 Token/密码；角色与作用域**只**来自后端响应，不做推断。
  */
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { isDemoUi } from '../components/business/BusinessPanels'
 import { apiRequest, onUnauthorized } from '../services/apiClient'
 import { startDataProvider, stopDataProvider, isMockProvider } from '../app/store'
 import { isLegacyModeExplicit } from './mode'
@@ -62,6 +63,12 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [profile, setProfile] = useState<SessionProfile | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
+  // 演示模式：先尝试用服务端"演示自动会话"建立 Cookie 会话（仅隔离演示环境可用，正式部署会被拒绝）
+  const ensureDemoSession = useCallback(async () => {
+    if (!isDemoUi()) return
+    await apiRequest<SessionProfile>('/api/v1/auth/demo-session', { method: 'POST' })
+  }, [])
+
   const refresh = useCallback(async () => {
     const res = await apiRequest<SessionProfile>('/api/v1/auth/session')
     if (res.ok) {
@@ -93,8 +100,11 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   }, [])
 
   useEffect(() => {
-    void refresh()
-  }, [refresh])
+    void (async () => {
+      await ensureDemoSession()
+      await refresh()
+    })()
+  }, [refresh, ensureDemoSession])
 
   // 业务 API 401 → 统一失效（避免各页面各自处理；403 不触发，保持登录态并展示权限不足）
   useEffect(() => {

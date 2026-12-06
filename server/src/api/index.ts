@@ -465,11 +465,16 @@ if (pendingInfo && effectiveRow) {
 // P012/W2-2：认证依赖必须在业务装配**之前**可用（业务路由通过 deps.auth 解析 Cookie 会话）
 const authConfig = authHttpConfigFromEnv()
 const authSessions = new SessionService({ identity: businessIdentity })
+// 演示自动会话仅授予这些设备的只读权限；非演示环境不启用（见 auth/demoSession.ts 的门禁）
+const demoEquipmentIds = (process.env.FORGEPULSE_DEMO_EQUIPMENT_IDS ?? 'press01,press02,press03,welder01')
+  .split(',')
+  .map((id) => id.trim())
+  .filter((id) => id.length > 0)
 
 const business = {
   db,
   identity: businessIdentity,
-  auth: { db, identity: businessIdentity, sessions: authSessions, config: authConfig, now: () => Date.now() },
+  auth: { db, identity: businessIdentity, sessions: authSessions, config: authConfig, now: () => Date.now(), demoSession: { equipmentIds: demoEquipmentIds } },
   operations: new BusinessOperationsViewService({ facts: businessFacts }),
   cycles: new CycleConfirmationService({
     facts: businessFacts,
@@ -533,7 +538,7 @@ const api = createApiServer({
   },
   replaySnapshotFactory: () => ({ configSnapshot: replaySnapshot, configVersionId: replayConfigVersionId }),
   business,
-  auth: { db, identity: businessIdentity, sessions: authSessions, config: authConfig, now: () => Date.now() },
+  auth: { db, identity: businessIdentity, sessions: authSessions, config: authConfig, now: () => Date.now(), demoSession: { equipmentIds: demoEquipmentIds } },
 })
 const actual = await api.listen()
 logApi.info('lifecycle.started', 'API 已启动', {

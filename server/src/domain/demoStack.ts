@@ -214,6 +214,13 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
       HOST: '127.0.0.1',
       INGEST_TOKEN: ingestToken,
       FORGEPULSE_DEMO_SEED: '1',
+      // 演示自动会话（方案 B）：复用正式 Cookie/RBAC，仅在"显式演示 + 隔离库 + 非生产 + 回环"全部成立时签发
+      FORGEPULSE_COOKIE_AUTH: '1',
+      FORGEPULSE_ALLOWED_ORIGINS: `http://127.0.0.1:${uiPort},http://localhost:${uiPort}`,
+      FORGEPULSE_COOKIE_SECURE: '0',
+      FORGEPULSE_DEMO_AUTO_SESSION: '1',
+      FORGEPULSE_DEMO_ISOLATED: '1',
+      FORGEPULSE_DEMO_EQUIPMENT_IDS: 'press01,press02,press03,welder01',
       P002_DB: process.env.P002_DB ?? '.data/p011-demo.sqlite',
     })
     const healthStatus = await waitHttp(`http://127.0.0.1:${apiPort}/api/v1/health`, readyTimeoutMs)
@@ -240,9 +247,8 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
           ...process.env,
           VITE_DATA_SOURCE: 'live',
           VITE_API_BASE: `http://127.0.0.1:${apiPort}`,
-          // 本地演示栈不启用平台账号（无 Cookie 认证）：显式声明旧兼容模式，
-          // 否则前端守卫会提示"平台会话未启用"并挡在登录流程外。
-          VITE_LEGACY_AUTH: '1',
+          // 演示栈使用"演示自动会话"（复用正式 Cookie 会话），因此不再需要旧兼容模式
+          // （保留 VITE_LEGACY_AUTH 语义仅用于纯 Mock 联调，演示模式不设置）。
           // 工厂演示模式：界面上隐藏开发/模式类文案，仅保留"模拟演示数据"提示
           VITE_DEMO_MODE: '1',
         },

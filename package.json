@@ -70,7 +70,8 @@
     "verify:p012.w2server": "tsx server/src/verify/p012/w2server.ts",
     "verify:p012.s24": "tsx server/src/verify/p012/s24.ts",
     "verify:p012.pg": "tsx server/src/verify/p012/pg.ts",
-    "verify:p012.pgcompare": "tsx server/src/verify/p012/pgCompare.ts"
+    "verify:p012.pgcompare": "tsx server/src/verify/p012/pgCompare.ts",
+    "verify:product.demo": "tsx server/src/verify/product/demoGate.ts"
   },
   "dependencies": {
     "echarts": "^6.1.0",
