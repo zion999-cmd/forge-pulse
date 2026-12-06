@@ -408,3 +408,18 @@
 - 提案 §9 要求「禁止虚构事件填补断线」——当前 Mock 与派生层已满足，但真实采集侧必须在 P003 用同一口径实现，否则前端质量标记会失真。
 - 提案 §3「保护 P001 成果」——P002 应只新增 `services/`、`docs/architecture/` 等，不改动 `src/pages/**` 与 `src/models/**` 的既有行为；如需改，须以等价测试锁定后提交。
 - 仓库当前为 **Public**，P002 将引入数据库 Schema 与后端架构文档，建议先完成 §5 的可见性决策再开工。
+
+### P012 最终收官（本轮，进行中）
+
+**已完成并实测（Chromium）**
+- 工厂 Demo 导航收敛：`npm run demo` 顶部导航仅 `设备总览 | 设备详情 | 历史分析 | OEE 看板 | 采集诊断`（七工作区、迁移与旧页面、配置审批、Copilot 技术工作台在演示模式不出现）。
+- 演示模式去除开发术语：页脚/数据源/凭据区不再出现 `P00x/Wxx/Mock/Bearer/localStorage/HTTP API`（仅 `Collector` 一处待清理）；顶部标识改为「模拟演示数据 · 未经现场验证」。
+- 新增 OEE 看板页 `/oee`（`src/pages/OeeBoard/index.tsx`）：A/P/Q/OEE 四指标 + 四设备卡片 + 四设备对比 + 最近评价趋势；数值全部来自 `/oee-evaluations`，未就绪时只显示「数据不足」与原因，前端不做任何计算或补值。
+- 证据：`docs/screenshots/demo-factory-overview.png`、`docs/screenshots/demo-oee-board.png`。
+
+**本轮确认的阻断项（不掩盖）**
+1. **Demo OEE 看板无数据**：演示栈未启用平台账号（`FORGEPULSE_COOKIE_AUTH` 未设），`/oee-evaluations` 需认证 → 卡片为空，仅显示「当前未登录」说明。需决策：为隔离演示环境提供只读演示会话（服务端 demo gate）或在演示栈内初始化一个受限演示账号。
+2. **配置治理可视化编辑器**未实现（仍为 JSON + 高级区）。
+3. **Copilot 服务端模型接入**未实现（仅模板与边界文档，模型交互 NOT VERIFIED）。
+4. 生产业务表单未加入「设备必须可选」的显式设备选择器与日期时间选择器（当前仍为毫秒输入 + 上级设备上下文）。
+5. 本轮未重跑 `w2login/w2biz/w2oee/w3/w2nav` 全套（改动了 AppShell 导航与 Panel 文案，选择器风险已知）。

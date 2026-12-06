@@ -90,7 +90,7 @@ export const LEGACY_ROUTES: readonly { to: string; label: string; replacedBy: st
 ] as const
 
 /** 工作区高亮：`/overview` 为正式入口，`/`（兼容入口）也归属运行总览 */
-export function isWorkspaceActive(workspace: Workspace, pathname: string): boolean {
+export function isWorkspaceActive(workspace: { key: string; match: string }, pathname: string): boolean {
   if (workspace.key === 'overview') return pathname === '/' || pathname.startsWith('/overview')
   return pathname === workspace.match || pathname.startsWith(`${workspace.match}/`)
 }

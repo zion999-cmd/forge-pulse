@@ -1,6 +1,7 @@
 import { Navigate, Route, Routes } from 'react-router-dom'
 import { AppShell } from '../components/AppShell'
 import { OverviewPage } from '../pages/Overview'
+import { OeeBoardPage } from '../pages/OeeBoard'
 import { PressDetailPage } from '../pages/PressDetail'
 import { WelderDetailPage } from '../pages/WelderDetail'
 import { HistoryPage } from '../pages/History'
@@ -31,6 +32,7 @@ export default function App() {
       <Route element={<RequireSession><AppShell /></RequireSession>}>
         {/* 七工作区 */}
         <Route path="/overview" element={<OverviewPage />} />
+        <Route path="/oee" element={<OeeBoardPage />} />
         {/* 根路由兼容：重定向到正式入口（保留旧书签/旧链接可用） */}
         <Route path="/" element={<Navigate to="/overview" replace />} />
         <Route path="/equipment" element={<EquipmentPage />} />

@@ -107,6 +107,11 @@ function factSummary(fact: BusinessFactDto): string {
  *   业务请求经统一 API Client 自动携带 Cookie（+ CSRF）；
  * - 显式旧 Bearer / Mock 兼容模式 → 保持原有 localStorage 行为，手填 Token 仍可用。
  */
+/** 演示 UI（npm run demo 注入 VITE_DEMO_MODE=1）：隐藏工程化输入项，不改变服务端鉴权 */
+export function isDemoUi(): boolean {
+  return (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_DEMO_MODE === '1'
+}
+
 export function useBusinessCookieMode(): boolean {
   const session = useSession()
   return session.status === 'authenticated'
@@ -135,9 +140,17 @@ function TokenInput({ token, onChange }: { token: string; onChange: (value: stri
       </div>
     )
   }
+  if (isDemoUi()) {
+    // 隔离演示环境免登录：不展示凭据输入（正式部署必须走 Cookie 会话或显式 Bearer）
+    return (
+      <div className="text-[11.5px] text-muted" data-testid="business-demo-mode">
+        演示环境：无需登录即可查看设备与采集数据（仅隔离演示环境；正式部署必须登录）。
+      </div>
+    )
+  }
   return (
     <label className="text-[11.5px] text-muted">
-      业务凭据（Bearer Token，仅存本机 localStorage；权限/审计由服务端判定）
+      业务凭据（仅存本机，权限与审计由服务端判定）
       <input
         className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-200"
         value={token}
