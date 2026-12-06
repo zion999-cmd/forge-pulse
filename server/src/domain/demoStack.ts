@@ -214,6 +214,38 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
     }
   }
 
+  /**
+   * 以子进程执行演示数据种子（与 API 进程分离，避免同库双写连接）。
+   * 失败不静默：抛出 DemoStartupError，演示数据不完整必须可见。
+   */
+  const runSeedPhase = async (phase: 'bootstrap' | 'business'): Promise<void> => {
+    const child = spawn('npx', ['tsx', 'server/src/domain/demoBusinessSeed.ts'], {
+      cwd: root,
+      env: {
+        ...buildChildEnv({}),
+        DEMO_SEED_PHASE: phase,
+        DEMO_API_PORT: String(apiPort),
+        P002_DB: demoDbPath,
+        DEMO_SEED_DEVICES: 'press01,press02,press03',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    const collected: string[] = []
+    const forward = (chunk: Buffer): void => {
+      const text = String(chunk)
+      collected.push(text)
+      push('api', text)
+      // 种子输出必须对操作者可见（演示数据不完整不能被静默吞掉）
+      for (const line of text.split('\n')) if (line.trim().length > 0) console.log(`[demo] ${line.trim()}`)
+    }
+    child.stdout?.on('data', forward)
+    child.stderr?.on('data', forward)
+    const exitCode = await new Promise<number | null>((resolve) => child.on('exit', (code) => resolve(code)))
+    if (exitCode !== 0) {
+      throw new DemoStartupError('api', `演示数据种子（${phase}）失败 exitCode=${String(exitCode)}；最后输出：${collected.join('').split('\n').slice(-6).join(' | ')}`)
+    }
+  }
+
   const tail = (component: DemoComponent, limit = 6): string => {
     const lines = logs.filter((entry) => entry.component === component).map((entry) => entry.line)
     return lines.slice(-limit).join(' | ') || '(无输出)'
@@ -263,6 +295,9 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
       FORGEPULSE_DEMO_AUTO_SESSION: '1',
       FORGEPULSE_DEMO_ISOLATED: '1',
       FORGEPULSE_DEMO_EQUIPMENT_IDS: 'press01,press02,press03,welder01',
+      // 工艺派生：仅对具备周期工艺契约的设备开放（焊机不套用压力机规则）
+      FORGEPULSE_PROCESS_SHADOW: '1',
+      FORGEPULSE_PROCESS_SHADOW_EQUIPMENT: 'press01,press02,press03',
       // 演示库必须显式落在隔离演示目录；不继承外部 P002_DB，不连接任何 PG
       P002_DB: demoDbPath,
       // 外部数据库配置在子进程里被删除（见 start() 中的 stripEnv），不参与判定
@@ -270,6 +305,9 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
     const healthStatus = await waitHttp(`http://127.0.0.1:${apiPort}/api/v1/health`, readyTimeoutMs)
     if (healthStatus === null) throw new DemoStartupError('api', `API 未在 ${readyTimeoutMs}ms 内就绪（/api/v1/health）；最后输出：${tail('api')}`)
     assertAlive('api')
+
+    // ②b 配置与工艺快照准备（必须在采集产生事件之前完成，否则影子派生没有规则可依）
+    await runSeedPhase('bootstrap')
 
     // ③ 采集端（真 Modbus TCP 客户端 → HTTP ingest）
     start('collector', ['server/src/collector/index.ts', derivedCollectorPath], {
@@ -303,7 +341,10 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
       vite.stdout?.on('data', (chunk: Buffer) => push('ui', String(chunk)))
       vite.stderr?.on('data', (chunk: Buffer) => push('ui', String(chunk)))
       // 就绪判据用真实 HTTP（不是固定 sleep，也不只看"端口可连"）
-      const uiStatus = await waitHttp(`http://127.0.0.1:${uiPort}/`, readyTimeoutMs)
+      // ③b 业务数据种子（采集已产生事件后：事实→确认→周期确认→正式评价）
+    await runSeedPhase('business')
+
+    const uiStatus = await waitHttp(`http://127.0.0.1:${uiPort}/`, readyTimeoutMs)
       if (uiStatus === null) {
         throw new DemoStartupError('ui', `Dashboard 未在 ${readyTimeoutMs}ms 内就绪（http://127.0.0.1:${uiPort}/）；最后输出：${tail('ui')}`)
       }

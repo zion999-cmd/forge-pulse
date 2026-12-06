@@ -95,7 +95,18 @@ export function OeeBoardPage() {
         })
         continue
       }
-      const oee = readMetric(latest.data, 'oee')
+      let evaluation = latest.data
+      let oee = readMetric(evaluation, 'oee')
+      // 窗口内没有评价时，回退到"最近一次正式评价"（历史接口），避免把已存在的正式结果显示成数据不足
+      if (!latest.ok || oee.value === null) {
+        const histProbe = await getOeeHistory(device.id, window, token)
+        const entries = histProbe.ok ? (histProbe.data?.history ?? []) : []
+        const last = entries.at(-1)
+        if (last) {
+          evaluation = { metrics: last.metrics } as OeeEvaluationDto
+          oee = readMetric(evaluation, 'oee')
+        }
+      }
       const history = await getOeeHistory(device.id, window, token)
       const trend = (history.ok ? (history.data?.history ?? []) : []).map((entry: { evaluationAt: number; metrics: Record<string, import('../../services/liveApi').OeeMetricDto> }) => ({
         evaluationAt: entry.evaluationAt,
@@ -104,11 +115,11 @@ export function OeeBoardPage() {
       next.push({
         deviceId: device.id,
         label: device.label,
-        status: latest.data?.status ?? oee.readiness,
+        status: String((evaluation as { status?: string }).status ?? oee.readiness),
         values: {
-          availability: readMetric(latest.data, 'availability').value,
-          performance: readMetric(latest.data, 'performance').value,
-          quality: readMetric(latest.data, 'quality').value,
+          availability: readMetric(evaluation, 'availability').value,
+          performance: readMetric(evaluation, 'performance').value,
+          quality: readMetric(evaluation, 'quality').value,
           oee: oee.value,
         },
         reason:
