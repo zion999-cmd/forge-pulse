@@ -1065,6 +1065,31 @@ export class MetricEvaluationService {
     return this.query(db, input, 'history')
   }
 
+  /**
+   * 最近一次正式评价（**只读**，不改变评价公式）：不要求调用方知道评价窗口，
+   * 取该设备 `evaluation_at_ms` 最新的一组指标，并如实返回其**实际**评价窗口。
+   */
+  async latestAny(db: SqlDatabase, input: Omit<OeeQueryRequest, 'window'> & { window?: OeeQueryRequest['window'] }): Promise<OeeQueryResult> {
+    return db.readOnly(async (ro) => {
+      const empty: OeeQueryResult = {
+        ok: false, code: null, issues: [], equipmentId: input.equipmentId,
+        window: { from: 0, to: 0 }, metrics: [], history: [], idempotentReplay: false,
+        audit: { operation: METRIC_PERSIST_OPERATION, auditId: null, auditDegraded: false },
+      }
+      const auth = await this.identity.resolveActorFor(ro, { token: input.token, actor: (input as { actor?: AuthenticatedActor }).actor, at: ((input as { actor?: AuthenticatedActor }).actor?.authenticatedAt ?? input.at), ...(input.runtime ? { runtime: input.runtime } : {}) })
+      if (!auth.actor) return { ...empty, code: 'METRIC_AUTH_FAILED', issues: auth.issues.map(toIssue) }
+      const decision = await this.identity.authorize(ro, { actor: auth.actor, action: 'fact.read', equipmentId: input.equipmentId, at: input.at })
+      if (!decision.ok) return { ...empty, code: 'METRIC_AUTH_FAILED', issues: decision.issues.map(toIssue) }
+      const newest = await ro.get<{ window_from_ms: number; window_to_ms: number }>(
+        `SELECT window_from_ms, window_to_ms FROM metric_evaluation WHERE equipment_id = ?
+          ORDER BY evaluation_at_ms DESC, revision DESC LIMIT 1`,
+        [input.equipmentId],
+      )
+      if (!newest) return { ...empty, code: 'METRIC_EVALUATION_NOT_FOUND', issues: [{ code: 'METRIC_EVALUATION_NOT_FOUND', message: '该设备暂无正式评价', path: 'window' } as never] }
+      return this.query(ro, { ...input, window: { from: Number(newest.window_from_ms), to: Number(newest.window_to_ms) } }, 'latest')
+    })
+  }
+
   private async query(db: SqlDatabase, input: OeeQueryRequest, mode: 'latest' | 'history'): Promise<OeeQueryResult> {
     const empty: OeeQueryResult = {
       ok: false,

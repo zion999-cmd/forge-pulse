@@ -322,6 +322,15 @@ export const getOeeLatest = (equipmentId: string, params: { fromMs: number; toMs
     { token },
   )
 }
+/** 最近一次正式评价（不带窗口）：服务端返回其**实际**评价窗口 */
+export const getOeeLatestAny = (equipmentId: string, params: { at: number }, token: string) => {
+  const search = new URLSearchParams({ at: String(params.at) })
+  return apiCall<OeeEvaluationDto>(
+    `/api/v1/business/equipment/${encodeURIComponent(equipmentId)}/oee-evaluations?${search.toString()}`,
+    { token },
+  )
+}
+
 export const getOeeHistory = (equipmentId: string, params: { fromMs: number; toMs: number; at: number }, token: string) => {
   const search = new URLSearchParams({ from: String(params.fromMs), to: String(params.toMs), at: String(params.at) })
   return apiCall<OeeEvaluationDto>(

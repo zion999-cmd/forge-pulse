@@ -2199,11 +2199,14 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       sendError(res, 400, 'invalid_argument', '缺少设备 ID')
       return true
     }
-    const window = parseWindow(url)
-    if (!window.ok) {
-      sendError(res, 400, 'invalid_argument', window.reason)
+    // 未带 from/to 的 GET：按"最近一次正式评价"返回（历史趋势仍要求显式窗口）
+    const hasWindowParams = isHistory || url.searchParams.has('from') || url.searchParams.has('to')
+    const parsedWindow = parseWindow(url)
+    if (!parsedWindow.ok && hasWindowParams) {
+      sendError(res, 400, 'invalid_argument', parsedWindow.reason)
       return true
     }
+    const windowValue = parsedWindow.ok ? parsedWindow.value : { from: 0, to: 0 }
     const at = parseAt(url, now)
     if (!at.ok) {
       sendError(res, 400, 'invalid_argument', at.reason)
@@ -2220,13 +2223,17 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       ? { token: '', actor: readCredential.actor, at: readCredential.authAt }
       : { token: bearerToken(req) ?? '', at: at.value }
     const result = isHistory
-      ? await handlers.metrics.history(handlers.db, { equipmentId, window: window.value, ...readParams })
-      : await handlers.metrics.latest(handlers.db, { equipmentId, window: window.value, ...readParams })
+      ? await handlers.metrics.history(handlers.db, { equipmentId, window: windowValue, ...readParams })
+      : hasWindowParams
+        ? await handlers.metrics.latest(handlers.db, { equipmentId, window: windowValue, ...readParams })
+        // 未提供窗口：返回"最近一次正式评价"（如实带出其真实评价窗口）
+        : await handlers.metrics.latestAny(handlers.db, { equipmentId, at: readParams.at, ...(readParams.token ? { token: readParams.token } : {}), ...('actor' in readParams ? { actor: readParams.actor } : {}) } as never)
     if (result.ok) {
       sendOk(res, 200, {
         capability: isHistory ? 'oee.evaluation.history' : 'oee.evaluation.latest',
         equipmentId,
-        window: window.value,
+        // 缺省窗口查询时返回服务端**实际**评价窗口（不把检索范围当成评价区间）
+        window: result.window ?? windowValue,
         metrics: result.metrics,
         history: result.history,
       })

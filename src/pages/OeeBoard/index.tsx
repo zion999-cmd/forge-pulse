@@ -9,7 +9,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Panel, Empty, Badge } from '../../components/ui'
 import { useBusinessCookieMode, useBusinessToken } from '../../components/business/BusinessPanels'
-import { getOeeHistory, getOeeLatest, type OeeEvaluationDto } from '../../services/liveApi'
+import { getOeeHistory, getOeeLatestAny, type OeeEvaluationDto } from '../../services/liveApi'
 
 const DEVICES: readonly { id: string; label: string }[] = [
   { id: 'press01', label: '压力机 01' },
@@ -32,6 +32,8 @@ interface DeviceCell {
   values: Record<string, number | null>
   reason: string | null
   history: { evaluationAt: number; oee: number | null }[]
+  evalWindow: { fromMs: number; toMs: number } | null
+  evalAt: number
 }
 
 const pct = (value: number | null): string => (value === null ? '—' : `${(value * 100).toFixed(1)}%`)
@@ -75,16 +77,18 @@ export function OeeBoardPage() {
     }
     setLoading(true)
     const at = Date.now()
-    const window = { fromMs: at - windowMs, toMs: at, at }
+    // 检索"最近一次正式评价"（不把检索范围当成评价区间；窗口由服务端如实返回）
     const next: DeviceCell[] = []
     for (const device of DEVICES) {
-      const latest = await getOeeLatest(device.id, window, token)
+      const latest = await getOeeLatestAny(device.id, { at }, token)
       if (!latest.ok) {
         next.push({
           deviceId: device.id,
           label: device.label,
           status: latest.status === 403 ? 'NO_PERMISSION' : 'UNAVAILABLE',
           values: {},
+          evalWindow: null,
+          evalAt: 0,
           reason:
             latest.status === 403
               ? '当前账号无权读取该设备'
@@ -97,21 +101,15 @@ export function OeeBoardPage() {
       }
       let evaluation = latest.data
       let oee = readMetric(evaluation, 'oee')
-      // 窗口内没有评价时，回退到"最近一次正式评价"（历史接口），避免把已存在的正式结果显示成数据不足
-      if (!latest.ok || oee.value === null) {
-        const histProbe = await getOeeHistory(device.id, window, token)
-        const entries = histProbe.ok ? (histProbe.data?.history ?? []) : []
-        const last = entries.at(-1)
-        if (last) {
-          evaluation = { metrics: last.metrics } as OeeEvaluationDto
-          oee = readMetric(evaluation, 'oee')
-        }
-      }
-      const history = await getOeeHistory(device.id, window, token)
-      const trend = (history.ok ? (history.data?.history ?? []) : []).map((entry: { evaluationAt: number; metrics: Record<string, import('../../services/liveApi').OeeMetricDto> }) => ({
-        evaluationAt: entry.evaluationAt,
-        oee: readMetric({ metrics: entry.metrics } as OeeEvaluationDto, 'oee').value,
-      }))
+      const evalWindow = (latest.data?.window ?? null) as { fromMs?: number; toMs?: number } | null
+      const evalAt = Number((latest.data as { evaluationAt?: number } | null)?.evaluationAt ?? 0)
+      const history = evalWindow
+        ? await getOeeHistory(device.id, { fromMs: Number(evalWindow.fromMs ?? 0), toMs: Number(evalWindow.toMs ?? 0), at }, token)
+        : { ok: false as const, status: 404, data: null, error: undefined }
+      const histEntries = (history.ok ? (history.data?.history ?? []) : []) as Array<{ metricKey?: string; key?: string; value?: number | null; evaluationAt?: number }>
+      const trend = histEntries
+        .filter((entry) => (entry.metricKey ?? entry.key) === 'oee')
+        .map((entry) => ({ evaluationAt: Number(entry.evaluationAt ?? 0), oee: entry.value ?? null }))
       next.push({
         deviceId: device.id,
         label: device.label,
@@ -129,6 +127,8 @@ export function OeeBoardPage() {
               ? oee.reasons.map((code) => REASON_TEXT[code] ?? code).join('、')
               : '该窗口暂无已持久化的正式评价（需要在生产业务中完成录入与独立确认后重新评价）',
         history: trend,
+        evalWindow: evalWindow ? { fromMs: Number(evalWindow.fromMs ?? 0), toMs: Number(evalWindow.toMs ?? 0) } : null,
+        evalAt,
       })
     }
     setCells(next)
@@ -210,6 +210,11 @@ export function OeeBoardPage() {
                     </div>
                   )
                 })}
+              </div>
+              <div className="mt-1.5 text-[10px] text-muted" data-testid={`oee-board-window-${cell.deviceId}`}>
+                {cell.evalWindow === null
+                  ? '评价窗口：暂无'
+                  : `评价窗口 ${new Date(cell.evalWindow.fromMs).toLocaleTimeString('zh-CN', { hour12: false })}–${new Date(cell.evalWindow.toMs).toLocaleTimeString('zh-CN', { hour12: false })} · 评价时间 ${new Date(cell.evalAt).toLocaleTimeString('zh-CN', { hour12: false })}`}
               </div>
               {cell.reason !== null && (
                 <div className="mt-2 rounded border border-amber-400/20 bg-amber-400/5 px-1.5 py-1 text-[10.5px] leading-relaxed text-amber-200/90">
