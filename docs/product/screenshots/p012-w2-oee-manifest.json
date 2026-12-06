@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-06T06:31:54.853Z",
+  "generatedAt": "2026-12-06T07:33:26.353Z",
   "suite": "verify:product.w2oee",
   "api": "http://127.0.0.1:8092",
   "ui": "http://127.0.0.1:5174",
@@ -14,7 +14,7 @@
       "id": "O2",
       "name": "页面查询真实评价：READY、数值与 evaluationId 一致",
       "ok": true,
-      "detail": "READY 已显示；evaluationId 片段 a120f35a"
+      "detail": "READY 已显示；evaluationId 片段 84d029e6"
     },
     {
       "id": "O3",
@@ -87,42 +87,6 @@
   "businessRequestSample": [
     {
       "method": "GET",
-      "path": "/api/v1/business/equipment/press01/oee-evaluations",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/facts",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/cycle-candidates",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/oee-evaluations",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/facts",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/cycle-candidates",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
       "path": "/api/v1/business/equipment/press01/facts",
       "hasAuthorization": false,
       "hasSessionCookie": false
@@ -142,6 +106,42 @@
     {
       "method": "GET",
       "path": "/api/v1/business/equipment/press01/oee-evaluations",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations/history",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations/history",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations/history",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations/history",
       "hasAuthorization": false,
       "hasSessionCookie": false
     }

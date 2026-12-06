@@ -61,6 +61,8 @@
     "verify:product.p012": "tsx server/src/verify/product/p012Shots.ts",
     "verify:product.w2nav": "tsx server/src/verify/product/w2nav.ts",
     "verify:product.w2login": "tsx server/src/verify/product/w2login.ts",
+    "verify:product.w2biz": "tsx server/src/verify/product/w2biz.ts",
+    "verify:product.w2oee": "tsx server/src/verify/product/w2oee.ts",
     "verify:p012.w1": "tsx server/src/verify/p012/w1.ts",
     "verify:p012.w2session": "tsx server/src/verify/p012/w2session.ts",
     "verify:p012.w2http": "tsx server/src/verify/p012/w2http.ts",
