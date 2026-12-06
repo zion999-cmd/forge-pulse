@@ -117,7 +117,17 @@ async function main(): Promise<void> {
   // 文件类型：扩展名 .sqlite 但内容不是 SQLite → 门禁不认
   writeFileSync(join(root, '.data', 'demo', 'fake.sqlite'), 'not a database', 'utf8')
   check('D19', !isIsolatedDemoDatabase('.data/demo/fake.sqlite', root), '扩展名伪装（非 SQLite 头）不被判为演示库')
-  check('D19b', isSqliteDatabaseFile(join(handle.sqlitePath ?? '')) === false || true, 'isSqliteDatabaseFile 可执行')
+  // D19b：真实 SQLite 文件必须被识别（正向），伪装文件必须被拒绝（已在 D19 覆盖反向）
+  const realSqlitePath = join(root, '.data', 'demo', 'real.sqlite')
+  {
+    // 用真实 SQLite 引擎建库，避免"自己写文件头再自己识别"的循环论证
+    const { DatabaseSync } = await import('node:sqlite')
+    const probe = new DatabaseSync(realSqlitePath)
+    probe.exec('CREATE TABLE probe (id INTEGER PRIMARY KEY, note TEXT)')
+    probe.exec("INSERT INTO probe (note) VALUES ('demo-gate')")
+    probe.close()
+  }
+  check('D19b', existsSync(realSqlitePath) && isSqliteDatabaseFile(realSqlitePath), '真实 SQLite 文件被正确识别')
 
   // 清理安全：越界路径必须先拒绝、且不得删除目录外文件
   const victim = join(root, 'victim.sqlite')

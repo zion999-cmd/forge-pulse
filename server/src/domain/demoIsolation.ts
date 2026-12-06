@@ -107,14 +107,25 @@ export function clearDemoDatabase(root: string, candidate: string = DEMO_DB_DEFA
   if (!resolved.ok || !resolved.path) throw new Error(`拒绝清理：${resolved.code} ${resolved.message}`)
   const base = resolved.path
   const dir = demoDbDir(root)
-  const removed: string[] = []
+
+  // 阶段一：**完整校验**主库 / WAL / SHM 三个目标（任一不合格 → 抛错，一个文件都不删）
+  const validated: string[] = []
   for (const path of [base, `${base}-wal`, `${base}-shm`]) {
     if (!existsSync(path)) continue
     const real = realpathSync(path)
     if (!insideDir(dir, real)) throw new Error(`拒绝清理：${path} 逃逸到演示目录外（${real}）`)
     if (!statSync(real).isFile()) throw new Error(`拒绝清理：${path} 不是普通文件`)
-    unlinkSync(real)
-    removed.push(real)
+    if (!validated.includes(real)) validated.push(real)
+  }
+
+  // 阶段二：删除，且只删除阶段一校验通过的目标（校验目标与实际删除目标必须一致）
+  const removed: string[] = []
+  for (const real of validated) {
+    const finalReal = realpathSync(real)
+    if (finalReal !== real) throw new Error(`拒绝清理：删除目标在校验后发生变化（${real} → ${finalReal}）`)
+    if (!insideDir(dir, finalReal)) throw new Error(`拒绝清理：删除目标逃逸到演示目录外（${finalReal}）`)
+    unlinkSync(finalReal)
+    removed.push(finalReal)
   }
   return { removed }
 }
