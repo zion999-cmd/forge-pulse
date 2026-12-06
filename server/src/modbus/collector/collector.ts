@@ -158,7 +158,7 @@ export class Collector {
     this.queue = opts.queue ?? new PersistentEventQueue(config.queue)
     this.transport =
       opts.transport ??
-      new HttpIngestTransport({ url: config.ingestUrl, token: config.ingestToken })
+      new HttpIngestTransport({ url: config.ingestUrl, token: config.ingestToken, timeoutMs: config.ingestTimeoutMs ?? 30_000 })
   }
 
   /* ---------------- 生命周期 ---------------- */

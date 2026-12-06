@@ -5,9 +5,11 @@
  *   npm run demo                 # 模拟从站 + Collector + API + Dashboard
  *   npm run demo -- --headless   # 不启动 Dashboard（CI/验证用）
  *   npm run demo -- --api-port 8091
+ *   npm run demo -- --fresh     # 先清空演示库（长期重复演示后库变大、ingest 变慢时使用）
  *
  * 失败会打印**具体组件与错误**并以非零码退出；**不会**回退到浏览器 Mock。
  */
+import { existsSync, rmSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 const args = process.argv.slice(2)
@@ -16,6 +18,7 @@ const apiPortArg = args.indexOf('--api-port')
 // 端口默认避开开发者常用的 8090/5173：演示栈使用 8190/5273，可用 --api-port / DEMO_API_PORT、DEMO_UI_PORT 覆盖
 const apiPort = apiPortArg >= 0 ? Number(args[apiPortArg + 1]) : Number(process.env.DEMO_API_PORT ?? 8190)
 const uiPort = Number(process.env.DEMO_UI_PORT ?? 5273)
+const fresh = args.includes('--fresh')
 
 /**
  * 入口守卫（P011 / R03）
@@ -43,6 +46,20 @@ const { startDemoStack, DemoStartupError } = demoModule
 const root = resolve(import.meta.dirname, '..')
 let stack = null
 try {
+  // 演示库会随多次运行累积（事件只增不改）。库过大时 ingest 变慢，先给出提示并提供 --fresh
+  const demoDb = resolve(root, process.env.P002_DB ?? '.data/p011-demo.sqlite')
+  if (fresh && existsSync(demoDb)) {
+    for (const path of [demoDb, `${demoDb}-wal`, `${demoDb}-shm`]) {
+      try { if (existsSync(path)) rmSync(path, { force: true }) } catch { /* ignore */ }
+    }
+    console.log(`[demo] --fresh：已清空演示库 ${demoDb}（历史演示数据不再保留）`)
+  } else if (existsSync(demoDb)) {
+    const sizeMb = statSync(demoDb).size / (1024 * 1024)
+    if (sizeMb > 50) {
+      console.log(`[demo] 提示：演示库已 ${sizeMb.toFixed(0)}MB（事件只增不改）。若启动或投递变慢，可执行：npm run demo -- --fresh`)
+    }
+  }
+
   stack = await startDemoStack({
     root,
     withUi: !headless,

@@ -68,6 +68,8 @@ export interface CollectorConfig {
   ingestUrl: string
   /** Bearer Token；服务端未配置 Token 时 ingest 接口关闭 */
   ingestToken: string
+  /** ingest 请求超时（默认 30s）：慢但成功的批次不得被 abort 后重试 */
+  ingestTimeoutMs?: number
   flushIntervalMs: number
   maxBatchSize: number
   retry: { maxAttempts: number; baseDelayMs: number; maxDelayMs: number }
@@ -122,6 +124,7 @@ export function validateCollectorConfig(raw: unknown): { config: CollectorConfig
     collectorId: c.collectorId ?? 'collector-01',
     ingestUrl: c.ingestUrl ?? '',
     ingestToken: c.ingestToken ?? '',
+    ingestTimeoutMs: Number(c.ingestTimeoutMs ?? 30_000),
     flushIntervalMs: c.flushIntervalMs ?? 500,
     maxBatchSize: c.maxBatchSize ?? 200,
     retry: c.retry ?? { maxAttempts: 5, baseDelayMs: 300, maxDelayMs: 5000 },

@@ -106,7 +106,7 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
   const apiPort = options.apiPort ?? Number(process.env.DEMO_API_PORT ?? 8190)
   const uiPort = options.uiPort ?? Number(process.env.DEMO_UI_PORT ?? 5273)
   const ingestToken = options.ingestToken ?? 'demo-ingest-token'
-  const readyTimeoutMs = options.readyTimeoutMs ?? 15_000
+  const readyTimeoutMs = options.readyTimeoutMs ?? Number(process.env.DEMO_READY_TIMEOUT_MS ?? 60_000)
   const logs: { component: DemoComponent; line: string }[] = []
   const children: { component: DemoComponent; child: ChildProcess }[] = []
   const simConfigPath = resolve(root, options.simConfig ?? 'server/config/simulator.example.json')
@@ -134,6 +134,8 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
   }
   const derivedCollectorPath = resolve(root, `.data/p011-demo-collector-${process.pid}.json`)
   collectorTemplate.ingestUrl = `http://127.0.0.1:${apiPort}/api/v1/ingest`
+  // 演示库可能随多次运行变大，ingest 会变慢：给足超时，避免"成功但被 abort → 重试"
+  collectorTemplate.ingestTimeoutMs = 30_000
   collectorTemplate.ingestToken = ingestToken
   collectorTemplate.queue = { ...(collectorTemplate.queue as Record<string, unknown>), path: resolve(root, `.data/p011-demo-queue-${process.pid}.json`) }
   collectorTemplate.devices = (collectorTemplate.devices ?? []).map((device) => {
