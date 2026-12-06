@@ -244,9 +244,14 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
       setLatest(null)
       const code = result.error?.businessCode ?? ''
       setMessage(
-        code === 'METRIC_EVALUATION_NOT_FOUND'
-          ? `该窗口暂无正式评价（设备 ${equipmentId}，[${new Date(window.fromMs).toLocaleTimeString('zh-CN', { hour12: false })} – ${new Date(window.toMs).toLocaleTimeString('zh-CN', { hour12: false })}]）；请确认评价窗口与已持久化评价一致`
-          : `${code || `HTTP ${result.status}`}：${result.error?.message ?? '查询失败'}`,
+        result.status === 403
+          // 403 = 权限不足（不是会话失效）：明确提示并保留登录态
+          ? `权限不足：当前主体无权读取设备 ${equipmentId} 的 OEE 评价（${code || 'AUTH_FORBIDDEN'}）`
+          : result.status === 401
+            ? '会话已失效：请重新登录'
+            : code === 'METRIC_EVALUATION_NOT_FOUND'
+              ? `该窗口暂无正式评价（设备 ${equipmentId}，[${new Date(window.fromMs).toLocaleTimeString('zh-CN', { hour12: false })} – ${new Date(window.toMs).toLocaleTimeString('zh-CN', { hour12: false })}]）；请确认评价窗口与已持久化评价一致`
+              : `${code || `HTTP ${result.status}`}：${result.error?.message ?? '查询失败'}`,
       )
     }
     const hist = await getOeeHistory(equipmentId, window, token)
