@@ -1,0 +1,55 @@
+# Logs
+logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+lerna-debug.log*
+
+node_modules
+dist
+dist-ssr
+*.local
+
+# Editor directories and files
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# 环境变量 / 本地部署配置
+.env
+.env.local
+.env.deploy
+*.local.md
+
+# 演示截图由脚本生成，保留在仓库中用于验收，不忽略
+
+# 项目文档目录（覆盖全局 gitignore 的 docs 规则）
+!docs/
+!docs/**
+
+# 编辑器临时文件
+*.swp
+*.swo
+*~
+
+# 锁定依赖版本（覆盖全局 gitignore）
+!package-lock.json
+
+# 本地运行时数据（验证数据库）
+.data/
+
+# 本地 PostgreSQL 凭证
+.env.pg
+
+# 部署密钥与产物（禁止入库）
+deploy/.env
+deploy/nginx/certs/
+deploy/backups/

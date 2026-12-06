@@ -1,6 +1,10 @@
 # 项目状态 · ForgePulse / 宇翔钢圈厂采集 POC
 
 - 最后更新：2026-12-06
+> **P012 部署就绪（单实例）：部署验证 12/12 通过（隔离环境 Docker + PG 16.16 + 自签 HTTPS）。** 交付物：`deploy/`（compose、Nginx HTTPS、Dockerfile.api、9 个运维脚本、部署验收脚本）+ `docs/deployment-single-node.md`（可直接执行的部署/运维/备份恢复/升级回滚/排障手册）。
+> 已验证：HTTPS 登录与 Cookie 安全属性、Cookie 会话读真实 PG 业务接口、403/401 语义、API 写事实落 PG、DB 停机明确失败（无 SQLite 回退）、API 重启数据不丢、`pg_dump` → 独立库恢复且事实数/评价摘要一致。
+> **NOT VERIFIED**：部署库未重复编排 OEE READY/Replay（由 `verify:p012.s24` 在真实 PG 覆盖）；真实域名/正式证书/DNS、Linux 服务器实机、真实设备联调均未执行。已知边界：登录限流为进程内计数。
+
 - 更新者：Pi
 - 依据：`docs/proposals/P000.md`、`docs/proposals/P001.md` 与仓库内实测
 - 仓库：`git@github.com:zion999-cmd/forge-pulse.git` · 分支 `main`（Public ⚠️）

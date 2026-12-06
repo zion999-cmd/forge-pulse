@@ -1,0 +1,52 @@
+#!/usr/bin/env -S npx tsx
+/**
+ * 部署初始化：创建平台账号（一次性、幂等）
+ *
+ * 用法（容器内）：docker compose exec api npx tsx deploy/scripts/seed-admin.ts
+ * 环境变量：DATABASE_URL、SEED_ADMIN_SUBJECT、SEED_ADMIN_PASSWORD、SEED_ADMIN_EQUIPMENT（逗号分隔）
+ * 说明：复用 IdentityRepository / SessionService（P010 受控身份），不新建权限体系。
+ */
+import { openDatabase } from '../../server/src/db/database'
+import { IdentityRepository } from '../../server/src/business/identity'
+import { SessionService } from '../../server/src/auth/session'
+
+const url = process.env.DATABASE_URL ?? process.env.P002_DB
+if (!url || !url.startsWith('postgres')) {
+  console.error('拒绝执行：必须提供 PostgreSQL 连接串（DATABASE_URL）')
+  process.exit(78)
+}
+const subject = process.env.SEED_ADMIN_SUBJECT ?? ''
+const password = process.env.SEED_ADMIN_PASSWORD ?? ''
+const equipmentIds = (process.env.SEED_ADMIN_EQUIPMENT ?? '').split(',').map((s) => s.trim()).filter(Boolean)
+if (subject.length === 0 || password.length < 12) {
+  console.error('拒绝执行：SEED_ADMIN_SUBJECT 必填，SEED_ADMIN_PASSWORD 至少 12 位')
+  process.exit(78)
+}
+if (equipmentIds.length === 0) {
+  console.error('拒绝执行：SEED_ADMIN_EQUIPMENT 必须显式列出设备 ID（不自动授予全厂权限）')
+  process.exit(78)
+}
+const db = await openDatabase(url, { migrate: true })
+const identity = new IdentityRepository()
+const sessions = new SessionService({ identity })
+const at = Date.now()
+if (!(await identity.findPrincipal(db, subject))) {
+  await identity.createPrincipal(db, { subject, displayName: subject, kind: 'USER', createdAt: at })
+}
+for (const equipmentId of equipmentIds) {
+  for (const role of ['approver', 'confirmer', 'recorder', 'reader'] as const) {
+    const existing = await identity.listGrants(db, subject, at)
+    if (existing.some((g) => g.role === role && g.scope_id === equipmentId)) continue
+    await identity.grantRole(db, {
+      grantId: `seed-${subject}-${role}-${equipmentId}`, subject, role,
+      scopeKind: 'EQUIPMENT', scopeId: equipmentId, grantedBy: 'deploy:seed', grantedAt: at,
+    })
+  }
+}
+const setResult = await sessions.setPassword(db, { subject, password, at, revokeSessions: true })
+if (!setResult.ok) {
+  console.error(`设置密码失败：${String(setResult.code)}`)
+  process.exit(1)
+}
+console.log(`[seed] 账号 ${subject} 已就绪；设备 ${equipmentIds.join(',')}（approver/confirmer/recorder/reader）`)
+await db.close()

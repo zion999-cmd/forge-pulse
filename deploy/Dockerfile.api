@@ -1,0 +1,18 @@
+# ForgePulse API（单实例）
+FROM node:22-alpine
+WORKDIR /app
+ENV NODE_ENV=production
+# 生产依赖 + 运行 TS 入口所需的 tsx（与仓库现有启动方式一致，不引入新框架）
+COPY package.json package-lock.json ./
+RUN npm ci --include=dev
+COPY tsconfig*.json ./
+COPY server ./server
+COPY server/config ./config
+COPY src ./src
+COPY scripts ./scripts
+COPY deploy ./deploy
+# 迁移由容器启动脚本执行（失败即退出，不回退 SQLite）
+COPY deploy/scripts/entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
+EXPOSE 8090
+ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
