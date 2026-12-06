@@ -182,7 +182,8 @@ function metricList(evaluation: OeeEvaluationDto | null): { key: string; label: 
   const metrics = evaluation.metrics
   if (Array.isArray(metrics)) {
     return metrics.map((entry) => ({
-      key: entry.key,
+      // 后端 DTO 使用 metricKey；旧字段 key 兼容保留（缺失会导致 React key 重复/卡片无法定位）
+      key: String((entry as { key?: string; metricKey?: string }).key ?? (entry as { metricKey?: string }).metricKey ?? ''),
       label: entry.label,
       value: entry.value,
       readiness: entry.readiness,
@@ -340,12 +341,14 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
           </div>
         ) : (
           metrics.map((metric) => (
-            <div key={metric.key} className="rounded-md border border-edge bg-base-900 px-2 py-1.5">
+            <div key={metric.key} data-testid={`oee-metric-${metric.key}`} className="rounded-md border border-edge bg-base-900 px-2 py-1.5">
               <div className="flex items-center justify-between text-[11px] text-muted">
                 <span>{metric.label}</span>
-                <Badge tone={readinessTone(metric.readiness)}>{metric.readiness}</Badge>
+                <span data-testid={`oee-metric-readiness-${metric.key}`}>
+                  <Badge tone={readinessTone(metric.readiness)}>{metric.readiness}</Badge>
+                </span>
               </div>
-              <div className="mt-1 text-[18px] font-semibold text-slate-100">
+              <div data-testid={`oee-metric-value-${metric.key}`} className="mt-1 text-[18px] font-semibold text-slate-100">
                 {metric.value === null ? 'UNKNOWN' : `${(metric.value * 100).toFixed(1)}%`}
               </div>
               {metric.reasonCodes.length > 0 && (

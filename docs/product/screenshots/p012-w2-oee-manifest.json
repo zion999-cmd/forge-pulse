@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-06T05:57:59.821Z",
+  "generatedAt": "2026-12-06T06:31:54.853Z",
   "suite": "verify:product.w2oee",
   "api": "http://127.0.0.1:8092",
   "ui": "http://127.0.0.1:5174",
@@ -14,7 +14,7 @@
       "id": "O2",
       "name": "页面查询真实评价：READY、数值与 evaluationId 一致",
       "ok": true,
-      "detail": "READY 已显示；evaluationId 片段 fd176a81"
+      "detail": "READY 已显示；evaluationId 片段 a120f35a"
     },
     {
       "id": "O3",
@@ -42,9 +42,9 @@
     },
     {
       "id": "O7",
-      "name": "页面 A/P/Q/OEE 数值与数据库一致",
+      "name": "页面 A/P/Q/OEE 逐项与正式查询/DB 一致（含负例自检）",
       "ok": true,
-      "detail": "1 个指标：页面数值与 DB 一致且全部 READY"
+      "detail": "availability=100.0%[READY] | oee=0.6%[READY] | performance=0.6%[READY] | quality=95.8%[READY]；负例自检通过（错误期望被拒绝）"
     }
   ],
   "shots": [
@@ -81,12 +81,48 @@
     {
       "id": "07",
       "file": "p012-w2-oee-07-values.png",
-      "note": "A/P/Q/OEE 数值与 DB 一致"
+      "note": "A/P/Q/OEE 逐项与正式查询/DB 一致（含负例自检）"
     }
   ],
   "businessRequestSample": [
     {
       "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/facts",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/cycle-candidates",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/facts",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/cycle-candidates",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/business/equipment/press01/facts",
       "hasAuthorization": false,
       "hasSessionCookie": false
@@ -106,42 +142,6 @@
     {
       "method": "GET",
       "path": "/api/v1/business/equipment/press01/oee-evaluations",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/oee-evaluations/history",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/oee-evaluations/history",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/oee-evaluations",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/oee-evaluations/history",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/oee-evaluations",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/oee-evaluations/history",
       "hasAuthorization": false,
       "hasSessionCookie": false
     }

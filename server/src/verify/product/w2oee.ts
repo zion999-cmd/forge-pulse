@@ -474,36 +474,91 @@ try {
     return '401 → 回登录 → 重新登录成功（会话 200）'
   })
 
-  await scenario('O7', '页面 A/P/Q/OEE 数值与数据库一致', async () => {
+  await scenario('O7', '页面 A/P/Q/OEE 逐项与正式查询/DB 一致（含负例自检）', async () => {
+    // ① 正式查询响应（Cookie 会话，非页面 fetch 断言）：authoritative
+    // O6 已撤销 web2 的会话 → 重新登录获取有效 Cookie
+    swapJar(new Map())
+    const relogin = await httpJson('/api/v1/auth/login', { method: 'POST', body: { subject: 'acct:web2', password: 'web2-Str0ng-pass' } })
+    eq(relogin.status, 200, 'O7 前置：web2 重新登录')
+    const apiLatest = await httpJson(`/api/v1/business/equipment/press01/oee-evaluations?from=${wFrom}&to=${wTo}&at=${Date.now()}`)
+    eq(apiLatest.status, 200, `正式查询必须 200（实际 ${apiLatest.status}）`)
+    const apiMetrics = (((apiLatest.json.data as { metrics?: unknown })?.metrics ?? []) as Array<{ metricKey?: string; key?: string; value?: number | null; readiness?: string }>)
+      .map((m) => ({ key: String(m.metricKey ?? m.key ?? ''), value: Number(m.value), readiness: String(m.readiness ?? '') }))
+      .filter((m) => ['availability', 'performance', 'quality', 'oee'].includes(m.key))
+    assert(apiMetrics.length === 4, `正式查询必须返回 A/P/Q/OEE 四项（实际 ${apiMetrics.length}：${apiMetrics.map((m) => m.key).join(',')}）`)
+    // ② 持久化数据（按 metric_key 关联；不假设共用同一 evaluationId）
     const db2 = await openDatabase(dbPath, { migrate: false })
-    const rows = await db2.all<{ metric_key: string; value: number | null; readiness: string }>(
-      "SELECT metric_key, value, readiness FROM metric_evaluation WHERE evaluation_id = ?", [evalBefore.id])
+    const dbRows = await db2.all<{ evaluation_id: string; metric_key: string; value: number | null; readiness: string }>(
+      "SELECT evaluation_id, metric_key, value, readiness FROM metric_evaluation WHERE metric_key IN ('availability','performance','quality','oee') ORDER BY created_at_ms DESC")
     await db2.close()
-    assert(rows.length >= 1, `数据库应存在 OEE 评价指标（实际 ${rows.length}）`)
+    for (const metric of apiMetrics) {
+      const dbRow = dbRows.find((r) => r.metric_key === metric.key)
+      assert(dbRow, `DB 缺少指标 ${metric.key} 的持久化行`)
+      eq(Number(dbRow.value), Number(metric.value), `${metric.key}：DB 与正式查询数值不一致`)
+      eq(String(dbRow.readiness), metric.readiness, `${metric.key}：DB 与正式查询 readiness 不一致`)
+      eq(String(dbRow.readiness), 'READY', `${metric.key} 必须 READY`)
+    }
+
+    // ③ 页面逐项核对（DOM 级，不做全页文本匹配）
+    // O6 撤销会话后浏览器已回登录页：先在页面重新登录
+    await page.goto(`${UI}/#/analysis`, { waitUntil: 'domcontentloaded' })
+    await page.waitForTimeout(2_000)
+    if (page.url().includes('#/login')) {
+      await page.fill('[data-testid=login-subject]', 'acct:web2')
+      await page.fill('[data-testid=login-password]', 'web2-Str0ng-pass')
+      await page.click('[data-testid=login-submit]')
+      await page.waitForFunction(() => !location.hash.startsWith('#/login'), { timeout: 40_000 })
+    }
     await page.goto(`${UI}/#/analysis`, { waitUntil: 'domcontentloaded' })
     await page.waitForSelector('[data-testid=oee-window-from]', { timeout: 40_000 })
     await page.fill('[data-testid=oee-window-from]', String(wFrom))
     await page.fill('[data-testid=oee-window-to]', String(wTo))
     await page.click('[data-testid=oee-refresh]')
     await page.waitForTimeout(3_000)
-    const body = (await page.textContent('body')) ?? ''
-    const flat = body.replace(/\s+/g, ' ')
-    for (const row of rows) {
-      const v = Number(row.value)
-      assert(Number.isFinite(v), `${row.metric_key} 数值无效`)
-      // 页面按百分比展示（保留 1 位小数）或原值两种格式之一必须出现
-      const pct = (v * 100).toFixed(1)
-      const raw = v.toFixed(4)
-      assert(flat.includes(pct) || flat.includes(raw) || flat.includes(String(Math.round(v * 100))), `页面未显示 ${row.metric_key}=${v}（期望出现 ${pct} 或 ${raw}）`)
+    const readMetric = async (key: string): Promise<{ value: string; readiness: string }> => {
+      const value = ((await page.textContent(`[data-testid=oee-metric-value-${key}]`)) ?? '').trim()
+      const readiness = ((await page.textContent(`[data-testid=oee-metric-readiness-${key}]`)) ?? '').trim()
+      return { value, readiness }
     }
-    eq(rows.filter((r) => r.readiness === 'READY').length, rows.length, '数据库指标必须 READY')
-    // 页面必须同时展示 A/P/Q/OEE 四块（READY 计数 ≥ 4）
-    const readyCount = (flat.match(/READY/g) ?? []).length
-    assert(readyCount >= 4, `页面 READY 计数不足（${readyCount}），应含 A/P/Q/OEE`)
-    assert(/availability|performance|quality|A\/P\/Q|可用率|性能|质量/i.test(flat), '页面缺少 A/P/Q 指标标签')
+    const compareMetric = async (key: string, expectedValue: number, expectedReadiness: string): Promise<void> => {
+      const shown = await readMetric(key)
+      const expectedText = `${(expectedValue * 100).toFixed(1)}%`
+      if (shown.value !== expectedText) throw new Error(`${key} 页面数值 ${shown.value} ≠ 期望 ${expectedText}`)
+      if (shown.readiness !== expectedReadiness) throw new Error(`${key} 页面 readiness ${shown.readiness} ≠ 期望 ${expectedReadiness}`)
+    }
+    const renderedKeys = await page.$$eval('[data-testid^=oee-metric-value-]', (nodes) => nodes.map((n) => n.getAttribute('data-testid') ?? ''))
+    if (renderedKeys.length === 0) {
+      const panel = (await page.textContent('body')) ?? ''
+      throw new Error(`页面未渲染任何指标卡片；已渲染=${renderedKeys.join(',')}；页面片段=${panel.replace(/\s+/g, ' ').slice(0, 240)}（期望 key：${apiMetrics.map((m) => m.key).join(',')}）`)
+    }
+    for (const metric of apiMetrics) {
+      const matched = renderedKeys.some((id) => id === `oee-metric-value-${metric.key}`)
+      if (!matched) throw new Error(`页面缺少指标卡片 ${metric.key}；已渲染=${renderedKeys.join(',')}`)
+      await compareMetric(metric.key, metric.value, metric.readiness)
+    }
+    // ④ 负例自检：把期望值故意改错，比较器必须失败（证明 O7 非空断言）
+    let negativeFailed = false
+    try {
+      await compareMetric(apiMetrics[0].key, apiMetrics[0].value + 0.05, apiMetrics[0].readiness)
+    } catch {
+      negativeFailed = true
+    }
+    assert(negativeFailed, 'O7 负例自检失败：故意错误的期望值未被判定为不匹配（断言形同虚设）')
+    // ⑤ 无数据窗口不得保留上一窗口结果
+    await page.fill('[data-testid=oee-window-from]', String(wFrom - 30 * 86_400_000))
+    await page.fill('[data-testid=oee-window-to]', String(wFrom - 29 * 86_400_000))
+    await page.click('[data-testid=oee-refresh]')
+    await page.waitForTimeout(2_500)
+    const staleCards = await page.locator('[data-testid^=oee-metric-value-]').count()
+    const staleReady = await page.locator('[data-testid^=oee-metric-readiness-]').count()
+    if (staleCards > 0) {
+      const shown = ((await page.textContent(`[data-testid=oee-metric-value-${apiMetrics[0].key}]`)) ?? '').trim()
+      assert(!shown.includes('%'), `无数据窗口仍显示上一窗口数值 ${shown}`)
+    }
+    void staleReady
     await page.screenshot({ path: join(SHOTS, 'p012-w2-oee-07-values.png'), fullPage: true })
-    shots.push({ id: '07', file: 'p012-w2-oee-07-values.png', note: 'A/P/Q/OEE 数值与 DB 一致' })
-    return `${rows.length} 个指标：页面数值与 DB 一致且全部 READY`
+    shots.push({ id: '07', file: 'p012-w2-oee-07-values.png', note: 'A/P/Q/OEE 逐项与正式查询/DB 一致（含负例自检）' })
+    return `${apiMetrics.map((m) => `${m.key}=${(m.value * 100).toFixed(1)}%[${m.readiness}]`).join(' | ')}；负例自检通过（错误期望被拒绝）`
   })
 
   writeFileSync(resolve(SHOTS, 'p012-w2-oee-manifest.json'), JSON.stringify({
