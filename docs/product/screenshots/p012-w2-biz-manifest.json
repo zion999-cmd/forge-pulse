@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-05T22:21:46.848Z",
+  "generatedAt": "2026-12-06T05:49:45.226Z",
   "suite": "verify:product.w2biz",
   "api": "http://127.0.0.1:8090",
   "ui": "http://127.0.0.1:5173",
@@ -14,7 +14,7 @@
       "id": "B2",
       "name": "生产业务请求只带 Cookie，不带 Authorization",
       "ok": true,
-      "detail": "16 个业务请求：Authorization 0 个；浏览器持有会话 Cookie 1 个；无 Authorization 的业务请求 200"
+      "detail": "8 个业务请求：Authorization 0 个；浏览器持有会话 Cookie 1 个；无 Authorization 的业务请求 200"
     },
     {
       "id": "B3",
@@ -65,12 +65,6 @@
   "businessRequestSample": [
     {
       "method": "GET",
-      "path": "/api/v1/business/equipment/press01/oee-evaluations",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
       "path": "/api/v1/business/equipment/press01/facts",
       "hasAuthorization": false,
       "hasSessionCookie": false
@@ -101,7 +95,19 @@
     },
     {
       "method": "GET",
-      "path": "/api/v1/business/equipment/press01/facts",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations/history",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations/history",
       "hasAuthorization": false,
       "hasSessionCookie": false
     },
@@ -112,14 +118,8 @@
       "hasSessionCookie": false
     },
     {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/oee-evaluations",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/facts",
+      "method": "POST",
+      "path": "/api/v1/business/cycle-confirmations",
       "hasAuthorization": false,
       "hasSessionCookie": false
     }

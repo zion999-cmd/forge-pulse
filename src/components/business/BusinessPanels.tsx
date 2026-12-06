@@ -362,12 +362,13 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
         <div className="mt-3 rounded-md border border-edge">
           <div className="px-2 py-1 text-[11.5px] text-muted">历史评价（{history.history.length} 条）</div>
           <ul className="max-h-[160px] divide-y divide-edge/60 overflow-auto text-[11px]">
-            {history.history.slice(0, 10).map((entry) => (
+            {history.history.slice(0, 10).map((entry, index) => (
               <li key={entry.evaluationId} className="flex items-center justify-between gap-2 px-2 py-1">
                 <span className="truncate text-slate-300">
                   {new Date(entry.evaluationAt).toLocaleString()} · {entry.evaluationId.slice(-8)}
                 </span>
                 <button
+                  data-testid={`oee-replay-${index}`}
                   className="shrink-0 rounded-md border border-edge px-2 py-0.5 text-[10.5px] text-slate-300 hover:bg-white/5"
                   onClick={async () => {
                     const result = await replayEvaluation(entry.evaluationId, { at: Date.now() }, token)

@@ -1,0 +1,116 @@
+{
+  "generatedAt": "2026-12-06T05:49:25.158Z",
+  "suite": "verify:product.w2oee",
+  "api": "http://127.0.0.1:8092",
+  "ui": "http://127.0.0.1:5174",
+  "results": [
+    {
+      "id": "O1",
+      "name": "登录后分析工作区无 Bearer 输入，OEE 面板加载",
+      "ok": true,
+      "detail": "OEE 面板已加载且无需 Token"
+    },
+    {
+      "id": "O2",
+      "name": "页面查询真实评价：READY、数值与 evaluationId 一致",
+      "ok": true,
+      "detail": "READY 已显示；evaluationId 片段 fcdb643b"
+    },
+    {
+      "id": "O3",
+      "name": "页面执行 ORIGINAL Replay：200 / REPRODUCED，原评价不变",
+      "ok": true,
+      "detail": "REPRODUCED；行数 4 不变、摘要不变"
+    },
+    {
+      "id": "O4",
+      "name": "无数据窗口显示缺失原因，不伪造 READY",
+      "ok": true,
+      "detail": "无数据时未显示 READY"
+    }
+  ],
+  "shots": [
+    {
+      "id": "01-analysis-oee-panel",
+      "file": "p012-w2-oee-01-analysis-oee-panel.png",
+      "note": "分析工作区 OEE 面板（会话模式）"
+    },
+    {
+      "id": "02-oee-ready",
+      "file": "p012-w2-oee-02-oee-ready.png",
+      "note": "真实 OEE READY 与评价编号"
+    },
+    {
+      "id": "03-original-replay",
+      "file": "p012-w2-oee-03-original-replay.png",
+      "note": "ORIGINAL Replay 结果"
+    },
+    {
+      "id": "04-no-data",
+      "file": "p012-w2-oee-04-no-data.png",
+      "note": "无数据窗口的缺失提示"
+    }
+  ],
+  "businessRequestSample": [
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/facts",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/cycle-candidates",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/facts",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/cycle-candidates",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/facts",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/facts",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    }
+  ]
+}
