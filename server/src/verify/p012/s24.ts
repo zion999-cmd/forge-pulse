@@ -32,7 +32,14 @@ const ORIGIN = 'http://127.0.0.1:5199'
 const T = Date.now()
 const serverClock = { now: T }
 // 数据库入口：默认临时 SQLite；FORGEPULSE_VERIFY_PG=1 时使用真实 PostgreSQL 的隔离 schema
+type VerifyDbHandleLike = Awaited<ReturnType<typeof openVerifyDatabase>>
+/** 供外层幂等清理访问（run 内创建，异常时仍可释放） */
+let dbHandleRef: VerifyDbHandleLike | null = null
+
+/** S24–S28 主验证流程（资源释放由外层 try/finally 保证） */
+async function run(): Promise<void> {
 const verifyDb = await openVerifyDatabase({ sqliteName: 's24.sqlite' })
+  dbHandleRef = verifyDb
 
 const log = (...args: unknown[]) => console.log(...args)
 function assert(cond: unknown, msg: string): asserts cond {
@@ -345,6 +352,9 @@ const claimRows2 = await db.all<{ candidate_instance_id: string }>('SELECT candi
 eq(claimRows2.length, claimRows.length, '重复确认不得新增 claim 行')
 eq(new Set(claimRows2.map((r) => r.candidate_instance_id)).size, claimRows2.length, '重复确认后 claim 唯一性仍成立')
 log('PASS | S24-4 | 重复确认幂等', `status=${again.status}`)
+if (process.env.FORGEPULSE_VERIFY_FAULT === 'after-s24') {
+  throw new Error('故障注入：S24 之后主动失败（验证资源清理）')
+}
 log('PASS | S24 | 正式产量闭环', JSON.stringify({ factId: row?.fact_id, status: row?.status, recordedBy: row?.recorded_by, confirmedBy: row?.confirmed_by, claims: claimRows.length, audit: audit?.actor }))
 
 async function loginAs(subject: string, password: string): Promise<{ cookie: string; subject: string }> {
@@ -585,24 +595,28 @@ if (verifyDb.dialect === 'postgres') {
 } else {
   console.log(`SQLITE-SUMMARY | dialect=sqlite | candidates=${candidates.length} | production.count=${String(productionCount)} | claims=${String(claimCount)} | oee=${String(evalRowFinal?.value)}[${String(evalRowFinal?.readiness)}] | replay=${String(replayVerdict)}`)
 }
-await verifyDb.cleanup()
+}
 
-// 异常兜底：无论成功失败都释放数据库连接与隔离 schema（清理失败会显式抛出）
+/* 幂等清理：只执行一次；清理失败必须显式上报，且不得掩盖原始异常 */
 let cleanedUp = false
-async function safeCleanup(): Promise<void> {
+async function cleanupOnce(): Promise<void> {
   if (cleanedUp) return
   cleanedUp = true
-  await verifyDb.cleanup()
+  if (dbHandleRef === null) return
+  await dbHandleRef.cleanup()
 }
-process.on('uncaughtException', (err) => {
-  void safeCleanup().finally(() => {
-    console.error('未捕获异常：', err)
+
+try {
+  await run()
+} catch (err) {
+  try {
+    await cleanupOnce()
+  } catch (cleanupErr) {
+    console.error(`原始失败：${String(err)}`)
+    console.error(`清理失败（需要人工清除测试 schema）：${String(cleanupErr)}`)
     process.exit(1)
-  })
-})
-process.on('unhandledRejection', (err) => {
-  void safeCleanup().finally(() => {
-    console.error('未处理的 Promise 拒绝：', err)
-    process.exit(1)
-  })
-})
+  }
+  console.error(`验证失败（资源已清理）：${String(err)}`)
+  process.exit(1)
+}
+await cleanupOnce()
