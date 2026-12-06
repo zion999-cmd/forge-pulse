@@ -35,6 +35,8 @@ export function AppShell() {
   const session = useSession()
   const navigate = useNavigate()
   // 身份、角色与作用域一律来自后端 `/api/v1/auth/session`，前端不推断、不伪造
+  // 工厂演示模式（npm run demo）：隐藏开发/模式类文案，只保留"模拟演示数据"提示
+  const demoMode = (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_DEMO_MODE === '1'
   const scopes = [...new Set((session.profile?.roles ?? []).map((r) => r.scopeId ?? r.scopeKind))]
   const roles = [...new Set((session.profile?.roles ?? []).map((r) => r.role))]
 
@@ -86,9 +88,13 @@ export function AppShell() {
                 退出
               </button>
             </div>
+          ) : demoMode ? (
+            <div className="ml-3 text-[11px] text-amber-300/80" data-testid="demo-mode-badge">
+              模拟演示数据 · 尚未经现场验证
+            </div>
           ) : session.status === 'disabled' || session.status === 'unavailable' ? (
             <div className="ml-3 text-[11px] text-muted" data-testid="session-unavailable">
-              {session.status === 'disabled' ? '未启用平台会话（旧 Bearer 模式）' : '会话服务不可用'}
+              {session.status === 'disabled' ? '会话未启用（兼容模式）' : '会话服务不可用'}
             </div>
           ) : null}
 
@@ -215,12 +221,12 @@ export function AppShell() {
       <footer className="mx-auto w-full max-w-[1840px] px-5 pb-4 pt-1">
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-edge pt-3 text-[10.5px] text-muted">
           <span>
-            YUXIANG-DASHBOARD-P001 · 宇翔设备运行阶段数据采集系统 · POC 前端演示版本
+            宇翔设备运行阶段数据采集系统 · 演示环境（模拟数据，未经现场验证）
           </span>
           <span className="flex items-center gap-3">
-            <span>通信规划：Modbus TCP</span>
+            <span>采集方式：Modbus TCP</span>
             <span className="h-2.5 w-px bg-edge" />
-            <span>未接入真实 PLC / 采集模块</span>
+            <span>尚未接入现场设备</span>
             <span className="h-2.5 w-px bg-edge" />
             {providerKind === 'mock' && demo !== null ? (
               <button

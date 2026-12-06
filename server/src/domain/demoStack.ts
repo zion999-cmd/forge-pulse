@@ -243,6 +243,8 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
           // 本地演示栈不启用平台账号（无 Cookie 认证）：显式声明旧兼容模式，
           // 否则前端守卫会提示"平台会话未启用"并挡在登录流程外。
           VITE_LEGACY_AUTH: '1',
+          // 工厂演示模式：界面上隐藏开发/模式类文案，仅保留"模拟演示数据"提示
+          VITE_DEMO_MODE: '1',
         },
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: true,

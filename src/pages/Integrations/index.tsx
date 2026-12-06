@@ -62,7 +62,7 @@ export function IntegrationsPage() {
 
   return (
     <div className="grid gap-3" data-testid="integrations-workspace">
-      <Panel title="系统集成（只读）" right={<Badge tone="muted">P011 Adapter</Badge>}>
+      <Panel title="系统集成（只读）" right={<Badge tone="muted">外部接入</Badge>}>
         <div className="text-[11.5px] text-muted">
           复用既有 Integration Adapter 与对账能力。本页**只读**：不执行导入、不执行对账、不连接外部生产系统。
         </div>

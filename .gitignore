@@ -53,3 +53,5 @@ dist-ssr
 deploy/.env
 deploy/nginx/certs/
 deploy/backups/
+# 本地 Copilot 私有配置（含密钥，禁止入库）
+deploy/.env.copilot

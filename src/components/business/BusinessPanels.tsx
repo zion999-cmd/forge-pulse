@@ -267,7 +267,7 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
   const readinessTone = (value: string) => (value === 'READY' ? 'ok' : value === 'ESTIMATED' ? 'warn' : 'danger')
 
   return (
-    <Panel title="正式 OEE（P010 后端评价）">
+    <Panel title="正式 OEE 评价">
       <div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-4">
         <label className="text-[11.5px] text-muted">
           评价窗口起点（ms）
@@ -454,7 +454,7 @@ export function FactPanel({ equipmentId }: { equipmentId: string }) {
             kind === 'quality.count'
               ? { good: Number(quantity || 0), scrap: 0, rework: 0, total: Number(quantity || 0) }
               : { workOrderId: `wo-${Date.now()}`, productId: equipmentId, plannedQuantity: Number(quantity || 0) },
-          reason: 'W3 看板人工录入（DRAFT，需独立确认）',
+          reason: '看板人工录入（待独立确认）',
           source: 'MANUAL',
           at: Date.now(),
         },
@@ -638,7 +638,7 @@ export function ConfigRuntimeStatus() {
   }, [load])
 
   return (
-    <Panel title="配置发布状态（W2 实际运行态）">
+    <Panel title="配置发布状态（当前生效版本）">
       <TokenInput token={token} onChange={setToken} />
       <div className="mt-2 grid grid-cols-1 gap-2 text-[11.5px] text-slate-300 md:grid-cols-2">
         <div>来源：{runtime?.source ?? 'UNKNOWN'}</div>
@@ -822,6 +822,109 @@ const PREP_TEMPLATES: Record<string, string> = {
   'operating.state': JSON.stringify({ state: 'RUNNING', evidence: 'machine-on' }, null, 1),
 }
 
+/**
+ * P012/W2-4：业务事实结构化表单
+ * 只做"表单 → 既有 payload 契约"的转换；不改变事实定义、校验与确认规则（服务端仍为唯一裁决）。
+ */
+function PrepFields({ kind, value, onChange }: { kind: string; value: string; onChange: (next: string) => void }) {
+  const parsed = useMemo<Record<string, unknown>>(() => {
+    try { return JSON.parse(value) as Record<string, unknown> } catch { return {} }
+  }, [value])
+  const set = (field: string, next: unknown) => onChange(JSON.stringify({ ...parsed, [field]: next }, null, 1))
+  const text = (field: string, label: string, placeholder?: string) => (
+    <label key={field} className="text-[11.5px] text-muted">
+      {label}
+      <input
+        data-testid={`prep-${kind}-${field}`}
+        className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-200"
+        value={String(parsed[field] ?? '')}
+        onChange={(event) => set(field, event.target.value)}
+        {...(placeholder ? { placeholder } : {})}
+      />
+    </label>
+  )
+  const number = (field: string, label: string) => (
+    <label key={field} className="text-[11.5px] text-muted">
+      {label}
+      <input
+        data-testid={`prep-${kind}-${field}`}
+        type="number"
+        className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-200"
+        value={String(parsed[field] ?? '')}
+        onChange={(event) => set(field, event.target.value === '' ? undefined : Number(event.target.value))}
+      />
+    </label>
+  )
+  const grid = (children: React.ReactNode) => <div className="mt-2 grid gap-2 md:grid-cols-2">{children}</div>
+
+  if (kind === 'shift.occurrence') {
+    return grid(<>
+      <label className="text-[11.5px] text-muted">
+        班次模板
+        <select
+          data-testid={`prep-${kind}-templateId`}
+          className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-200"
+          value={String(parsed.templateId ?? 'shift-morning')}
+          onChange={(event) => set('templateId', event.target.value)}
+        >
+          <option value="shift-morning">早班</option>
+          <option value="shift-afternoon">中班</option>
+          <option value="shift-night">夜班</option>
+        </select>
+      </label>
+      {number('startAt', '班次开始（epoch ms）')}
+      {number('endAt', '班次结束（epoch ms）')}
+    </>)
+  }
+  if (kind === 'ideal.cycle') {
+    return grid(<>
+      {number('idealCycleMs', '标准节拍（毫秒）')}
+      {text('approvedBy', '节拍批准人（业务批准标识）', '如 acct:approver')}
+      {text('approvalRef', '批准凭证号', 'APPROVAL-…')}
+    </>)
+  }
+  if (kind === 'production.context') {
+    return grid(<>
+      {text('workOrderId', '工单号', 'WO-…')}
+      {text('productId', '产品 / 设备标识', 'press01')}
+      {number('plannedQuantity', '计划产量（件）')}
+    </>)
+  }
+  if (kind === 'quality.count') {
+    return grid(<>
+      {number('good', '良品数')}
+      {number('scrap', '报废数')}
+      {number('rework', '返工数')}
+      {number('total', '总检数')}
+    </>)
+  }
+  if (kind === 'operating.state') {
+    return grid(<>
+      <label className="text-[11.5px] text-muted">
+        设备运行状态
+        <select
+          data-testid={`prep-${kind}-state`}
+          className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-200"
+          value={String(parsed.state ?? 'RUNNING')}
+          onChange={(event) => set('state', event.target.value)}
+        >
+          <option value="RUNNING">运行</option>
+          <option value="IDLE">待机</option>
+          <option value="STOPPED">停机</option>
+        </select>
+      </label>
+      {text('evidence', '判定依据（人工确认）', '如 machine-on / 班组长确认')}
+    </>)
+  }
+  if (kind === 'downtime.reason') {
+    return grid(<>
+      {text('reasonCode', '停机原因码', 'TOOL_CHANGE')}
+      {text('label', '原因说明', '换模')}
+    </>)
+  }
+  return null
+}
+
 export function ProductionPrepPanel({ equipmentId }: { equipmentId: string }) {
   const [token, setToken] = useBusinessToken()
   const cookieMode = useBusinessCookieMode()
@@ -943,14 +1046,15 @@ export function ProductionPrepPanel({ equipmentId }: { equipmentId: string }) {
           />
         </label>
       </div>
-      <label className="mt-2 block text-[11.5px] text-muted">
-        payload（按事实契约原样提交；界面不换算、不推断）
+      <PrepFields kind={kind} value={payloadText} onChange={setPayloadText} />
+      <details className="mt-2 rounded-md border border-edge bg-base-950 px-2 py-1">
+        <summary className="cursor-pointer text-[10.5px] text-muted">工程师高级：直接编辑 payload JSON（常规操作不需要）</summary>
         <textarea
           className="mt-1 h-24 w-full rounded-md border border-edge bg-base-900 p-2 font-mono text-[11px] text-slate-200"
           value={payloadText}
           onChange={(event) => setPayloadText(event.target.value)}
         />
-      </label>
+      </details>
       <div className="mt-2 flex items-center gap-2">
         <button
           className="rounded-md border border-edge px-2.5 py-1 text-[11.5px] text-slate-200 hover:bg-white/5 disabled:opacity-40"
@@ -1076,7 +1180,7 @@ export function CycleConfirmationPanel({ equipmentId }: { equipmentId: string })
     <Panel title={`周期确认 · 正式产量（${equipmentId}）`}>
       <TokenInput token={token} onChange={setToken} />
       <div className="mt-2 text-[10.5px] text-muted">
-        正式产量 <span className="mono">production.count</span> 只经周期确认产生：候选来自 P009 持久化派生（最新 revision），
+        正式产量只经周期确认产生：候选来自已持久化的工艺派生结果（最新版本），
         数量由<b>已批准计数映射</b>决定；请求不得携带数量，未经确认的周期不计入产量。
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-2">
@@ -1120,7 +1224,7 @@ export function CycleConfirmationPanel({ equipmentId }: { equipmentId: string })
       )}
       <div className="mt-2 max-h-[240px] overflow-auto rounded-md border border-edge">
         {candidates.length === 0 ? (
-          <Empty>窗口内没有已持久化的周期候选（P009 派生数据缺失时不产生正式产量，界面不伪造成周期）</Empty>
+          <Empty>窗口内没有已持久化的周期候选（缺少派生数据时不会产生正式产量，界面不伪造周期）</Empty>
         ) : (
           <table className="w-full text-[11px]">
             <thead>

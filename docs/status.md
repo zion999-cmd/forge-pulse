@@ -1,6 +1,11 @@
 # 项目状态 · ForgePulse / 宇翔钢圈厂采集 POC
 
 - 最后更新：2026-12-06
+> **P012 最终产品化（进行中）：已完成 Demo 去工程化、生产业务结构化表单、文案清理、本地 Copilot 边界与模板（模型交互 NOT VERIFIED）。**
+> 已完成并验证：演示栈隐藏开发/模式文案（`VITE_DEMO_MODE=1` 仅注入 demo）、页面无 P0xx/Wxx 编号与旧 Bearer 文案；生产业务「数据准备」以结构化表单录入（班次/节拍/上下文/质量/运行状态/停机原因），JSON 仅保留在折叠的工程师区域；OEE 面板标题等文案业务化。
+> **未完成（如实保留）**：配置治理的可视化 PlantConfig 编辑器（仍为 JSON + 高级区）；AI Copilot 真实模型调用（仅交付配置模板 `deploy/.env.copilot.example` 与 `docs/product/ai-copilot-local-poc.md`，7 项验证中 1/5 为 NOT VERIFIED）；软著材料（仅清单骨架）。
+> 证据：截图 `docs/screenshots/demo-factory-clean.png`、`docs/screenshots/production-structured-forms.png`；lint/tsc/build 通过。
+
 > **P012/W2-3 产品工作台（设备与采集 / 系统集成 / AI Copilot 只读）已完成并通过 Chromium 验收 11/11（`verify:product.w3`）。**
 > 交付：设备统一视图（类型/通信/质量/点位/跨工作区入口）、系统集成只读工作区（来源健康+导入收据，如实标注后端缺口）、AI Copilot 只读能力工作台（Registry 发现 + 受控 Gateway 调用 + 结果结构化展示）、业务引导链路。
 > 关键修复：Copilot 调用原先只支持 Bearer（Cookie 会话 401）：Gateway 新增受控 `actor` 路径；`CAPABILITY_AUTH_FAILED` 按结构化 issue codes 区分 401/403（越权 403）。表单按服务端 JSON Schema（properties，含嵌套 window.from/to）动态渲染。

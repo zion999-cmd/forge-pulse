@@ -33,7 +33,7 @@ const DEMO_TOKEN_KEY = 'forgepulse.config.token'
 export function ConfigWorkbenchPage() {
   const [token, setToken] = useState<string>(() => localStorage.getItem(DEMO_TOKEN_KEY) ?? '')
   const [rawConfig, setRawConfig] = useState<string>('')
-  const [note, setNote] = useState('配置草稿（P011 W1）')
+  const [note, setNote] = useState('配置草稿（页面创建）')
   const [versions, setVersions] = useState<ConfigVersionDto[]>([])
   const [issues, setIssues] = useState<ConfigIssueDto[]>([])
   const [warnings, setWarnings] = useState<string[]>([])
@@ -279,7 +279,7 @@ export function ConfigWorkbenchPage() {
                 className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[12px] text-slate-200"
                 value={token}
                 onChange={(event) => setToken(event.target.value)}
-                placeholder="fp_...（P011 演示可用 test:* 主体）"
+                placeholder="业务凭据（仅兼容旧模式需要）"
               />
             </label>
             <label className="text-[12px] text-muted">
@@ -508,7 +508,7 @@ export function ConfigWorkbenchPage() {
             </div>
           )}
           <div className="mt-2 text-[11px] text-muted">
-            仿真复用 P004 编译 + P002/P004 派生 + P009 版控执行（persist=false），在只读事务内运行：不写正式事实/派生/OEE。
+            仿真在只读副本上运行：不写入正式事实、派生结果或 OEE 评价。
           </div>
         </Panel>
       </div>
