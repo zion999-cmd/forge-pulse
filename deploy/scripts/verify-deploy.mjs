@@ -9,7 +9,7 @@
 import https from 'node:https'
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const DIR = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -25,12 +25,33 @@ const LOW_SUBJECT = process.env.VERIFY_LOW_SUBJECT ?? 'acct:low'
 const LOW_PASSWORD = process.env.VERIFY_LOW_PASSWORD ?? ''
 
 const results = []
-function record(id, name, ok, detail) {
-  results.push({ id, name, ok, detail })
-  console.log(`${ok ? 'PASS' : 'FAIL'} | ${id} | ${name} | ${detail}`.slice(0, 320))
+const seen = new Set()
+/** 每个测试 ID 只允许一条最终记录（PASS / FAIL / NOT VERIFIED 三态互斥） */
+function record(id, name, status, detail) {
+  if (seen.has(id)) throw new Error(`重复记账：${id} 已存在最终记录`)
+  seen.add(id)
+  results.push({ id, name, status, detail })
+  console.log(`${status} | ${id} | ${name} | ${detail}`.slice(0, 320))
 }
 async function scenario(id, name, fn) {
-  try { record(id, name, true, await fn()) } catch (err) { record(id, name, false, String(err?.message ?? err).slice(0, 400)) }
+  try { record(id, name, 'PASS', await fn()) } catch (err) { record(id, name, 'FAIL', String(err?.message ?? err).slice(0, 400)) }
+}
+/** 未执行/证据不足：显式 NOT VERIFIED，不计入 PASS */
+function notVerified(id, name, detail) {
+  record(id, name, 'NOT VERIFIED', detail)
+}
+
+/* ---------------- 破坏性环境安全门 ---------------- */
+// 本脚本会撤销会话、写入事实、停库、重启 API —— 只允许在显式授权的隔离验收环境执行
+if (process.env.FORGEPULSE_DEPLOY_VERIFY_CONFIRM !== 'isolated-test') {
+  console.error('[verify-deploy] 拒绝执行：这是**破坏性**验收脚本（撤销会话/写事实/停库/重启）。')
+  console.error('[verify-deploy] 如确认在隔离测试环境，请设置 FORGEPULSE_DEPLOY_VERIFY_CONFIRM=isolated-test')
+  process.exit(3)
+}
+const DISPOSABLE = process.env.FORGEPULSE_DEPLOY_VERIFY_DISPOSABLE === '1'
+if (!DISPOSABLE) {
+  console.error('[verify-deploy] 拒绝执行：必须声明 FORGEPULSE_DEPLOY_VERIFY_DISPOSABLE=1（确认该部署库可丢弃/可重置）')
+  process.exit(3)
 }
 
 /** 直连 HTTPS（本地自签名证书，仅验证用） */
@@ -75,7 +96,19 @@ let dbContainer = ''
 const dbCid = () => {
   if (dbContainer.length === 0) {
     // 该环境的 compose(v1) 会忽略服务过滤，改用 label 精确选择 db 容器
-    dbContainer = execFileSync('docker', ['ps', '--filter', 'label=com.docker.compose.service=db', '-q'], { cwd: DIR, encoding: 'utf8' }).trim().split('\n')[0]
+    // 项目名：显式 env → compose 配置 → 部署目录名（compose v1 默认）。绝不从任意容器反推。
+    let project = process.env.COMPOSE_PROJECT_NAME ?? ''
+    if (!project) {
+      try {
+        const cfg = compose(['config', '--format', 'json'])
+        project = JSON.parse(cfg).name ?? ''
+      } catch { project = '' }
+    }
+    if (!project) project = basename(DIR)
+    dbContainer = execFileSync('docker', [
+      'ps', '--filter', `label=com.docker.compose.project=${project}`,
+      '--filter', 'label=com.docker.compose.service=db', '-q',
+    ], { cwd: DIR, encoding: 'utf8' }).trim().split('\n')[0]
   }
   return dbContainer
 }
@@ -176,16 +209,15 @@ await scenario('D7', '通过部署 API 写入业务事实并落到 PostgreSQL', 
   return `API 提交事实 ${factId.slice(-8)} → DB ${row}；business_fact=${counts.facts}、config_audit=${counts.audits}`
 })
 
-await scenario('D7b', 'OEE READY / ORIGINAL Replay（部署库）', async () => {
-  // 部署库为新库：OEE 需要配置发布+快照+影子派生+周期确认，属重编排；
-  // 该项已由 verify:p012.s24 在真实 PG 上覆盖（同一 schema 逻辑），此处如实标注未在部署库重复验证。
-  const oee = pgQuery("SELECT count(*) FROM metric_evaluation WHERE metric_key = 'oee'")
-  if (Number(oee) === 0) {
-    record('D7b', 'OEE READY / ORIGINAL Replay（部署库）', true, 'NOT VERIFIED：部署库无 OEE 评价（新库）；该链路由 verify:p012.s24 在真实 PG 上验证通过')
-    return 'NOT VERIFIED（部署库未重复编排）'
+{
+  const oee = Number(pgQuery("SELECT count(*) FROM metric_evaluation WHERE metric_key = 'oee'") || '0')
+  if (oee === 0) {
+    notVerified('D7b', 'OEE READY / ORIGINAL Replay（部署库）',
+      '部署库为新库，未重复编排 OEE 链；替代证据：verify:p012.s24 在真实 PostgreSQL 上验证 READY + ORIGINAL Replay（REPRODUCED、原评价不变）')
+  } else {
+    record('D7b', 'OEE READY / ORIGINAL Replay（部署库）', 'PASS', `部署库已有 OEE 评价 ${oee} 条（恢复对比见 D10）`)
   }
-  return `部署库已有 OEE 评价 ${oee} 条`
-})
+}
 
 /* ---------------- 2. 数据库故障与不静默回退 ---------------- */
 await scenario('D8', '数据库不可用 → 明确失败（不回退 SQLite）', async () => {
@@ -222,20 +254,48 @@ await scenario('D9', 'API 重启后已提交事实与配置仍在（不丢数据
 })
 
 /* ---------------- 4. 备份/恢复 ---------------- */
-await scenario('D10', '备份 → 独立库恢复 → 关键数据与摘要一致', async () => {
+await scenario('D10', '备份 → 独立库恢复 → 指纹级一致（事实/配置/审计/身份会话/评价）', async () => {
   const out = execFileSync('bash', [join(DIR, 'scripts', 'backup.sh')], { encoding: 'utf8' })
   const file = /完成：(.*?)（/.exec(out)?.[1]?.trim() ?? ''
   if (!file) throw new Error(`备份未产出文件：${out.slice(0, 200)}`)
-  execFileSync('bash', [join(DIR, 'scripts', 'restore.sh'), file, 'forgepulse_restore_test'], { encoding: 'utf8' })
-  const q = (sql) => pgQuery(sql, 'forgepulse_restore_test')
-  const live = { facts: pgQuery('SELECT count(*) FROM business_fact'), digest: pgQuery("SELECT coalesce(max(result_digest),'-') FROM metric_evaluation") }
-  const restored = { facts: q('SELECT count(*) FROM business_fact'), digest: q("SELECT coalesce(max(result_digest),'-') FROM metric_evaluation") }
-  if (live.facts !== restored.facts) throw new Error(`事实行数不一致：live=${live.facts} restored=${restored.facts}`)
-  if (live.digest !== restored.digest) throw new Error(`评价摘要不一致：live=${live.digest} restored=${restored.digest}`)
-  return `恢复库 ${'forgepulse_restore_test'}：facts=${restored.facts}、max(result_digest)=${String(restored.digest).slice(0, 12)}… 与生产库一致`
+  execFileSync('bash', [join(DIR, 'scripts', 'restore.sh'), file, `${env.POSTGRES_DB}_restore_test`], {
+    encoding: 'utf8', env: { ...process.env, FORGEPULSE_RESTORE_CONFIRM: 'isolated-test' },
+  })
+  const TARGET = `${env.POSTGRES_DB}_restore_test`
+  const q = (sql) => pgQuery(sql, TARGET)
+  // 指纹：行数 + 关键身份/摘要的确定性聚合（不依赖随机 ID 排序）
+  const fingerprints = {
+    facts: "SELECT count(*) || '/' || coalesce(sum(hashtext(fact_id || ':' || coalesce(content_digest,''))),0) FROM business_fact",
+    config_versions: "SELECT count(*) || '/' || coalesce(sum(hashtext(config_version_id || ':' || coalesce(content_digest,''))),0) FROM config_version",
+    audits: "SELECT count(*) || '/' || coalesce(sum(hashtext(audit_id)),0) FROM config_audit",
+    principals: "SELECT count(*) || '/' || coalesce(sum(hashtext(subject || ':' || status)),0) FROM business_principal",
+    grants: "SELECT count(*) || '/' || coalesce(sum(hashtext(grant_id)),0) FROM business_role_grant",
+    sessions: "SELECT count(*) || '/' || coalesce(sum(hashtext(token_digest)),0) FROM business_session",
+    evaluations: "SELECT count(*) || '/' || coalesce(sum(hashtext(evaluation_id || ':' || coalesce(result_digest,'') || ':' || readiness)),0) FROM metric_evaluation",
+  }
+  const mismatches = []
+  const detail = []
+  for (const [name, sql] of Object.entries(fingerprints)) {
+    const live = pgQuery(sql)
+    const restored = q(sql)
+    detail.push(`${name}=${restored}`)
+    if (live !== restored) mismatches.push(`${name}(live=${live} restored=${restored})`)
+  }
+  if (mismatches.length > 0) throw new Error(`恢复指纹不一致：${mismatches.join('；')}`)
+  const evalRows = Number((q("SELECT count(*) FROM metric_evaluation WHERE metric_key = 'oee'") || '0'))
+  if (evalRows === 0) {
+    notVerified('D10b', '恢复库具备 OEE 历史查询 / ORIGINAL Replay 数据',
+      '部署库无 OEE 评价行，无法在恢复库验证 Replay；替代证据：verify:p012.s24（PG）已覆盖 Replay 只读且原评价不变')
+  } else {
+    record('D10b', '恢复库具备 OEE 历史查询 / ORIGINAL Replay 数据', 'PASS', `恢复库 OEE 评价 ${evalRows} 条，evaluation_id/readiness/result_digest 指纹一致`)
+  }
+  return `恢复库 ${TARGET} 指纹一致：${detail.join('、')}`
 })
 
-const failed = results.filter((r) => !r.ok)
+const pass = results.filter((r) => r.status === 'PASS')
+const fail = results.filter((r) => r.status === 'FAIL')
+const nv = results.filter((r) => r.status === 'NOT VERIFIED')
 console.log('='.repeat(80))
-console.log(`ForgePulse 部署验收 ${results.length - failed.length}/${results.length} 通过（${ORIGIN}）`)
-if (failed.length > 0) process.exit(1)
+console.log(`ForgePulse 部署验收：PASS ${pass.length} / FAIL ${fail.length} / NOT VERIFIED ${nv.length}（共 ${results.length} 项，${ORIGIN}）`)
+for (const r of nv) console.log(`  NOT VERIFIED | ${r.id} | ${r.detail}`)
+if (fail.length > 0) process.exit(1)

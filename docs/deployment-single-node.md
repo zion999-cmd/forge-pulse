@@ -1,6 +1,6 @@
 # 单实例部署与运维手册（ForgePulse + PostgreSQL 16 + Nginx/HTTPS）
 
-> 适用：办公室 Linux 服务器单机单实例。已在隔离环境**实跑验证 12/12**（见 §7 证据）。
+> 适用：办公室 Linux 服务器单机单实例。隔离环境实跑：**PASS 10 / FAIL 0 / NOT VERIFIED 2**（共 12 项，见 §7）。
 > 密钥只存在 `deploy/.env`（已 gitignore），不进入仓库与日志。
 
 ## 1. 架构与目录
@@ -79,23 +79,42 @@ cd deploy && ./scripts/backup.sh && ./scripts/up.sh      # 重建镜像并滚动
 
 ## 7. 本次验证记录（隔离环境实跑）
 
-环境：macOS + Docker 20.10.6（compose v1）+ PostgreSQL **16.16**（容器）+ Node 22 + 本地自签 HTTPS。
+环境：macOS + Docker 20.10.6（compose v1）+ PostgreSQL **16.16**（容器）+ Node 22 + 本地自签 HTTPS（CN=localhost，仅隔离验证）。
+
+命令：
+```bash
+cd deploy
+./scripts/up.sh                                  # 生成证书 → 构建前端卷 → 启动 → 等健康
+docker exec -e SEED_ADMIN_SUBJECT=... deploy_api_1 npx tsx deploy/scripts/seed-admin.ts
+./scripts/verify-guards.sh                       # 安全防护负例（6/6）
+VERIFY_PASSWORD=... VERIFY_LOW_PASSWORD=... \
+FORGEPULSE_DEPLOY_VERIFY_CONFIRM=isolated-test FORGEPULSE_DEPLOY_VERIFY_DISPOSABLE=1 \
+node scripts/verify-deploy.mjs
+```
 
 | ID | 项目 | 结果 |
 | --- | --- | --- |
-| D1 | HTTPS 健康检查（Nginx→API） | PASS 200 |
-| D2 | HTTPS 静态页面 | PASS `index.html` 含 `#root` |
-| D3 | HTTPS 登录 + Cookie 属性 | PASS（`HttpOnly`/`Secure`/`SameSite=Strict`/`Path=/`，响应体无 token） |
-| D4 | Cookie 会话读业务接口（真实 PG） | PASS 200 |
-| D5 | 未授权设备 | PASS 403 且会话仍 200 |
-| D6 | 撤销会话 | PASS 401 |
-| D7 | 通过 API 写事实并落 PG | PASS（DB `DRAFT | acct:admin`） |
-| D7b | OEE READY / Replay（部署库） | **NOT VERIFIED**（部署库为新库，未重复编排；该链路已由 `verify:p012.s24` 在真实 PG 验证） |
-| D8 | 数据库停机 | PASS `/health` 502，无 SQLite 回退迹象 |
-| D9 | API 重启 | PASS 重启前后 fact 数不变 |
-| D10 | 备份→独立库恢复 | PASS `facts` 与 `max(result_digest)` 与生产库一致 |
+| D1 | HTTPS 健康检查（Nginx→API） | **PASS** 200 |
+| D2 | HTTPS 静态页面 | **PASS**（`index.html` 含 `#root`） |
+| D3 | HTTPS 登录 + Cookie 属性 | **PASS**（`HttpOnly`/`Secure`/`SameSite=Strict`/`Path=/`；响应体无 token） |
+| D4 | Cookie 会话读业务接口（真实 PG） | **PASS** 200 |
+| D5 | 未授权设备 | **PASS** 403 且会话仍 200 |
+| D6 | 撤销会话 | **PASS** 401 |
+| D7 | 通过部署 API 写事实 → 落 PG | **PASS**（DB `DRAFT`/`acct:admin`） |
+| D7b | OEE READY / ORIGINAL Replay（部署库） | **NOT VERIFIED**（部署库为新库，未重复编排；替代证据：`verify:p012.s24` 在真实 PG 覆盖） |
+| D8 | 数据库停机 | **PASS** `/health` 非 200，无 SQLite 回退 |
+| D9 | API 重启 | **PASS** 重启前后 fact 数不变 |
+| D10 | 备份→独立库恢复（指纹级） | **PASS**（事实/配置/审计/身份/授权/会话/评价 指纹一致） |
+| D10b | 恢复库 OEE 历史查询 / Replay 数据 | **NOT VERIFIED**（部署库无 OEE 行；替代证据同上） |
 
-命令：`cd deploy && VERIFY_PASSWORD=... VERIFY_LOW_PASSWORD=... node scripts/verify-deploy.mjs`
+**统计：PASS 10 / FAIL 0 / NOT VERIFIED 2。**
+
+安全防护负例（`verify-guards.sh`，6/6 PASS）：
+G1 拒绝恢复到业务库、G2 拒绝任意库名、G3 缺隔离确认被拒、G4/G5 `verify-deploy` 缺授权/缺 disposable 声明被拒、
+G6 同机存在**其他 Compose 项目同名 db 服务**时仍精确定位本项目容器。
+
+其它核查：镜像内无 `.env`/`.env.pg`；API 日志无密钥明文；HTTP(8080) → HTTPS 301；
+证书重复执行 `gen-certs.sh` 不会被覆盖（md5 稳定）；API 重启后数据不丢。
 
 ## 8. 已知边界（单实例）
 

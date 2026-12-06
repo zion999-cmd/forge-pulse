@@ -9,7 +9,7 @@ mkdir -p "$OUT"
 STAMP="$(date +%Y%m%d-%H%M%S)"
 FILE="$OUT/forgepulse-$STAMP.dump"
 # 使用容器内 pg_dump，避免宿主机安装依赖
-DB_CID="$(docker ps --filter label=com.docker.compose.service=db -q | head -1)"
+DB_CID="$(source ./scripts/lib.sh && require_running db)"
 if ! docker exec "$DB_CID" pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc > "$FILE"; then
   rm -f "$FILE"
   echo "[backup] 失败：pg_dump 返回非零（详见上方错误）" >&2
