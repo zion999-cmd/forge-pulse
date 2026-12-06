@@ -227,6 +227,8 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
         DEMO_API_PORT: String(apiPort),
         P002_DB: demoDbPath,
         DEMO_SEED_DEVICES: 'press01,press02,press03',
+        // 种子用正式 ingest 接口灌入与快照一致的模拟信号（节拍 4s / 采样 2s）
+        DEMO_INGEST_TOKEN: ingestToken,
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     })
@@ -319,6 +321,9 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
       data?: { equipment?: { equipmentId: string; commStatus?: string }[] }
     }
 
+    // ③c 演示业务数据（基于 Collector 产生的真实事件派生周期 → 事实/确认 → 正式评价）
+    await runSeedPhase('business')
+
     // ④ Dashboard（可选；不启动则明确说明，不启用 mock 回退）
     if (options.withUi !== false) {
       // R03：显式绑定 127.0.0.1——默认 `--host` 只监听 localhost(::1)，会让 127.0.0.1 探活失败、
@@ -341,10 +346,7 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
       vite.stdout?.on('data', (chunk: Buffer) => push('ui', String(chunk)))
       vite.stderr?.on('data', (chunk: Buffer) => push('ui', String(chunk)))
       // 就绪判据用真实 HTTP（不是固定 sleep，也不只看"端口可连"）
-      // ③b 业务数据种子（采集已产生事件后：事实→确认→周期确认→正式评价）
-    await runSeedPhase('business')
-
-    const uiStatus = await waitHttp(`http://127.0.0.1:${uiPort}/`, readyTimeoutMs)
+      const uiStatus = await waitHttp(`http://127.0.0.1:${uiPort}/`, readyTimeoutMs)
       if (uiStatus === null) {
         throw new DemoStartupError('ui', `Dashboard 未在 ${readyTimeoutMs}ms 内就绪（http://127.0.0.1:${uiPort}/）；最后输出：${tail('ui')}`)
       }

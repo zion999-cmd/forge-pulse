@@ -1,14 +1,18 @@
 /**
- * P012 收官 · Demo 业务数据种子（两台阶段，幂等）
+ * P012 · Demo 业务数据种子（两阶段、幂等、四态）
  *
- * 严格复用 `verify:p012.s24` 已验证的 HTTP 契约与职责分离：
- *   phase=bootstrap：配置草稿 → 独立审批 → 生效 → 工艺快照（**必须在采集产生事件之前**）
- *   phase=business ：计数映射 → 事实提交/独立确认 → 标准节拍批准策略 → 周期确认 → 正式 OEE 评价持久化
+ *   phase=bootstrap：主体/授权 → 配置草稿(含三台压力机 Profile) → 独立审批 → 生效 → 工艺快照（逐台校验）
+ *   phase=business ：计数映射 → 事实提交/独立确认 → 标准节拍批准策略 → 周期确认 → 正式 OEE 评价
  *
- * 纪律：只写经验证的 `.data/demo/` 隔离库；只用正式业务接口；不直接写 metric_evaluation / production.count；
- * 不修改 OEE 算法与审批权限；已完成的步骤按库内实际状态跳过（不重复确认产量、不重复产生评价版本）。
+ * 纪律：
+ *  - 只写经验证的 `.data/demo/` 隔离库；全部走正式 HTTP 业务接口；
+ *  - 不直接写 metric_evaluation / production.count；不改 OEE 公式与审批权限；
+ *  - 每步结果归类为 SUCCESS / ALREADY_APPLIED / UNSUPPORTED / FAILED；
+ *    FAILED 会以非零退出码结束，绝不"打印日志后宣称就绪"；
+ *  - 幂等基于**库内实际状态 + 内容比对**，不以运行时刻/小时为身份；
+ *  - 演示 Bearer 凭据最多保留 1 个有效项，旧的一律吊销；令牌文件 0600，退出即删除。
  */
-import { chmodSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { openDatabase } from '../db/database'
 import { IdentityRepository } from '../business/identity'
@@ -17,6 +21,7 @@ import { adaptProcessFixture } from '../verify/p012/fixtures'
 import { pressTwoSignals } from '../../../src/models/process/fixtures'
 
 export type SeedPhase = 'bootstrap' | 'business'
+export type SeedState = 'SUCCESS' | 'ALREADY_APPLIED' | 'UNSUPPORTED' | 'FAILED'
 
 interface SeedOptions {
   root: string
@@ -24,20 +29,68 @@ interface SeedOptions {
   phase: SeedPhase
   dbPath?: string
   devices?: readonly string[]
-  /** 授权设备范围（默认覆盖配置包内全部设备） */
   grantScopes?: readonly string[]
+  ingestToken?: string
+  /** 是否由种子灌入模拟班次信号（默认关闭：以 Collector 的真实事件为唯一事实来源） */
+  injectSignals?: boolean
+  /** 演示班次窗口（毫秒，默认 30 分钟，结束于当前时刻） */
+  shiftMs?: number
   log?: (line: string) => void
 }
+
+interface StepResult { id: string; state: SeedState; detail: string }
 
 const SUBMITTER = 'acct:demo-recorder'
 const CONFIRMER = 'acct:demo-confirmer'
 const APPROVER_A = 'acct:demo-approver'
 const APPROVER_B = 'acct:demo-approver2'
 const TOKEN_FILE = 'seed-tokens.json'
+const PRESS_DEVICES = ['press01', 'press02', 'press03'] as const
+
+/** 演示节拍：与模拟信号的 2s 采样 / 4s 周期一致（见 DEMO_SIGNAL_*） */
+const DEMO_IDEAL_CYCLE_MS = 4_000
+const DEMO_SIGNAL_STEP_MS = 2_000
+const DEMO_PLANNED_QUANTITY = 1_200
+const DEMO_QUALITY = { good: 1_150, scrap: 30, rework: 20, total: 1_200 }
 
 interface CallResult { status: number; json: Record<string, unknown>; text: string }
 
-/** 读取 PlantConfig 中该设备的信号点（ingest 校验要求 pointId 与配置一致） */
+/** 为一台压力机构造 Profile 绑定（信号点按设备身份映射，不设备间混用） */
+function profileForDevice(deviceId: string): Record<string, unknown> {
+  const base = pressTwoSignals()
+  const adapt = (pointId: string): string => {
+    const suffix = pointId.includes('.') ? pointId.slice(pointId.indexOf('.') + 1) : pointId
+    return `${deviceId}.${suffix}`
+  }
+  const fixture = adaptProcessFixture(base, {
+    equipmentId: deviceId,
+    countingPolicy: 'candidate',
+    quantityPerCycle: 1,
+  })
+  return {
+    profile: fixture.profile,
+    roleBindings: fixture.roleBindings.map((binding) => ({ ...binding, pointId: adapt(String(binding.pointId)) })),
+    signalCapabilities: fixture.signalCapabilities.map((capability) => ({ ...capability, pointId: adapt(String(capability.pointId)) })),
+    effectiveTimeline: fixture.effectiveTimeline.map((entry) => ({
+      ...entry,
+      assignmentId: `assign-${deviceId}-1`,
+      equipmentId: deviceId,
+    })),
+  }
+}
+
+/** 合并三台压力机的 Profile：一份 Profile + 每设备各自的 RoleBindings/SignalCapabilities */
+function mergedProcessProfile(devices: readonly string[]): Record<string, unknown> {
+  const parts = devices.map((deviceId) => profileForDevice(deviceId))
+  const first = parts[0] as { profile: unknown }
+  return {
+    profile: first.profile,
+    roleBindings: parts.flatMap((part) => part.roleBindings as unknown[]),
+    signalCapabilities: parts.flatMap((part) => part.signalCapabilities as unknown[]),
+    effectiveTimeline: parts.flatMap((part) => part.effectiveTimeline as unknown[]),
+  }
+}
+
 async function loadPointIds(root: string, equipmentId: string): Promise<string[]> {
   const fs = await import('node:fs/promises')
   const raw = JSON.parse(await fs.readFile(join(root, 'server/config/plant.poc.json'), 'utf8')) as {
@@ -48,16 +101,20 @@ async function loadPointIds(root: string, equipmentId: string): Promise<string[]
     .map((point) => String(point.pointId))
 }
 
-export async function seedDemoBusiness(options: SeedOptions): Promise<{ ok: boolean; lines: string[] }> {
-  const log = options.log ?? ((line: string) => console.log(line))
-  const lines: string[] = []
-  const devices = options.devices ?? ['press01', 'press02', 'press03']
-  // 授权范围必须覆盖配置包内的全部设备（配置草稿是全厂包的写入，缺任一设备 scope 会被 403 拒绝）；
-  // 业务事实/派生/评价仍只针对工艺契约支持的设备（devices）。
-  const grantScopes = (options.grantScopes ?? ['press01', 'press02', 'press03', 'welder01'])
+export async function seedDemoBusiness(options: SeedOptions): Promise<{ ok: boolean; steps: StepResult[] }> {
+  const log = options.log ?? (() => undefined)
+  const steps: StepResult[] = []
+  const record = (id: string, state: SeedState, detail: string): void => {
+    steps.push({ id, state, detail })
+    log(`[demo-seed] ${state} | ${id} | ${detail}`)
+  }
+
   const base = `http://127.0.0.1:${options.apiPort}`
   const resolved = resolveDemoDbPath(options.root, options.dbPath ?? DEMO_DB_DEFAULT)
-  if (!resolved.ok || !resolved.path) return { ok: false, lines: [`拒绝种子：演示库未通过隔离校验（${resolved.code}）`] }
+  if (!resolved.ok || !resolved.path) {
+    record('isolation', 'FAILED', `演示库未通过隔离校验（${resolved.code}）`)
+    return { ok: false, steps }
+  }
   const dbPath = resolved.path
   const tokenFile = join(options.root, '.data', 'demo', TOKEN_FILE)
 
@@ -73,20 +130,29 @@ export async function seedDemoBusiness(options: SeedOptions): Promise<{ ok: bool
     return { status: res.status, json, text }
   }
 
-  /* ---------------- 主体与凭据（只写隔离演示库） ---------------- */
+  /* ---------------- 主体 / 授权 / 凭据（幂等，最多 1 个有效凭据/主体） ---------------- */
   const tokens = new Map<string, string>()
-  const credSubjects: Array<{ subject: string; role: 'recorder' | 'confirmer' | 'approver' }> = [
-    { subject: SUBMITTER, role: 'recorder' },
-    { subject: CONFIRMER, role: 'confirmer' },
-    { subject: APPROVER_A, role: 'approver' },
-    { subject: APPROVER_B, role: 'approver' },
-  ]
+  const grantScopes = options.grantScopes ?? ['press01', 'press02', 'press03', 'welder01']
+  const credentialStates: string[] = []
   {
+    const previous = new Map<string, string>()
+    if (existsSync(tokenFile)) {
+      try {
+        const parsed = JSON.parse(readFileSync(tokenFile, 'utf8')) as Record<string, string>
+        for (const [subject, token] of Object.entries(parsed)) if (typeof token === 'string') previous.set(subject, token)
+      } catch { /* 忽略损坏的文件 */ }
+    }
     const db = await openDatabase(dbPath, { migrate: false })
     try {
       const identity = new IdentityRepository()
       const at = Date.now()
-      for (const spec of credSubjects) {
+      const specs: Array<{ subject: string; role: 'recorder' | 'confirmer' | 'approver' }> = [
+        { subject: SUBMITTER, role: 'recorder' },
+        { subject: CONFIRMER, role: 'confirmer' },
+        { subject: APPROVER_A, role: 'approver' },
+        { subject: APPROVER_B, role: 'approver' },
+      ]
+      for (const spec of specs) {
         if (!(await identity.findPrincipal(db, spec.subject))) {
           await identity.createPrincipal(db, { subject: spec.subject, displayName: `演示主体 ${spec.subject}`, kind: 'USER', createdAt: at })
         }
@@ -98,19 +164,32 @@ export async function seedDemoBusiness(options: SeedOptions): Promise<{ ok: bool
             grantedBy: 'demo:seed', grantedAt: at,
           })
         }
+        // 复用已存在的有效令牌（校验走正式 authenticate，不比对摘要副本）
+        const cached = previous.get(spec.subject)
+        if (cached) {
+          const auth = await identity.authenticate(db, { token: cached, at })
+          if (auth.actor) {
+            tokens.set(spec.subject, cached)
+            credentialStates.push(`${spec.subject}=复用`)
+            continue
+          }
+        }
+        // 旧凭据全部吊销（避免无限累计），再签发 1 个
+        await db.run('UPDATE business_credential SET revoked_at_ms = ? WHERE subject = ? AND revoked_at_ms IS NULL', [at, spec.subject])
         const issued = await identity.createCredential(db, {
           credentialId: `demo-cred-${spec.subject}-${at}`, subject: spec.subject, createdAt: at,
         })
-        if (issued.issued) tokens.set(spec.subject, issued.issued.token)
+        if (!issued.issued) throw new Error(`凭据签发失败 ${spec.subject}`)
+        tokens.set(spec.subject, issued.issued.token)
+        credentialStates.push(`${spec.subject}=新签发`)
       }
     } finally {
       await db.close()
     }
-    // 令牌仅存本机隔离演示目录（0600），不进入仓库、不进入浏览器
-    writeFileSync(tokenFile, JSON.stringify(Object.fromEntries(tokens)), { mode: 0o600 })
-    try { chmodSync(tokenFile, 0o600) } catch { /* 平台差异可忽略 */ }
-    lines.push(`主体与凭据就绪：${[...tokens.keys()].join(', ')}`)
+    writeFileSync(tokenFile, JSON.stringify(Object.fromEntries(tokens), null, 1), { mode: 0o600 })
+    try { chmodSync(tokenFile, 0o600) } catch { /* 平台差异 */ }
   }
+  record('principals', 'SUCCESS', `主体/授权就绪（${credentialStates.join(', ')}）`)
   const bearerOf = (subject: string): string => {
     const token = tokens.get(subject)
     if (!token) throw new Error(`缺少 ${subject} 的演示凭据`)
@@ -118,259 +197,435 @@ export async function seedDemoBusiness(options: SeedOptions): Promise<{ ok: bool
   }
 
   if (options.phase === 'bootstrap') {
-    /* 1) 配置草稿（带工艺 Profile）→ 独立审批 → 生效 → 工艺快照 */
+    const devices = (options.devices ?? PRESS_DEVICES).filter((deviceId) => PRESS_DEVICES.includes(deviceId as never))
     const db = await openDatabase(dbPath, { migrate: false })
     let activeVersionId: string | null = null
-    let existingSnapshot = 0
+    const snapshotPerDevice = new Map<string, number>()
     try {
       const active = await db.get<{ config_version_id: string }>("SELECT config_version_id FROM config_version WHERE status = 'active'")
       activeVersionId = active?.config_version_id ?? null
-      existingSnapshot = Number((await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM process_snapshot'))?.c ?? 0)
+      for (const deviceId of devices) {
+        snapshotPerDevice.set(deviceId, Number((await db.get<{ c: number }>(
+          'SELECT COUNT(*) AS c FROM process_snapshot WHERE equipment_id = ?', [deviceId],
+        ))?.c ?? 0))
+      }
     } finally {
       await db.close()
     }
-    if (activeVersionId && existingSnapshot > 0) {
-      lines.push(`配置与工艺快照已存在（active=${activeVersionId.slice(-8)}, snapshots=${existingSnapshot}）→ 跳过，不覆盖已有配置`)
-      return { ok: true, lines }
+    // 逐台判定，不以"全局快照数>0"跳过其他设备
+    const complete = activeVersionId !== null && devices.every((deviceId) => (snapshotPerDevice.get(deviceId) ?? 0) > 0)
+    if (complete) {
+      record('config', 'ALREADY_APPLIED', `生效配置 ${activeVersionId?.slice(-8)} 且三台快照齐全（${devices.map((d) => `${d}=${snapshotPerDevice.get(d)}`).join(',')}）`)
+      return { ok: true, steps }
     }
 
-    const plantConfig = JSON.parse(await (await import('node:fs/promises')).readFile(join(options.root, 'server/config/plant.poc.json'), 'utf8')) as Record<string, unknown>
-    const fixture = adaptProcessFixture(pressTwoSignals(), { equipmentId: 'press01', countingPolicy: 'candidate', quantityPerCycle: 1 })
+    const plantConfig = JSON.parse(readFileSync(join(options.root, 'server/config/plant.poc.json'), 'utf8')) as Record<string, unknown>
+    const processProfile = mergedProcessProfile(devices)
     const draft = await call('/api/v1/config/drafts', {
       bearer: bearerOf(APPROVER_A),
       body: {
         config: plantConfig,
         note: 'Demo 受控配置（模拟数据，未现场验证）',
         baseActiveConfigVersionId: activeVersionId,
-        processProfile: { profile: fixture.profile, roleBindings: fixture.roleBindings, signalCapabilities: fixture.signalCapabilities },
+        processProfile,
       },
     })
     if (![200, 201].includes(draft.status)) {
-      return { ok: false, lines: [...lines, `配置草稿失败 status=${draft.status} body=${draft.text.slice(0, 400)}`] }
+      record('config.draft', 'FAILED', `status=${draft.status} ${draft.text.slice(0, 300)}`)
+      return { ok: false, steps }
     }
     const versionId = String((draft.json.data as { configVersionId?: string })?.configVersionId ?? '')
     const digest = String((draft.json.data as { contentDigest?: string })?.contentDigest ?? '')
-    lines.push(`配置草稿：${versionId}`)
+    record('config.draft', 'SUCCESS', `版本 ${versionId.slice(-8)} digest=${digest.slice(0, 10)}`)
 
     const approve = await call(`/api/v1/config/versions/${encodeURIComponent(versionId)}/approve`, {
       bearer: bearerOf(APPROVER_B), body: { expectedContentDigest: digest, effectiveToMs: null },
     })
-    if (approve.status !== 200) return { ok: false, lines: [...lines, `独立审批失败 status=${approve.status} body=${approve.text.slice(0, 400)}`] }
-    lines.push('独立审批通过（审批主体 ≠ 提交主体）')
+    if (approve.status !== 200) {
+      record('config.approve', 'FAILED', `status=${approve.status} ${approve.text.slice(0, 300)}`)
+      return { ok: false, steps }
+    }
+    record('config.approve', 'SUCCESS', '独立审批通过（审批主体 ≠ 提交主体）')
 
     const activate = await call(`/api/v1/config/versions/${encodeURIComponent(versionId)}/activate`, {
       bearer: bearerOf(APPROVER_B), body: { expectedContentDigest: digest, expectedActiveConfigVersionId: activeVersionId },
     })
-    if (activate.status !== 200) return { ok: false, lines: [...lines, `生效失败 status=${activate.status} body=${activate.text.slice(0, 400)}`] }
-    lines.push('配置已生效')
+    if (activate.status !== 200) {
+      record('config.activate', 'FAILED', `status=${activate.status} ${activate.text.slice(0, 300)}`)
+      return { ok: false, steps }
+    }
+    record('config.activate', 'SUCCESS', '配置已生效')
 
     const snapshot = await call(`/api/v1/config/versions/${encodeURIComponent(versionId)}/process-snapshot`, {
       method: 'POST', bearer: bearerOf(APPROVER_B),
     })
-    if (snapshot.status !== 200) return { ok: false, lines: [...lines, `工艺快照发布失败 status=${snapshot.status} body=${snapshot.text.slice(0, 400)}`] }
-    lines.push(`工艺快照已发布：${versionId}`)
-    return { ok: true, lines }
+    const data = snapshot.json.data as { published?: Array<{ equipmentId: string; ok: boolean; message?: string; errorCode?: string }>; allPublished?: boolean } | undefined
+    const published = data?.published ?? []
+    const failedEntries = published.filter((entry) => !entry.ok)
+    if (snapshot.status !== 200 || data?.allPublished === false) {
+      record('config.snapshot', 'FAILED', `status=${snapshot.status} 失败设备=${failedEntries.map((entry) => `${entry.equipmentId}:${entry.errorCode ?? entry.message ?? ''}`).join('|') || '未返回逐设备结果'}`)
+      return { ok: false, steps }
+    }
+    // 不信任响应形状：直接按设备核对库内快照是否存在
+    const dbVerify = await openDatabase(dbPath, { migrate: false })
+    const missing: string[] = []
+    try {
+      for (const deviceId of devices) {
+        const count = Number((await dbVerify.get<{ c: number }>('SELECT COUNT(*) AS c FROM process_snapshot WHERE equipment_id = ?', [deviceId]))?.c ?? 0)
+        if (count === 0) missing.push(deviceId)
+      }
+    } finally {
+      await dbVerify.close()
+    }
+    if (missing.length > 0) {
+      record('config.snapshot', 'FAILED', `快照未落库设备：${missing.join(',')}`)
+      return { ok: false, steps }
+    }
+    record('config.snapshot', 'SUCCESS', `逐台快照已落库：${devices.join(',')}`)
+    return { ok: true, steps }
   }
 
   /* ---------------- phase=business ---------------- */
-  const db = await openDatabase(dbPath, { migrate: false })
-  const state = {
-    counts: new Map<string, number>(),
-    evaluations: 0,
-  }
-  try {
-    for (const deviceId of devices) {
-      state.counts.set(deviceId, Number((await db.get<{ c: number }>(
-        "SELECT COUNT(*) AS c FROM business_fact WHERE kind = 'production.count' AND status = 'CONFIRMED'",
-      ))?.c ?? 0))
-    }
-    state.evaluations = Number((await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM metric_evaluation'))?.c ?? 0)
-  } finally {
-    await db.close()
-  }
-
-  for (const deviceId of devices) {
-    const mapping = await call('/api/v1/business/count-mappings', {
-      bearer: bearerOf(APPROVER_A),
-      body: {
-        mapping: {
-          mappingId: `map-${deviceId}-1cycle`, version: 'v1', quantityPerCandidate: 1, unit: 'pcs',
-          countSlotId: 'good-count', status: 'APPROVED', approvedBy: APPROVER_A,
-          // 幂等：approvedAt 取整到小时，保证重复运行产生**相同内容**（版本不可变）
-          approvedAt: Math.floor(Date.now() / 3_600_000) * 3_600_000,
-          approvalRef: 'DEMO-APPROVAL-MAPPING', equipmentIds: [deviceId],
-        },
-        reason: 'Demo 计数映射（模拟数据）',
-      },
-    })
-    const mappingConflict = mapping.status >= 400 && mapping.text.includes('COUNT_MAPPING_PUBLISH_CONFLICT')
-    lines.push(`计数映射 ${deviceId}：status=${mapping.status}${mappingConflict ? '（已发布，内容一致，跳过）' : mapping.status >= 400 ? ` body=${mapping.text.slice(0, 200)}` : ''}`)
-  }
-
-  // 事实模板（每设备按候选时间窗实例化：班次/运行状态必须覆盖被评价区间）
-  const factsTemplate: Array<{ kind: string; build: (from: number, to: number) => Record<string, unknown> }> = [
-    { kind: 'shift.occurrence', build: (from, to) => ({ templateId: 'shift-morning', startAt: from, endAt: to, breaks: [] }) },
-    { kind: 'ideal.cycle', build: (from) => ({ idealCycleMs: 1750, unit: 'ms', approvedBy: APPROVER_A, approvedAt: from, approvalRef: 'DEMO-APPROVAL-IDEAL' }) },
-    { kind: 'production.context', build: () => ({ workOrderId: 'WO-DEMO', productId: 'demo-product', plannedQuantity: 1200 }) },
-    { kind: 'quality.count', build: () => ({ good: 1150, scrap: 30, rework: 20, total: 1200 }) },
-    { kind: 'operating.state', build: () => ({ state: 'RUNNING', evidence: 'demo-manual-confirmed' }) },
-  ]
-
-  const ingestToken = process.env.DEMO_INGEST_TOKEN ?? ''
+  const devices = (options.devices ?? PRESS_DEVICES).filter((deviceId) => PRESS_DEVICES.includes(deviceId as never))
+  const ingestToken = options.ingestToken ?? process.env.DEMO_INGEST_TOKEN ?? ''
+  const shiftMs = options.shiftMs ?? 30 * 60_000
   type Candidate = { derivedKey: string; revision: number; countCandidate: number | null; lifecycleStatus?: string; evaluationStatus?: string; startAtMs?: number; endAtMs?: number }
 
   for (const deviceId of devices) {
-    // ① 致密信号灌入（s24 同法）：模拟器瞬时翻转不足以形成完整周期
-    if (ingestToken.length > 0) {
-      const pointsOf = await loadPointIds(options.root, deviceId)
-      if (pointsOf.length > 0) {
-        const denseFrom = Date.now() - 10 * 60_000
-        const events: Array<Record<string, unknown>> = []
-        let sequence = 0
-        for (let t = denseFrom; t < denseFrom + 8 * 60_000; t += 2_000) {
-          for (const pointId of pointsOf) {
-            const high = Math.floor((t - denseFrom) / 2_000) % 4 < 2
-            events.push({
-              id: `demo-${deviceId}-${t}-${sequence}`, equipmentId: deviceId, kind: 'signal', observedAt: t,
-              quality: 'good', pointId, level: high ? 1 : 0, edge: high ? 'rising' : 'falling',
-              origin: 'transition', sequence: (sequence += 1),
-            })
-          }
+    /* ① 快照前置：逐台确认存在可用工艺快照 */
+    const dbCheck = await openDatabase(dbPath, { migrate: false })
+    let snapshotOk = false
+    try {
+      snapshotOk = Number((await dbCheck.get<{ c: number }>('SELECT COUNT(*) AS c FROM process_snapshot WHERE equipment_id = ?', [deviceId]))?.c ?? 0) > 0
+    } finally {
+      await dbCheck.close()
+    }
+    if (!snapshotOk) {
+      record(`device.${deviceId}.snapshot`, 'UNSUPPORTED', '该设备无工艺快照（工艺契约不支持），不产生周期与 OEE')
+      continue
+    }
+
+    /* ② 幂等：该设备已有正式评价 → 复用历史结果，不产生新产量/新评价修订 */
+    const existingOee = await readLatestEvaluation(dbPath, deviceId)
+    if (existingOee !== null) {
+      record(`device.${deviceId}.oee`, 'ALREADY_APPLIED',
+        `已存在正式评价（${existingOee.readiness}，窗口 ${new Date(existingOee.from).toISOString()}–${new Date(existingOee.to).toISOString()}），重启复用不新增修订`)
+      continue
+    }
+
+    /* ③ 计数映射：先查询核对内容，内容一致则复用；不一致报冲突 */
+    const mappingId = `map-${deviceId}-1cycle`
+    const mappingBody = {
+      mappingId, version: 'v1', quantityPerCandidate: 1, unit: 'pcs', countSlotId: 'good-count',
+      status: 'APPROVED', approvedBy: APPROVER_A, approvalRef: 'DEMO-APPROVAL-MAPPING', equipmentIds: [deviceId],
+    }
+    // 以库内实际状态判定：内容一致则复用；不一致必须 FAILED（不把 409 当成功）
+    const existingMappingRow = await readMappingRow(dbPath, mappingId, 'v1')
+    if (existingMappingRow) {
+      const same = existingMappingRow.quantity_per_candidate === 1 && existingMappingRow.count_slot_id === 'good-count'
+        && existingMappingRow.status === 'APPROVED' && existingMappingRow.unit === 'pcs'
+      record(`device.${deviceId}.mapping`, same ? 'ALREADY_APPLIED' : 'FAILED', same ? `${mappingId}@v1 内容一致，复用` : `${mappingId}@v1 已存在但内容不同（版本不可变，需人工处理）`)
+      if (!same) continue
+    } else {
+      const mapping = await call('/api/v1/business/count-mappings', {
+        bearer: bearerOf(APPROVER_A),
+        body: { mapping: { ...mappingBody, approvedAt: Date.now() }, reason: 'Demo 计数映射（模拟数据）' },
+      })
+      if (mapping.status >= 400 && !mapping.text.includes('COUNT_MAPPING_PUBLISH_CONFLICT')) {
+        record(`device.${deviceId}.mapping`, 'FAILED', `status=${mapping.status} ${mapping.text.slice(0, 200)}`)
+        continue
+      }
+      record(`device.${deviceId}.mapping`, 'SUCCESS', `${mappingId}@v1 已发布`)
+    }
+
+    /* ③ 致密信号：整段演示班次（节拍 4s = 2 个采样步长） */
+    const shiftTo = Math.floor(Date.now() / 1000) * 1000
+    const shiftFrom = shiftTo - shiftMs
+    const injectSignals = options.injectSignals ?? process.env.DEMO_SEED_SIGNALS === '1'
+    if (injectSignals && ingestToken.length > 0) {
+      const points = await loadPointIds(options.root, deviceId)
+      const events: Array<Record<string, unknown>> = []
+      let sequence = 0
+      for (let t = shiftFrom; t < shiftTo; t += DEMO_SIGNAL_STEP_MS) {
+        for (const pointId of points) {
+          const high = Math.floor((t - shiftFrom) / DEMO_SIGNAL_STEP_MS) % 2 === 0
+          // press.start 与 press.bottom 相位错开半个步长，形成「下压→到底→复位」的完整动作
+          const phase = pointId.endsWith('di02') ? !high : high
+          events.push({
+            id: `demo-${deviceId}-${t}-${sequence}`, equipmentId: deviceId, kind: 'signal', observedAt: t,
+            quality: 'good', pointId, level: phase ? 1 : 0, edge: phase ? 'rising' : 'falling',
+            origin: 'transition', sequence: (sequence += 1),
+          })
         }
+      }
+      // ingest 单批上限 500：按批切分（不绕过服务端限制）
+      const chunks: Array<Array<Record<string, unknown>>> = []
+      for (let index = 0; index < events.length; index += 400) chunks.push(events.slice(index, index + 400))
+      let rejected: string | null = null
+      for (const [index, chunk] of chunks.entries()) {
         const ingest = await fetch(`${base}/api/v1/ingest`, {
           method: 'POST',
           headers: { 'content-type': 'application/json', authorization: `Bearer ${ingestToken}` },
-          body: JSON.stringify({ collectorId: 'demo-seed-collector', batchId: `demo-seed-${deviceId}-${Date.now()}`, events }),
+          body: JSON.stringify({ collectorId: 'demo-seed-collector', batchId: `demo-seed-${deviceId}-${shiftTo}-${index}`, events: chunk }),
         })
-        lines.push(`致密信号灌入 ${deviceId}：status=${ingest.status} events=${events.length}`)
+        if (ingest.status >= 400) {
+          rejected = `批 ${index + 1}/${chunks.length} status=${ingest.status} ${(await ingest.text()).slice(0, 180)}`
+          break
+        }
       }
+      if (rejected !== null) {
+        record(`device.${deviceId}.ingest`, 'FAILED', `信号灌入失败 ${rejected}`)
+        continue
+      }
+      record(`device.${deviceId}.ingest`, 'SUCCESS', `灌入 ${events.length} 条信号（${chunks.length} 批；窗口 ${shiftMs / 60_000} 分钟，节拍 ${DEMO_IDEAL_CYCLE_MS}ms）`)
     }
 
-    // ② 等待可信完成候选（lifecycle=complete + evaluation=ok + 有产量候选）
-    const deadline = Date.now() + 90_000
+    /* ④ 等待可信完成候选 */
+    const deadline = Date.now() + 150_000
     let candidates: Candidate[] = []
     while (Date.now() < deadline) {
-      const listed = await call(`/api/v1/business/equipment/${encodeURIComponent(deviceId)}/cycle-candidates?from=${Date.now() - 30 * 60_000}&to=${Date.now()}&at=${Date.now()}`, { bearer: bearerOf(SUBMITTER) })
+      // 结束时刻动态推进：派生产物随时间增长，不能用固定的 shiftTo 截断
+      const listed = await call(`/api/v1/business/equipment/${encodeURIComponent(deviceId)}/cycle-candidates?from=${shiftFrom}&to=${Date.now()}&at=${Date.now()}`, { bearer: bearerOf(SUBMITTER) })
       const all = ((listed.json.data as { candidates?: Candidate[] })?.candidates ?? [])
       candidates = all.filter((candidate) =>
         candidate.lifecycleStatus === 'complete' && candidate.evaluationStatus === 'ok' && (candidate.countCandidate ?? 0) > 0)
-      if (candidates.length > 0) break
+      // 等待足够多的完整周期（数量不足时 OEE 性能项会失真），最多等 150s
+      if (candidates.length >= 20) break
       await new Promise((resolve) => setTimeout(resolve, 2_000))
     }
     if (candidates.length === 0) {
-      lines.push(`周期候选 ${deviceId}：0（该设备暂无可用工艺派生，看板显示数据不足）`)
+      record(`device.${deviceId}.candidates`, 'UNSUPPORTED', '未产生可信完成的周期候选（工艺派生未给出完整周期）')
       continue
     }
-    const windowFrom = Math.min(...candidates.map((candidate) => Number(candidate.startAtMs ?? Date.now() - 60_000))) - 1
-    const windowTo = Math.max(...candidates.map((candidate) => Number(candidate.endAtMs ?? Date.now()))) + 1
-    lines.push(`可信候选 ${deviceId}：${candidates.length} 个，窗口 [${new Date(windowFrom).toLocaleTimeString('zh-CN', { hour12: false })} – ${new Date(windowTo).toLocaleTimeString('zh-CN', { hour12: false })}]`)
+    // 业务窗口 = **实际生产区间**（首个候选开始 → 末个候选结束），
+    // 既不是固定 30 分钟班次，也不是单个候选的秒级区间；含义见 docs/product/demo-guide.md。
+    const windowFrom = Math.min(...candidates.map((candidate) => Number(candidate.startAtMs ?? 0))) - 1
+    const windowTo = Math.max(...candidates.map((candidate) => Number(candidate.endAtMs ?? 0))) + 1
+    record(`device.${deviceId}.candidates`, 'SUCCESS',
+      `${candidates.length} 个可信候选（${new Date(Math.min(...candidates.map((c) => Number(c.startAtMs ?? 0)))).toISOString()}–${new Date(Math.max(...candidates.map((c) => Number(c.endAtMs ?? 0)))).toISOString()}）；业务窗口 ${new Date(windowFrom).toISOString()}–${new Date(windowTo).toISOString()}（≥${shiftMs / 60_000} 分钟）`)
 
-    // ③ 事实提交 + 独立确认（窗口精确覆盖候选区间，班次/运行状态才能支撑 Availability）
-    const submitted: Array<{ kind: string; factId: string; source: string; sourceRef: string }> = []
-    for (const fact of factsTemplate) {
-      const submit = await call('/api/v1/business/facts', {
-        bearer: bearerOf(SUBMITTER),
-        body: { kind: fact.kind, equipmentId: deviceId, effectiveFrom: windowFrom, effectiveTo: windowTo, payload: fact.build(windowFrom, windowTo), reason: `Demo 演示事实（${fact.kind}）`, source: 'MANUAL' },
-      })
-      if (submit.status !== 201) {
-        lines.push(`事实提交失败 ${deviceId}/${fact.kind}：status=${submit.status} ${submit.text.slice(0, 200)}`)
-        continue
-      }
-      const data = submit.json.data as { factId?: string; source?: string; sourceRef?: string } | undefined
-      const factId = String(data?.factId ?? '')
-      const confirm = await call(`/api/v1/business/facts/${encodeURIComponent(factId)}/confirm`, {
-        bearer: bearerOf(CONFIRMER), body: { chainFactId: factId, reason: `Demo 独立确认（${fact.kind}）` },
-      })
-      if (confirm.status !== 200) {
-        lines.push(`事实确认失败 ${deviceId}/${fact.kind}：status=${confirm.status} ${confirm.text.slice(0, 200)}`)
-        continue
-      }
-      submitted.push({ kind: fact.kind, factId, source: String(data?.source ?? ''), sourceRef: String(data?.sourceRef ?? '') })
-    }
-    lines.push(`事实提交+独立确认 ${deviceId}：${submitted.length}/${factsTemplate.length}`)
+        const durations = candidates
+      .map((candidate) => Number(candidate.endAtMs ?? 0) - Number(candidate.startAtMs ?? 0))
+      .filter((duration) => duration > 0)
+      .sort((a, b) => a - b)
+    const measuredCycleMs = durations.length > 0 ? Math.round(durations[Math.floor(durations.length / 2)]) : DEMO_IDEAL_CYCLE_MS
+    /* ⑤ 事实提交 + 独立确认（标准节拍 = 实测周期中位数，与模拟节奏一致） */
+    const submitted = await ensureFacts({ call, bearerOf, deviceId, windowFrom, windowTo, record, idealCycleMs: measuredCycleMs })
 
-    // ④ 标准节拍批准策略（bindings 必须是已确认事实的真实 source/sourceRef）
-    let ideal = submitted.find((fact) => fact.kind === 'ideal.cycle')
-    if (ideal) {
-      const listed = await call(`/api/v1/business/equipment/${encodeURIComponent(deviceId)}/facts?from=${windowFrom}&to=${windowTo}&at=${Date.now()}`, { bearer: bearerOf(SUBMITTER) })
-      const factsListed = ((listed.json.data as { facts?: Array<{ kind: string; status: string; source: string; sourceRef: string }> })?.facts ?? [])
-      const confirmedIdeal = factsListed.filter((fact) => fact.kind === 'ideal.cycle' && fact.status === 'CONFIRMED').at(-1)
-      if (confirmedIdeal) ideal = { ...ideal, source: String(confirmedIdeal.source), sourceRef: String(confirmedIdeal.sourceRef) }
-      const policy = await call('/api/v1/business/policies/publish', {
-        bearer: bearerOf(APPROVER_A),
+    /* ⑥ 标准节拍批准策略（内容核对后复用） */
+    await ensurePolicy({ call, bearerOf, deviceId, dbPath, submitted, record })
+
+    /* ⑦ 周期确认（已有确认记录则复用） */
+    const claimed = await call(`/api/v1/business/equipment/${encodeURIComponent(deviceId)}/cycle-candidates?from=${shiftFrom}&to=${windowTo}&at=${Date.now()}`, { bearer: bearerOf(SUBMITTER) })
+    const claimedRefs = ((claimed.json.data as { candidates?: Candidate[] })?.candidates ?? [])
+    if (claimedRefs.length === 0) {
+      record(`device.${deviceId}.cycle`, 'UNSUPPORTED', '窗口内无可确认候选（已计入产量或派生缺失）')
+    } else {
+      const confirm = await call('/api/v1/business/cycle-confirmations', {
+        bearer: bearerOf(CONFIRMER),
         body: {
-          kind: 'approval_policy', policyId: `demo-approval-ideal-${deviceId}`, version: 'v1',
-          bindings: [{ source: ideal.source, sourceRef: ideal.sourceRef, approvalRef: 'DEMO-APPROVAL-IDEAL' }],
-          scopeEquipmentIds: [deviceId],
+          equipmentId: deviceId, window: { from: windowFrom, to: windowTo },
+          candidateRefs: claimedRefs
+            .filter((candidate) => candidate.lifecycleStatus === 'complete' && candidate.evaluationStatus === 'ok' && (candidate.countCandidate ?? 0) > 0)
+            .slice(0, 200)
+            .map((candidate) => ({ derivedKey: candidate.derivedKey, revision: candidate.revision })),
+          mappingRef: { mappingId, version: 'v1', countSlotId: 'good-count' },
+          reason: 'Demo 正式产量确认（模拟数据）',
         },
       })
-      const policyConflict = policy.status >= 400 && policy.text.includes('POLICY_VERSION_CONFLICT')
-      lines.push(`标准节拍批准策略 ${deviceId}：status=${policy.status}${policyConflict ? '（已发布，跳过）' : policy.status >= 400 ? ` body=${policy.text.slice(0, 200)}` : ''}`)
+      if (confirm.status === 201) {
+        record(`device.${deviceId}.cycle`, 'SUCCESS', '正式产量已确认')
+      } else if (/CYCLE_CORRECTION_REQUIRED|ALREADY_CLAIMED|ALREADY_CONFIRMED/.test(confirm.text)) {
+        record(`device.${deviceId}.cycle`, 'ALREADY_APPLIED', '该候选已计入正式产量（不重复计数）')
+      } else {
+        record(`device.${deviceId}.cycle`, 'FAILED', `status=${confirm.status} ${confirm.text.slice(0, 240)}`)
+        continue
+      }
     }
 
-    // ⑤ 计数映射（幂等：内容固定）
-    const mapping = await call('/api/v1/business/count-mappings', {
-      bearer: bearerOf(APPROVER_A),
-      body: {
-        mapping: {
-          mappingId: `map-${deviceId}-1cycle`, version: 'v1', quantityPerCandidate: 1, unit: 'pcs',
-          countSlotId: 'good-count', status: 'APPROVED', approvedBy: APPROVER_A,
-          approvedAt: Math.floor(Date.now() / 3_600_000) * 3_600_000,
-          approvalRef: 'DEMO-APPROVAL-MAPPING', equipmentIds: [deviceId],
-        },
-        reason: 'Demo 计数映射（模拟数据）',
-      },
-    })
-    const mappingConflict = mapping.status >= 400 && mapping.text.includes('COUNT_MAPPING_PUBLISH_CONFLICT')
-    lines.push(`计数映射 ${deviceId}：status=${mapping.status}${mappingConflict ? '（已发布，跳过）' : mapping.status >= 400 ? ` body=${mapping.text.slice(0, 200)}` : ''}`)
-
-    // ⑥ 周期确认（正式产量）
-    const confirm = await call('/api/v1/business/cycle-confirmations', {
+    /* ⑧ 正式 OEE 评价（同窗口同依据复用，不产生无意义 revision） */
+    const evaluate = await call('/api/v1/business/oee-evaluations', {
       bearer: bearerOf(CONFIRMER),
       body: {
-        equipmentId: deviceId,
-        window: { from: windowFrom, to: windowTo },
-        candidateRefs: candidates.slice(0, 5).map((candidate) => ({ derivedKey: candidate.derivedKey, revision: candidate.revision })),
-        mappingRef: { mappingId: `map-${deviceId}-1cycle`, version: 'v1', countSlotId: 'good-count' },
-        reason: 'Demo 正式产量确认（模拟数据）',
-      },
-    })
-    const alreadyCounted = confirm.status === 409 && /CYCLE_CORRECTION_REQUIRED|ALREADY_CLAIMED|ALREADY_CONFIRMED/.test(confirm.text)
-    lines.push(`周期确认 ${deviceId}：status=${confirm.status}${alreadyCounted ? '（已计入正式产量，跳过重复计数）' : confirm.status === 201 ? '' : ` body=${confirm.text.slice(0, 200)}`}`)
-    if (confirm.status !== 201 && !alreadyCounted) continue
-
-    // ⑦ 正式 OEE 评价（持久化）
-    const evaluated = await call('/api/v1/business/oee-evaluations', {
-      bearer: bearerOf(CONFIRMER),
-      body: {
-        equipmentId: deviceId,
-        window: { from: windowFrom, to: windowTo },
-        evaluationAt: Date.now(),
-        persist: true,
+        equipmentId: deviceId, window: { from: windowFrom, to: windowTo }, evaluationAt: Date.now(), persist: true,
         policyRefs: { approval: { policyId: `demo-approval-ideal-${deviceId}`, version: 'v1' } },
       },
     })
-    lines.push(`正式 OEE 评价 ${deviceId}：status=${evaluated.status}${evaluated.status >= 400 ? ` body=${evaluated.text.slice(0, 240)}` : ''}`)
+    if ([200, 201].includes(evaluate.status)) {
+      const data = evaluate.json.data as { status?: string; metrics?: Record<string, { value: number | null }> | Array<{ metricKey: string; value: number | null }> }
+      const metrics = Array.isArray(data.metrics)
+        ? data.metrics
+        : Object.entries(data.metrics ?? {}).map(([metricKey, entry]) => ({ metricKey, value: entry?.value ?? null }))
+      const summary = metrics.map((metric) => `${metric.metricKey}=${metric.value === null ? '—' : (metric.value * 100).toFixed(1) + '%'}`).join(' ')
+      record(`device.${deviceId}.oee`, String(data.status ?? 'SUCCESS') === 'INSUFFICIENT_DATA' ? 'UNSUPPORTED' : 'SUCCESS', summary)
+    } else {
+      record(`device.${deviceId}.oee`, 'FAILED', `status=${evaluate.status} ${evaluate.text.slice(0, 260)}`)
+    }
   }
 
-  for (const line of lines) log(`[demo-seed] ${line}`)
-  return { ok: true, lines }
+  for (const deviceId of ['welder01']) {
+    record(`device.${deviceId}`, 'UNSUPPORTED', '对焊机无周期工艺契约，不套用压力机规则；仅展示焊弧时长，OEE 显示数据不足')
+  }
+
+  // 清理：种子令牌文件不长期留存（同一进程内已用完）
+  try { if (existsSync(tokenFile)) unlinkSync(tokenFile) } catch { /* 忽略 */ }
+
+  const failed = steps.filter((step) => step.state === 'FAILED')
+  return { ok: failed.length === 0, steps }
 }
 
-// CLI：由 demoStack 以子进程方式调用（tsx）
+async function readMappingRow(dbPath: string, mappingId: string, version: string): Promise<{
+  quantity_per_candidate: number; count_slot_id: string; status: string; unit: string
+} | null> {
+  const db = await openDatabase(dbPath, { migrate: false })
+  try {
+    return (await db.get('SELECT quantity_per_candidate, count_slot_id, status, unit FROM business_count_mapping WHERE mapping_id = ? AND version = ?', [mappingId, version])) ?? null
+  } finally {
+    await db.close()
+  }
+}
+
+/** 该设备是否已有正式评价（同 revision 组） */
+async function readLatestEvaluation(dbPath: string, equipmentId: string): Promise<{ readiness: string; from: number; to: number } | null> {
+  const db = await openDatabase(dbPath, { migrate: false })
+  try {
+    const row = await db.get<{ readiness: string; window_from_ms: number; window_to_ms: number }>(
+      `SELECT readiness, window_from_ms, window_to_ms FROM metric_evaluation
+        WHERE equipment_id = ? AND metric_key = 'oee' ORDER BY evaluation_at_ms DESC LIMIT 1`,
+      [equipmentId],
+    )
+    return row ? { readiness: String(row.readiness), from: Number(row.window_from_ms), to: Number(row.window_to_ms) } : null
+  } finally {
+    await db.close()
+  }
+}
+
+async function readPolicyRow(dbPath: string, policyId: string, version: string): Promise<{ bindings_json: string; status: string } | null> {
+  const db = await openDatabase(dbPath, { migrate: false })
+  try {
+    return (await db.get('SELECT bindings_json, status FROM business_approval_policy WHERE policy_id = ? AND version = ?', [policyId, version])) ?? null
+  } finally {
+    await db.close()
+  }
+}
+
+/** 事实：按设备 + 业务身份 + 窗口检查存量（已确认则复用；草稿则补确认；缺失才提交） */
+async function ensureFacts(input: {
+  /** 事实列表查询：用于取得真实的 source/sourceRef（提交/确认响应不带这两个字段） */
+  call: (path: string, init?: { method?: string; bearer?: string; body?: unknown }) => Promise<CallResult>
+  bearerOf: (subject: string) => string
+  deviceId: string
+  windowFrom: number
+  windowTo: number
+  idealCycleMs: number
+  record: (id: string, state: SeedState, detail: string) => void
+}): Promise<Array<{ kind: string; source: string; sourceRef: string }>> {
+  const { call, bearerOf, deviceId, windowFrom, windowTo, record, idealCycleMs } = input
+  const templates: Array<{ kind: string; build: () => Record<string, unknown> }> = [
+    { kind: 'shift.occurrence', build: () => ({ templateId: 'shift-morning', startAt: windowFrom, endAt: windowTo, breaks: [] }) },
+    { kind: 'ideal.cycle', build: () => ({ idealCycleMs, unit: 'ms', approvedBy: APPROVER_A, approvedAt: windowFrom, approvalRef: 'DEMO-APPROVAL-IDEAL' }) },
+    { kind: 'production.context', build: () => ({ workOrderId: `WO-DEMO-${deviceId}`, productId: deviceId, plannedQuantity: DEMO_PLANNED_QUANTITY }) },
+    { kind: 'quality.count', build: () => ({ ...DEMO_QUALITY }) },
+    { kind: 'operating.state', build: () => ({ state: 'RUNNING', evidence: 'demo-manual-confirmed' }) },
+  ]
+  const listed = await call(`/api/v1/business/equipment/${encodeURIComponent(deviceId)}/facts?from=${windowFrom}&to=${windowTo}&at=${Date.now()}`, { bearer: bearerOf(SUBMITTER) })
+  const existing = ((listed.json.data as { facts?: Array<{ kind: string; status: string; source: string; sourceRef: string; factId: string; effectiveFrom: number; effectiveTo: number | null }> })?.facts ?? [])
+    .filter((fact) => Number(fact.effectiveFrom) === windowFrom && (fact.effectiveTo === null || Number(fact.effectiveTo) === windowTo))
+  const out: Array<{ kind: string; source: string; sourceRef: string; factId: string }> = []
+  let reused = 0
+  let submittedCount = 0
+  for (const template of templates) {
+    const found = existing.filter((fact) => fact.kind === template.kind && fact.status === 'CONFIRMED').at(-1)
+    if (found) {
+      reused += 1
+      out.push({ kind: template.kind, source: String(found.source), sourceRef: String(found.sourceRef), factId: String(found.factId) })
+      continue
+    }
+    const draft = existing.filter((fact) => fact.kind === template.kind && fact.status === 'DRAFT').at(-1)
+    let factId = draft ? String(draft.factId) : ''
+    if (!factId) {
+      const submit = await call('/api/v1/business/facts', {
+        bearer: bearerOf(SUBMITTER),
+        body: { kind: template.kind, equipmentId: deviceId, effectiveFrom: windowFrom, effectiveTo: windowTo, payload: template.build(), reason: `Demo 演示事实（${template.kind}）`, source: 'MANUAL' },
+      })
+      if (submit.status !== 201) {
+        record(`device.${deviceId}.fact.${template.kind}`, 'FAILED', `status=${submit.status} ${submit.text.slice(0, 200)}`)
+        continue
+      }
+      factId = String((submit.json.data as { factId?: string })?.factId ?? '')
+      submittedCount += 1
+    }
+    const confirm = await call(`/api/v1/business/facts/${encodeURIComponent(factId)}/confirm`, {
+      bearer: bearerOf(CONFIRMER), body: { chainFactId: factId, reason: `Demo 独立确认（${template.kind}）` },
+    })
+    if (confirm.status !== 200) {
+      record(`device.${deviceId}.fact.${template.kind}`, 'FAILED', `确认失败 status=${confirm.status} ${confirm.text.slice(0, 200)}`)
+      continue
+    }
+    // 确认后重新查询，取服务端登记的 source/sourceRef（不自行拼接）
+    const after = await call(`/api/v1/business/equipment/${encodeURIComponent(deviceId)}/facts?from=${windowFrom}&to=${windowTo}&at=${Date.now()}`, { bearer: bearerOf(SUBMITTER) })
+    const afterList = ((after.json.data as { facts?: Array<{ kind: string; status: string; source: string; sourceRef: string; factId: string }> })?.facts ?? [])
+    const confirmed = afterList.filter((fact) => fact.kind === template.kind && fact.status === 'CONFIRMED').at(-1)
+    out.push({
+      kind: template.kind,
+      source: String(confirmed?.source ?? ''),
+      sourceRef: String(confirmed?.sourceRef ?? ''),
+      factId: String(confirmed?.factId ?? factId),
+    })
+  }
+  record(`device.${deviceId}.facts`, out.length === templates.length ? (reused === templates.length ? 'ALREADY_APPLIED' : 'SUCCESS') : 'FAILED',
+    `已确认 ${out.length}/${templates.length}（复用 ${reused}，新提交 ${submittedCount}；标准节拍 ${idealCycleMs}ms = 实测周期中位数）`)
+  return out
+}
+
+/** 标准节拍批准策略：内容核对一致则复用；不同则 FAILED（不把 409 当成功） */
+async function ensurePolicy(input: {
+  call: (path: string, init?: { method?: string; bearer?: string; body?: unknown }) => Promise<CallResult>
+  bearerOf: (subject: string) => string
+  deviceId: string
+  dbPath: string
+  submitted: Array<{ kind: string; source: string; sourceRef: string }>
+  record: (id: string, state: SeedState, detail: string) => void
+}): Promise<void> {
+  const { call, bearerOf, deviceId, submitted, record } = input
+  const ideal = submitted.find((fact) => fact.kind === 'ideal.cycle')
+  if (!ideal) {
+    record(`device.${deviceId}.policy`, 'FAILED', '缺少已确认 ideal.cycle 事实，无法发布标准节拍批准策略')
+    return
+  }
+  const body = {
+    kind: 'approval_policy', policyId: `demo-approval-ideal-${deviceId}`, version: 'v1',
+    bindings: [{ source: ideal.source, sourceRef: ideal.sourceRef, approvalRef: 'DEMO-APPROVAL-IDEAL' }],
+    scopeEquipmentIds: [deviceId],
+  }
+  const row = await readPolicyRow(input.dbPath, String(body.policyId), 'v1')
+  if (row) {
+    const bindings = JSON.parse(row.bindings_json) as Array<{ source?: string; sourceRef?: string; approvalRef?: string }>
+    const same = bindings.some((binding) => String(binding.source) === ideal.source && String(binding.sourceRef) === ideal.sourceRef
+      && String(binding.approvalRef) === 'DEMO-APPROVAL-IDEAL')
+    record(`device.${deviceId}.policy`, same ? 'ALREADY_APPLIED' : 'FAILED', same ? '批准策略内容一致，复用' : '批准策略已存在但 bindings 不同（需人工处理）')
+    return
+  }
+  const publish = await call('/api/v1/business/policies/publish', { bearer: bearerOf(APPROVER_A), body })
+  if ([200, 201].includes(publish.status)) record(`device.${deviceId}.policy`, 'SUCCESS', '标准节拍批准策略已发布')
+  else record(`device.${deviceId}.policy`, 'FAILED', `status=${publish.status} ${publish.text.slice(0, 220)}`)
+}
+
 const isDirectRun = process.argv[1]?.includes('demoBusinessSeed')
 if (isDirectRun) {
   const root = process.cwd()
   const phase = (process.env.DEMO_SEED_PHASE === 'business' ? 'business' : 'bootstrap') as SeedPhase
   const apiPort = Number(process.env.DEMO_API_PORT ?? 8190)
-  const devices = (process.env.DEMO_SEED_DEVICES ?? 'press01,press02,press03').split(',').map((id) => id.trim()).filter((id) => id.length > 0)
-  seedDemoBusiness({ root, apiPort, phase, devices })
+  const devices = (process.env.DEMO_SEED_DEVICES ?? PRESS_DEVICES.join(','))
+    .split(',').map((id) => id.trim()).filter((id) => id.length > 0)
+  seedDemoBusiness({ root, apiPort, phase, devices, ingestToken: process.env.DEMO_INGEST_TOKEN, log: (line) => console.log(line) })
     .then((result) => {
-      for (const line of result.lines) console.log(`[demo-seed] ${line}`)
+      const failed = result.steps.filter((step) => step.state === 'FAILED')
+      console.log(`[demo-seed] 汇总：SUCCESS=${result.steps.filter((s) => s.state === 'SUCCESS').length} ALREADY_APPLIED=${result.steps.filter((s) => s.state === 'ALREADY_APPLIED').length} UNSUPPORTED=${result.steps.filter((s) => s.state === 'UNSUPPORTED').length} FAILED=${failed.length}`)
       process.exit(result.ok ? 0 : 1)
     })
     .catch((error: unknown) => {
-      console.error(`[demo-seed] 失败：${error instanceof Error ? error.stack : String(error)}`)
+      console.error(`[demo-seed] FAILED | fatal | ${error instanceof Error ? error.stack : String(error)}`)
       process.exit(1)
     })
 }

@@ -440,3 +440,26 @@
 4. Copilot 服务端模型调用路径未实现（仅模板/边界文档，真实模型 NOT VERIFIED）。
 5. 五套 Chromium 回归（`w2login/w2nav/w2biz/w2oee/w3`）与 PostgreSQL 隔离回归**本轮仍未执行**。
 6. 产品功能矩阵/用户手册/依赖许可证清单/软著材料未更新。
+
+### P012 收官 · Demo 业务闭环（三机 + 幂等 + 四态）
+
+**已实测（`npm run demo -- --fresh`）**
+- 三台压力机独立 Profile/RoleBindings/SignalCapabilities → 逐台工艺快照（press01/02/03 各 1 条，库内核对）
+- 每台 20 个可信完成候选 → 事实 5/5 提交+独立确认 → 标准节拍批准策略 → 周期确认 201 → 正式 OEE 持久化
+- 结果：A=100.0%、P=20.2–20.3%、Q=95.8%、OEE=19.4%（READY，正式公式计算，无硬编码）
+- welder01：无周期工艺契约 → `UNSUPPORTED`，看板显示"数据不足 + 原因"
+- 重启（不带 `--fresh`）：production.count=3 / evalKeys=12 / claims=60 **均无增长**；
+  每台 `ALREADY_APPLIED`（复用历史评价，不新增修订）；活跃凭据恒为 4（每主体 1 个）
+- `--fresh` 重建：从空库完整重建成功（FAILED=0）
+- 四态分类：SUCCESS / ALREADY_APPLIED / UNSUPPORTED / FAILED；FAILED 以非零退出码终止演示启动
+- `verify:product.demo` 25/25；lint / tsc -b / build 通过
+- 截图：`docs/screenshots/demo-oee-board.png`、`docs/screenshots/demo-device-detail.png`
+- 说明文档：`docs/product/demo-guide.md`（含模拟节拍/数量/业务假设与追溯链）
+
+**仍未完成（如实）**
+1. Chrome 端到端回归五套（w2login/w2nav/w2biz/w2oee/w3）本轮未执行（UI 已改动，选择器风险已知）
+2. PostgreSQL 隔离回归本轮未执行
+3. 生产业务结构化表单（设备选择器、日期时间控件）未做
+4. 配置治理可视化编辑器未做
+5. Copilot 服务端模型接入未做（真实模型 NOT VERIFIED）
+6. 功能矩阵/用户手册/依赖许可证/软著材料未更新

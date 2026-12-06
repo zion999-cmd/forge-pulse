@@ -36,6 +36,16 @@ interface DeviceCell {
   evalAt: number
 }
 
+/** 窗口格式化：到毫秒（避免两秒窗口显示成相同起止时间） */
+function formatWindow(window: { fromMs: number; toMs: number }): string {
+  const fmt = (ms: number): string => {
+    const date = new Date(ms)
+    const pad = (value: number, size = 2): string => String(value).padStart(size, '0')
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`
+  }
+  return `${fmt(window.fromMs)} → ${fmt(window.toMs)}`
+}
+
 const pct = (value: number | null): string => (value === null ? '—' : `${(value * 100).toFixed(1)}%`)
 
 function readMetric(evaluation: OeeEvaluationDto | null, key: string): { value: number | null; readiness: string; reasons: string[] } {
@@ -64,7 +74,8 @@ const REASON_TEXT: Record<string, string> = {
 export function OeeBoardPage() {
   const [token] = useBusinessToken()
   const cookieMode = useBusinessCookieMode()
-  const [windowMs, setWindowMs] = useState(8 * 3_600_000)
+  /* 数据口径固定为"最近一次正式评价"：保留 2 小时作为趋势检索半径，不做无效筛选 */
+  const [windowMs] = useState(2 * 3_600_000)
   const [cells, setCells] = useState<DeviceCell[]>([])
   const [loading, setLoading] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
@@ -101,8 +112,17 @@ export function OeeBoardPage() {
       }
       let evaluation = latest.data
       let oee = readMetric(evaluation, 'oee')
-      const evalWindow = (latest.data?.window ?? null) as { fromMs?: number; toMs?: number } | null
-      const evalAt = Number((latest.data as { evaluationAt?: number } | null)?.evaluationAt ?? 0)
+      // 服务端 DTO 实际字段为 {from,to}（历史类型写作 fromMs/toMs），两者都兼容
+      const rawWindow = (latest.data?.window ?? null) as { fromMs?: number; toMs?: number; from?: number; to?: number } | null
+      const evalWindow = rawWindow === null
+        ? null
+        : { fromMs: Number(rawWindow.fromMs ?? rawWindow.from ?? 0), toMs: Number(rawWindow.toMs ?? rawWindow.to ?? 0) }
+      // evaluationAt 在服务端返回的 metrics[] 条目里（不冒充检索时刻）
+      const metricsRaw = (latest.data?.metrics ?? null) as unknown
+      const firstMetric = Array.isArray(metricsRaw)
+        ? (metricsRaw[0] as { evaluationAt?: number } | undefined)
+        : (Object.values(metricsRaw ?? {})[0] as { evaluationAt?: number } | undefined)
+      const evalAt = Number((latest.data as { evaluationAt?: number } | null)?.evaluationAt ?? firstMetric?.evaluationAt ?? 0)
       const history = evalWindow
         ? await getOeeHistory(device.id, { fromMs: Number(evalWindow.fromMs ?? 0), toMs: Number(evalWindow.toMs ?? 0), at }, token)
         : { ok: false as const, status: 404, data: null, error: undefined }
@@ -127,7 +147,7 @@ export function OeeBoardPage() {
               ? oee.reasons.map((code) => REASON_TEXT[code] ?? code).join('、')
               : '该窗口暂无已持久化的正式评价（需要在生产业务中完成录入与独立确认后重新评价）',
         history: trend,
-        evalWindow: evalWindow ? { fromMs: Number(evalWindow.fromMs ?? 0), toMs: Number(evalWindow.toMs ?? 0) } : null,
+        evalWindow,
         evalAt,
       })
     }
@@ -152,18 +172,7 @@ export function OeeBoardPage() {
         title="OEE 看板"
         right={
           <div className="flex items-center gap-1.5">
-            {[2, 8, 24].map((hours) => (
-              <button
-                key={hours}
-                data-testid={`oee-board-window-${hours}`}
-                className={`rounded-md border px-2 py-1 text-[11.5px] ${
-                  windowMs === hours * 3_600_000 ? 'border-accent/60 bg-accent/15 text-white' : 'border-edge text-slate-300 hover:bg-white/5'
-                }`}
-                onClick={() => setWindowMs(hours * 3_600_000)}
-              >
-                最近 {hours} 小时
-              </button>
-            ))}
+            <span className="rounded-md border border-edge px-2 py-1 text-[11px] text-muted">最近一次正式评价</span>
             <button
               data-testid="oee-board-refresh"
               className="rounded-md border border-edge px-2 py-1 text-[11.5px] text-slate-300 hover:bg-white/5"
@@ -175,8 +184,8 @@ export function OeeBoardPage() {
         }
       >
         <div className="mb-2 text-[11.5px] text-muted">
-          指标由服务端正式 OEE 评价产出；未就绪时只显示原因，不显示估算比例。
-          {loading ? ' 正在查询…' : ''}
+          指标由服务端正式 OEE 评价产出（展示每台设备最近一次已持久化的评价，含其真实评价窗口与时长）；
+          未就绪时只显示原因，不显示估算比例。{loading ? ' 正在查询…' : ''}
         </div>
         {message !== null && (
           <div className="mb-2 rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-amber-200/90" data-testid="oee-board-message">
@@ -214,8 +223,13 @@ export function OeeBoardPage() {
               <div className="mt-1.5 text-[10px] text-muted" data-testid={`oee-board-window-${cell.deviceId}`}>
                 {cell.evalWindow === null
                   ? '评价窗口：暂无'
-                  : `评价窗口 ${new Date(cell.evalWindow.fromMs).toLocaleTimeString('zh-CN', { hour12: false })}–${new Date(cell.evalWindow.toMs).toLocaleTimeString('zh-CN', { hour12: false })} · 评价时间 ${new Date(cell.evalAt).toLocaleTimeString('zh-CN', { hour12: false })}`}
+                  : `评价窗口 ${formatWindow(cell.evalWindow)}（时长 ${((cell.evalWindow.toMs - cell.evalWindow.fromMs) / 1000).toFixed(2)}s）· 评价时间 ${new Date(cell.evalAt).toLocaleString('zh-CN', { hour12: false })}`}
               </div>
+              {typeof cell.values.oee === 'number' && cell.values.oee > 1 && (
+                <div className="mt-1.5 rounded border border-amber-400/30 bg-amber-400/10 px-1.5 py-1 text-[10.5px] text-amber-200" data-testid={`oee-board-over100-${cell.deviceId}`}>
+                  OEE 超过 100%：说明标准节拍或计划时间与实际不符，需核对节拍与班次事实（数值未截断，按原样显示）
+                </div>
+              )}
               {cell.reason !== null && (
                 <div className="mt-2 rounded border border-amber-400/20 bg-amber-400/5 px-1.5 py-1 text-[10.5px] leading-relaxed text-amber-200/90">
                   {cell.reason}
