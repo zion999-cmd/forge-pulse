@@ -11,7 +11,7 @@
 ```bash
 npm ci
 npm run demo          # 模拟从站 → Collector → API → Dashboard（一条命令）
-# 就绪后打开：http://127.0.0.1:5173
+# 就绪后打开：http://127.0.0.1:5273（演示栈默认端口：API 8190 / UI 5273）
 ```
 
 `npm run demo` 会启动并串联四个组件（**仅编排既有程序，无 Mock 回退**）：
@@ -19,9 +19,9 @@ npm run demo          # 模拟从站 → Collector → API → Dashboard（一�
 | 组件 | 说明 | 默认地址 |
 | --- | --- | --- |
 | `sim` | 软件 Modbus TCP 从站（4 台默认设备） | `127.0.0.1:15021-15024` |
-| `api` | 正式后端（事件账本 + 派生 + 业务 API） | `http://127.0.0.1:8090/api/v1/health` |
+| `api` | 正式后端（事件账本 + 派生 + 业务 API） | `http://127.0.0.1:8190/api/v1/health` |
 | `collector` | 正式采集端（真实 Modbus TCP 轮询 → HTTP ingest，含周期心跳） | — |
-| `ui` | Dashboard（Vite，`VITE_DATA_SOURCE=live`） | `http://127.0.0.1:5173` |
+| `ui` | Dashboard（Vite，`VITE_DATA_SOURCE=live`） | `http://127.0.0.1:5273` |
 
 - 启动失败会打印**具体组件 + 错误**并以非零码退出，**不会**自动退回浏览器 Mock；
 - `Ctrl+C` 结束时会按进程组清理全部子进程并释放端口；

@@ -35,6 +35,8 @@ export interface DemoStackOptions {
   /** 是否启动 Dashboard（headless 验证时为 false） */
   withUi?: boolean
   apiPort?: number
+  /** Dashboard 端口（默认 5273；避开开发者本机常用的 5173） */
+  uiPort?: number
   ingestToken?: string
   /** 模拟从站读取的配置（默认 server/config/simulator.example.json） */
   simConfig?: string
@@ -48,6 +50,8 @@ export interface DemoStackOptions {
 
 export interface DemoStack {
   apiBaseUrl: string
+  /** Dashboard 地址（未启动 UI 时该地址不可用，仅用于日志/提示） */
+  uiBaseUrl: string
   components: { component: DemoComponent; pid: number | null }[]
   logs: () => readonly { component: DemoComponent; line: string }[]
   stop: () => Promise<void>
@@ -99,7 +103,8 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
  */
 export async function startDemoStack(options: DemoStackOptions): Promise<DemoStack> {
   const root = options.root
-  const apiPort = options.apiPort ?? 8090
+  const apiPort = options.apiPort ?? Number(process.env.DEMO_API_PORT ?? 8190)
+  const uiPort = options.uiPort ?? Number(process.env.DEMO_UI_PORT ?? 5273)
   const ingestToken = options.ingestToken ?? 'demo-ingest-token'
   const readyTimeoutMs = options.readyTimeoutMs ?? 15_000
   const logs: { component: DemoComponent; line: string }[] = []
@@ -227,7 +232,7 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
     if (options.withUi !== false) {
       // R03：显式绑定 127.0.0.1——默认 `--host` 只监听 localhost(::1)，会让 127.0.0.1 探活失败、
       // 用户明明看到 Vite 已 ready 却被告知"Dashboard 未监听"。
-      const vite = spawn('npm', ['run', 'dev', '--', '--host', '127.0.0.1', '--port', '5173', '--strictPort'], {
+      const vite = spawn('npm', ['run', 'dev', '--', '--host', '127.0.0.1', '--port', String(uiPort), '--strictPort'], {
         cwd: root,
         env: { ...process.env, VITE_DATA_SOURCE: 'live', VITE_API_BASE: `http://127.0.0.1:${apiPort}` },
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -237,9 +242,9 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
       vite.stdout?.on('data', (chunk: Buffer) => push('ui', String(chunk)))
       vite.stderr?.on('data', (chunk: Buffer) => push('ui', String(chunk)))
       // 就绪判据用真实 HTTP（不是固定 sleep，也不只看"端口可连"）
-      const uiStatus = await waitHttp('http://127.0.0.1:5173/', readyTimeoutMs)
+      const uiStatus = await waitHttp(`http://127.0.0.1:${uiPort}/`, readyTimeoutMs)
       if (uiStatus === null) {
-        throw new DemoStartupError('ui', `Dashboard 未在 ${readyTimeoutMs}ms 内就绪（http://127.0.0.1:5173/）；最后输出：${tail('ui')}`)
+        throw new DemoStartupError('ui', `Dashboard 未在 ${readyTimeoutMs}ms 内就绪（http://127.0.0.1:${uiPort}/）；最后输出：${tail('ui')}`)
       }
     }
 
@@ -250,10 +255,15 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
     while (Date.now() - startedAt <= readyTimeoutMs) {
       flowing = []
       for (const equipmentId of deviceIds) {
-        const response = await fetch(`http://127.0.0.1:${apiPort}/api/v1/events?equipmentId=${encodeURIComponent(equipmentId)}&limit=1`)
-        if (!response.ok) continue
-        const body = (await response.json()) as { data?: unknown[] }
-        if ((body.data ?? []).length > 0) flowing.push(equipmentId)
+        // 启动早期 API 可能瞬时不可达（监听瞬间/重启）：视为"尚未流动"，继续轮询而不是直接失败
+        try {
+          const response = await fetch(`http://127.0.0.1:${apiPort}/api/v1/events?equipmentId=${encodeURIComponent(equipmentId)}&limit=1`)
+          if (!response.ok) continue
+          const body = (await response.json()) as { data?: unknown[] }
+          if ((body.data ?? []).length > 0) flowing.push(equipmentId)
+        } catch {
+          continue
+        }
       }
       if (deviceIds.length > 0 && flowing.length === deviceIds.length) break
       await sleep(250)
@@ -269,6 +279,7 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
 
     return {
       apiBaseUrl: `http://127.0.0.1:${apiPort}`,
+      uiBaseUrl: `http://127.0.0.1:${uiPort}`,
       components: children.map((entry) => ({ component: entry.component, pid: entry.child.pid ?? null })),
       logs: () => logs,
       stop: stopAll,

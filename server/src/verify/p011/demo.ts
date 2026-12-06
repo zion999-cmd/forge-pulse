@@ -21,8 +21,9 @@ import { join, resolve } from 'node:path'
 const ROOT = resolve(import.meta.dirname, '../../../..')
 const REPORT = resolve(ROOT, 'docs/p011-demo-verification.md')
 const SHOTS = resolve(ROOT, 'docs/screenshots')
-const API_PORT = 8090
-const UI_PORT = 5173
+// 演示栈端口：避开开发者常用端口（可经环境变量覆盖）
+const API_PORT = Number(process.env.DEMO_API_PORT ?? 8190)
+const UI_PORT = Number(process.env.DEMO_UI_PORT ?? 5273)
 const SIM_PORTS = [15021, 15022, 15023, 15024]
 const apiBase = `http://127.0.0.1:${API_PORT}`
 
@@ -117,7 +118,7 @@ function startNpmDemo(args: string[]): DemoRun {
     cwd: ROOT,
     detached: true,
     stdio: ['ignore', 'pipe', 'pipe'],
-    env: { ...process.env, FORGEPULSE_VERIFY_NO_DOC: '1' },
+    env: { ...process.env, FORGEPULSE_VERIFY_NO_DOC: '1', DEMO_API_PORT: String(API_PORT), DEMO_UI_PORT: String(UI_PORT) },
   })
   let buffer = ''
   child.on('error', (err) => (buffer += `\n[spawn error] ${String(err)}\n`))

@@ -13,7 +13,9 @@ import { resolve } from 'node:path'
 const args = process.argv.slice(2)
 const headless = args.includes('--headless')
 const apiPortArg = args.indexOf('--api-port')
-const apiPort = apiPortArg >= 0 ? Number(args[apiPortArg + 1]) : Number(process.env.PORT ?? 8090)
+// 端口默认避开开发者常用的 8090/5173：演示栈使用 8190/5273，可用 --api-port / DEMO_API_PORT、DEMO_UI_PORT 覆盖
+const apiPort = apiPortArg >= 0 ? Number(args[apiPortArg + 1]) : Number(process.env.DEMO_API_PORT ?? 8190)
+const uiPort = Number(process.env.DEMO_UI_PORT ?? 5273)
 
 /**
  * 入口守卫（P011 / R03）
@@ -45,6 +47,7 @@ try {
     root,
     withUi: !headless,
     apiPort,
+    uiPort,
     ingestToken: process.env.INGEST_TOKEN ?? 'demo-ingest-token',
     onLog: (component, line) => {
       if (process.env.DEMO_VERBOSE === '1') console.log(`[${component}] ${line}`)
@@ -52,7 +55,7 @@ try {
   })
   console.log(`[demo] 链路已就绪（components=${stack.components.map((c) => c.component).join('→')}）`)
   console.log(`[demo] API: ${stack.apiBaseUrl}/api/v1/health`)
-  if (!headless) console.log('[demo] Dashboard: http://127.0.0.1:5173 （数据源标记：模拟数据 / 未现场验证）')
+  if (!headless) console.log(`[demo] Dashboard: http://127.0.0.1:${uiPort} （数据源标记：模拟数据 / 未现场验证）`)
   const shutdown = async () => {
     await stack?.stop()
     process.exit(0)
