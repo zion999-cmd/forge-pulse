@@ -17,21 +17,67 @@ import type { SessionService } from './session'
 
 export const DEMO_SUBJECT = 'acct:demo-viewer'
 
+export type DemoDenyCode =
+  | 'DEMO_AUTO_SESSION_DISABLED'
+  | 'DEMO_NOT_ISOLATED'
+  | 'DEMO_PRODUCTION_REFUSED'
+  | 'DEMO_NON_LOOPBACK'
+  | 'DEMO_COOKIE_AUTH_REQUIRED'
+  | 'DEMO_DB_NOT_ISOLATED'
+  | 'DEMO_EXTERNAL_DB_CONFIGURED'
+  | 'DEMO_LISTEN_NOT_LOOPBACK'
+
 export interface DemoSessionDecision {
   allowed: boolean
-  code?: 'DEMO_AUTO_SESSION_DISABLED' | 'DEMO_NOT_ISOLATED' | 'DEMO_PRODUCTION_REFUSED' | 'DEMO_NON_LOOPBACK' | 'DEMO_COOKIE_AUTH_REQUIRED'
+  code?: DemoDenyCode
   message?: string
+}
+
+/** 实际运行态（不是用户可任意设置的布尔标志） */
+export interface DemoRuntimeState {
+  /** 实际使用的数据库目标（SQLite 路径或 PG URL） */
+  dbTarget?: string
+  /** 实际监听地址（HOST） */
+  listenHost?: string
+}
+
+/**
+ * 判定"数据库确实隔离"：必须是本地 SQLite 文件，且路径落在演示目录内（`demo` 目录段或文件名含 `demo`）。
+ * PG URL / 外部连接串一律拒绝——演示环境不得连接正式库。
+ */
+export function isIsolatedDemoDatabase(dbTarget: string | undefined): boolean {
+  if (!dbTarget) return false
+  const value = dbTarget.trim()
+  if (value.length === 0) return false
+  if (/^(postgres|postgresql|mysql|mongodb):/i.test(value)) return false
+  if (/^\/\//.test(value)) return false
+  const normalized = value.replace(/\\/g, '/').toLowerCase()
+  if (/(^|\/)demo(\/|-|\.|$)/.test(normalized) === false && !/demo/.test(normalized)) return false
+  return normalized.endsWith('.sqlite') || normalized.endsWith('.sqlite3') || normalized.endsWith('.db')
 }
 
 export function demoSessionDecision(
   env: NodeJS.ProcessEnv = process.env,
   remoteAddress: string | undefined = undefined,
   cookieAuthEnabled = false,
+  runtime: DemoRuntimeState = {},
 ): DemoSessionDecision {
   if (env.FORGEPULSE_DEMO_AUTO_SESSION !== '1') return { allowed: false, code: 'DEMO_AUTO_SESSION_DISABLED', message: '未启用演示自动会话' }
   if (env.FORGEPULSE_DEMO_ISOLATED !== '1') return { allowed: false, code: 'DEMO_NOT_ISOLATED', message: '非隔离演示库，拒绝自动会话' }
   if (env.NODE_ENV === 'production') return { allowed: false, code: 'DEMO_PRODUCTION_REFUSED', message: '生产环境拒绝演示自动会话' }
   if (!cookieAuthEnabled) return { allowed: false, code: 'DEMO_COOKIE_AUTH_REQUIRED', message: 'Cookie 认证未启用' }
+  // 外部数据库配置存在（PG URL / DATABASE_URL）→ 无法证明隔离，拒绝
+  if ((env.DATABASE_URL ?? '').trim().length > 0 || (env.FORGEPULSE_PG_URL ?? '').trim().length > 0) {
+    return { allowed: false, code: 'DEMO_EXTERNAL_DB_CONFIGURED', message: '检测到外部数据库配置，拒绝演示自动会话' }
+  }
+  // 实际运行库必须被证明是隔离演示库（不只看布尔标志）
+  if (!isIsolatedDemoDatabase(runtime.dbTarget)) {
+    return { allowed: false, code: 'DEMO_DB_NOT_ISOLATED', message: `实际数据库不属于隔离演示库（${runtime.dbTarget ?? '未声明'}）` }
+  }
+  // 实际监听地址必须是回环（非 0.0.0.0 / LAN 地址）
+  if (runtime.listenHost !== undefined && runtime.listenHost.length > 0 && !isLoopback(runtime.listenHost) && runtime.listenHost !== 'localhost') {
+    return { allowed: false, code: 'DEMO_LISTEN_NOT_LOOPBACK', message: `监听地址非回环（${runtime.listenHost}），拒绝演示自动会话` }
+  }
   if (remoteAddress !== undefined && !isLoopback(remoteAddress)) {
     return { allowed: false, code: 'DEMO_NON_LOOPBACK', message: '非回环地址，拒绝自动会话' }
   }

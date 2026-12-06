@@ -62,7 +62,9 @@ const ingestToken = process.env.INGEST_TOKEN ?? ''
 
 const plantConfigPath = process.env.PLANT_CONFIG ?? ''
 
-const db = await openDatabase(process.env.DATABASE_URL ?? dbFile)
+// 实际数据库目标（空串不参与判定）：演示自动会话的门禁必须绑定这个值，而不是环境变量是否存在
+const dbTargetUsed = (process.env.DATABASE_URL ?? '').trim().length > 0 ? String(process.env.DATABASE_URL) : dbFile
+const db = await openDatabase(dbTargetUsed)
 const repo = new Repository(db)
 
 /**
@@ -474,7 +476,7 @@ const demoEquipmentIds = (process.env.FORGEPULSE_DEMO_EQUIPMENT_IDS ?? 'press01,
 const business = {
   db,
   identity: businessIdentity,
-  auth: { db, identity: businessIdentity, sessions: authSessions, config: authConfig, now: () => Date.now(), demoSession: { equipmentIds: demoEquipmentIds } },
+  auth: { db, identity: businessIdentity, sessions: authSessions, config: authConfig, now: () => Date.now(), demoSession: { equipmentIds: demoEquipmentIds, runtime: { dbTarget: dbTargetUsed, listenHost: process.env.HOST ?? '127.0.0.1' } } },
   operations: new BusinessOperationsViewService({ facts: businessFacts }),
   cycles: new CycleConfirmationService({
     facts: businessFacts,
@@ -538,7 +540,7 @@ const api = createApiServer({
   },
   replaySnapshotFactory: () => ({ configSnapshot: replaySnapshot, configVersionId: replayConfigVersionId }),
   business,
-  auth: { db, identity: businessIdentity, sessions: authSessions, config: authConfig, now: () => Date.now(), demoSession: { equipmentIds: demoEquipmentIds } },
+  auth: { db, identity: businessIdentity, sessions: authSessions, config: authConfig, now: () => Date.now(), demoSession: { equipmentIds: demoEquipmentIds, runtime: { dbTarget: dbTargetUsed, listenHost: process.env.HOST ?? '127.0.0.1' } } },
 })
 const actual = await api.listen()
 logApi.info('lifecycle.started', 'API 已启动', {

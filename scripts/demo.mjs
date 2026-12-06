@@ -47,7 +47,7 @@ const root = resolve(import.meta.dirname, '..')
 let stack = null
 try {
   // 演示库会随多次运行累积（事件只增不改）。库过大时 ingest 变慢，先给出提示并提供 --fresh
-  const demoDb = resolve(root, process.env.P002_DB ?? '.data/p011-demo.sqlite')
+  const demoDb = resolve(root, process.env.DEMO_DB_PATH ?? '.data/demo/factory-demo.sqlite')
   if (fresh && existsSync(demoDb)) {
     for (const path of [demoDb, `${demoDb}-wal`, `${demoDb}-shm`]) {
       try { if (existsSync(path)) rmSync(path, { force: true }) } catch { /* ignore */ }

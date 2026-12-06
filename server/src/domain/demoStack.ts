@@ -32,6 +32,8 @@ export class DemoStartupError extends Error {
 
 export interface DemoStackOptions {
   root: string
+  /** 演示库路径（必须位于 .data/demo/ 下；默认 `.data/demo/factory-demo.sqlite`） */
+  dbPath?: string
   /** 是否启动 Dashboard（headless 验证时为 false） */
   withUi?: boolean
   apiPort?: number
@@ -107,6 +109,28 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
   const uiPort = options.uiPort ?? Number(process.env.DEMO_UI_PORT ?? 5273)
   const ingestToken = options.ingestToken ?? 'demo-ingest-token'
   const readyTimeoutMs = options.readyTimeoutMs ?? Number(process.env.DEMO_READY_TIMEOUT_MS ?? 60_000)
+
+  /**
+   * 演示库隔离（P012 收官）：
+   *  - 固定落在 `<root>/.data/demo/` 下的独立 SQLite 文件，**不继承**外部 `P002_DB`；
+   *  - 检测到外部数据库配置（`P002_DB` 指向非演示目录、`DATABASE_URL`/`FORGEPULSE_PG_URL` 存在）→ 直接拒绝启动；
+   *  - 演示栈只监听回环地址（API `HOST=127.0.0.1`，模拟从站与本机 Vite 同理）。
+   */
+  const inheritedDb = (process.env.P002_DB ?? '').trim()
+  if (inheritedDb.length > 0 && !/[\\/]demo[\\/.]/i.test(inheritedDb.replace(/\\/g, '/'))) {
+    throw new DemoStartupError('api', `拒绝启动：环境变量 P002_DB=${inheritedDb} 不是隔离演示库（演示栈必须使用 .data/demo/ 下的独立库）`)
+  }
+  for (const key of ['DATABASE_URL', 'FORGEPULSE_PG_URL'] as const) {
+    const value = (process.env[key] ?? '').trim()
+    if (value.length > 0) {
+      throw new DemoStartupError('api', `拒绝启动：检测到外部数据库配置 ${key}（演示环境不允许连接正式/外部数据库）`)
+    }
+  }
+  const demoDbPath = options.dbPath ?? process.env.DEMO_DB_PATH ?? '.data/demo/factory-demo.sqlite'
+  if (!/[\\/]demo[\\/.]/i.test(demoDbPath.replace(/\\/g, '/'))) {
+    throw new DemoStartupError('api', `拒绝启动：演示库路径 ${demoDbPath} 不在隔离演示目录内（要求 .data/demo/）`)
+  }
+  mkdirSync(dirname(resolve(root, demoDbPath)), { recursive: true })
   const logs: { component: DemoComponent; line: string }[] = []
   const children: { component: DemoComponent; child: ChildProcess }[] = []
   const simConfigPath = resolve(root, options.simConfig ?? 'server/config/simulator.example.json')
@@ -145,12 +169,20 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
   mkdirSync(dirname(derivedCollectorPath), { recursive: true })
   writeFileSync(derivedCollectorPath, JSON.stringify(collectorTemplate, null, 2), 'utf8')
 
+  /** 子进程环境：删除外部数据库配置键（演示栈不得继承正式库连接） */
+  const buildChildEnv = (env: Record<string, string>): NodeJS.ProcessEnv => {
+    const merged: NodeJS.ProcessEnv = { ...process.env, ...env }
+    delete merged.DATABASE_URL
+    delete merged.FORGEPULSE_PG_URL
+    return merged
+  }
+
   const start = (component: DemoComponent, args: string[], env: Record<string, string>): ChildProcess => {
     // detached：让每个子进程自成一个进程组，退出时按**进程组**结束，
     // 避免 `npx → tsx → node` 链条只杀掉最外层而残留子进程占用端口（R03 修复）。
     const child = spawn('npx', ['tsx', ...args], {
       cwd: root,
-      env: { ...process.env, ...env },
+      env: buildChildEnv(env),
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: true,
     })
@@ -221,7 +253,9 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
       FORGEPULSE_DEMO_AUTO_SESSION: '1',
       FORGEPULSE_DEMO_ISOLATED: '1',
       FORGEPULSE_DEMO_EQUIPMENT_IDS: 'press01,press02,press03,welder01',
-      P002_DB: process.env.P002_DB ?? '.data/p011-demo.sqlite',
+      // 演示库必须显式落在隔离演示目录；不继承外部 P002_DB，不连接任何 PG
+      P002_DB: demoDbPath,
+      // 外部数据库配置在子进程里被删除（见 start() 中的 stripEnv），不参与判定
     })
     const healthStatus = await waitHttp(`http://127.0.0.1:${apiPort}/api/v1/health`, readyTimeoutMs)
     if (healthStatus === null) throw new DemoStartupError('api', `API 未在 ${readyTimeoutMs}ms 内就绪（/api/v1/health）；最后输出：${tail('api')}`)

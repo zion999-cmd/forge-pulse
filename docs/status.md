@@ -423,3 +423,20 @@
 3. **Copilot 服务端模型接入**未实现（仅模板与边界文档，模型交互 NOT VERIFIED）。
 4. 生产业务表单未加入「设备必须可选」的显式设备选择器与日期时间选择器（当前仍为毫秒输入 + 上级设备上下文）。
 5. 本轮未重跑 `w2login/w2biz/w2oee/w3/w2nav` 全套（改动了 AppShell 导航与 Panel 文案，选择器风险已知）。
+
+### P012 收官续执行（Demo 隔离加固）
+
+**已完成并实测**
+- Demo 独立演示库：演示栈固定使用 `.data/demo/factory-demo.sqlite`（`DEMO_DB_PATH` 可覆盖，但必须位于 `demo` 目录/命名内）；不再继承外部 `P002_DB`，子进程环境**删除** `DATABASE_URL` / `FORGEPULSE_PG_URL`；冲突或非演示路径 → 直接拒绝启动（`DemoStartupError`）。
+- `demo-session` 门禁绑定**实际运行态**：`dbTarget` 取装配层真正打开的库（`api/index.ts` 计算 `dbTargetUsed`，空串不再误判），`listenHost` 取实际 HOST；因此不是仅凭 `FORGEPULSE_DEMO_ISOLATED` 布尔标志即可放行。新增拒绝码：`DEMO_DB_NOT_ISOLATED` / `DEMO_EXTERNAL_DB_CONFIGURED` / `DEMO_LISTEN_NOT_LOOPBACK`。
+- 修复了实际存在的缺陷：此前子进程传 `DATABASE_URL=''` 导致 API 打开空路径（数据入库非预期目标），而门禁却按 `P002_DB` 判定 → 已改为「删除键 + 实际目标绑定」，验证 `.data/demo/` 下真实落盘。
+- `verify:product.demo` **16/16**：生产拒绝、非隔离拒绝、未启用拒绝、非回环请求拒绝、未启 Cookie 拒绝、允许用例、实际库非演示库拒绝、PG 连接串拒绝、外部 DB 配置拒绝、监听 0.0.0.0 拒绝、隔离口径、授权幂等、仅 reader、无写角色。
+- Chromium：`npm run demo` 后打开 `/#/oee`，自动建立 HttpOnly 会话 Cookie，**四设备卡片渲染**，页面无令牌/口令/`Bearer` 文本；无数据设备显示「数据不足 + 原因」。
+
+**仍未完成（如实）**
+1. Demo 四设备**正式 OEE 数值**：缺"配置 → 生产事实 → 独立确认 → 周期确认 → 正式评价"的演示业务数据种子（看板已能读取正式接口，但四卡仍为数据不足）。
+2. 生产业务：设备选择器、日期时间控件、审批状态安全呈现未做。
+3. 配置治理可视化编辑器未做（仍为 JSON + 高级区）。
+4. Copilot 服务端模型调用路径未实现（仅模板/边界文档，真实模型 NOT VERIFIED）。
+5. 五套 Chromium 回归（`w2login/w2nav/w2biz/w2oee/w3`）与 PostgreSQL 隔离回归**本轮仍未执行**。
+6. 产品功能矩阵/用户手册/依赖许可证清单/软著材料未更新。
