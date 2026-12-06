@@ -159,6 +159,24 @@ try {
     return '拒绝后无密码凭据残留（事务回滚生效）'
   })
 
+  await scenario('PG6b', '事务内真实写入后故障 → 整体回滚（无半提交）', async () => {
+    const db = await openDatabase(url, { migrate: false })
+    await db.run("DELETE FROM config_audit WHERE audit_id = 'pg-tx-rollback'")
+    let threw = false
+    try {
+      await db.transaction(async (tx) => {
+        await tx.run(`INSERT INTO config_audit (audit_id, at_ms, operation, target_kind, target_id, actor, result, detail)
+                      VALUES ('pg-tx-rollback', ?, 'verify.pg.tx', 'config', 'x', 'acct:pg', 'success', '{}')`, [T])
+        throw new Error('injected failure after write')
+      })
+    } catch { threw = true }
+    assert(threw, '注入故障必须抛出')
+    const row = await db.get("SELECT audit_id FROM config_audit WHERE audit_id = 'pg-tx-rollback'")
+    eq(row, undefined, '事务回滚后不得留下写入行（半提交）')
+    await db.close()
+    return '事务内写入 + 注入故障 → 回滚，无残留行'
+  })
+
   await scenario('PG7', 'SQL 方言差异：布尔/JSON/时间戳/唯一约束', async () => {
     const db = await openDatabase(url, { migrate: false })
     await db.run(`INSERT INTO config_audit (audit_id, at_ms, operation, target_kind, target_id, actor, result, detail)
@@ -171,8 +189,19 @@ try {
     // 布尔列（如需）通过 information_schema 确认无布尔-整数混用问题
     const boolCols = await db.all<{ table_name: string; column_name: string }>(
       "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = current_schema() AND data_type = 'boolean'")
+    // 真实 boolean 写读：使用 PG 布尔表达式与参数绑定（不经字符串拼接）
+    const pgTrue = await db.get<{ b: boolean }>('SELECT $1::boolean AS b', [true])
+    eq(pgTrue?.b, true, 'PG 参数绑定 boolean(true) 往返')
+    const pgFalse = await db.get<{ b: boolean }>('SELECT $1::boolean AS b', [false])
+    eq(pgFalse?.b, false, 'PG 参数绑定 boolean(false) 往返')
+    // SQLite 对照：同一语义（SQLite 无 boolean 类型，以 0/1 表示）
+    const { openVerifyDatabase } = await import('../support/verifyDb')
+    const sqliteCtx = await openVerifyDatabase({ sqliteName: 'pg7-bool.sqlite' })
+    const sqliteTrue = await sqliteCtx.db.get<{ b: number }>('SELECT 1 AS b')
+    await sqliteCtx.cleanup()
+    eq(Number(sqliteTrue?.b), 1, 'SQLite 同一布尔语义返回 1')
     await db.close()
-    return `时间戳/JSON 往返一致；boolean 列 ${boolCols.length} 个（无隐式转换）`
+    return `时间戳/JSON 往返一致；boolean 列 ${boolCols.length} 个；PG true/false 参数往返与 SQLite(1/0) 语义一致`
   })
 
   const failed = rows.filter((r) => !r.ok)

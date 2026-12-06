@@ -63,25 +63,47 @@ export async function openVerifyDatabase(options: { sqliteName?: string } = {}):
 
   const baseUrl = pgUrlFromEnv()
   const dbName = /\/\/[^/]*\/([^?]+)/.exec(baseUrl)?.[1] ?? ''
-  if (!/_test(\?|$)/.test(dbName)) {
-    throw new Error(`拒绝在非测试库上执行 PostgreSQL 验证（库名 ${dbName} 必须包含 _test）`)
+  // 安全门：只允许测试库（库名必须以 _test 结尾）；schema 与连接目标都不可替代这层检查
+  if (!(dbName === 'forgepulse_test' || dbName.endsWith('_test'))) {
+    throw new Error(`拒绝在非测试库上执行 PostgreSQL 验证（库名 ${dbName} 必须以 _test 结尾）`)
   }
   const schema = `verify_${randomBytes(4).toString('hex')}`
   const admin = new pg.Client({ connectionString: baseUrl })
-  await admin.connect()
-  await admin.query(`CREATE SCHEMA "${schema}"`)
+  let schemaCreated = false
+  let dbHandle: SqlDatabase | null = null
+  try {
+    await admin.connect()
+    await admin.query(`CREATE SCHEMA "${schema}"`)
+    schemaCreated = true
+    const urlForSchema = `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}options=${encodeURIComponent(`-c search_path=${schema}`)}`
+    dbHandle = await openDatabase(urlForSchema, { migrate: false })
+    await runMigrations(dbHandle)
+  } catch (err) {
+    // 失败路径必须清理：连接 → schema；清理失败要**显式报告**，不能静默留下测试对象
+    const problems: string[] = []
+    if (dbHandle) { try { await dbHandle.close() } catch (e) { problems.push(`关闭连接失败：${String(e)}`) } }
+    if (schemaCreated) {
+      try { await admin.query(`DROP SCHEMA "${schema}" CASCADE`) } catch (e) { problems.push(`DROP SCHEMA ${schema} 失败：${String(e)}`) }
+    }
+    try { await admin.end() } catch (e) { problems.push(`关闭管理连接失败：${String(e)}`) }
+    if (problems.length > 0) {
+      throw new Error(`PostgreSQL 验证初始化失败（原始错误：${String(err)}），且清理未完成：${problems.join('；')}`)
+    }
+    throw new Error(`PostgreSQL 验证初始化失败（已清理 schema ${schema}）：${String(err)}`)
+  }
+  const db = dbHandle as SqlDatabase
   const urlForSchema = `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}options=${encodeURIComponent(`-c search_path=${schema}`)}`
-  const db = await openDatabase(urlForSchema, { migrate: false })
-  await runMigrations(db)
   return {
     db,
     dialect: 'postgres',
     label: `postgres:${dbName}#schema=${schema}`,
     reopen: async () => openDatabase(urlForSchema, { migrate: false }),
     cleanup: async () => {
-      await db.close()
-      await admin.query(`DROP SCHEMA "${schema}" CASCADE`)
-      await admin.end()
+      const problems: string[] = []
+      try { await db.close() } catch (e) { problems.push(`关闭连接失败：${String(e)}`) }
+      try { await admin.query(`DROP SCHEMA "${schema}" CASCADE`) } catch (e) { problems.push(`DROP SCHEMA ${schema} 失败：${String(e)}`) }
+      try { await admin.end() } catch (e) { problems.push(`关闭管理连接失败：${String(e)}`) }
+      if (problems.length > 0) throw new Error(`验证清理未完成：${problems.join('；')}`)
     },
   }
 }

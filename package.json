@@ -68,7 +68,8 @@
     "verify:p012.w2http": "tsx server/src/verify/p012/w2http.ts",
     "verify:p012.w2server": "tsx server/src/verify/p012/w2server.ts",
     "verify:p012.s24": "tsx server/src/verify/p012/s24.ts",
-    "verify:p012.pg": "tsx server/src/verify/p012/pg.ts"
+    "verify:p012.pg": "tsx server/src/verify/p012/pg.ts",
+    "verify:p012.pgcompare": "tsx server/src/verify/p012/pgCompare.ts"
   },
   "dependencies": {
     "echarts": "^6.1.0",

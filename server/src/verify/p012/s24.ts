@@ -12,6 +12,7 @@ import { join, resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { openDatabase } from '../../db/database'
 import { runMigrations } from '../../db/migrations'
+import { openVerifyDatabase, verifyPgEnabled } from '../support/verifyDb'
 import { createApiServer } from '../../api/server'
 import { IdentityRepository } from '../../business/identity'
 import { SessionService } from '../../auth/session'
@@ -33,6 +34,8 @@ const ORIGIN = 'http://127.0.0.1:5199'
 const T = Date.now()
 const serverClock = { now: T }
 const dir = mkdtempSync(join(tmpdir(), 's24-'))
+// 数据库入口：默认临时 SQLite；FORGEPULSE_VERIFY_PG=1 时使用真实 PostgreSQL 的隔离 schema
+const verifyDb = await openVerifyDatabase({ sqliteName: 's24.sqlite' })
 const dbPath = join(dir, 's24.sqlite')
 
 const log = (...args: unknown[]) => console.log(...args)
@@ -47,8 +50,8 @@ process.env.FORGEPULSE_PROCESS_SHADOW = '1'
 process.env.FORGEPULSE_PROCESS_SHADOW_EQUIPMENT = 'press01'
 process.env.FORGEPULSE_ALLOW_TEST_SUBJECTS = '1'
 
-const db = await openDatabase(dbPath, { migrate: false })
-await runMigrations(db)
+const db = verifyDb.db
+if (!verifyPgEnabled()) await runMigrations(db)
 const plantPocRaw = JSON.parse(readFileSync(resolve(ROOT, 'server/config/plant.poc.json'), 'utf8')) as Record<string, unknown>
 const plantPoc = plantPocRaw
 
@@ -306,6 +309,10 @@ const row = await db.get<{ fact_id: string; status: string; recorded_by: string;
 )
 assert(row, 'DB：未找到 CONFIRMED production.count')
 eq(String(row?.confirmed_by ?? ''), 'acct:confirmer', 'confirmed_by 必须精确等于 acct:confirmer')
+let productionCount = 0
+let claimCount = 0
+let replayVerdict = ''
+let evalRowFinal: { value: number | null; readiness: string } | undefined
 const claimRows = await db.all<{ candidate_instance_id: string; fact_id: string; derived_key: string }>(
   'SELECT candidate_instance_id, fact_id, derived_key FROM business_cycle_candidate_claim ORDER BY candidate_instance_id ASC')
 assert(claimRows.length >= 1, 'DB：claim 未生成')
@@ -334,7 +341,9 @@ const again = await call('/api/v1/business/cycle-confirmations', {
     reason: 'S24 Cookie 正式产量确认（重复）',
   },
 })
+claimCount = claimRows.length
 const dup2 = await db.get<{ c: number }>('SELECT COUNT(*) AS c FROM business_fact WHERE kind = ?', ['production.count'])
+productionCount = Number(dup2?.c ?? 0)
 eq(Number(dup2?.c), Number(dup?.c), '重复确认不得新增 production.count')
 const claimRows2 = await db.all<{ candidate_instance_id: string }>('SELECT candidate_instance_id FROM business_cycle_candidate_claim')
 eq(claimRows2.length, claimRows.length, '重复确认不得新增 claim 行')
@@ -425,6 +434,7 @@ eq(replay.status, 200, `ORIGINAL Replay 必须 200（实际 ${replay.status} ${r
 const replayData = replay.json as { data?: { persisted?: boolean; verdict?: string }; persisted?: boolean; verdict?: string }
 const persistedFlag = replayData.data?.persisted ?? replayData.persisted
 const verdict = replayData.data?.verdict ?? replayData.verdict
+replayVerdict = String(verdict)
 if (persistedFlag !== undefined) {
   eq(persistedFlag, false, 'Replay 响应若提供 persisted 必须为 false')
 }
@@ -432,6 +442,9 @@ if (persistedFlag !== undefined) {
 const evalRowsAfter = Number((await db.get<{ c: number }>("SELECT COUNT(*) AS c FROM metric_evaluation WHERE metric_key = 'oee'"))?.c ?? 0)
 eq(evalRowsAfter, evalRowsBefore, 'Replay 不得新增评价行（persisted=false 的严格证据）')
 eq(String(verdict), 'REPRODUCED', `ORIGINAL Replay verdict 必须 REPRODUCED（实际 ${String(verdict)}）`)
+const persistedOee = await db.get<{ value: number | null; readiness: string }>(
+  "SELECT value, readiness FROM metric_evaluation WHERE evaluation_id = ? AND metric_key = 'oee'", [evaluationId])
+evalRowFinal = persistedOee === undefined ? undefined : { value: persistedOee.value, readiness: persistedOee.readiness }
 const afterRow = await db.get<{ readiness: string; result_digest: string }>(
   "SELECT readiness, result_digest FROM metric_evaluation WHERE evaluation_id = ? AND metric_key = 'oee'", [evaluationId])
 eq(String(afterRow?.result_digest), String(persisted?.result_digest), 'Replay 不得改写原评价 result_digest')
@@ -569,4 +582,11 @@ log('PASS | S26 | ORIGINAL Replay', `verdict=${String(verdict)} persisted=${Stri
 }
 
 await api.close()
-await db.close()
+if (verifyDb.dialect === 'postgres') {
+  const evalRow = await db.get<{ metric_key: string; value: number | null; readiness: string }>(
+    "SELECT metric_key, value, readiness FROM metric_evaluation WHERE metric_key = 'oee' ORDER BY created_at_ms DESC LIMIT 1")
+  console.log(`PG-SUMMARY | candidates=${candidates.length} | production.count=${String(productionCount)} | claims=${String(claimCount)} | oee=${String(evalRow?.value)}[${String(evalRow?.readiness)}] | replay=${String(replayVerdict)}`)
+} else {
+  console.log(`SQLITE-SUMMARY | candidates=${candidates.length} | production.count=${String(productionCount)} | claims=${String(claimCount)} | oee=${String(evalRowFinal?.value)}[${String(evalRowFinal?.readiness)}] | replay=${String(replayVerdict)}`)
+}
+await verifyDb.cleanup()
