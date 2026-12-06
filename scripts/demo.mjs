@@ -9,8 +9,9 @@
  *
  * 失败会打印**具体组件与错误**并以非零码退出；**不会**回退到浏览器 Mock。
  */
-import { existsSync, rmSync, statSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { clearDemoDatabase, resolveDemoDbPath, DEMO_DB_DEFAULT } from '../server/src/domain/demoIsolation.ts'
 
 const args = process.argv.slice(2)
 const headless = args.includes('--headless')
@@ -47,12 +48,17 @@ const root = resolve(import.meta.dirname, '..')
 let stack = null
 try {
   // 演示库会随多次运行累积（事件只增不改）。库过大时 ingest 变慢，先给出提示并提供 --fresh
-  const demoDb = resolve(root, process.env.DEMO_DB_PATH ?? '.data/demo/factory-demo.sqlite')
-  if (fresh && existsSync(demoDb)) {
-    for (const path of [demoDb, `${demoDb}-wal`, `${demoDb}-shm`]) {
-      try { if (existsSync(path)) rmSync(path, { force: true }) } catch { /* ignore */ }
-    }
-    console.log(`[demo] --fresh：已清空演示库 ${demoDb}（历史演示数据不再保留）`)
+  // --fresh 必须先通过路径隔离校验（拒绝穿越/目录外/符号链接逃逸），再清理，绝不删除目录外文件
+  const demoDbCandidate = process.env.DEMO_DB_PATH ?? DEMO_DB_DEFAULT
+  const demoDbCheck = resolveDemoDbPath(root, demoDbCandidate)
+  if (!demoDbCheck.ok || !demoDbCheck.path) {
+    console.error(`[demo] 拒绝启动：演示库路径未通过隔离校验（${demoDbCheck.code}）${demoDbCheck.message}`)
+    process.exit(1)
+  }
+  const demoDb = demoDbCheck.path
+  if (fresh) {
+    const cleared = clearDemoDatabase(root, demoDbCandidate)
+    console.log(`[demo] --fresh：已清空受控演示库 ${demoDb}（删除 ${cleared.removed.length} 个文件；历史演示数据不再保留）`)
   } else if (existsSync(demoDb)) {
     const sizeMb = statSync(demoDb).size / (1024 * 1024)
     if (sizeMb > 50) {

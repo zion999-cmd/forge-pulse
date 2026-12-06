@@ -14,7 +14,8 @@
 
 import { spawn, type ChildProcess } from 'node:child_process'
 import { connect } from 'node:net'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { DEMO_DB_DEFAULT, demoDbDir, isSqliteDatabaseFile, resolveDemoDbPath } from './demoIsolation'
 import { dirname, resolve } from 'node:path'
 
 export type DemoComponent = 'sim' | 'collector' | 'api' | 'ui'
@@ -117,8 +118,12 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
    *  - 演示栈只监听回环地址（API `HOST=127.0.0.1`，模拟从站与本机 Vite 同理）。
    */
   const inheritedDb = (process.env.P002_DB ?? '').trim()
-  if (inheritedDb.length > 0 && !/[\\/]demo[\\/.]/i.test(inheritedDb.replace(/\\/g, '/'))) {
-    throw new DemoStartupError('api', `拒绝启动：环境变量 P002_DB=${inheritedDb} 不是隔离演示库（演示栈必须使用 .data/demo/ 下的独立库）`)
+  if (inheritedDb.length > 0) {
+    // 继承的 P002_DB 也必须指向受控演示目录（不接受"文件名含 demo"这类弱判定）
+    const inheritedCheck = resolveDemoDbPath(root, inheritedDb)
+    if (!inheritedCheck.ok) {
+      throw new DemoStartupError('api', `拒绝启动：环境变量 P002_DB=${inheritedDb} 未通过演示隔离校验（${inheritedCheck.code}）`)
+    }
   }
   for (const key of ['DATABASE_URL', 'FORGEPULSE_PG_URL'] as const) {
     const value = (process.env[key] ?? '').trim()
@@ -126,11 +131,16 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
       throw new DemoStartupError('api', `拒绝启动：检测到外部数据库配置 ${key}（演示环境不允许连接正式/外部数据库）`)
     }
   }
-  const demoDbPath = options.dbPath ?? process.env.DEMO_DB_PATH ?? '.data/demo/factory-demo.sqlite'
-  if (!/[\\/]demo[\\/.]/i.test(demoDbPath.replace(/\\/g, '/'))) {
-    throw new DemoStartupError('api', `拒绝启动：演示库路径 ${demoDbPath} 不在隔离演示目录内（要求 .data/demo/）`)
+  const demoDbCheck = resolveDemoDbPath(root, options.dbPath ?? process.env.DEMO_DB_PATH ?? DEMO_DB_DEFAULT)
+  if (!demoDbCheck.ok || !demoDbCheck.path) {
+    throw new DemoStartupError('api', `拒绝启动：演示库路径非法（${demoDbCheck.code}）${demoDbCheck.message}`)
   }
-  mkdirSync(dirname(resolve(root, demoDbPath)), { recursive: true })
+  const demoDbPath = demoDbCheck.path
+  mkdirSync(demoDbDir(root), { recursive: true })
+  // 已存在的演示库必须是真实 SQLite 文件（按文件头判定，防"扩展名伪装"）
+  if (existsSync(demoDbPath) && !isSqliteDatabaseFile(demoDbPath)) {
+    throw new DemoStartupError('api', `拒绝启动：演示库 ${demoDbPath} 不是有效的 SQLite 文件（文件头校验失败）`)
+  }
   const logs: { component: DemoComponent; line: string }[] = []
   const children: { component: DemoComponent; child: ChildProcess }[] = []
   const simConfigPath = resolve(root, options.simConfig ?? 'server/config/simulator.example.json')

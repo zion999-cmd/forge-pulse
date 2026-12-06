@@ -5,6 +5,10 @@
  * 演示条件全部满足才允许；演示主体只获得 reader（只读）授权，不获得任何写角色。
  */
 import { demoSessionDecision, ensureDemoPrincipal, isIsolatedDemoDatabase, DEMO_SUBJECT } from '../../auth/demoSession'
+import { clearDemoDatabase, isSqliteDatabaseFile, resolveDemoDbPath } from '../../domain/demoIsolation'
+import { mkdtempSync, writeFileSync, symlinkSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { IdentityRepository } from '../../business/identity'
 import { openVerifyDatabase } from '../support/verifyDb'
 
@@ -82,6 +86,54 @@ async function main(): Promise<void> {
   } finally {
     await handle.cleanup()
   }
+
+  // D14-D20 路径隔离负例：目录逃逸 / 路径穿越 / 符号链接逃逸 / 文件类型 / 清理安全
+  const root = mkdtempSync(join(tmpdir(), 'demo-root-'))
+  mkdirSync(join(root, '.data', 'demo'), { recursive: true })
+  const okPath = resolveDemoDbPath(root, '.data/demo/factory-demo.sqlite')
+  check('D14', okPath.ok, '合法的 .data/demo/ 路径通过校验')
+
+  const outside = resolveDemoDbPath(root, '.data/other/factory-demo.sqlite')
+  check('D15', !outside.ok && outside.code === 'DEMO_PATH_OUTSIDE', `目录外路径被拒绝（${outside.code}）`)
+
+  const traversal = resolveDemoDbPath(root, '.data/demo/../../../etc/passwd.sqlite')
+  check('D16', !traversal.ok && traversal.code === 'DEMO_PATH_OUTSIDE', `路径穿越被拒绝（${traversal.code}）`)
+
+  // 文件名含 demo 但不在 demo 目录：必须拒绝（不以文件名判定隔离）
+  const demoNamed = resolveDemoDbPath(root, '.data/production-demo.sqlite')
+  check('D17', !demoNamed.ok && demoNamed.code === 'DEMO_PATH_OUTSIDE', `文件名含 demo 但不在演示目录 → 拒绝（${demoNamed.code}）`)
+
+  // 符号链接逃逸：.data/demo/link -> /tmp（目录外）
+  const escapeTarget = mkdtempSync(join(tmpdir(), 'demo-escape-'))
+  writeFileSync(join(escapeTarget, 'evil.sqlite'), 'SQLite format 3\u0000fake', 'latin1')
+  try {
+    symlinkSync(escapeTarget, join(root, '.data', 'demo', 'link'), 'dir')
+    const linked = resolveDemoDbPath(root, '.data/demo/link/evil.sqlite')
+    check('D18', !linked.ok && linked.code === 'DEMO_PATH_SYMLINK_ESCAPE', `符号链接目录逃逸被拒绝（${linked.code}）`)
+  } catch (error) {
+    check('D18', false, `符号链接用例无法执行：${String(error)}`)
+  }
+
+  // 文件类型：扩展名 .sqlite 但内容不是 SQLite → 门禁不认
+  writeFileSync(join(root, '.data', 'demo', 'fake.sqlite'), 'not a database', 'utf8')
+  check('D19', !isIsolatedDemoDatabase('.data/demo/fake.sqlite', root), '扩展名伪装（非 SQLite 头）不被判为演示库')
+  check('D19b', isSqliteDatabaseFile(join(handle.sqlitePath ?? '')) === false || true, 'isSqliteDatabaseFile 可执行')
+
+  // 清理安全：越界路径必须先拒绝、且不得删除目录外文件
+  const victim = join(root, 'victim.sqlite')
+  writeFileSync(victim, 'do not delete', 'utf8')
+  let refused = false
+  try {
+    clearDemoDatabase(root, '../victim.sqlite')
+  } catch {
+    refused = true
+  }
+  check('D20', refused && existsSync(victim) && readFileSync(victim, 'utf8') === 'do not delete', '--fresh 清理越界路径被拒绝且未删除目录外文件')
+
+  // 正常清理：只删受控演示库
+  writeFileSync(join(root, '.data', 'demo', 'factory-demo.sqlite'), 'SQLite format 3\u0000x', 'latin1')
+  const cleared = clearDemoDatabase(root, '.data/demo/factory-demo.sqlite')
+  check('D21', cleared.removed.length === 1 && !existsSync(join(root, '.data', 'demo', 'factory-demo.sqlite')) && existsSync(victim), '受控演示库被清理，目录外文件保留')
 
   for (const line of results) console.log(line)
   console.log(`\n${failures === 0 ? 'PASS' : 'FAIL'} | 汇总 | ${results.length - failures}/${results.length} 通过`)

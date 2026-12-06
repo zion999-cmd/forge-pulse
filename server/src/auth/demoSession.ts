@@ -11,6 +11,8 @@
  *  5) Cookie 认证已启用（否则无法签发会话）
  */
 import type { IncomingMessage } from 'node:http'
+import { existsSync } from 'node:fs'
+import { isSqliteDatabaseFile, resolveDemoDbPath } from '../domain/demoIsolation'
 import type { SqlDatabase } from '../db/database'
 import { IdentityRepository } from '../business/identity'
 import type { SessionService } from './session'
@@ -45,15 +47,20 @@ export interface DemoRuntimeState {
  * 判定"数据库确实隔离"：必须是本地 SQLite 文件，且路径落在演示目录内（`demo` 目录段或文件名含 `demo`）。
  * PG URL / 外部连接串一律拒绝——演示环境不得连接正式库。
  */
-export function isIsolatedDemoDatabase(dbTarget: string | undefined): boolean {
+/**
+ * 判定"数据库确实隔离"：路径必须是 `<root>/.data/demo/` 内的规范化绝对路径（拒绝穿越/符号链接逃逸），
+ * 且当文件已存在时必须是**真实 SQLite 文件**（按文件头判定，不看扩展名、不看文件名是否含 demo）。
+ */
+export function isIsolatedDemoDatabase(dbTarget: string | undefined, root: string = process.cwd()): boolean {
   if (!dbTarget) return false
   const value = dbTarget.trim()
   if (value.length === 0) return false
-  if (/^(postgres|postgresql|mysql|mongodb):/i.test(value)) return false
-  if (/^\/\//.test(value)) return false
-  const normalized = value.replace(/\\/g, '/').toLowerCase()
-  if (/(^|\/)demo(\/|-|\.|$)/.test(normalized) === false && !/demo/.test(normalized)) return false
-  return normalized.endsWith('.sqlite') || normalized.endsWith('.sqlite3') || normalized.endsWith('.db')
+  if (/^(postgres|postgresql|mysql|mongodb):/i.test(value) || /^\/\//.test(value)) return false
+  const resolved = resolveDemoDbPath(root, value)
+  if (!resolved.ok || !resolved.path) return false
+  // 文件不存在（首次启动尚未创建）时路径校验通过即可；存在则必须是真实 SQLite 文件
+  if (!existsSync(resolved.path)) return true
+  return isSqliteDatabaseFile(resolved.path)
 }
 
 export function demoSessionDecision(
