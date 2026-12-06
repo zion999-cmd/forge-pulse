@@ -5,14 +5,11 @@
  * 运行：`FORGEPULSE_VERIFY_PG=1 npm run verify:p012.pg`
  * 隔离：测试库内独立 schema（`verify_<rand>`），结束 DROP；不触碰既有表。
  */
-import pg from 'pg'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { openDatabase } from '../../db/database'
 import { runMigrations, listAppliedMigrations } from '../../db/migrations'
 import { IdentityRepository } from '../../business/identity'
 import { SessionService } from '../../auth/session'
-import { verifyPgEnabled } from '../support/verifyDb'
+import { createVerifySchema, openVerifyDatabase, verifyPgEnabled } from '../support/verifyDb'
 
 const rows: { id: string; ok: boolean; detail: string }[] = []
 const record = (id: string, ok: boolean, detail: string) => {
@@ -29,22 +26,16 @@ if (!verifyPgEnabled()) {
   console.error('必须显式设置 FORGEPULSE_VERIFY_PG=1 才能运行 PostgreSQL 验证（避免误用 SQLite 结果冒充 PG）')
   process.exit(2)
 }
-const baseUrl = process.env.FORGEPULSE_PG_URL ?? (() => {
-  const text = readFileSync(join(process.cwd(), '.env.pg'), 'utf8')
-  return /^FORGEPULSE_PG_URL=(.+)$/m.exec(text)![1].trim()
-})()
-const dbName = /\/\/[^/]*\/([^?]+)/.exec(baseUrl)?.[1] ?? ''
-assert(/_test(\?|$)/.test(dbName), `拒绝非测试库：${dbName}`)
-
-const schema = `verify_${Date.now().toString(16)}`
-const admin = new pg.Client({ connectionString: baseUrl })
-await admin.connect()
-await admin.query(`CREATE SCHEMA "${schema}"`)
-const url = `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}options=${encodeURIComponent(`-c search_path=${schema}`)}`
+// 隔离 schema 与连接串统一由 verifyDb 管理（不再在脚本内维护 pg.Client 生命周期）
+const schemaHandle = await createVerifySchema()
+const dbName = /\/\/[^/]*\/([^?]+)/.exec(schemaHandle.label.replace('postgres:', ''))?.[1] ?? 'forgepulse_test'
+const url = schemaHandle.url
+const schema = schemaHandle.schema
 const T = Date.now()
 
 try {
   await scenario('PG1', '全新 schema 从零迁移至 head 020', async () => {
+    // 外层 schema 由 createVerifySchema 创建但**未迁移** → 此处即"从零迁移"
     const db = await openDatabase(url, { migrate: false })
     const applied = await runMigrations(db)
     const appliedList = (applied as unknown as { applied?: string[] }).applied ?? []
@@ -194,12 +185,25 @@ try {
     eq(pgTrue?.b, true, 'PG 参数绑定 boolean(true) 往返')
     const pgFalse = await db.get<{ b: boolean }>('SELECT $1::boolean AS b', [false])
     eq(pgFalse?.b, false, 'PG 参数绑定 boolean(false) 往返')
-    // SQLite 对照：同一语义（SQLite 无 boolean 类型，以 0/1 表示）
-    const { openVerifyDatabase } = await import('../support/verifyDb')
-    const sqliteCtx = await openVerifyDatabase({ sqliteName: 'pg7-bool.sqlite' })
-    const sqliteTrue = await sqliteCtx.db.get<{ b: number }>('SELECT 1 AS b')
-    await sqliteCtx.cleanup()
-    eq(Number(sqliteTrue?.b), 1, 'SQLite 同一布尔语义返回 1')
+    // SQLite 对照：显式关闭 PG 模式，打开**真实临时 SQLite**，用参数绑定写入/读取布尔语义
+    const prev = process.env.FORGEPULSE_VERIFY_PG
+    process.env.FORGEPULSE_VERIFY_PG = '0'
+    let sqliteCtx
+    try {
+      sqliteCtx = await openVerifyDatabase({ sqliteName: 'pg7-bool.sqlite' })
+      eq(sqliteCtx.dialect, 'sqlite', 'PG7 对照必须是真实 SQLite 连接（方言校验）')
+      await sqliteCtx.db.run('CREATE TABLE IF NOT EXISTS pg7_bool_probe (id TEXT PRIMARY KEY, flag INTEGER NOT NULL)')
+      await sqliteCtx.db.run('INSERT INTO pg7_bool_probe (id, flag) VALUES (?, ?)', ['row-1', true])
+      const sqliteTrue = await sqliteCtx.db.get<{ flag: number }>('SELECT flag FROM pg7_bool_probe WHERE id = ?', ['row-1'])
+      eq(Number(sqliteTrue?.flag), 1, 'SQLite 参数布尔 true 落库为 1')
+      await sqliteCtx.db.run('UPDATE pg7_bool_probe SET flag = ? WHERE id = ?', [false, 'row-1'])
+      const sqliteFalse = await sqliteCtx.db.get<{ flag: number }>('SELECT flag FROM pg7_bool_probe WHERE id = ?', ['row-1'])
+      eq(Number(sqliteFalse?.flag), 0, 'SQLite 参数布尔 false 落库为 0')
+    } finally {
+      if (sqliteCtx) await sqliteCtx.cleanup()
+      if (prev === undefined) delete process.env.FORGEPULSE_VERIFY_PG
+      else process.env.FORGEPULSE_VERIFY_PG = prev
+    }
     await db.close()
     return `时间戳/JSON 往返一致；boolean 列 ${boolCols.length} 个；PG true/false 参数往返与 SQLite(1/0) 语义一致`
   })
@@ -209,6 +213,6 @@ try {
   console.log(`P012 PostgreSQL 验证 ${rows.length - failed.length}/${rows.length} 通过（库 ${dbName}，schema ${schema}）`)
   if (failed.length > 0) process.exitCode = 1
 } finally {
-  await admin.query(`DROP SCHEMA "${schema}" CASCADE`)
-  await admin.end()
+  // 无论成功失败都清理；清理失败由 drop() 显式抛错（不静默留下测试对象）
+  await schemaHandle.drop()
 }

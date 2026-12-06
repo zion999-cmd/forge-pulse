@@ -6,11 +6,9 @@
  *          → P009 影子派生候选 → 计数映射(pcs) → Cookie 周期确认 201 → DB 断言。
  * **不伪造** count_candidate / production.count / claim。
  */
-import { mkdtempSync, readFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { openDatabase } from '../../db/database'
 import { runMigrations } from '../../db/migrations'
 import { openVerifyDatabase, verifyPgEnabled } from '../support/verifyDb'
 import { createApiServer } from '../../api/server'
@@ -33,10 +31,8 @@ const ROOT = resolve(import.meta.dirname, '../../../..')
 const ORIGIN = 'http://127.0.0.1:5199'
 const T = Date.now()
 const serverClock = { now: T }
-const dir = mkdtempSync(join(tmpdir(), 's24-'))
 // 数据库入口：默认临时 SQLite；FORGEPULSE_VERIFY_PG=1 时使用真实 PostgreSQL 的隔离 schema
 const verifyDb = await openVerifyDatabase({ sqliteName: 's24.sqlite' })
-const dbPath = join(dir, 's24.sqlite')
 
 const log = (...args: unknown[]) => console.log(...args)
 function assert(cond: unknown, msg: string): asserts cond {
@@ -585,8 +581,28 @@ await api.close()
 if (verifyDb.dialect === 'postgres') {
   const evalRow = await db.get<{ metric_key: string; value: number | null; readiness: string }>(
     "SELECT metric_key, value, readiness FROM metric_evaluation WHERE metric_key = 'oee' ORDER BY created_at_ms DESC LIMIT 1")
-  console.log(`PG-SUMMARY | candidates=${candidates.length} | production.count=${String(productionCount)} | claims=${String(claimCount)} | oee=${String(evalRow?.value)}[${String(evalRow?.readiness)}] | replay=${String(replayVerdict)}`)
+  console.log(`PG-SUMMARY | dialect=postgres | candidates=${candidates.length} | production.count=${String(productionCount)} | claims=${String(claimCount)} | oee=${String(evalRow?.value)}[${String(evalRow?.readiness)}] | replay=${String(replayVerdict)}`)
 } else {
-  console.log(`SQLITE-SUMMARY | candidates=${candidates.length} | production.count=${String(productionCount)} | claims=${String(claimCount)} | oee=${String(evalRowFinal?.value)}[${String(evalRowFinal?.readiness)}] | replay=${String(replayVerdict)}`)
+  console.log(`SQLITE-SUMMARY | dialect=sqlite | candidates=${candidates.length} | production.count=${String(productionCount)} | claims=${String(claimCount)} | oee=${String(evalRowFinal?.value)}[${String(evalRowFinal?.readiness)}] | replay=${String(replayVerdict)}`)
 }
 await verifyDb.cleanup()
+
+// 异常兜底：无论成功失败都释放数据库连接与隔离 schema（清理失败会显式抛出）
+let cleanedUp = false
+async function safeCleanup(): Promise<void> {
+  if (cleanedUp) return
+  cleanedUp = true
+  await verifyDb.cleanup()
+}
+process.on('uncaughtException', (err) => {
+  void safeCleanup().finally(() => {
+    console.error('未捕获异常：', err)
+    process.exit(1)
+  })
+})
+process.on('unhandledRejection', (err) => {
+  void safeCleanup().finally(() => {
+    console.error('未处理的 Promise 拒绝：', err)
+    process.exit(1)
+  })
+})
