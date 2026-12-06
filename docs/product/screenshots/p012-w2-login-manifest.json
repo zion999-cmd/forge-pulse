@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-06T05:50:45.085Z",
+  "generatedAt": "2026-12-06T05:59:22.918Z",
   "suite": "verify:product.w2login",
   "origin": "http://127.0.0.1:5173",
   "api": "http://127.0.0.1:8090",
@@ -56,7 +56,7 @@
       "id": "L9",
       "name": "Live Provider：登录前无受保护请求，登录后启动，退出后停止",
       "ok": true,
-      "detail": "登录前 0 → 登录后 9 → 退出后新增 0"
+      "detail": "登录前 0 → 登录后 1 → 退出后新增 0"
     },
     {
       "id": "L10",

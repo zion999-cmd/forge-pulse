@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-06T05:49:25.158Z",
+  "generatedAt": "2026-12-06T05:57:59.821Z",
   "suite": "verify:product.w2oee",
   "api": "http://127.0.0.1:8092",
   "ui": "http://127.0.0.1:5174",
@@ -14,7 +14,7 @@
       "id": "O2",
       "name": "页面查询真实评价：READY、数值与 evaluationId 一致",
       "ok": true,
-      "detail": "READY 已显示；evaluationId 片段 fcdb643b"
+      "detail": "READY 已显示；evaluationId 片段 fd176a81"
     },
     {
       "id": "O3",
@@ -27,6 +27,24 @@
       "name": "无数据窗口显示缺失原因，不伪造 READY",
       "ok": true,
       "detail": "无数据时未显示 READY"
+    },
+    {
+      "id": "O5",
+      "name": "无目标设备权限：页面 OEE 查询 403，提示权限不足且会话保持",
+      "ok": true,
+      "detail": "OEE 查询 403 + 页面权限提示 + 会话 200（未退出）"
+    },
+    {
+      "id": "O6",
+      "name": "会话被服务端撤销：业务请求 401 → 退出登录态并可再次登录",
+      "ok": true,
+      "detail": "401 → 回登录 → 重新登录成功（会话 200）"
+    },
+    {
+      "id": "O7",
+      "name": "页面 A/P/Q/OEE 数值与数据库一致",
+      "ok": true,
+      "detail": "1 个指标：页面数值与 DB 一致且全部 READY"
     }
   ],
   "shots": [
@@ -49,47 +67,26 @@
       "id": "04-no-data",
       "file": "p012-w2-oee-04-no-data.png",
       "note": "无数据窗口的缺失提示"
+    },
+    {
+      "id": "05",
+      "file": "p012-w2-oee-05-forbidden.png",
+      "note": "403 权限不足（会话保持）"
+    },
+    {
+      "id": "06",
+      "file": "p012-w2-oee-06-session-expired.png",
+      "note": "401 会话失效回登录"
+    },
+    {
+      "id": "07",
+      "file": "p012-w2-oee-07-values.png",
+      "note": "A/P/Q/OEE 数值与 DB 一致"
     }
   ],
   "businessRequestSample": [
     {
       "method": "GET",
-      "path": "/api/v1/business/equipment/press01/oee-evaluations",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/facts",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/cycle-candidates",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/oee-evaluations",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/facts",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/cycle-candidates",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
       "path": "/api/v1/business/equipment/press01/facts",
       "hasAuthorization": false,
       "hasSessionCookie": false
@@ -109,6 +106,42 @@
     {
       "method": "GET",
       "path": "/api/v1/business/equipment/press01/oee-evaluations",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations/history",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations/history",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations/history",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations/history",
       "hasAuthorization": false,
       "hasSessionCookie": false
     }

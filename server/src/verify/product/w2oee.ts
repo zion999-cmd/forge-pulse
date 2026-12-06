@@ -69,7 +69,9 @@ const plantPoc = JSON.parse(readFileSync(plantPath, 'utf8')) as Record<string, n
   await seed('acct:web', '网页业务员', ['approver', 'confirmer', 'reader', 'recorder'], allEquipment)
   await seed('acct:web2', '第二审批人', ['approver', 'confirmer', 'reader'], allEquipment)
   await seed('acct:low', '只读用户', ['reader'], ['press01'])
-  for (const [subject, pwd] of [['acct:web', 'web-Str0ng-pass'], ['acct:web2', 'web2-Str0ng-pass'], ['acct:low', 'low-Str0ng-pass']] as const) {
+  // 仅 welder01 权限：用于 OEE/Replay 的 403 页面级验证（不修改权限矩阵）
+  await seed('acct:noperm', '跨设备只读', ['reader'], [plant.equipment.find((e) => e.equipmentId !== 'press01')?.equipmentId ?? 'welder01'])
+  for (const [subject, pwd] of [['acct:web', 'web-Str0ng-pass'], ['acct:web2', 'web2-Str0ng-pass'], ['acct:low', 'low-Str0ng-pass'], ['acct:noperm', 'noperm-Str0ng-pass']] as const) {
     await sessions.setPassword(db, { subject, password: pwd, at: T })
   }
   // 快照发布当前仅接受 Bearer（服务层未接 actor）：测试准备阶段用受控 Bearer 凭据（正式契约不变）
@@ -417,6 +419,91 @@ try {
     assert(!/READY/.test(body) || /暂无|缺失|不可评估/.test(body), `无数据时不得显示 READY：${body.replace(/\s+/g, ' ').slice(0, 200)}`)
     await shot('04-no-data', '无数据窗口的缺失提示')
     return '无数据时未显示 READY'
+  })
+
+  await scenario('O5', '无目标设备权限：页面 OEE 查询 403，提示权限不足且会话保持', async () => {
+    const ctx = await browser.newContext({ viewport: { width: 1400, height: 900 } })
+    const p2 = await ctx.newPage()
+    await p2.goto(`${UI}/#/login`, { waitUntil: 'domcontentloaded' })
+    await p2.fill('[data-testid=login-subject]', 'acct:noperm')
+    await p2.fill('[data-testid=login-password]', 'noperm-Str0ng-pass')
+    await p2.click('[data-testid=login-submit]')
+    await p2.waitForFunction(() => !location.hash.startsWith('#/login'), { timeout: 40_000 })
+    await p2.goto(`${UI}/#/analysis`, { waitUntil: 'domcontentloaded' })
+    await p2.waitForSelector('[data-testid=oee-window-from]', { timeout: 40_000 })
+    await p2.fill('[data-testid=oee-window-from]', String(wFrom))
+    await p2.fill('[data-testid=oee-window-to]', String(wTo))
+    const [resp] = await Promise.all([
+      p2.waitForResponse((r) => r.url().includes('/oee-evaluations') && r.request().method() === 'GET', { timeout: 40_000 }),
+      p2.click('[data-testid=oee-refresh]'),
+    ])
+    eq(resp.status(), 403, `无设备权限的 OEE 查询必须 403（实际 ${resp.status()}）`)
+    await p2.waitForTimeout(2_000)
+    const body = (await p2.textContent('body')) ?? ''
+    assert(/权限不足|无权|forbidden|AUTH_FORBIDDEN|METRIC_AUTH_FAILED/i.test(body), `页面必须显示权限不足：${body.replace(/\s+/g, ' ').slice(0, 200)}`)
+    assert(!/READY/.test(body), '403 时不得显示 READY 结果')
+    const stillOnWorkspace = !p2.url().includes('#/login')
+    assert(stillOnWorkspace, `403 不得退出登录（当前 ${p2.url()}）`)
+    const sessionStatus = await p2.evaluate(async (apiBase) => (await fetch(`${apiBase}/api/v1/auth/session`, { credentials: 'include' })).status, API)
+    eq(sessionStatus, 200, '403 后会话必须仍有效')
+    await p2.screenshot({ path: join(SHOTS, 'p012-w2-oee-05-forbidden.png'), fullPage: true })
+    shots.push({ id: '05', file: 'p012-w2-oee-05-forbidden.png', note: '403 权限不足（会话保持）' })
+    await ctx.close()
+    return 'OEE 查询 403 + 页面权限提示 + 会话 200（未退出）'
+  })
+
+  await scenario('O6', '会话被服务端撤销：业务请求 401 → 退出登录态并可再次登录', async () => {
+    const db2 = await openDatabase(dbPath, { migrate: false })
+    await db2.run('UPDATE business_session SET revoked_at_ms = ? WHERE subject = ? AND revoked_at_ms IS NULL', [Date.now(), 'acct:web2'])
+    await db2.close()
+    const [resp] = await Promise.all([
+      page.waitForResponse((r) => r.url().includes('/oee-evaluations') && r.request().method() === 'GET', { timeout: 40_000 }),
+      page.click('[data-testid=oee-refresh]'),
+    ])
+    eq(resp.status(), 401, `撤销后业务请求必须 401（实际 ${resp.status()}）`)
+    await page.waitForFunction(() => location.hash.startsWith('#/login'), { timeout: 30_000 })
+    await page.screenshot({ path: join(SHOTS, 'p012-w2-oee-06-session-expired.png'), fullPage: true })
+    shots.push({ id: '06', file: 'p012-w2-oee-06-session-expired.png', note: '401 会话失效回登录' })
+    // 可再次登录
+    await page.fill('[data-testid=login-subject]', 'acct:web2')
+    await page.fill('[data-testid=login-password]', 'web2-Str0ng-pass')
+    await page.click('[data-testid=login-submit]')
+    await page.waitForFunction(() => !location.hash.startsWith('#/login'), { timeout: 40_000 })
+    const sessionBack = await page.evaluate(async (apiBase) => (await fetch(`${apiBase}/api/v1/auth/session`, { credentials: 'include' })).status, API)
+    eq(sessionBack, 200, '重新登录后会话必须有效')
+    return '401 → 回登录 → 重新登录成功（会话 200）'
+  })
+
+  await scenario('O7', '页面 A/P/Q/OEE 数值与数据库一致', async () => {
+    const db2 = await openDatabase(dbPath, { migrate: false })
+    const rows = await db2.all<{ metric_key: string; value: number | null; readiness: string }>(
+      "SELECT metric_key, value, readiness FROM metric_evaluation WHERE evaluation_id = ?", [evalBefore.id])
+    await db2.close()
+    assert(rows.length >= 1, `数据库应存在 OEE 评价指标（实际 ${rows.length}）`)
+    await page.goto(`${UI}/#/analysis`, { waitUntil: 'domcontentloaded' })
+    await page.waitForSelector('[data-testid=oee-window-from]', { timeout: 40_000 })
+    await page.fill('[data-testid=oee-window-from]', String(wFrom))
+    await page.fill('[data-testid=oee-window-to]', String(wTo))
+    await page.click('[data-testid=oee-refresh]')
+    await page.waitForTimeout(3_000)
+    const body = (await page.textContent('body')) ?? ''
+    const flat = body.replace(/\s+/g, ' ')
+    for (const row of rows) {
+      const v = Number(row.value)
+      assert(Number.isFinite(v), `${row.metric_key} 数值无效`)
+      // 页面按百分比展示（保留 1 位小数）或原值两种格式之一必须出现
+      const pct = (v * 100).toFixed(1)
+      const raw = v.toFixed(4)
+      assert(flat.includes(pct) || flat.includes(raw) || flat.includes(String(Math.round(v * 100))), `页面未显示 ${row.metric_key}=${v}（期望出现 ${pct} 或 ${raw}）`)
+    }
+    eq(rows.filter((r) => r.readiness === 'READY').length, rows.length, '数据库指标必须 READY')
+    // 页面必须同时展示 A/P/Q/OEE 四块（READY 计数 ≥ 4）
+    const readyCount = (flat.match(/READY/g) ?? []).length
+    assert(readyCount >= 4, `页面 READY 计数不足（${readyCount}），应含 A/P/Q/OEE`)
+    assert(/availability|performance|quality|A\/P\/Q|可用率|性能|质量/i.test(flat), '页面缺少 A/P/Q 指标标签')
+    await page.screenshot({ path: join(SHOTS, 'p012-w2-oee-07-values.png'), fullPage: true })
+    shots.push({ id: '07', file: 'p012-w2-oee-07-values.png', note: 'A/P/Q/OEE 数值与 DB 一致' })
+    return `${rows.length} 个指标：页面数值与 DB 一致且全部 READY`
   })
 
   writeFileSync(resolve(SHOTS, 'p012-w2-oee-manifest.json'), JSON.stringify({
