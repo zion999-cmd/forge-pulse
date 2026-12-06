@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
+set -a; source "$DIR/.env"; set +a
 cd "$DIR"
 [[ -f .env ]] || { echo "[up] 缺少 deploy/.env（参考 deploy/.env.example）" >&2; exit 1; }
 "$DIR/scripts/gen-certs.sh" localhost

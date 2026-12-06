@@ -2,7 +2,7 @@
 
 - 最后更新：2026-12-06
 > **P012 部署就绪（单实例）：隔离环境验收 **PASS 10 / FAIL 0 / NOT VERIFIED 2**（Docker + PG 16.16 + 自签 HTTPS）。** 交付物：`deploy/`（compose、Nginx HTTPS、Dockerfile.api、9 个运维脚本、部署验收脚本）+ `docs/deployment-single-node.md`（可直接执行的部署/运维/备份恢复/升级回滚/排障手册）。
-> 已验证：HTTPS 登录与 Cookie 安全属性、Cookie 会话读真实 PG 业务接口、403/401 语义、API 写事实落 PG、DB 停机明确失败（无 SQLite 回退）、API 重启数据不丢、`pg_dump` → 独立库恢复且事实数/评价摘要一致。
+> 已验证（**全新环境首次部署**，项目名 `forgepulse`，无预建卷/无手工标签）：HTTPS 登录与 Cookie 安全属性、Cookie 会话读真实 PG 业务接口、403/401 语义、API 写事实落 PG、DB 停机明确失败（无 SQLite 回退）、API 重启数据不丢、`pg_dump` → 独立库恢复且 7 张关键表**指纹级一致**；安全负例 `verify-guards.sh` **6/6**（含跨项目隔离）。
 > **NOT VERIFIED（2 项，不计入 PASS）**：D7b 部署库未重复编排 OEE READY/Replay、D10b 恢复库无 OEE 行可验证 Replay —— 二者替代证据为 `verify:p012.s24`（真实 PG 上 READY + ORIGINAL Replay 只读且原评价不变）。另未验证：真实域名/正式证书/DNS、Linux 服务器实机、真实设备联调。已知边界：登录限流为进程内计数。
 
 - 更新者：Pi

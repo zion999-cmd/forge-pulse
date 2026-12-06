@@ -97,7 +97,7 @@ const dbCid = () => {
   if (dbContainer.length === 0) {
     // 该环境的 compose(v1) 会忽略服务过滤，改用 label 精确选择 db 容器
     // 项目名：显式 env → compose 配置 → 部署目录名（compose v1 默认）。绝不从任意容器反推。
-    let project = process.env.COMPOSE_PROJECT_NAME ?? ''
+    let project = process.env.COMPOSE_PROJECT_NAME ?? env.COMPOSE_PROJECT_NAME ?? ''
     if (!project) {
       try {
         const cfg = compose(['config', '--format', 'json'])

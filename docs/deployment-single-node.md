@@ -19,20 +19,31 @@
 | `deploy/.env` | 密钥与端口（**不入库**） |
 | `deploy/scripts/` | `up/down/health/backup/restore/version/gen-certs/build-web/seed-admin/verify-deploy` |
 | 卷 `forgepulse_pgdata` | 数据库持久化（**事实/配置/身份/审计**） |
+| 卷 `forgepulse_dist` | 前端静态产物（由 `build-web.sh` 通过 `ensure_volume` 创建，带 Compose 标签） |
 | 卷 `forgepulse_artifacts` | API 运行产物（Collector 配置等） |
 | `deploy/backups/` | 备份文件（**需纳入异地备份**） |
 
-## 2. 首次部署
+## 1.1 卷生命周期（单一来源）
+
+- `docker-compose.yml` 以 `external: true` 引用 `forgepulse_dist`，因此该卷必须先存在；
+- **唯一创建入口**是 `scripts/lib.sh: ensure_volume`（带 `com.docker.compose.project` 与
+  `com.docker.compose.volume` 标签），`build-web.sh` 通过它创建并写入静态产物；
+- 查询卷同样只按 **project + volume 标签**定位，绝不按名称后缀猜测，也不会误用其他项目的卷；
+- 普通 `down.sh` 保留全部数据卷；只有显式 `docker compose down -v`（或删除卷）才会清空，
+  **切勿在正式环境执行**。
 
 ```bash
 cd deploy
 cp .env.example .env          # 修改 POSTGRES_PASSWORD / INGEST_TOKEN / PUBLIC_ORIGIN
+# COMPOSE_PROJECT_NAME 必须与团队约定一致（默认 forgepulse）：容器/网络/卷名都由它派生
 ./scripts/up.sh               # 生成证书 → 构建前端到卷 → 启动 → 等待健康
 # 初始化平台账号（显式设备清单，不自动授予全厂）
+# 容器名按本项目解析（不要用固定名字，同机可能有其他项目）
+API_CID="$(source scripts/lib.sh && require_running api)"
 docker exec -e SEED_ADMIN_SUBJECT=acct:admin \
   -e SEED_ADMIN_PASSWORD='<至少12位强口令>' \
   -e SEED_ADMIN_EQUIPMENT='press01,press02,press03,welder01' \
-  deploy_api_1 npx tsx deploy/scripts/seed-admin.ts
+  "$API_CID" npx tsx deploy/scripts/seed-admin.ts
 ```
 
 访问 `https://<服务器>:8443`（自签证书需在浏览器信任或使用正式证书）。API 仅容器网络可达，PostgreSQL 未映射宿主机端口。
@@ -45,7 +56,10 @@ docker exec -e SEED_ADMIN_SUBJECT=acct:admin \
 | 健康检查 | `./scripts/health.sh`（HTTPS 200 才算健康） |
 | 查看版本 | `./scripts/version.sh`（git SHA + 镜像状态） |
 | API 日志 | `docker compose -f deploy/docker-compose.yml logs -f --tail 100 api`（密钥已脱敏） |
-| 数据库连通 | `docker exec $(docker ps --filter label=com.docker.compose.service=db -q \| head -1) psql -U $POSTGRES_USER -d $POSTGRES_DB -c 'select 1'` |
+| 数据库连通 | `docker exec "$(source scripts/lib.sh && require_running db)" psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c 'select 1'` |
+| 只读健康检查 | `./scripts/health.sh`（**只读**，可用于日常巡检） |
+| 破坏性部署验收 | `FORGEPULSE_DEPLOY_VERIFY_CONFIRM=isolated-test FORGEPULSE_DEPLOY_VERIFY_DISPOSABLE=1 node scripts/verify-deploy.mjs`（会撤销会话/写事实/停库/重启，**禁止**在日常/正式环境执行） |
+| 安全防护负例 | `./scripts/verify-guards.sh`（隔离环境） |
 
 ## 4. 备份与恢复
 
@@ -77,7 +91,11 @@ cd deploy && ./scripts/backup.sh && ./scripts/up.sh      # 重建镜像并滚动
 5. 权限问题：403 与会话无关（会话仍有效）；401 才需要重新登录。
 6. 磁盘：`docker system df`、`deploy/backups` 体积。
 
-## 7. 本次验证记录（隔离环境实跑）
+## 7. 本次验证记录（**全新隔离环境首次部署后执行**）
+
+> 该轮验证前已删除旧镜像与全部卷、重命名项目为 `forgepulse`，从零执行 `up.sh` → `seed-admin` → 验收，
+> 期间**未**手工补标签或预建卷。
+
 
 环境：macOS + Docker 20.10.6（compose v1）+ PostgreSQL **16.16**（容器）+ Node 22 + 本地自签 HTTPS（CN=localhost，仅隔离验证）。
 
@@ -85,7 +103,10 @@ cd deploy && ./scripts/backup.sh && ./scripts/up.sh      # 重建镜像并滚动
 ```bash
 cd deploy
 ./scripts/up.sh                                  # 生成证书 → 构建前端卷 → 启动 → 等健康
-docker exec -e SEED_ADMIN_SUBJECT=... deploy_api_1 npx tsx deploy/scripts/seed-admin.ts
+API_CID="$(source scripts/lib.sh && require_running api)"
+docker exec -e SEED_ADMIN_SUBJECT=acct:admin -e SEED_ADMIN_PASSWORD='<强口令>' \
+  -e SEED_ADMIN_EQUIPMENT='press01,press02,press03,welder01' \
+  "$API_CID" npx tsx deploy/scripts/seed-admin.ts
 ./scripts/verify-guards.sh                       # 安全防护负例（6/6）
 VERIFY_PASSWORD=... VERIFY_LOW_PASSWORD=... \
 FORGEPULSE_DEPLOY_VERIFY_CONFIRM=isolated-test FORGEPULSE_DEPLOY_VERIFY_DISPOSABLE=1 \

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
+set -a; source "$DIR/.env"; set +a
 cd "$DIR"
 echo "[version] git: $(git -C "$DIR/.." rev-parse --short HEAD)"
 echo "[version] images:"

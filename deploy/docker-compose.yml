@@ -68,4 +68,6 @@ volumes:
   forgepulse_pgdata:
   forgepulse_artifacts:
   forgepulse_dist:
-    external: true   # 由 deploy/scripts/build-web.sh 创建并写入静态产物
+    # 卷名与项目一致（由 scripts/lib.sh ensure_volume 创建，带 Compose 标签）
+    external: true
+    name: ${COMPOSE_PROJECT_NAME:-forgepulse}_forgepulse_dist
