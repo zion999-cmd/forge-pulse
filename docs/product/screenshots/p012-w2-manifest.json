@@ -1,7 +1,7 @@
 {
-  "generatedAt": "2026-12-06T06:34:52.523Z",
+  "generatedAt": "2026-12-06T16:19:27.364Z",
   "node": "v22.23.2",
-  "ui": "http://127.0.0.1:5173",
+  "ui": "http://127.0.0.1:5188",
   "shots": [
     "p012-w2-01-overview.png",
     "p012-w2-02-equipment.png",
@@ -9,8 +9,8 @@
     "p012-w2-04-analysis.png",
     "p012-w2-05-production.png",
     "p012-w2-06-governance.png",
-    "p012-w2-07-integrations-planned.png",
-    "p012-w2-08-copilot-planned.png",
+    "p012-w2-07-integrations.png",
+    "p012-w2-08-copilot.png",
     "p012-w2-09-migration.png"
   ],
   "rows": [
@@ -46,9 +46,9 @@
     },
     {
       "id": "N6",
-      "name": "未上线工作区只显示\"规划中/未上线\"，不展示数据",
+      "name": "系统集成 / AI Copilot 已上线为真实只读工作区（不再显示规划中）",
       "ok": true,
-      "detail": "系统集成 / AI Copilot 均为占位页且无数据；截图 p012-w2-07-integrations-planned.png / p012-w2-08-copilot-planned.png"
+      "detail": "系统集成 / AI Copilot 均为真实只读工作区；截图 p012-w2-07-integrations.png / p012-w2-08-copilot.png"
     },
     {
       "id": "N7",
@@ -102,7 +102,7 @@
       "id": "N9",
       "name": "控制台无阻断性错误",
       "ok": true,
-      "detail": "Chromium 151.0.7922.34；阻断性控制台错误 0（截图 9 张）"
+      "detail": "Chromium 148.0.7778.96；阻断性控制台错误 0（截图 9 张）"
     }
   ]
 }

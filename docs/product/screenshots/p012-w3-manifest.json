@@ -1,0 +1,123 @@
+{
+  "generatedAt": "2026-12-06T16:05:24.298Z",
+  "suite": "verify:product.w3",
+  "api": "http://127.0.0.1:8094",
+  "ui": "http://127.0.0.1:5176",
+  "registryCount": 4,
+  "results": [
+    {
+      "id": "W3-1",
+      "name": "七工作区导航（登录后全部可达，旧路由兼容）",
+      "ok": true,
+      "detail": "9 条路由可达"
+    },
+    {
+      "id": "W3-2",
+      "name": "设备工作区：统一设备视图 + 类型区分（含未归类）",
+      "ok": true,
+      "detail": "4 台设备；类型标签齐全；统一视图含通信/点位"
+    },
+    {
+      "id": "W3-3",
+      "name": "采集诊断：真实服务端状态（无数据不伪造在线）",
+      "ok": true,
+      "detail": "诊断页渲染；正文长度 3026"
+    },
+    {
+      "id": "W3-4",
+      "name": "系统集成：只读查询 + 缺口如实标注（无来源清单/收据历史）",
+      "ok": true,
+      "detail": "来源手工指定 + 缺口标注 + 服务端反馈"
+    },
+    {
+      "id": "W3-5",
+      "name": "Copilot 能力发现：Registry 能力真实可见（含权限/版本/READ_ONLY）",
+      "ok": true,
+      "detail": "Registry 4 项全部为 READ_ONLY 可见"
+    },
+    {
+      "id": "W3-6",
+      "name": "Copilot 只读调用：经 Gateway 成功并与后端结果一致",
+      "ok": true,
+      "detail": "forgepulse.diagnostics.explain → 200；页面展示结构化结果（definitionVersion diagnostics@1）"
+    },
+    {
+      "id": "W3-7",
+      "name": "Copilot 安全：无写入口 + 越权/未认证被拒绝",
+      "ok": true,
+      "detail": "无写入口；低权限调用 403 且会话保持"
+    },
+    {
+      "id": "W3-8",
+      "name": "业务引导：设备→生产→分析→Replay 入口连通",
+      "ok": true,
+      "detail": "设备→生产→分析 导航连通；空数据无 READY"
+    },
+    {
+      "id": "W3-9",
+      "name": "数据来源边界：正式模式不回退 Mock",
+      "ok": true,
+      "detail": "页面无 Mock 标识"
+    },
+    {
+      "id": "W3-10",
+      "name": "空数据库场景：登录/导航/空态准确（无假生产数据）",
+      "ok": true,
+      "detail": "空库：未认证被拒（非网络故障），页面无假生产数据"
+    },
+    {
+      "id": "W3-11",
+      "name": "控制台无阻断性错误",
+      "ok": true,
+      "detail": "阻断性错误 0（共采集 35 条，均为预期 4xx）"
+    }
+  ],
+  "shots": [
+    "p012-w3-01-workspaces.png",
+    "p012-w3-02-equipment-detail.png",
+    "p012-w3-03-diagnostics.png",
+    "p012-w3-04-integrations.png",
+    "p012-w3-05-copilot-discovery.png",
+    "p012-w3-06-copilot-invoke.png",
+    "p012-w3-07-copilot-forbidden.png",
+    "p012-w3-08-analysis-empty-state.png",
+    "p012-w3-09-empty-db.png"
+  ],
+  "consoleErrors": [
+    "Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+    "Failed to load resource: the server responded with a status of 401 (Unauthorized)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 403 (Forbidden)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: the server responded with a status of 404 (Not Found)",
+    "Failed to load resource: net::ERR_CONNECTION_REFUSED",
+    "Failed to load resource: net::ERR_CONNECTION_REFUSED",
+    "Failed to load resource: net::ERR_CONNECTION_REFUSED",
+    "Failed to load resource: net::ERR_CONNECTION_REFUSED"
+  ]
+}

@@ -1,6 +1,11 @@
 # 项目状态 · ForgePulse / 宇翔钢圈厂采集 POC
 
 - 最后更新：2026-12-06
+> **P012/W2-3 产品工作台（设备与采集 / 系统集成 / AI Copilot 只读）已完成并通过 Chromium 验收 11/11（`verify:product.w3`）。**
+> 交付：设备统一视图（类型/通信/质量/点位/跨工作区入口）、系统集成只读工作区（来源健康+导入收据，如实标注后端缺口）、AI Copilot 只读能力工作台（Registry 发现 + 受控 Gateway 调用 + 结果结构化展示）、业务引导链路。
+> 关键修复：Copilot 调用原先只支持 Bearer（Cookie 会话 401）：Gateway 新增受控 `actor` 路径；`CAPABILITY_AUTH_FAILED` 按结构化 issue codes 区分 401/403（越权 403）。表单按服务端 JSON Schema（properties，含嵌套 window.from/to）动态渲染。
+> 证据：`docs/product/screenshots/p012-w3-01..09*.png` + `p012-w3-manifest.json`；`w2nav` 15/15、`w2http` 10/10、`p010.b3` 29/29；lint/tsc/build 通过。
+
 > **P012 部署就绪（单实例）：隔离环境验收 **PASS 10 / FAIL 0 / NOT VERIFIED 2**（Docker + PG 16.16 + 自签 HTTPS）。** 交付物：`deploy/`（compose、Nginx HTTPS、Dockerfile.api、9 个运维脚本、部署验收脚本）+ `docs/deployment-single-node.md`（可直接执行的部署/运维/备份恢复/升级回滚/排障手册）。
 > 已验证（**全新环境首次部署**，项目名 `forgepulse`，无预建卷/无手工标签）：HTTPS 登录与 Cookie 安全属性、Cookie 会话读真实 PG 业务接口、403/401 语义、API 写事实落 PG、DB 停机明确失败（无 SQLite 回退）、API 重启数据不丢、`pg_dump` → 独立库恢复且 7 张关键表**指纹级一致**；安全负例 `verify-guards.sh` **6/6**（含跨项目隔离）。
 > **NOT VERIFIED（2 项，不计入 PASS）**：D7b 部署库未重复编排 OEE READY/Replay、D10b 恢复库无 OEE 行可验证 Replay —— 二者替代证据为 `verify:p012.s24`（真实 PG 上 READY + ORIGINAL Replay 只读且原评价不变）。另未验证：真实域名/正式证书/DNS、Linux 服务器实机、真实设备联调。已知边界：登录限流为进程内计数。

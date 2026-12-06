@@ -10,7 +10,8 @@ import { EquipmentDetailRoute, EquipmentPage } from '../pages/Equipment'
 import { AnalysisPage } from '../pages/Analysis'
 import { ProductionPage } from '../pages/Production'
 import { GovernancePage } from '../pages/Governance'
-import { CopilotPlannedPage, IntegrationsPlannedPage } from '../pages/Planned'
+import { CopilotPage } from '../pages/Copilot'
+import { IntegrationsPage } from '../pages/Integrations'
 import { MigrationPage } from '../pages/Migration'
 import { NotFoundPage } from '../pages/NotFound'
 import { LoginPage } from '../pages/Login'
@@ -37,8 +38,8 @@ export default function App() {
         <Route path="/analysis" element={<AnalysisPage />} />
         <Route path="/production" element={<ProductionPage />} />
         <Route path="/governance" element={<GovernancePage />} />
-        <Route path="/integrations" element={<IntegrationsPlannedPage />} />
-        <Route path="/copilot" element={<CopilotPlannedPage />} />
+        <Route path="/integrations" element={<IntegrationsPage />} />
+        <Route path="/copilot" element={<CopilotPage />} />
         <Route path="/migration" element={<MigrationPage />} />
 
         {/* 旧 Dashboard 路由（迁移期兼容，保持原行为） */}

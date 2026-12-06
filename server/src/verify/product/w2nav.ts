@@ -16,7 +16,9 @@ import { join, resolve } from 'node:path'
 
 const ROOT = resolve(import.meta.dirname, '../../../..')
 const SHOTS = resolve(ROOT, 'docs/product/screenshots')
-const UI = 'http://127.0.0.1:5173'
+// UI 端口可配置；默认 5173。若被其他进程占用，改为 W2NAV_UI_PORT 指定空闲端口
+const UI_PORT = Number(process.env.W2NAV_UI_PORT ?? 5173)
+const UI = `http://127.0.0.1:${UI_PORT}`
 const API = 'http://127.0.0.1:8090'
 
 interface Row { id: string; name: string; ok: boolean; detail: string }
@@ -74,7 +76,7 @@ children.push(api)
 let apiOut = ''
 api.stdout?.on('data', (c: Buffer) => (apiOut += String(c)))
 api.stderr?.on('data', (c: Buffer) => (apiOut += String(c)))
-const ui = spawn(process.execPath, [resolve(ROOT, 'node_modules/vite/bin/vite.js'), '--host', '127.0.0.1', '--port', '5173', '--strictPort'], {
+const ui = spawn(process.execPath, [resolve(ROOT, 'node_modules/vite/bin/vite.js'), '--host', '127.0.0.1', '--port', String(UI_PORT), '--strictPort'], {
   cwd: ROOT,
   // 显式声明旧 Bearer 兼容模式（本套件验证的是导航骨架，API 未启用 Cookie 认证）
       env: { ...process.env, VITE_DATA_SOURCE: 'live', VITE_API_BASE: API, VITE_LEGACY_AUTH: '1', NODE_ENV: 'development' },
@@ -154,12 +156,19 @@ try {
     return `截图 ${shots.at(-1)}`
   })
 
-  await scenario('N6', '未上线工作区只显示"规划中/未上线"，不展示数据', async () => {
-    shots.push(await visit('/integrations', [/系统集成/, /规划中/, /未上线/], 'p012-w2-07-integrations-planned.png'))
-    shots.push(await visit('/copilot', [/AI Copilot/, /规划中/, /未上线/], 'p012-w2-08-copilot-planned.png'))
-    const body = (await page.textContent('body')) ?? ''
-    if (/对账差异|导入收据\s*\d/.test(body)) throw new Error('未上线工作区不得展示业务数据')
-    return `系统集成 / AI Copilot 均为占位页且无数据；截图 ${shots.slice(-2).join(' / ')}`
+  // P012/W2-3：系统集成与 AI Copilot 已从"规划中"升级为真实工作区（只读）；
+  // 断言改为：真实工作区标题存在、不再出现"规划中/未上线"、且不出现伪造的写入口
+  await scenario('N6', '系统集成 / AI Copilot 已上线为真实只读工作区（不再显示规划中）', async () => {
+    shots.push(await visit('/integrations', [/系统集成/], 'p012-w2-07-integrations.png'))
+    const integrationBody = (await page.textContent('body')) ?? ''
+    if (/规划中|未上线/.test(integrationBody)) throw new Error('系统集成工作区不应再显示"规划中/未上线"')
+    if (!/后端缺口|来源健康/.test(integrationBody)) throw new Error('系统集成工作区缺少只读查询或缺口说明')
+    shots.push(await visit('/copilot', [/AI Copilot/], 'p012-w2-08-copilot.png'))
+    const copilotBody = (await page.textContent('body')) ?? ''
+    if (/规划中|未上线/.test(copilotBody)) throw new Error('Copilot 工作区不应再显示"规划中/未上线"')
+    if (!/READ_ONLY/.test(copilotBody)) throw new Error('Copilot 未展示 READ_ONLY 能力标记')
+    if (/确认产量|提交事实|审批配置/.test(copilotBody)) throw new Error('Copilot 不得出现写操作入口')
+    return `系统集成 / AI Copilot 均为真实只读工作区；截图 ${shots.slice(-2).join(' / ')}`
   })
 
   await scenario('N7', '迁移说明页（旧路由映射可见）', async () => {
@@ -284,7 +293,7 @@ try {
 } finally {
   for (const child of children) { try { child.kill('SIGTERM') } catch { /* gone */ } }
   await sleep(2_000)
-  for (const port of [8090, 5173]) {
+  for (const port of [8090, UI_PORT]) {
     try {
       const lsof = spawn('lsof', ['-ti', `tcp:${port}`, '-sTCP:LISTEN'])
       let pids = ''

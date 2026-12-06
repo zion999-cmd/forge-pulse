@@ -90,6 +90,8 @@ export interface GatewayInvokeInput {
   capabilityId: string
   input: unknown
   token: string
+  /** P012/W2-3：Cookie 会话已签发的可信 Actor（与 token 并存 → 拒绝） */
+  actor?: import('../business/identity').AuthenticatedActor
   runtime?: TestGateRuntimeConfig
 }
 
@@ -186,7 +188,14 @@ export class CapabilityGateway {
     const at = typeof atRaw === 'number' ? atRaw : null
 
     // ③ B3 认证 + 对象级授权（设备作用域）
-    const auth = await this.authorize({ capability, token: request.token, at, equipmentId, runtime: request.runtime })
+    const auth = await this.authorize({
+      capability,
+      token: request.token,
+      ...(request.actor !== undefined ? { actor: request.actor } : {}),
+      at,
+      equipmentId,
+      runtime: request.runtime,
+    })
     if (!auth.ok) {
       return fail('CAPABILITY_AUTH_FAILED', auth.issues, { equipmentId, at, token: request.token })
     }
@@ -247,13 +256,20 @@ export class CapabilityGateway {
   private async authorize(input: {
     capability: CapabilityDefinition
     token: string
+    /** P012/W2-3：HTTP 层已认证的可信 Actor（Cookie 会话）；与 token 并存 → 拒绝 */
+    actor?: import('../business/identity').AuthenticatedActor
     at: number | null
     equipmentId: string
     runtime?: TestGateRuntimeConfig
   }): Promise<{ ok: true; actor: NonNullable<Awaited<ReturnType<IdentityRepository['authenticate']>>['actor']> } | { ok: false; issues: readonly GatewayIssue[] }> {
-    const at = input.at ?? 0
+    const at = input.actor !== undefined ? input.actor.authenticatedAt : (input.at ?? 0)
     const auth = await this.db.readOnly(async (ro) => {
-      const authenticated = await this.identity.authenticate(ro, { token: input.token, at, runtime: input.runtime })
+      const authenticated = await this.identity.resolveActorFor(ro, {
+        token: input.token,
+        ...(input.actor !== undefined ? { actor: input.actor } : {}),
+        at,
+        ...(input.runtime ? { runtime: input.runtime } : {}),
+      })
       if (!authenticated.actor) return { ok: false as const, issues: authenticated.issues }
       const decision = await this.identity.authorize(ro, {
         actor: authenticated.actor,

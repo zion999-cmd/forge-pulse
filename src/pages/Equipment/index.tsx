@@ -66,10 +66,31 @@ export function EquipmentDetailRoute() {
       </Panel>
     )
   }
-  if (runtime.config.kind === 'welder') return <WelderDetailPage />
-  if (runtime.config.kind === 'press') return <PressDetailPage />
+  // 统一设备视图头部：所有类型共享（设备身份/通信/质量/采集点位 + 跨工作区入口）
+  const unified = (
+    <Panel
+      key={`${runtime.config.id}-unified`}
+      title={`${runtime.config.name}（${runtime.config.code}）`}
+      right={<Badge tone="info">{runtime.config.kind === 'press' ? '压力机' : runtime.config.kind === 'welder' ? '对焊机' : '未归类'}</Badge>}
+    >
+      <div className="grid gap-1 text-[11.5px] md:grid-cols-2" data-testid="equipment-unified">
+        <div>通信状态：{runtime.state.commStatus}{typeof runtime.state.lastCommAt === 'number' ? `（最近 ${formatTime(runtime.state.lastCommAt)}）` : '（暂无数据）'}</div>
+        <div>数据质量：{runtime.state.quality ?? '暂无数据'}</div>
+        <div>采集点位：{runtime.points.length} 个</div>
+        <div>规则版本：{runtime.rule?.version ?? '未配置'}</div>
+      </div>
+      <div className="mt-2 flex flex-wrap gap-3 text-[10.5px]">
+        <Link className="text-accent-soft hover:underline" to="/production">进入生产业务</Link>
+        <Link className="text-accent-soft hover:underline" to="/analysis">进入工艺与分析</Link>
+        <Link className="text-accent-soft hover:underline" to="/config">配置工作台</Link>
+        <Link className="text-muted hover:underline" to="/equipment/diagnostics">采集诊断</Link>
+      </div>
+    </Panel>
+  )
+  if (runtime.config.kind === 'welder') return <div className="grid gap-3">{unified}<WelderDetailPage /></div>
+  if (runtime.config.kind === 'press') return <div className="grid gap-3">{unified}<PressDetailPage /></div>
   // 未归类设备（第三类，如清洗槽）：**不得复用压力机工艺视图**，只展示设备信息与采集状态
-  return <UnclassifiedEquipmentView runtime={runtime} />
+  return <div className="grid gap-3">{unified}<UnclassifiedEquipmentView runtime={runtime} /></div>
 }
 
 function UnclassifiedEquipmentView({ runtime }: { runtime: NonNullable<ReturnType<typeof useSnapshot>['equipment'][number]> }) {

@@ -686,6 +686,16 @@ export function factEntryErrorStatus(code: FactEntryErrorCode): { status: number
 }
 
 /** W6 Gateway 错误码 → HTTP 状态 */
+/**
+ * P010 语义：`CAPABILITY_AUTH_FAILED` 可能是①认证失败（401）或②授权失败（角色/作用域 → 403）。
+ * 仅依据结构化 issue codes 区分，不放宽任何判定。
+ */
+export function capabilityAuthFailureStatus(issues: readonly { code: string }[]): { status: 401 | 403; errorCode: ApiErrorCode } {
+  const authorization = issues.some((issue) =>
+    ['AUTH_FORBIDDEN', 'AUTH_SCOPE_FORBIDDEN', 'AUTH_SCOPE_UNRESOLVABLE', 'AUTH_ROLE_AMBIGUOUS'].includes(issue.code))
+  return authorization ? { status: 403, errorCode: 'forbidden' } : { status: 401, errorCode: 'unauthenticated' }
+}
+
 export function capabilityErrorStatus(code: GatewayErrorCode): { status: number; errorCode: ApiErrorCode } {
   switch (code) {
     case 'CAPABILITY_NOT_FOUND':
@@ -1740,13 +1750,23 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       return true
     }
     const raw = (body.body ?? {}) as Record<string, unknown>
-    const response = await gateway.invoke({ capabilityId, input: raw.input ?? null, token: bearerToken(req) ?? '' })
+    // 统一凭据：Cookie 会话 → 受控 actor；Bearer → 原 token（严格分离，不混用）
+    const credential = await guardWriteCredential(handlers, req, res)
+    if (credential === null) return true
+    const response = await gateway.invoke({
+      capabilityId,
+      input: raw.input ?? null,
+      token: credential.token,
+      ...(credential.kind === 'session' ? { actor: credential.actor } : {}),
+    })
     const headers: Record<string, string> = response.audit.auditDegraded ? { 'x-audit-degraded': '1' } : {}
     if (response.ok && response.result !== null) {
       sendOk(res, 200, { ...response.result, audit: response.audit }, { capability: response.result.capabilityId, effect: 'READ_ONLY' }, headers)
       return true
     }
-    const mapped = capabilityErrorStatus(response.code as GatewayErrorCode)
+    const mapped = response.code === 'CAPABILITY_AUTH_FAILED'
+      ? capabilityAuthFailureStatus(response.issues ?? [])
+      : capabilityErrorStatus(response.code as GatewayErrorCode)
     sendError(
       res,
       mapped.status,

@@ -66,16 +66,16 @@ export const WORKSPACES: readonly Workspace[] = [
     to: '/integrations',
     label: '系统集成',
     match: '/integrations',
-    status: 'planned',
-    summary: '外部来源（MES/QMS/ERPNext）健康、导入收据、对账差异——W2 后续批次',
+    status: 'live',
+    summary: '外部来源健康与导入收据（只读；后端暂无来源清单与收据历史查询接口）',
   },
   {
     key: 'copilot',
     to: '/copilot',
     label: 'AI Copilot',
     match: '/copilot',
-    status: 'planned',
-    summary: '能力发现（只读）与受控只读调用——第二/三批，当前不提供写操作',
+    status: 'live',
+    summary: '能力发现（READ_ONLY Registry）与受控只读调用；不提供任何写操作',
   },
 ] as const
 
