@@ -11,6 +11,7 @@
  */
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { CopilotError, copilotConfigFromEnv, requestPlan } from '../copilot/model'
 import type { SqlDatabase } from '../db/database'
 import type { BusinessAction } from './../business/identity'
 import { IdentityRepository, type AuthenticatedActor } from '../business/identity'
@@ -1785,6 +1786,46 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       headers,
     )
     return true
+  }
+
+  // ---------------- Copilot（只读、可选、默认关闭；模型仅产出计划） ----------------
+  if (path === `${PREFIX}/copilot/ask` && req.method === 'POST') {
+    const at = now()
+    const credential = await resolveBusinessCredential(handlers, req, at)
+    if (!credential.ok || !credential.actor) {
+      sendError(res, 401, 'unauthenticated', 'Copilot 需要有效的登录会话')
+      return true
+    }
+    const body = await readJson(req)
+    if (!body.ok) {
+      sendError(res, 400, 'invalid_argument', body.reason)
+      return true
+    }
+    const raw = (body.body ?? {}) as Record<string, unknown>
+    const question = typeof raw.question === 'string' ? raw.question.trim() : ''
+    if (question.length === 0 || question.length > 2000) {
+      sendError(res, 400, 'invalid_argument', 'question 必填且不超过 2000 字')
+      return true
+    }
+    // 只读白名单：业务能力清单中非写能力（模型不得扩展该集合；真正调用的授权仍由 Gateway 判定）
+    const allowed = BUSINESS_CAPABILITIES
+      .filter((capability) => capability.mutation === false)
+      .map((capability) => ({ id: capability.name, description: capability.path }))
+    try {
+      const plan = await requestPlan(copilotConfigFromEnv(), {
+        question,
+        actor: credential.actor,
+        allowedCapabilities: allowed,
+      })
+      sendOk(res, 200, { explanation: plan.explanation, toolCalls: plan.toolCalls, allowedCapabilities: allowed.map((entry) => entry.id) })
+      return true
+    } catch (error) {
+      const code = error instanceof CopilotError ? error.code : 'COPILOT_MODEL_ERROR'
+      const status = code === 'COPILOT_NOT_CONFIGURED' ? 503 : code === 'COPILOT_TOOL_NOT_ALLOWED' ? 403 : 502
+      const apiCode = code === 'COPILOT_TOOL_NOT_ALLOWED' ? 'forbidden' : 'internal'
+      sendError(res, status, apiCode as never, error instanceof Error ? error.message : 'Copilot 调用失败', { businessCode: code })
+      return true
+    }
   }
 
   // 能力清单（公开的自描述契约；不含业务数据）

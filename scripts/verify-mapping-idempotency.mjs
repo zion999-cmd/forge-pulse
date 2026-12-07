@@ -7,6 +7,11 @@
  * 断言：新映射 201 + idempotentReplay=false；同键同内容 200 + idempotentReplay=true；
  *      同键异内容 409 + businessCode=COUNT_MAPPING_PUBLISH_CONFLICT。
  */
+// 隔离环境门禁：写入型验收脚本必须显式确认目标为隔离环境（不能只看端口）
+if (process.env.ACCEPT_CONFIRM !== 'isolated-test') {
+  console.error('拒绝执行：需要 ACCEPT_CONFIRM=isolated-test（写入型验收只能在隔离环境运行）')
+  process.exit(2)
+}
 const API = process.env.ACCEPT_API ?? 'http://127.0.0.1:8104'
 const ORIGIN = process.env.ACCEPT_ORIGIN ?? 'http://127.0.0.1:5279'
 const SUBJECT = process.env.ACCEPT_ADMIN_SUBJECT ?? 'acct:admin'

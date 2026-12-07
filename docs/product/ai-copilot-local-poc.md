@@ -51,3 +51,23 @@ cp deploy/.env.copilot.example deploy/.env.copilot   # 该路径已在 .gitignor
 - 模型响应脱敏（当前设计上不回传原始请求/认证头）。
 
 > 上述 3 项为**正式启用前的必修项**；本阶段仅交付配置模板、边界说明与验证口径，避免把"能调用模型"误当作已验收。
+
+## 6. 服务端接入实现（本轮，代码完成；真实模型 NOT VERIFIED）
+
+新增 `server/src/copilot/model.ts`（默认关闭、只读、白名单、超时与次数上限）与路由
+`POST /api/v1/business/copilot/ask`（Cookie 会话 + RBAC）：
+
+- 配置：`COPILOT_ENABLED` / `COPILOT_BASE_URL` / `COPILOT_MODEL` / `COPILOT_API_KEY` / `COPILOT_TIMEOUT_MS` / `COPILOT_MAX_TOOL_CALLS`（缺任一项 → `503 COPILOT_NOT_CONFIGURED`，不伪造回答）；
+- 白名单：只取业务能力清单中 `mutation === false` 的只读能力；模型输出中越界能力 → `COPILOT_TOOL_NOT_ALLOWED`（403）；
+- 仅返回「解释 + 计划中的能力调用」，**不由模型执行写操作**，也不返回任何密钥/连接串；
+- 未登录 → 401；计划非法 → `COPILOT_PLAN_INVALID`；超时 → `COPILOT_TIMEOUT`；模型失败 → `COPILOT_MODEL_ERROR`。
+
+契约专项 `scripts/verify-copilot-contract.mjs`（`ACCEPT_CONFIRM=isolated-test` 门禁）：**3/3 PASS**
+
+```
+PASS | N2 | 未登录 → 401
+PASS | N1 | 未配置模型 → 503 COPILOT_NOT_CONFIGURED
+PASS | N4 | 可用能力 4 项（只读 4 项）
+```
+
+**真实模型端到端：NOT VERIFIED**（无凭据）。所需外部条件：`COPILOT_BASE_URL`、`COPILOT_MODEL`、`COPILOT_API_KEY`。
