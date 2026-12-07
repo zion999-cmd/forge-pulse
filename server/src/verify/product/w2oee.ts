@@ -387,11 +387,10 @@ try {
   })
 
   await scenario('O2', '页面查询真实评价：READY、数值与 evaluationId 一致', async () => {
-    await page.fill('[data-testid=oee-window-from]', toLocalInput(wFrom))
-    await page.fill('[data-testid=oee-window-to]', toLocalInput(wTo))
+    // 正式入口：最近一次正式评价（服务端返回的原始毫秒窗口才是权威窗口）
     const [resp] = await Promise.all([
       page.waitForResponse((r) => r.url().includes('/oee-evaluations') && r.request().method() === 'GET', { timeout: 40_000 }),
-      page.click('[data-testid=oee-refresh]'),
+      page.click('[data-testid=oee-latest]'),
     ])
     eq(resp.status(), 200, `OEE 查询必须 200（实际 ${resp.status()}）`)
     await page.waitForTimeout(2_500)
@@ -447,11 +446,9 @@ try {
     await p2.waitForFunction(() => !location.hash.startsWith('#/login'), { timeout: 40_000 })
     await p2.goto(`${UI}/#/analysis`, { waitUntil: 'domcontentloaded' })
     await p2.waitForSelector('[data-testid=oee-window-from]', { timeout: 40_000 })
-    await p2.fill('[data-testid=oee-window-from]', toLocalInput(wFrom))
-    await p2.fill('[data-testid=oee-window-to]', toLocalInput(wTo))
     const [resp] = await Promise.all([
       p2.waitForResponse((r) => r.url().includes('/oee-evaluations') && r.request().method() === 'GET', { timeout: 40_000 }),
-      p2.click('[data-testid=oee-refresh]'),
+      p2.click('[data-testid=oee-latest]'),
     ])
     eq(resp.status(), 403, `无设备权限的 OEE 查询必须 403（实际 ${resp.status()}）`)
     await p2.waitForTimeout(2_000)
@@ -474,7 +471,7 @@ try {
     await db2.close()
     const [resp] = await Promise.all([
       page.waitForResponse((r) => r.url().includes('/oee-evaluations') && r.request().method() === 'GET', { timeout: 40_000 }),
-      page.click('[data-testid=oee-refresh]'),
+      page.click('[data-testid=oee-latest]'),
     ])
     eq(resp.status(), 401, `撤销后业务请求必须 401（实际 ${resp.status()}）`)
     await page.waitForFunction(() => location.hash.startsWith('#/login'), { timeout: 30_000 })
@@ -496,7 +493,8 @@ try {
     swapJar(new Map())
     const relogin = await httpJson('/api/v1/auth/login', { method: 'POST', body: { subject: 'acct:web2', password: 'web2-Str0ng-pass' } })
     eq(relogin.status, 200, 'O7 前置：web2 重新登录')
-    const apiLatest = await httpJson(`/api/v1/business/equipment/press01/oee-evaluations?from=${wFrom}&to=${wTo}&at=${Date.now()}`)
+    // 页面走“最近一次正式评价”，对照也必须用同一入口（同设备、同服务端权威窗口）
+    const apiLatest = await httpJson(`/api/v1/business/equipment/press01/oee-evaluations?at=${Date.now()}`)
     eq(apiLatest.status, 200, `正式查询必须 200（实际 ${apiLatest.status}）`)
     const apiMetrics = (((apiLatest.json.data as { metrics?: unknown })?.metrics ?? []) as Array<{ metricKey?: string; key?: string; value?: number | null; readiness?: string }>)
       .map((m) => ({ key: String(m.metricKey ?? m.key ?? ''), value: Number(m.value), readiness: String(m.readiness ?? '') }))
@@ -526,10 +524,16 @@ try {
       await page.waitForFunction(() => !location.hash.startsWith('#/login'), { timeout: 40_000 })
     }
     await page.goto(`${UI}/#/analysis`, { waitUntil: 'domcontentloaded' })
-    await page.waitForSelector('[data-testid=oee-window-from]', { timeout: 40_000 })
-    await page.fill('[data-testid=oee-window-from]', toLocalInput(wFrom))
-    await page.fill('[data-testid=oee-window-to]', toLocalInput(wTo))
-    await page.click('[data-testid=oee-refresh]')
+    // 浏览器会话与 httpJson 的 Cookie 相互独立：若已被 O6 撤销，这里先用同一主体重新登录
+    if (page.url().includes('#/login') || (await page.locator('[data-testid=login-subject]').count()) > 0) {
+      await page.fill('[data-testid=login-subject]', 'acct:web2')
+      await page.fill('[data-testid=login-password]', 'web2-Str0ng-pass')
+      await page.click('[data-testid=login-submit]')
+      await page.waitForFunction(() => !location.hash.startsWith('#/login'), { timeout: 40_000 })
+      await page.goto(`${UI}/#/analysis`, { waitUntil: 'domcontentloaded' })
+    }
+    await page.waitForSelector('[data-testid=oee-latest]', { timeout: 40_000 })
+    await page.click('[data-testid=oee-latest]')
     await page.waitForTimeout(3_000)
     const readMetric = async (key: string): Promise<{ value: string; readiness: string }> => {
       const value = ((await page.textContent(`[data-testid=oee-metric-value-${key}]`)) ?? '').trim()

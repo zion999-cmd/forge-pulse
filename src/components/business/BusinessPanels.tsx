@@ -27,6 +27,7 @@ import {
   getHealth,
   getOeeHistory,
   getOeeLatest,
+  getOeeLatestAny,
   replayEvaluation,
   rejectFact,
   confirmFact,
@@ -225,7 +226,15 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
 
   useEffect(() => {
     const next = equipmentIds[0] ?? ''
-    setEquipmentId((current) => (current === next ? current : next))
+    setEquipmentId((current) => {
+      if (current === next) return current
+      // 设备变化：清除上一台设备的结果与权威窗口，避免异步响应写回旧设备数据
+      setLatest(null)
+      setHistory(null)
+      setReplay(null)
+      setAuthoritativeWindow(null)
+      return next
+    })
   }, [equipmentIds])
 
   // P012/W1-E5：默认"最近 1 小时"，但允许用户**精确选择已存在的评价窗口**
@@ -233,7 +242,13 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
   // 业务人员用日期时间选择；毫秒只作为提交给服务端的内部表示（不在界面暴露）
   const [windowFromText, setWindowFromText] = useState(() => toLocalInput(Date.now() - windowMs))
   const [windowToText, setWindowToText] = useState(() => toLocalInput(Date.now()))
+  // 服务端返回的**原始毫秒窗口**：查询"最近一次正式评价"后作为权威窗口，
+  // 避免用秒精度输入框回填再转换导致窗口不匹配（评价按毫秒窗口持久化）。
+  const [authoritativeWindow, setAuthoritativeWindow] = useState<{ fromMs: number; toMs: number } | null>(null)
   const window = useMemo(() => {
+    if (authoritativeWindow !== null) {
+      return { fromMs: authoritativeWindow.fromMs, toMs: authoritativeWindow.toMs, at: authoritativeWindow.toMs, valid: true }
+    }
     const fromMs = fromLocalInput(windowFromText)
     const toMs = fromLocalInput(windowToText)
     if (fromMs === null || toMs === null || toMs <= fromMs) {
@@ -241,7 +256,7 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
       return { fromMs: now - windowMs, toMs: now, at: now, valid: false }
     }
     return { fromMs, toMs, at: toMs, valid: true }
-  }, [windowFromText, windowToText, windowMs])
+  }, [authoritativeWindow, windowFromText, windowToText, windowMs])
 
   const load = useCallback(async () => {
     if (equipmentId.length === 0) {
@@ -286,6 +301,46 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
     if (hist.ok) setHistory(hist.data)
   }, [equipmentId, token, window])
 
+  const loadLatestAny = useCallback(async () => {
+    if (equipmentId.length === 0) {
+      setMessage('请先在“当前设备”中选择设备')
+      return
+    }
+    if (!token && !cookieMode) {
+      setMessage('未登录：请使用平台账号登录后查询正式 OEE 评价')
+      return
+    }
+    setLatest(null)
+    setHistory(null)
+    setReplay(null)
+    const result = await getOeeLatestAny(equipmentId, { at: Date.now() }, token)
+    if (!result.ok) {
+      setAuthoritativeWindow(null)
+      const code = result.error?.businessCode ?? ''
+      setMessage(
+        result.status === 403
+          ? `权限不足：当前主体无权读取设备 ${equipmentId} 的 OEE 评价（${code || 'AUTH_FORBIDDEN'}）`
+          : result.status === 401
+            ? '会话已失效：请重新登录'
+            : code === 'METRIC_EVALUATION_NOT_FOUND' || result.status === 404
+              ? `设备 ${equipmentId} 暂无已持久化的正式评价（未伪造结果）`
+              : `${code || `HTTP ${result.status}`}：${result.error?.message ?? '查询失败'}`,
+      )
+      return
+    }
+    setLatest(result.data)
+    setMessage(null)
+    const raw = (result.data?.window ?? null) as { from?: number; to?: number; fromMs?: number; toMs?: number } | null
+    const fromMs = Number(raw?.from ?? raw?.fromMs ?? 0)
+    const toMs = Number(raw?.to ?? raw?.toMs ?? 0)
+    if (fromMs > 0 && toMs > fromMs) {
+      // 以服务端毫秒值为权威；日期时间框只做展示
+      setAuthoritativeWindow({ fromMs, toMs })
+      setWindowFromText(toLocalInput(fromMs))
+      setWindowToText(toLocalInput(toMs))
+    }
+  }, [cookieMode, equipmentId, token])
+
   useEffect(() => {
     void load()
   }, [load])
@@ -304,7 +359,14 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
             data-testid="oee-window-from"
             className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-200"
             value={windowFromText}
-            onChange={(event) => setWindowFromText(event.target.value)}
+            onChange={(event) => {
+              setAuthoritativeWindow(null)
+              setLatest(null)
+              setHistory(null)
+              setReplay(null)
+              setMessage(null)
+              setWindowFromText(event.target.value)
+            }}
           />
         </label>
         <label className="text-[11.5px] text-muted">
@@ -315,10 +377,24 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
             data-testid="oee-window-to"
             className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-200"
             value={windowToText}
-            onChange={(event) => setWindowToText(event.target.value)}
+            onChange={(event) => {
+              setAuthoritativeWindow(null)
+              setLatest(null)
+              setHistory(null)
+              setReplay(null)
+              setMessage(null)
+              setWindowToText(event.target.value)
+            }}
           />
         </label>
-        <div className="flex items-end">
+        <div className="flex items-end gap-1.5">
+          <button
+            data-testid="oee-latest"
+            className="w-full rounded-md border border-accent/50 bg-accent/10 px-2 py-1.5 text-[11.5px] text-white hover:bg-accent/20"
+            onClick={() => void loadLatestAny()}
+          >
+            最近一次正式评价
+          </button>
           <button
             data-testid="oee-window-reset"
             className="w-full rounded-md border border-edge px-2 py-1.5 text-[11.5px] text-slate-300 hover:bg-white/5"
