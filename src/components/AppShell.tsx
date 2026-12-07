@@ -8,6 +8,8 @@ import { formatTime } from '../services/format'
 import { WORKSPACES, isWorkspaceActive } from '../app/workspaces'
 
 import { useSession } from '../auth/SessionContext'
+import { CopilotDock } from '../copilot/CopilotDock'
+import { CopilotSessionProvider } from '../copilot/CopilotSession'
 import { useNavigate } from 'react-router-dom'
 
 /**
@@ -46,6 +48,7 @@ export function AppShell() {
 
 
   return (
+    <CopilotSessionProvider>
     <div className="flex min-h-screen flex-col">
       <header className="sticky top-0 z-30 border-b border-edge bg-base-950/85 backdrop-blur-xl">
         <div className="mx-auto flex max-w-[1840px] flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-2 lg:gap-x-5 lg:px-5">
@@ -187,7 +190,9 @@ export function AppShell() {
           </span>
         </div>
       </footer>
+      <CopilotDock />
 
     </div>
+    </CopilotSessionProvider>
   )
 }

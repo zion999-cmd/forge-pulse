@@ -99,6 +99,7 @@ docker exec -e SEED_ADMIN_SUBJECT=acct:admin -e SEED_ADMIN_PASSWORD='<强口令>
 | `docs/product/product-charter.md` | **长期产品总纲：定位、架构、Copilot、权限边界、分析模块及交接原则** |
 | `docs/product/operations-manual.md` | 正式用户操作手册（登录、七工作区、OEE、配置回滚、Copilot、故障处理） |
 | `docs/product/ai-copilot-local-poc.md` | Copilot 使用与限制（含 `NOT VERIFIED` 项） |
+| `docs/proposals/P013.md` / `docs/architecture/P013_copilot_and_analysis.md` | P013：全局助手与分析平台入口（已批准范围 + 待批准设计） |
 | `docs/deployment-single-node.md` | 单实例部署与运维 |
 | `docs/delivery/` | 第三方许可证清单、软著准备材料 |
 | `docs/product/runtime-chain-consistency.md` | 运行链路一致性核对与联合验证（模拟从站 → Collector → API → UI） |

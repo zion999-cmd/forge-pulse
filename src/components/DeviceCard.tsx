@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom'
 import type { EquipmentRuntime } from '../models/types'
+import { commBadgeLabel, commBadgeTone, durationCaption, isCommInterrupted, phaseHeadline } from './deviceStatus'
 import { formatDuration, formatTime } from '../services/format'
 import { Badge, Dot } from './ui'
 import { Icon } from './Icon'
@@ -7,9 +8,8 @@ import { CycleSpark } from './equipment'
 
 export function DeviceCard({ runtime, now }: { runtime: EquipmentRuntime; now: number }) {
   const { config, state, stats } = runtime
-  // 采集停止时持久化状态里的 online 只是历史值：stale 视为通信中断
-  const stale = state.stale === true
-  const offline = state.commStatus === 'offline' || stale
+  // 采集停止时持久化状态里的 online 只是历史值：stale 视为通信中断（文案统一由 deviceStatus 提供）
+  const offline = isCommInterrupted(state)
 
   const active = state.phase !== 'idle' && state.phase !== 'unknown'
   const duration = state.phaseSince ? now - state.phaseSince : 0
@@ -52,16 +52,8 @@ export function DeviceCard({ runtime, now }: { runtime: EquipmentRuntime; now: n
             <div className="mt-0.5 text-[10.5px] text-muted">{config.line} · {config.description.split('，')[0]}</div>
           </div>
         </div>
-        <Badge tone={offline ? 'danger' : state.commStatus === 'degraded' ? 'warn' : 'ok'} dot>
-          {stale
-            ? '通信中断 · 数据过期'
-            : offline
-              ? '通信中断'
-              : state.commStatus === 'degraded'
-                ? '通信质量下降'
-                : state.phase === 'idle'
-                  ? '在线 · 待机'
-                  : '在线 · 运行中'}
+        <Badge tone={commBadgeTone(state)} dot data-testid={`card-comm-${config.id}`}>
+          {commBadgeLabel(state)}
         </Badge>
       </div>
 
@@ -69,7 +61,7 @@ export function DeviceCard({ runtime, now }: { runtime: EquipmentRuntime; now: n
         <div>
           <div className="label">{isPress ? '当前动作' : isWelder ? '焊弧状态' : '采集状态'}</div>
           <div className="mt-0.5 text-[16px] font-medium text-slate-100" data-testid={`card-phase-${config.id}`}>
-            {offline ? '状态未知' : state.phaseLabel}
+            <span data-testid={`card-phase-headline-${config.id}`}>{phaseHeadline(state)}</span>
             {state.phaseInferred && !offline && <span className="ml-1 text-[10px] text-amber-400">推断</span>}
           </div>
         </div>
@@ -82,7 +74,7 @@ export function DeviceCard({ runtime, now }: { runtime: EquipmentRuntime; now: n
             {offline ? '—' : active ? formatDuration(duration) : '—'}
           </div>
           <div className="mt-1 text-[10px] text-muted">
-            {offline ? '通信中断，非待机' : state.phase === 'idle' ? `已待机 ${formatDuration(duration)}` : '持续时间'}
+            <span data-testid={`card-duration-caption-${config.id}`}>{durationCaption(state, formatDuration(duration))}</span>
           </div>
         </div>
       </div>

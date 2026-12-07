@@ -13,6 +13,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { CopilotError, copilotConfigFromEnv, requestPlan } from '../copilot/model'
 import { auditPlanRejection, composeAnswer, discoverCapabilities, executePlan, validatePlanCalls } from '../copilot/agent'
+import { HELP_TOPICS, helpAnswer, matchTopics, topicsForPage } from '../copilot/help'
 import type { SqlDatabase } from '../db/database'
 import type { BusinessAction } from './../business/identity'
 import { IdentityRepository, type AuthenticatedActor } from '../business/identity'
@@ -1791,6 +1792,34 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
         audit: response.audit,
       },
       headers,
+    )
+    return true
+  }
+
+  // ---------------- Copilot 帮助（不需要外部模型；内容来自可维护的产品说明） ----------------
+  if (path === `${PREFIX}/copilot/help` && req.method === 'GET') {
+    const at = now()
+    const credential = await resolveBusinessCredential(handlers, req, at)
+    if (!credential.ok) {
+      sendError(res, 401, 'unauthenticated', '帮助需要登录会话')
+      return true
+    }
+    const question = (url.searchParams.get('q') ?? '').trim()
+    const page = (url.searchParams.get('page') ?? '').trim()
+    const pageTopics = page.length > 0 ? topicsForPage(page) : []
+    const matched = question.length > 0 ? matchTopics(question) : []
+    const topics = matched.length > 0 ? matched : pageTopics.length > 0 ? pageTopics : HELP_TOPICS.slice(0, 3)
+    sendOk(
+      res,
+      200,
+      {
+        // 模型是否可用：不可用时前端据此提示"当前为内置帮助"
+        modelConfigured: copilotConfigFromEnv().enabled && (process.env.COPILOT_BASE_URL ?? '').trim().length > 0,
+        topics: topics.map((topic) => ({ id: topic.id, title: topic.title, body: topic.body, actions: topic.actions ?? [] })),
+        answer: topics.length > 0 ? helpAnswer(topics[0]) : '暂无匹配的帮助主题，可换一种问法或在对应工作区查看页面说明。',
+        allTopics: HELP_TOPICS.map((topic) => ({ id: topic.id, title: topic.title })),
+      },
+      { count: topics.length },
     )
     return true
   }

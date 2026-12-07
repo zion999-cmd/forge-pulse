@@ -81,7 +81,9 @@
     "verify:ui.write": "node scripts/verify-ui-write.mjs",
     "dev:mock": "VITE_DATA_SOURCE=mock vite",
     "verify:startup": "node scripts/verify-startup-paths.mjs",
-    "verify:chain": "node scripts/verify-chain-authority.mjs"
+    "verify:chain": "node scripts/verify-chain-authority.mjs",
+    "verify:p013.deviceCard": "tsx server/src/verify/p013/deviceStatusLabels.ts",
+    "verify:p013.dock": "node scripts/verify-copilot-dock.mjs"
   },
   "dependencies": {
     "echarts": "^6.1.0",

@@ -19,6 +19,12 @@
 > SQLite 本地库使用内置起始配置并标记 `BUILTIN`/`UNSIGNED`。`FORGEPULSE_DEMO=1` 已移除。
 > 生产构建的数据源恒为正式 API（`VITE_DATA_SOURCE=mock` 在生产构建被忽略，Mock 仅 `npm run dev:mock`）。
 >
+> **P013 全局助手与分析平台入口（已批准范围已交付）**：Copilot 由独立工作区改为**全局面板**（所有已认证页面可见、默认收起、
+> 会话内保留、登出清空）；帮助与查询分离（帮助不依赖模型，查询经服务端 Gateway 重新鉴权）；`/analysis` 重组为
+> 「生产效率分析（已实现 OEE）/ 历史事件与周期 / 分析引擎与扩展契约（4 个规划中引擎，无假入口）」；
+> 一级导航移除 Copilot 以避免重复入口。专项：`verify:p013.dock` 11/11、`verify:p013.deviceCard` 6/6。
+> 管理端助手与写操作工具仅出设计（`docs/architecture/P013_copilot_and_analysis.md`），待批准。
+>
 > **运行一致性**：Collector 配置以 API 当前有效配置为权威（模拟器仅 host/port；身份/Unit ID 不一致即拒绝启动）；
 > 通信健康以心跳/轮询时间为准、与信号变化分开（静止不判中断），新增 `npm run verify:chain` 7/7。
 >

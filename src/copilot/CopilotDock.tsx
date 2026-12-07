@@ -1,0 +1,220 @@
+/**
+ * 全局助手面板（正式 AppShell 内，所有已认证页面可见）
+ *
+ * 两条能力：
+ *  A. 帮助：`GET /api/v1/business/copilot/help`（服务端内置产品说明，**不需要外部模型**）
+ *  B. 业务查询：`POST /api/v1/business/copilot/ask`（服务端重新鉴权 → 计划校验 → Gateway 执行 → 审计）
+ *
+ * 模型未配置时：仍返回内置帮助，并明确标注"模型未配置"，不伪造分析结果。
+ * 页面上下文只作为查询提示（工作区/设备/路由），不参与授权。
+ */
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { apiRequest } from '../services/apiClient'
+import { useCopilotSession, type CopilotPageContext } from './CopilotSession'
+import { Badge } from '../components/ui'
+
+interface HelpResponse {
+  modelConfigured: boolean
+  answer: string
+  topics: { id: string; title: string; body: readonly string[]; actions: readonly { label: string; href: string }[] }[]
+  allTopics: { id: string; title: string }[]
+}
+
+interface AskExecution {
+  capabilityId: string
+  equipmentId: string | null
+  ok: boolean
+  readiness: string | null
+  code: string | null
+  auditId: string | null
+}
+
+interface AskResponse {
+  answer: string
+  explanation: string
+  executions: AskExecution[]
+  discovered: { id: string; equipmentIds: readonly string[] }[]
+}
+
+const QUICK_QUESTIONS = ['本页能做什么？', '这个指标怎么算？', '常见错误怎么处理？', '我的权限能做什么？']
+
+export function CopilotDock() {
+  const { open, setOpen, toggle, messages, push, busy, setBusy, context } = useCopilotSession()
+  const [question, setQuestion] = useState('')
+  const listRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (open) listRef.current?.scrollTo({ top: listRef.current.scrollHeight })
+  }, [messages, open])
+
+  const askHelp = useCallback(
+    async (text: string, page: CopilotPageContext) => {
+      const params = new URLSearchParams({ q: text, page: page.path })
+      const res = await apiRequest<HelpResponse>(`/api/v1/business/copilot/help?${params.toString()}`)
+      if (res.ok && res.data) {
+        push({
+          role: 'assistant',
+          text: res.data.answer,
+          source: 'help',
+        })
+        return true
+      }
+      push({ role: 'assistant', text: `帮助暂时不可用：${res.error?.message ?? `HTTP ${res.status}`}`, source: 'error' })
+      return false
+    },
+    [push],
+  )
+
+  const submit = useCallback(
+    async (text: string) => {
+      const trimmed = text.trim()
+      if (trimmed.length === 0 || busy) return
+      push({ role: 'user', text: trimmed })
+      setQuestion('')
+      setBusy(true)
+      try {
+        const res = await apiRequest<AskResponse>('/api/v1/business/copilot/ask', {
+          method: 'POST',
+          body: { question: trimmed, pageContext: { workspace: context.workspace, equipmentId: context.equipmentId, path: context.path } },
+        })
+        if (res.ok && res.data) {
+          push({
+            role: 'assistant',
+            text: res.data.answer || res.data.explanation || '已执行查询，但没有可展示的结果。',
+            source: 'gateway',
+            executions: res.data.executions ?? [],
+          })
+          return
+        }
+        const code = (res.error as { businessCode?: string } | null)?.businessCode ?? ''
+        if (res.status === 503 || code === 'COPILOT_NOT_CONFIGURED') {
+          // 模型未配置：退回内置帮助（不伪造分析结果）
+          await askHelp(trimmed, context)
+          push({ role: 'assistant', text: '（外部模型未配置：以上为内置帮助，不是业务分析结果。）', source: 'help' })
+          return
+        }
+        if (res.status === 401) {
+          push({ role: 'assistant', text: '会话已失效，请重新登录后使用助手。', source: 'error' })
+          return
+        }
+        push({
+          role: 'assistant',
+          text: `请求被拒绝（HTTP ${res.status}${code ? ` ${code}` : ''}）：${res.error?.message ?? '未知原因'}`,
+          source: 'error',
+        })
+      } finally {
+        setBusy(false)
+      }
+    },
+    [askHelp, busy, context, push, setBusy],
+  )
+
+  return (
+    <>
+      {/* 入口：所有已认证页面始终可见 */}
+      <button
+        type="button"
+        data-testid="copilot-dock-trigger"
+        aria-expanded={open}
+        onClick={toggle}
+        className="fixed bottom-5 right-5 z-40 inline-flex items-center gap-2 rounded-full border border-accent/50 bg-accent/20 px-4 py-2.5 text-[12.5px] font-medium text-accent-soft shadow-panel backdrop-blur transition hover:border-accent hover:bg-accent/30"
+      >
+        <span className="grid h-5 w-5 place-items-center rounded-full bg-accent/30 text-[11px]">AI</span>
+        助手
+      </button>
+
+      {open ? (
+        <section
+          data-testid="copilot-dock-panel"
+          aria-label="全局助手"
+          className="fixed inset-x-0 bottom-0 z-40 flex h-[70vh] flex-col border-t border-edge bg-base-900/95 backdrop-blur-xl sm:inset-y-0 sm:left-auto sm:h-auto sm:w-[380px] sm:border-l sm:border-t-0"
+        >
+          <header className="flex items-center justify-between gap-2 border-b border-edge px-3 py-2">
+            <div className="min-w-0">
+              <div className="text-[13px] font-semibold text-slate-100">ForgePulse 助手</div>
+              <div className="truncate text-[10.5px] text-muted" data-testid="copilot-dock-context">
+                {context.workspace ?? '当前页面'}
+                {context.equipmentId ? ` · 设备 ${context.equipmentId}` : ''}
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <a href="#/copilot" className="rounded-md px-2 py-1 text-[11px] text-slate-300 hover:bg-white/5" data-testid="copilot-dock-fullview">
+                完整视图
+              </a>
+              <button type="button" onClick={() => setOpen(false)} className="rounded-md px-2 py-1 text-[11px] text-slate-300 hover:bg-white/5" data-testid="copilot-dock-close">
+                收起
+              </button>
+            </div>
+          </header>
+
+          <div ref={listRef} className="flex-1 space-y-2 overflow-y-auto px-3 py-3" data-testid="copilot-dock-messages">
+            {messages.length === 0 ? (
+              <div className="rounded-md border border-edge bg-base-950/60 px-2.5 py-2 text-[11.5px] text-muted">
+                可以问我：当前页面能做什么、字段与指标口径、操作步骤、常见错误与权限说明；也可以直接查询你**有权访问**的设备状态、周期与 OEE（只读）。
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {QUICK_QUESTIONS.map((item) => (
+                    <button
+                      key={item}
+                      type="button"
+                      className="rounded-md border border-edge px-2 py-0.5 text-[10.5px] text-slate-300 hover:bg-white/5"
+                      onClick={() => void submit(item)}
+                    >
+                      {item}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+            {messages.map((message) => (
+              <div
+                key={message.id}
+                data-testid={`copilot-dock-msg-${message.role}`}
+                className={
+                  message.role === 'user'
+                    ? 'ml-6 rounded-lg border border-accent/30 bg-accent/10 px-2.5 py-1.5 text-[11.5px] text-slate-100'
+                    : 'mr-2 rounded-lg border border-edge bg-base-950/70 px-2.5 py-1.5 text-[11.5px] text-slate-200'
+                }
+              >
+                <div className="whitespace-pre-wrap">{message.text}</div>
+                {message.executions && message.executions.length > 0 ? (
+                  <div className="mt-1.5 space-y-1 border-t border-edge/60 pt-1.5" data-testid="copilot-dock-executions">
+                    {message.executions.map((execution, index) => (
+                      <div key={`${execution.capabilityId}-${index}`} className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-muted">
+                        <span className="mono text-slate-300">{execution.capabilityId}</span>
+                        {execution.equipmentId ? <span>设备 {execution.equipmentId}</span> : null}
+                        <Badge tone={execution.ok ? 'ok' : 'danger'}>{execution.ok ? execution.readiness ?? '已执行' : execution.code ?? '失败'}</Badge>
+                        {execution.auditId ? <span className="mono">audit {execution.auditId.slice(0, 10)}</span> : null}
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+                {message.source === 'help' ? <div className="mt-1 text-[10px] text-muted">来源：内置产品帮助</div> : null}
+                {message.source === 'gateway' ? <div className="mt-1 text-[10px] text-muted">来源：服务端 Gateway（已鉴权并写审计）</div> : null}
+              </div>
+            ))}
+            {busy ? <div className="text-[11px] text-muted">处理中…</div> : null}
+          </div>
+
+          <form
+            className="flex items-center gap-2 border-t border-edge px-3 py-2"
+            onSubmit={(event) => {
+              event.preventDefault()
+              void submit(question)
+            }}
+          >
+            <input
+              data-testid="copilot-dock-input"
+              className="h-9 w-full rounded-lg border border-edge bg-base-900 px-2.5 text-[12px] text-slate-200 outline-none focus:border-accent/70"
+              placeholder="问点什么…（只读查询与帮助）"
+              value={question}
+              onChange={(event) => setQuestion(event.target.value)}
+            />
+            <button type="submit" data-testid="copilot-dock-send" disabled={busy} className="btn h-9 shrink-0 disabled:opacity-40">
+              发送
+            </button>
+          </form>
+        </section>
+      ) : null}
+    </>
+  )
+}

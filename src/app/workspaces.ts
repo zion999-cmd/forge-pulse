@@ -4,6 +4,7 @@
  * 依据：`docs/product/ui-architecture.md` §1、`docs/product/ui-implementation-plan.md` 2.2。
  * 纪律：
  *  - 一级导航 = 用户任务（不是技术模块）；设备详情是工作区内对象视图，不占一级导航；
+ *  - Copilot 不再是独立一级入口：助手以全局面板形式在所有已认证页面可用（完整对话视图保留在 `/copilot`）；
  *  - 未上线的区明确标注「规划中」，页面只说明依赖，**不展示任何数据**；
  */
 export type WorkspaceStatus = 'live' | 'planned'
@@ -67,14 +68,6 @@ export const WORKSPACES: readonly Workspace[] = [
     match: '/integrations',
     status: 'live',
     summary: '外部来源健康与导入收据（只读；后端暂无来源清单与收据历史查询接口）',
-  },
-  {
-    key: 'copilot',
-    to: '/copilot',
-    label: 'AI Copilot',
-    match: '/copilot',
-    status: 'live',
-    summary: '能力发现（READ_ONLY Registry）与受控只读调用；不提供任何写操作',
   },
 ] as const
 
