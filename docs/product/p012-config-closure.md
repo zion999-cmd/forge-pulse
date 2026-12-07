@@ -356,3 +356,27 @@ PG：metric_evaluation 8 行（两轮评价），oee read的结果摘要 c1ce169
 记为**未解决的真实缺陷**，下一轮定点排查。
 
 `policies/publish` 的首次调用返回 409 `批准策略已存在且内容不同`（此前轮次残留），不影响本轮评价成功。
+
+## 21. Replay 收口（本轮，PASS）
+
+上一轮 Replay 404 的原因是**调用方取错了评价身份**：我用的是较早一轮的 `evaluation_id`（该评价已被后续修订取代），
+不是产品缺陷。用 PG 中当前 `metric_key='oee'` 的最新记录（`mev-ee197aa5…`，`revision=2`，`basis_mode=ORIGINAL`，
+`replayability=COMPLETE`）重放：
+
+```
+POST /api/v1/business/oee-evaluations/mev-ee197aa5…/replay  ->  200
+verdict=REPRODUCED  reproduced=true  revision=2  metricKey=oee
+Replay 后：metric_evaluation 行数不变（8）、oee result_digest 不变
+```
+
+### OEE 三端数值（PG 实测，最新一次评价）
+
+```
+availability = 100.0% / READY
+performance  =  15.4% / READY
+quality      = 100.0% / READY
+oee          =  15.4% / READY
+```
+
+与 HTTP `GET /oee-evaluations?at=…`（最近一次正式评价）返回的数值一致；Chromium 页面核对与其余项目（回滚、历史页、
+PG 重启、Copilot 接线、交付材料）仍按清单待办。
