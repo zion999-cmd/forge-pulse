@@ -11,7 +11,7 @@
  */
 
 import { useSession } from '../../auth/SessionContext'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Badge, Empty, Kpi, Panel } from '../ui'
 import {
   confirmProductionCount,
@@ -224,17 +224,19 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
   const [replay, setReplay] = useState<Record<string, unknown> | null>(null)
   const [message, setMessage] = useState<string | null>(null)
 
+  const lastEquipmentRef = useRef<string>(equipmentIds[0] ?? '')
   useEffect(() => {
     const next = equipmentIds[0] ?? ''
-    setEquipmentId((current) => {
-      if (current === next) return current
-      // 设备变化：清除上一台设备的结果与权威窗口，避免异步响应写回旧设备数据
-      setLatest(null)
-      setHistory(null)
-      setReplay(null)
-      setAuthoritativeWindow(null)
-      return next
-    })
+    if (lastEquipmentRef.current === next) return
+    lastEquipmentRef.current = next
+    // 设备变化：作废旧请求身份并清空旧结果（副作用放在 effect 里，不放进状态更新函数）
+    currentRequestRef.current = ''
+    setEquipmentId(next)
+    setLatest(null)
+    setHistory(null)
+    setReplay(null)
+    setAuthoritativeWindow(null)
+    setMessage(null)
   }, [equipmentIds])
 
   // P012/W1-E5：默认"最近 1 小时"，但允许用户**精确选择已存在的评价窗口**
@@ -245,6 +247,17 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
   // 服务端返回的**原始毫秒窗口**：查询"最近一次正式评价"后作为权威窗口，
   // 避免用秒精度输入框回填再转换导致窗口不匹配（评价按毫秒窗口持久化）。
   const [authoritativeWindow, setAuthoritativeWindow] = useState<{ fromMs: number; toMs: number } | null>(null)
+  /**
+   * 异步一致性：每次查询生成一个身份（设备 + 窗口 + 会话），响应回来只有身份仍等于
+   * "当前期望身份"时才允许写 UI，避免慢响应把旧设备/旧窗口/旧会话的数据画到新状态上。
+   */
+  const currentRequestRef = useRef<string>('')
+  const requestKey = useCallback(
+    (kind: 'latest' | 'window' | 'latestAny', at: { fromMs: number; toMs: number }) =>
+      `${kind}|${equipmentId}|${at.fromMs}-${at.toMs}|${cookieMode ? 'session' : 'token'}`,
+    [cookieMode, equipmentId],
+  )
+  const isCurrent = useCallback((key: string) => currentRequestRef.current === key, [])
   const window = useMemo(() => {
     if (authoritativeWindow !== null) {
       return { fromMs: authoritativeWindow.fromMs, toMs: authoritativeWindow.toMs, at: authoritativeWindow.toMs, valid: true }
@@ -279,7 +292,10 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
     setLatest(null)
     setHistory(null)
     setReplay(null)
+    const key = requestKey('window', window)
+    currentRequestRef.current = key
     const result = await getOeeLatest(equipmentId, window, token)
+    if (!isCurrent(key)) return   // 已被更新的查询取代：丢弃本次响应
     if (result.ok) {
       setLatest(result.data)
       setMessage(null)
@@ -298,8 +314,9 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
       )
     }
     const hist = await getOeeHistory(equipmentId, window, token)
+    if (!isCurrent(key)) return
     if (hist.ok) setHistory(hist.data)
-  }, [equipmentId, token, window])
+  }, [equipmentId, isCurrent, requestKey, token, window])
 
   const loadLatestAny = useCallback(async () => {
     if (equipmentId.length === 0) {
@@ -313,7 +330,10 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
     setLatest(null)
     setHistory(null)
     setReplay(null)
+    const key = requestKey('latestAny', { fromMs: 0, toMs: 0 })
+    currentRequestRef.current = key
     const result = await getOeeLatestAny(equipmentId, { at: Date.now() }, token)
+    if (!isCurrent(key)) return   // 设备/会话已变化：丢弃
     if (!result.ok) {
       setAuthoritativeWindow(null)
       const code = result.error?.businessCode ?? ''
@@ -400,6 +420,12 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
             className="w-full rounded-md border border-edge px-2 py-1.5 text-[11.5px] text-slate-300 hover:bg-white/5"
             onClick={() => {
               const now = Date.now()
+              // 权威窗口必须先清除：否则输入框变了、实际仍查询旧窗口
+              setAuthoritativeWindow(null)
+              setLatest(null)
+              setHistory(null)
+              setReplay(null)
+              setMessage(null)
               setWindowFromText(toLocalInput(now - windowMs))
               setWindowToText(toLocalInput(now))
             }}
@@ -486,7 +512,11 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
                   data-testid={`oee-replay-${index}`}
                   className="shrink-0 rounded-md border border-edge px-2 py-0.5 text-[10.5px] text-slate-300 hover:bg-white/5"
                   onClick={async () => {
+                    // Replay 结果必须绑定当前查询身份：设备/窗口/会话变化后到达的响应直接丢弃
+                    const key = currentRequestRef.current
+                    setReplay({ pending: entry.evaluationId })
                     const result = await replayEvaluation(entry.evaluationId, { at: Date.now() }, token)
+                    if (!isCurrent(key)) return
                     setReplay(result.ok ? (result.data ?? null) : { error: result.error?.message ?? 'replay 失败' })
                   }}
                 >

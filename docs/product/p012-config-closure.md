@@ -96,3 +96,28 @@ OEE 请求设备序列: press02 → press03
 
 **未执行（NOT VERIFIED）**。本轮全部证据来自隔离 SQLite 演示库 + 真实 HTTP/Chromium。
 PG 实例（`localhost:5433`，`forgepulse_test`）可用，但未在本轮运行浏览器级 PG 验收。
+
+## 9. OEE 异步一致性专项（本轮）
+
+实现（`OeePanel`）：
+1. 每次查询生成请求身份 `kind|equipmentId|window|sessionMode`，写入 `currentRequestRef`；
+   响应回来时若身份已不是当前值 → **丢弃**（OEE latest / history / Replay 三处都守卫）。
+2. 设备切换的副作用移出 `setEquipmentId` 更新函数，改在 `useEffect` 内完成（清空结果 + 作废身份）。
+3. 「最近 1 小时」先清除 `authoritativeWindow` 再写时间框（此前输入框变了、实际仍用旧窗口）。
+4. 「最近一次正式评价」保留，仍以服务端原始毫秒窗口为权威。
+
+实测（Chromium，把 press01 的 `/oee-evaluations` 延迟 4 秒后切到 press02）：
+
+```
+当前设备: press02 ✔   指标卡片: 4
+面板: 设备 press02 · 评价窗口 [2026/12/7 16:47:45 – 16:50:11]
+```
+
+即晚到的 press01 响应没有覆盖 press02 的界面。截图 `docs/screenshots/oee-async-press02-wins.png`。
+`verify:product.w2oee` 保持 **7/7 PASS**（本轮改动后重跑）。
+
+## 10. PostgreSQL 浏览器级验收
+
+**NOT VERIFIED —— 仍未执行。** 本轮额度用于 OEE 异步一致性整改与其回归/专项验证；
+PG 浏览器验收（登录/会话恢复、设备与历史、事实与独立确认、周期确认与 OEE、配置生命周期、
+只读 403、重启持久化）尚未在 PG 上跑过，不能用既有服务端 PG 测试代替。
