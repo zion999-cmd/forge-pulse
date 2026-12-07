@@ -16,13 +16,12 @@
 - 账号体系为**正式 B3 身份**：主体 + 口令 → 服务端签发 Cookie 会话（HttpOnly；不写 localStorage）。
 - 角色：`reader`（只读）、`recorder`（录入事实）、`confirmer`（确认事实/确认产量）、`approver`（审批配置/策略）。
 - 设备作用域按 `EQUIPMENT` 授权：账号只能看/操作被授权的设备。
-- **演示账号**：`acct:demo-viewer`，角色 `reader`，仅授权 `press01`。它是普通 RBAC 账号，不是特殊的"演示模式"。
 
 会话失效（401）时页面提示重新登录；登出后会话立即失效。
 
 ## 2. 工作区导航
 
-正式产品共七个工作区 + 迁移与旧页面：
+正式产品共七个工作区（唯一导航；旧 Dashboard 页面与迁移页已移除）：
 
 | 工作区 | 用途 |
 | --- | --- |
@@ -60,38 +59,28 @@
 6. 冲突语义：并发基线过期 → 409 `CONFIG_RELEASE_STALE_BASE`；内容摘要不符 → 409 `CONFIG_DIGEST_MISMATCH`。
 7. 所有动作写入 `config_audit`（主体、动作、版本、时间）。
 
-## 6. 只读演示账号
+## 6. 只读角色（reader）
 
-- 可做：登录、设备总览/详情、历史、OEE 读取、Copilot 只读查询（仅 press01）。
-- 不可做（直接构造 HTTP 请求同样被拒）：
-  - 配置草稿 → 403 `CONFIG_SCOPE_INSUFFICIENT`
-  - 事实提交 → 403 `FACT_ENTRY_AUTH_FAILED`（缺少 recorder）
-  - 周期确认 → 403 `CYCLE_AUTH_FAILED`（缺少 confirmer）
-  - 策略发布 → 403 `POLICY_SCOPE_INSUFFICIENT`
-  - 跨设备读取 → 403（OEE / Gateway 均拒绝）
+- 可做：登录、设备总览/详情（采集元数据）、历史查询、OEE 读取、Copilot 只读查询（限授权设备）。
+- 不可做（直接构造 HTTP 请求同样被拒）：配置草稿 → 403 `CONFIG_SCOPE_INSUFFICIENT`；事实提交 → 403 `FACT_ENTRY_AUTH_FAILED`；
+  周期确认 → 403 `CYCLE_AUTH_FAILED`；策略发布 → 403 `POLICY_SCOPE_INSUFFICIENT`；跨设备读取 → 403。
+- 界面按授权禁用写按钮并说明原因；无权设备的详情页只展示采集元数据 + 权限提示，不出现业务输入表单。
 
 ## 7. Copilot 使用与限制
 
 见 `docs/product/ai-copilot-local-poc.md`。要点：只读、经 Gateway 执行、执行时再授权、模型不可用时显式报错、不开放写操作。
 
-## 7.1 先确认"你在看哪一套界面"
+## 7.1 运行环境与数据源
 
-本项目同时存在两套**互不相通**的运行栈，端口与数据源都不同，很容易在浏览器里看成"故障"：
+正式产品只有一套界面（七工作区）。启动脚本会明确打印当前数据源：
 
-| 栈 | 启动方式 | UI | API | 数据源 |
-| --- | --- | --- | --- | --- |
-| 正式栈 | `npm run start` | `http://127.0.0.1:5279` | `http://127.0.0.1:8104` | SQLite（本地开发）或 `DATABASE_URL` 指定的 PostgreSQL |
-| 演示栈（遗留） | `npm run demo` | `http://127.0.0.1:5273` | `http://127.0.0.1:8190` | 独立 SQLite 演示库，模拟从站 + 采集器 |
+| 数据源 | 来源 | 说明 |
+| --- | --- | --- |
+| PostgreSQL | `.env.local` 的 `DATABASE_URL` | 正式库；界面显示「数据库：PostgreSQL …」 |
+| SQLite | 未配置 `DATABASE_URL` 时的本地文件库 | **本地开发数据源**；界面显示「数据库：SQLite 本地开发 …」 |
 
-**典型误判**：演示栈的 API（8190）已经退出，但演示 UI（5273）标签页仍开着 → 页面报"后端 http://127.0.0.1:8190 不可达"，
-看起来像正式产品坏了，其实是遗留的另一个栈。用 `npm run ps` 一眼看清：
-
-```bash
-npm run ps          # 本项目所有 vite/API/demo/verify 进程 + 监听端口 + 脚本管理的实例
-npm run ps -- --ports
-```
-
-清理遗留进程：`npm run stop`（只停脚本管理的正式栈）；演示栈用 `Ctrl+C` 结束原 `npm run demo`，或按 `npm run ps` 里的 PID 处理。
+采集输入（模拟从站 / 现场设备）与现场验证状态在页面顶部单独标注，与数据库来源互不替代。
+用 `npm run ps` 可查看本项目进程与端口（不会列出其它项目）。
 
 ## 7.2 账号是跟**数据源**绑定���（常见误解）
 
@@ -99,8 +88,8 @@ npm run ps -- --ports
 
 | 数据源 | 已有主体（示例） | 说明 |
 | --- | --- | --- |
-| 本地 SQLite（`npm run start` 默认） | `acct:demo-viewer`（`reader`，仅 `press01`） | 空库起步，必须先用 §8 的命令初始化；其它主体一律不存在 → 登录 401 |
-| PostgreSQL 验收库（`forgepulse_p012_chain_4` 等） | `acct:admin`、`acct:approver2`、`acct:confirmer`、`acct:recorder`、`acct:demo-viewer`（`reader`/`press01`） | 由 `pg-accept-seed`/`seed-admin` 创建；口令由用户自行设定，不写入本手册 |
+| 本地 SQLite（`npm run start` 默认） | 由用户用 §8 的命令初始化 | 空库起步，未初始化时任何账号登录均为 401 |
+| PostgreSQL 验收库（`forgepulse_p012_chain_4` 等） | `acct:admin`、`acct:approver2`、`acct:confirmer`、`acct:recorder` | 由受控初始化脚本创建；口令由用户自行设定，不写入本手册。历史测试库里的 `acct:demo-viewer` 仅为测试数据，产品不再预置演示账号 |
 
 判断"某主体是否存在"而不是猜：
 
@@ -124,9 +113,9 @@ npm run status            # 确认 source 显示 PostgreSQL 才算切换成功
 本地 SQLite 默认是**空库**：没有任何主体，因此任何账号登录都会返回 401。用正式认证服务初始化（幂等）：
 
 ```bash
-# 只读演示账号（最小权限：仅 reader，且仅 press01）
+# 只读账号（最小权限：仅 reader，且仅 press01）
 P002_DB=.data/p002.sqlite \
-SEED_ADMIN_SUBJECT=acct:demo-viewer \
+SEED_ADMIN_SUBJECT=acct:viewer \
 SEED_ADMIN_PASSWORD='<自己设定的强口令，≥12 位，勿提交>' \
 SEED_ADMIN_EQUIPMENT=press01 \
 SEED_ROLES=reader \
@@ -136,14 +125,14 @@ npx tsx deploy/scripts/seed-admin.ts
 - `SEED_ROLES` 缺省为 `approver,confirmer,recorder,reader`（管理账号）；创建只读账号请显式传 `reader`。
 - 口令由 IdentityRepository 加盐哈希存储，脚本不会输出或记录口令；**不要把口令写进代码或文档**。
 - 该命令同样支持 PostgreSQL：把 `P002_DB=...` 换成 `DATABASE_URL=postgres://...`。
-- 登录时主体名要写**完整**（`acct:demo-viewer`，不是 `demo-viewer`）。
+- 登录时主体名要写**完整**（如 `acct:viewer`，不是 `viewer`）。
 
 ## 9. 常见错误与处理
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
 | 页面提示"无法连接正式后端…不可达" | API 未启动/端口不符 | `npm run status` 看 health；`curl /fp-runtime.json` 的 `apiBase` 应等于 `npm run status` 里的 api 端口 |
-| 报错里的端口是旧端口（如 8190） | 浏览器仍在运行上一次构建的旧页面（SPA 不会自动重载） | 强制刷新一次（⌘⇧R / Ctrl+F5）；`npm run start` 已把实际 API 地址内联注入 `index.html` 并给静态资源加版本参数 |
+| 报错里的端口是旧端口 | 浏览器仍在运行上一次构建的旧页面（SPA 不会自动重载） | 强制刷新一次（⌘⇧R / Ctrl+F5）；`npm run start` 已把实际 API 地址内联注入 `index.html` 并给静态资源加版本参数 |
 | 页面提示"跨域被拦截（后端可达…）" | 页面 Origin 不在服务端白名单（常见：页面用 `localhost`，白名单只有 `127.0.0.1`） | 用与服务端 `FORGEPULSE_ALLOWED_ORIGINS` 一致的地址打开；`npm run start` 默认已同时放行两个环回别名 |
 | 登录后仍停在登录页 | 页面与 API 跨站点导致 `SameSite=Strict` 会话 Cookie 未被保存 | 前端会把环回别名对齐到页面 Host；如自定义了地址请保持同站 |
 | 登录返回 401 | 主体不存在或口令错误（本地 SQLite 默认无账号） | 见 §8 初始化账号；提示文案不会区分"账号不存在/口令错误"（防枚举） |

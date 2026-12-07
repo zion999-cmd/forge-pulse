@@ -1,7 +1,7 @@
 /**
- * P012 / W2-1 · 「设备与采集」工作区入口（导航骨架）
+ * 「设备与采集」工作区入口
  *
- * 本批只做**入口**：列出设备并跳转到统一设备视图；端点/点位/诊断沿用既有页面能力，
+ * 列出设备并跳转到统一设备视图；端点/点位/诊断由同一设备视图提供，
  * 不新造采集逻辑（数据全部来自 Provider / 正式 API）。
  */
 import { Link, useParams } from 'react-router-dom'
@@ -115,11 +115,28 @@ export function EquipmentDetailRoute() {
       <div className="mt-2 flex flex-wrap gap-3 text-[10.5px]">
         <Link className="text-accent-soft hover:underline" to="/production">进入生产业务</Link>
         <Link className="text-accent-soft hover:underline" to="/analysis">进入工艺与分析</Link>
-        <Link className="text-accent-soft hover:underline" to="/config">配置工作台</Link>
+        <Link className="text-accent-soft hover:underline" to="/governance">配置与治理</Link>
         <Link className="text-muted hover:underline" to="/equipment/diagnostics">采集诊断</Link>
       </div>
     </Panel>
   )
+  // 无业务读权限：只呈现采集元数据与明确的权限提示，**不渲染**任何业务表单/事实面板
+  if (!businessReadable) {
+    return (
+      <div className="grid gap-3">
+        {unified}
+        <Panel title="业务数据" right={<Badge tone="warn">无权限</Badge>}>
+          <Empty data-testid="equipment-business-forbidden">
+            当前账号在该设备上没有业务读权限（尚未获得该设备作用域的角色授权）。
+            <div className="mt-2 text-[11px] text-muted">
+              本页仅显示采集元数据（通信状态 / 数据质量 / 采集点位 / 规则版本）；业务事实、周期确认与 OEE 评价在获得授权前不展示，
+              也不提供任何业务输入表单。
+            </div>
+          </Empty>
+        </Panel>
+      </div>
+    )
+  }
   if (runtime.config.kind === 'welder') return <div className="grid gap-3">{unified}<WelderDetailPage /></div>
   if (runtime.config.kind === 'press') return <div className="grid gap-3">{unified}<PressDetailPage /></div>
   // 未归类设备（第三类，如清洗槽）：**不得复用压力机工艺视图**，只展示设备信息与采集状态
@@ -142,7 +159,7 @@ function UnclassifiedEquipmentView({ runtime }: { runtime: NonNullable<ReturnTyp
       >
         <div className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11.5px] text-amber-200">
           该设备尚未绑定可分析的工艺规则（A09b DEFERRED）：<b>不展示动作、周期或工艺结论</b>。
-          采集与诊断可用；如需进入分析，需在配置中绑定工艺规则并走审批发布（不在本批范围）。
+          采集与诊断可用；如需进入分析，需在配置中绑定工艺规则并通过审批发布。
         </div>
         <table className="mt-2 w-full text-[12px]">
           <tbody>

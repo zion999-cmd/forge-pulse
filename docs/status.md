@@ -1,23 +1,28 @@
-# 项目状态 · ForgePulse / 宇翔钢圈厂采集 POC
+# 项目状态 · ForgePulse / 宇翔设备运行数据采集系统
 
 - 最后更新：2026-12-08
 
-> **P012 当前状态（以本节为准；下方历史记录保留不改写）**
+> **当前状态（以本节为准；下方历史记录保留用于追溯，不代表现行架构）**
 >
-> **已完成并有实测证据**：
-> - **配置回滚闭环**：正例 200（生成 `origin=rollback` 新版本）+ 两个 409 反例（`CONFIG_RELEASE_STALE_BASE` / `CONFIG_DIGEST_MISMATCH`）+ PG 版本/审批历史 + Chromium 配置历史页。
-> - **PostgreSQL 持久化与恢复**：真实容器重启前后数据一致；`pg_dump`/`pg_restore` 隔离恢复到独立库，恢复库经第二套 API 验证（`pg_stat_activity` 证明连接目标）OEE 查询 200、Replay `REPRODUCED`、评价行数与摘要不变。修复 PG 重启导致空闲连接 `57P01` 未处理而退出进程的缺陷（`pool.on('error')`）。
-> - **AI Copilot 只读闭环**：服务端按 RBAC + 设备作用域发现能力 → 模型只产出计划 → 计划严格结构校验（未知能力/未知字段/类型/必填/重复/作用域，非法结构一律 400 而非降级） → **经 Capability Gateway 实际执行（执行时再鉴权）** → B4 审计（成功/失败/计划拒绝均可追溯，不含密钥） → **结果驱动回答**（只依据 Gateway 返回的 data/readiness/reasonCodes）→ 正式 UI 自然语言入口。验证：`verify:copilot.chain` 24/24、`verify:copilot.ui` 6/6、`verify:copilot.contract` 3/3。
-> - **单一正式产品**：`acct:demo-viewer` 为普通 `reader`（仅 press01）；越权设备读取 403、配置草稿/事实提交/周期确认/策略发布均 403；`/auth/demo-session` 未开门禁时 403。
-> - **验收隔离**：`verify:copilot.chain` 现从源库克隆**自建验证库**运行（身份+标记+功能三重校验），撤权仅针对自建 `grant_id`、用替身挂起/释放的确定性同步点、`finally` 强制清理并比对源库前后快照；源库 `forgepulse_p012_chain_4` 授权/事实/评价经核对未被改写。
-> - **交付材料**：`docs/product/operations-manual.md`、`docs/product/ai-copilot-local-poc.md`、`docs/delivery/third-party-licenses.md`、`docs/delivery/copyright-preparation.md`、`docs/deployment-single-node.md`。
+> **正式产品形态**：只有一套 UI / 一套 API / 一套认证（Cookie Session + B3 RBAC）。七个工作区为唯一导航，
+> 设备详情统一 `/equipment/:id`；不再有独立 Demo 模式、演示自动登录、旧 Dashboard 页面、迁移说明页与「迁移与旧页面」菜单。
 >
-> **未完成 / 如实标注**：
-> - 真实外部模型端到端：**NOT VERIFIED**（需 `COPILOT_BASE_URL`/`COPILOT_MODEL`/`COPILOT_API_KEY`，未采购付费服务）。
-> - 软著登记与实际商业授权：**未办理**（仅准备材料目录，权利归属待产品负责人确认）。
-> - 现场 PLC/采集边界、厂内网络与真实设备联调：**待现场验证**。
+> **已实现并验证**：
+> - OEE 正式评价（A/P/Q/OEE + readiness + 证据）、历史追溯与 ORIGINAL Replay（`REPRODUCED`，不改写原评价）
+> - 配置治理：草稿 → 独立审批 → 生效 → **回滚**（`origin=rollback`），403/409 语义与审计齐备
+> - PostgreSQL 持久化：真实重启、`pg_dump`/`pg_restore` 隔离恢复、恢复库业务查询与 Replay 一致
+> - AI Copilot：RBAC/设备作用域发现 → 模型计划 → 严格校验 → **Gateway 执行（执行时再授权）** → B4 审计 → 结果驱动回答
+> - 权限呈现：写按钮按真实授权禁用；403 显示为"权限不足"而非空配置；无权设备详情只给采集元数据
+> - 本地启停脚本 `npm run start|stop|status`、进程盘点 `npm run ps`、运行时 API 地址注入
 >
-> **P012 整体技术验收未宣布通过**，由技术负责人独立审查、产品负责人业务验收。
+> **取证**：`docs/screenshots/ui-review/`（基线）、`ui-review-after/`（整改后）、`ui-final/`（去 Demo/旧版后最终态）
+>
+> **未完成 / 环境限制**：
+> - 真实外部模型端到端 **NOT VERIFIED**（需要 `COPILOT_BASE_URL/COPILOT_MODEL/COPILOT_API_KEY`，未采购服务）
+> - 软著登记与商业授权未办理（仅准备材料目录）
+> - 现场 PLC / 厂内网络联调待现场验证
+>
+> **P012 整体技术验收未宣布通过**：由技术负责人独立审查、产品负责人业务验收。
 
 > **P012/W2-3 产品工作台（设备与采集 / 系统集成 / AI Copilot 只读）已完成并通过 Chromium 验收 11/11（`verify:product.w3`）。**
 > 交付：设备统一视图（类型/通信/质量/点位/跨工作区入口）、系统集成只读工作区（来源健康+导入收据，如实标注后端缺口）、AI Copilot 只读能力工作台（Registry 发现 + 受控 Gateway 调用 + 结果结构化展示）、业务引导链路。

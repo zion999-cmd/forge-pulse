@@ -42,8 +42,7 @@ const http = async (url: string): Promise<number> => {
 
 mkdirSync(SHOTS, { recursive: true })
 /**
- * 启动 API + Vite（不经 demoStack：本批只验证**前端导航与旧路由兼容**，
- * 采集链路已由 p011.w5 / p012.w1 覆盖；避免 demoStack 的就绪探测与验证目标耦合）。
+ * 启动 API + Vite（验证正式导航与工作区路由；采集链路由其它套件覆盖）。
  */
 const workDir = mkdtempSync(join(tmpdir(), 'w2nav-'))
 const dbPath = join(workDir, 'w2nav.sqlite')

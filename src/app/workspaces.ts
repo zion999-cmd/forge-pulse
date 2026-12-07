@@ -5,7 +5,6 @@
  * 纪律：
  *  - 一级导航 = 用户任务（不是技术模块）；设备详情是工作区内对象视图，不占一级导航；
  *  - 未上线的区明确标注「规划中」，页面只说明依赖，**不展示任何数据**；
- *  - 旧 Dashboard 路由在迁移期保持可用（见 `LEGACY_ROUTES`），不做破坏性重定向。
  */
 export type WorkspaceStatus = 'live' | 'planned'
 
@@ -77,16 +76,6 @@ export const WORKSPACES: readonly Workspace[] = [
     status: 'live',
     summary: '能力发现（READ_ONLY Registry）与受控只读调用；不提供任何写操作',
   },
-] as const
-
-/** 迁移期保留的旧路由（旧页面继续可用，不在本批删除） */
-export const LEGACY_ROUTES: readonly { to: string; label: string; replacedBy: string }[] = [
-  { to: '/', label: '根路由（旧）', replacedBy: '/overview' },
-  { to: '/press/press01', label: '压力机详情（旧）', replacedBy: '/equipment/press01' },
-  { to: '/welder/welder01', label: '对焊机详情（旧）', replacedBy: '/equipment/welder01' },
-  { to: '/history', label: '历史分析（旧）', replacedBy: '/analysis' },
-  { to: '/diagnostics', label: '采集诊断（旧）', replacedBy: '/equipment/diagnostics' },
-  { to: '/config', label: '配置工作台（旧）', replacedBy: '/governance' },
 ] as const
 
 /** 工作区高亮：`/overview` 为正式入口，`/`（兼容入口）也归属运行总览 */

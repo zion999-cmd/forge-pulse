@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { useAppStore, useSnapshot } from '../../app/store'
+import { useSnapshot } from '../../app/store'
 import { ConfigRuntimeStatus, DeliveryDiagnosticsPanel } from '../../components/business/BusinessPanels'
 import { useNow } from '../../hooks/useNow'
 import { Badge, DemoHint, Dot, Empty, KeyValue, PageHeader, Panel } from '../../components/ui'
@@ -23,14 +23,13 @@ const INTERFACES = [
   { purpose: '原始信号事件', api: 'GET /api/equipment/{id}/events?from&to', note: '分页查询，支持 kind/point/quality 过滤' },
   { purpose: '周期记录', api: 'GET /api/equipment/{id}/cycles?from&to', note: '已识别周期及分段耗时' },
   { purpose: '实时推送', api: 'WS /ws/signals', note: '信号边沿、阶段变化、通信与异常事件推送' },
-  { purpose: '配置写入（现场）', api: 'PUT /api/equipment/{id}/points', note: '需要权限校验，演示模式禁用' },
+  { purpose: '配置写入（现场）', api: 'PUT /api/equipment/{id}/points', note: '需要 B3 授权；正式变更走配置草稿流程' },
 ]
 
 export function DiagnosticsPage() {
   const snapshot = useSnapshot()
-  const demo = useAppStore((s) => s.demo)
-  /** Live 模式无演示控制器：Mock 专属操作一律不渲染、不调用 */
-  const canDemo = demo !== null
+  /** 正式产品不提供任何前端"演示控制器"：点位编辑等操作一律不渲染（正式变更走配置草稿流程） */
+  const canDemo = false
   const now = useNow(500)
 
   // 零设备/异步加载/已选设备被移除：一律安全退化（不发散到首元素空引用）
@@ -72,8 +71,7 @@ export function DiagnosticsPage() {
       notify('点位名称不能为空', 'warn')
       return
     }
-    if (!demo) return
-    demo.renamePoint(runtime.config.id, editingId, next)
+    return
     notify(`点位名称已更新为「${next}」（仅前端临时生效）`)
     setEditingId(null)
   }
@@ -84,8 +82,7 @@ export function DiagnosticsPage() {
       notify(`通道 ${channel} 已存在，请更换通道号`, 'warn')
       return
     }
-    if (!demo) return
-    demo.addPoint(runtime.config.id, { channel, name: newName })
+    return
     notify(`已新增临时点位 ${channel}：不写入设备配置、不产生配置草稿、刷新即失效；正式点位变更请走配置草稿流程`, 'warn')
     setNewChannel('')
     setNewName('')
@@ -114,7 +111,7 @@ export function DiagnosticsPage() {
         description={
         canDemo
           ? '查看 Modbus TCP 通道、轮询参数、点位映射与信号变化；本页的点位新增/重命名仅在前端内存生效，不写库。'
-          : '查看 Modbus TCP 通道、轮询参数、点位映射与信号变化；点位修改请在配置工作台完成（Live 模式不提供演示操作）。'
+          : '查看 Modbus TCP 通道、轮询参数、点位映射与信号变化；点位变更请在「配置与治理」通过配置草稿完成。'
       }
         badge={<Badge tone="warn">前端临时调整（不写库）</Badge>}
         right={
@@ -235,7 +232,7 @@ export function DiagnosticsPage() {
                           <button
                             type="button"
                             className="btn h-[24px] !px-1.5 text-[10px]"
-                            onClick={() => demo?.setComm(rt.config.id, offline ? 'online' : 'offline')}
+                            onClick={() => undefined}
                           >
                             {offline ? '恢复' : '模拟中断'}
                           </button>
@@ -257,7 +254,7 @@ export function DiagnosticsPage() {
         <div className="space-y-3 xl:col-span-8">
           <Panel
             title={`${runtime.config.name} · 点位映射`}
-            subtitle="DI 与传感器映射由配置定义，数量不固定；演示新增点位默认未绑定真实传感器"
+            subtitle="DI 与传感器映射由配置定义，数量不固定"
             right={
               <div className="flex items-center gap-2">
                 <Badge tone="muted">{runtime.points.length} 路</Badge>
@@ -267,7 +264,7 @@ export function DiagnosticsPage() {
                     data-testid="restore-points"
                     className="btn h-[26px] text-[11px]"
                     onClick={() => {
-                      demo?.restorePoints(runtime.config.id)
+                      undefined
                       notify('已恢复临时点位列（未写入设备配置）', 'warn')
                     }}
                   >
@@ -336,7 +333,7 @@ export function DiagnosticsPage() {
                         <td className="table-cell text-[10.5px] text-muted">{ROLE_LABEL[p.role]}</td>
                         <td className="table-cell">
                           <div className="flex flex-wrap gap-1">
-                            {p.simulated && <Badge tone="info">演示新增</Badge>}
+
                             {!p.verified && <Badge tone="warn">待核实</Badge>}
                             {p.verified && <Badge tone="ok">已确认</Badge>}
                           </div>
@@ -358,9 +355,9 @@ export function DiagnosticsPage() {
                                   <button
                                     type="button"
                                     className="btn h-[24px] w-[24px] !px-0 hover:border-red-500/40 hover:text-red-300"
-                                    title="删除演示点位"
+                                    title="删除临时点位"
                                     onClick={() => {
-                                      demo?.removePoint(runtime.config.id, p.id)
+                                      undefined
                                       notify(`已删除模拟点位 ${p.channel}`)
                                     }}
                                   >
@@ -407,7 +404,7 @@ export function DiagnosticsPage() {
                 </button>
               ) : null}
               <span className="text-[10px] text-muted">
-                新增点位仅用于演示配置验证，不会产生真实信号，也不会影响其他设备。
+                点位变更请通过「配置与治理」的配置草稿流程（本页不写入设备配置）。
               </span>
             </div>
           </Panel>

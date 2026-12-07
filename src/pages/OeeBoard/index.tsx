@@ -1,5 +1,5 @@
 /**
- * 工厂 OEE 看板（演示与正式通用）
+ * 工厂 OEE 看板（只读，指标来自正式评价接口）
  *
  * 纪律：
  *  - 所有数值来自服务端正式 OEE 评价接口（`/oee-evaluations`），**前端不做任何计算或补值**；
@@ -82,7 +82,7 @@ export function OeeBoardPage() {
 
   const load = useCallback(async () => {
     if (!token && !cookieMode) {
-      setMessage('当前未登录：OEE 指标来自正式评价接口，需要登录后查看（演示环境尚未提供只读演示会话，故此页仅显示说明）')
+      setMessage('当前未登录：OEE 指标来自正式评价接口，请登录后查看')
       setCells([])
       return
     }

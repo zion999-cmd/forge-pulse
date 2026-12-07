@@ -51,14 +51,14 @@ docker exec -e SEED_ADMIN_SUBJECT=acct:admin \
 ## 2.9 本地启动/停止脚本（非容器，单机开发与现场试运行）
 
 容器化正式部署用 `deploy/scripts/up.sh` / `down.sh`（见下文 §3）。若只需在本机直接跑
-API + Web（如现场调试、演示机、无 Docker 环境），使用仓库根目录的三个脚本：
+API + Web（如现场调试、无 Docker 环境），使用仓库根目录的三个脚本：
 
 | 脚本 | 作用 |
 | --- | --- |
 | `./scripts/start.sh` | 启动 API（`tsx server/src/api/index.ts`）+ UI（`vite preview`，默认服务已构建的 `dist/`） |
 | `./scripts/stop.sh` | 停止（先 SIGTERM，超时 SIGKILL），不删除任何数据 |
 | `./scripts/status.sh` | 显示进程 PID、端口、健康检查、数据库目标（只显示库名）、日志位置 |
-| `./scripts/ps.sh` | 盘点本项目所有相关进程与监听端口（含遗留 demo/verify），用于确认"浏览器里是哪一套" |
+| `./scripts/ps.sh` | 盘点本项目所有相关进程与监听端口（含 verify/collector），用于确认端口占用 |
 
 常用写法：
 

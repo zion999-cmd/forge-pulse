@@ -1,6 +1,5 @@
 import { openDatabase } from '../db/database'
 import { Repository } from '../db/repository'
-import { seedDemoEquipment, checkDemoRuntimeConsistency } from '../domain/demoSeed'
 import { IngestionService } from '../ingest/service'
 import { seedConfigs } from '../domain/equipment'
 import { loadPlant } from '../domain/plant'
@@ -200,8 +199,7 @@ if (restoredPlant && effectiveRow) {
   // Replay 使用**编译结果快照**（不可变引用），不依赖可变的配置文件路径
   replaySnapshot = buildConfigSnapshot(loaded.compiled)
   replayConfigVersionId = loaded.plant.configVersion
-  // P011 W1：正式配置装载仍以配置包为真源（写库用于运行时投影）；
-  // 演示种子另走显式、非覆盖路径（见下方 else 分支 + demoSeed）。
+  // 正式配置装载以配置包为真源（写库仅用于运行时投影，幂等不覆盖已发布配置）。
   await repo.upsertEquipment(configs, Date.now())
   console.log(
     `[forge-pulse] 已加载配置 ${loaded.plant.configVersion}（${plantConfigPath}）：设备 ${configs.length} 台` +
@@ -219,29 +217,9 @@ if (restoredPlant && effectiveRow) {
     })),
   )
   replayConfigVersionId = 'demo-default'
-  // P011 W1-R01：**先做运行配置一致性检查**——数据库已有不同配置时不得静默以 Demo 规则运行。
-  const consistency = await checkDemoRuntimeConsistency(db, { configs })
-  if (consistency.verdict === 'MISMATCH') {
-    console.error('[forge-pulse] 拒绝启动（Demo 运行配置不一致）：')
-    for (const issue of consistency.issues) console.error(`  - ${issue}`)
-    console.error(`[forge-pulse] ${consistency.message}`)
-    await db.close()
-    process.exit(1)
-  }
-  // P011 W1（W0-G3 修复）：演示设备**显式装载、幂等、绝不覆盖既有行**；
-  // 仅允许空演示库初始化（已有设备或配置版本 → 零写入）。
-  const demo = await seedDemoEquipment(db, { configs, onEvent: (event) => console.log(`[forge-pulse] ${event.code}: ${event.message}`) })
-  if (demo.status === 'REFUSED_PRODUCTION') {
-    console.error(`[forge-pulse] 拒绝启动：${demo.message}`)
-    await db.close()
-    process.exit(1)
-  }
-  if (demo.status === 'SKIPPED_NON_EMPTY' || demo.status === 'SKIPPED_CONFIG_PRESENT') {
-    // 一致性检查通过（设备与 Demo 完全一致）但种子按 R01 规则不写入 → 继续以 Demo 规则运行
-    console.log(`[forge-pulse] 演示种子：${demo.status}（${demo.message}）`)
-  } else {
-    console.log(`[forge-pulse] 演示种子：${demo.status}（${demo.message}）`)
-  }
+  // 未提供 PLANT_CONFIG 时使用**内置起始配置**（配置包缺失时的引导用；与已发布配置版本一致时零写入）
+  await repo.upsertEquipment(configs, Date.now())
+  console.log(`[forge-pulse] 未提供 PLANT_CONFIG：使用内置起始配置（设备 ${configs.length} 台）`)
   void DEFAULT_EQUIPMENT
 }
 
@@ -467,16 +445,10 @@ if (pendingInfo && effectiveRow) {
 // P012/W2-2：认证依赖必须在业务装配**之前**可用（业务路由通过 deps.auth 解析 Cookie 会话）
 const authConfig = authHttpConfigFromEnv()
 const authSessions = new SessionService({ identity: businessIdentity })
-// 演示自动会话仅授予这些设备的只读权限；非演示环境不启用（见 auth/demoSession.ts 的门禁）
-const demoEquipmentIds = (process.env.FORGEPULSE_DEMO_EQUIPMENT_IDS ?? 'press01,press02,press03,welder01')
-  .split(',')
-  .map((id) => id.trim())
-  .filter((id) => id.length > 0)
-
 const business = {
   db,
   identity: businessIdentity,
-  auth: { db, identity: businessIdentity, sessions: authSessions, config: authConfig, now: () => Date.now(), demoSession: { equipmentIds: demoEquipmentIds, runtime: { dbTarget: dbTargetUsed, listenHost: process.env.HOST ?? '127.0.0.1' } } },
+  auth: { db, identity: businessIdentity, sessions: authSessions, config: authConfig, now: () => Date.now() },
   operations: new BusinessOperationsViewService({ facts: businessFacts }),
   cycles: new CycleConfirmationService({
     facts: businessFacts,
@@ -540,7 +512,7 @@ const api = createApiServer({
   },
   replaySnapshotFactory: () => ({ configSnapshot: replaySnapshot, configVersionId: replayConfigVersionId }),
   business,
-  auth: { db, identity: businessIdentity, sessions: authSessions, config: authConfig, now: () => Date.now(), demoSession: { equipmentIds: demoEquipmentIds, runtime: { dbTarget: dbTargetUsed, listenHost: process.env.HOST ?? '127.0.0.1' } } },
+  auth: { db, identity: businessIdentity, sessions: authSessions, config: authConfig, now: () => Date.now() },
 })
 const actual = await api.listen()
 logApi.info('lifecycle.started', 'API 已启动', {

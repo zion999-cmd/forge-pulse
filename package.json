@@ -47,15 +47,11 @@
     "verify:p010.w6": "tsx server/src/verify/p010/w6.ts",
     "verify:p010.w7": "tsx server/src/verify/p010/w7.ts",
     "verify:p011.w0": "tsx server/src/verify/p011/w0.ts",
-    "demo": "tsx scripts/demo.mjs",
-    "verify:p011.w1": "tsx server/src/verify/p011/w1.ts",
     "verify:p011.w2": "tsx server/src/verify/p011/w2.ts",
     "verify:p011.w2r1": "tsx server/src/verify/p011/w2r1.ts",
     "verify:p011.w3": "tsx server/src/verify/p011/w3.ts",
     "verify:p011.w3r1": "tsx server/src/verify/p011/w3r1.ts",
     "verify:p011.w4": "tsx server/src/verify/p011/w4.ts",
-    "verify:p011.w5": "tsx server/src/verify/p011/w5.ts",
-    "verify:p011.demo": "tsx server/src/verify/p011/demo.ts",
     "verify:product.ui": "tsx server/src/verify/product/uiShots.ts",
     "verify:product.compare": "tsx server/src/verify/product/compare.ts",
     "verify:product.p012": "tsx server/src/verify/product/p012Shots.ts",
@@ -71,7 +67,6 @@
     "verify:p012.s24": "tsx server/src/verify/p012/s24.ts",
     "verify:p012.pg": "tsx server/src/verify/p012/pg.ts",
     "verify:p012.pgcompare": "tsx server/src/verify/p012/pgCompare.ts",
-    "verify:product.demo": "tsx server/src/verify/product/demoGate.ts",
     "verify:accept.mapping": "node scripts/verify-mapping-idempotency.mjs",
     "verify:copilot.chain": "node scripts/verify-copilot-chain.mjs",
     "verify:copilot.ui": "node scripts/verify-copilot-ui.mjs",
@@ -82,7 +77,8 @@
     "verify:ui.login": "node scripts/verify-ui-login.mjs",
     "verify:login.closure": "node scripts/verify-login-closure.mjs",
     "ps": "./scripts/ps.sh",
-    "ui:review": "node scripts/capture-ui-review.mjs"
+    "ui:review": "node scripts/capture-ui-review.mjs",
+    "verify:ui.write": "node scripts/verify-ui-write.mjs"
   },
   "dependencies": {
     "echarts": "^6.1.0",

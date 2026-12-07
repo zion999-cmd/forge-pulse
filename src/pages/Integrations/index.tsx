@@ -1,5 +1,5 @@
 /**
- * P012 / W2-3 · 系统集成工作区（只读可视化）
+ * 系统集成工作区（只读可视化）
  *
  * 已核实的后端能力（server/src/api/business.ts）：
  *  - GET  /api/v1/integrations/<source>/health  —— 来源健康

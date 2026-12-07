@@ -1,5 +1,5 @@
 /**
- * P012 / W2-3 · AI Copilot 只读能力工作台
+ * AI Copilot 只读能力工作台
  *
  * 严格复用 Capability Registry 与 Gateway：
  *  - Registered：`GET /api/v1/capabilities`（本阶段注册表恒为 READ_ONLY）

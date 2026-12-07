@@ -44,6 +44,5 @@ if [[ "$PORTS_ONLY" == 0 ]]; then
   done
 
   echo
-  echo "提示：以上未由脚本管理的同类进程（例如遗留的 npm run demo）可用 ./scripts/stop.sh 之外的方式结束；"
-  echo "      demo 栈默认占用 UI 5273 / API 8190，与正式栈 5279/8104 是两套，别在同一浏览器标签里混看。"
+  echo "提示：以上未由脚本管理的同类进程（例如上次异常退出的 verify / collector）需按 PID 手动结束。"
 fi

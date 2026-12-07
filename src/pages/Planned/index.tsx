@@ -1,5 +1,5 @@
 /**
- * P012 / W2-1 · 未上线工作区占位页
+ * 规划中工作区占位页
  *
  * 纪律：只说明"规划中"与依赖，**不展示任何数据**，也不调用任何写接口，
  * 避免把未实现能力当成已上线产品。
@@ -47,8 +47,8 @@ export function IntegrationsPlannedPage() {
   return (
     <PlannedWorkspacePage
       title="系统集成"
-      status="P012 第二批"
-      summary="外部来源（MES/QMS/ERPNext）的健康、导入收据与对账差异。后端已具备 integrations 契约与只读发现端点，但本批不开发界面。"
+      status="规划中"
+      summary="外部来源（MES/QMS/ERPNext）的健康、导入收据与对账差异。后端已具备 integrations 契约与只读发现端点，界面尚未提供。"
       dependencies={[
         '来源↔主体映射的管理方式（部署配置现状）',
         '导入收据与对账结果的只读查询契约（已有 API，待界面接线）',
@@ -62,7 +62,7 @@ export function CopilotPlannedPage() {
   return (
     <PlannedWorkspacePage
       title="AI Copilot"
-      status="P012 第三批"
+      status="规划中"
       summary="基于 Capability Registry 的能力发现与受控只读调用。自然语言分析、多工具编排与写操作代理均不在当前范围。"
       dependencies={[
         '能力发现界面（业务 16 项 + 平台 4 项只读）',

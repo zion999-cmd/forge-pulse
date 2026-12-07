@@ -1,5 +1,5 @@
 /**
- * P011 W3 · 正式业务面板（全部数据来自正式业务 API，前端不做任何业务计算）
+ * 正式业务面板（全部数据来自正式业务 API，前端不做任何业务计算）
  *
  *  - `SourceBadges`：模拟数据 · 真实 Modbus TCP 协议 · 未经现场验证（来源/验证/事件实际来源三个独立概念）
  *  - `OeePanel`：A/P/Q 正式结果 + 四态 readiness + reasonCodes + 历史评价 + ORIGINAL Replay
@@ -119,15 +119,11 @@ export function fromLocalInput(value: string): number | null {
 }
 
 /**
- * P012/W2-2：正式 Cookie 模式下**不再**需要手工 Bearer Token。
+ * Cookie 会话模式：业务请求由统一 API Client 自动携带凭据，无需手工 Token。
  * - 会话已认证（Cookie 模式）→ token 恒为空串、且**不读不写** `forgepulse.business.token`，
  *   业务请求经统一 API Client 自动携带 Cookie（+ CSRF）；
- * - 显式旧 Bearer / Mock 兼容模式 → 保持原有 localStorage 行为，手填 Token 仍可用。
+ * - 仅这一套正式会话模式（无旧 Bearer / 演示兼容分支）。
  */
-/** 演示 UI（npm run demo 注入 VITE_DEMO_MODE=1）：隐藏工程化输入项，不改变服务端鉴权 */
-export function isDemoUi(): boolean {
-  return (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_DEMO_MODE === '1'
-}
 
 export function useBusinessCookieMode(): boolean {
   const session = useSession()

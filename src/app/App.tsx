@@ -2,27 +2,21 @@ import { Navigate, Route, Routes } from 'react-router-dom'
 import { AppShell } from '../components/AppShell'
 import { OverviewPage } from '../pages/Overview'
 import { OeeBoardPage } from '../pages/OeeBoard'
-import { PressDetailPage } from '../pages/PressDetail'
-import { WelderDetailPage } from '../pages/WelderDetail'
-import { HistoryPage } from '../pages/History'
-import { DiagnosticsPage } from '../pages/Diagnostics'
-import { ConfigWorkbenchPage } from '../pages/ConfigWorkbench'
 import { EquipmentDetailRoute, EquipmentPage } from '../pages/Equipment'
 import { AnalysisPage } from '../pages/Analysis'
 import { ProductionPage } from '../pages/Production'
 import { GovernancePage } from '../pages/Governance'
 import { CopilotPage } from '../pages/Copilot'
 import { IntegrationsPage } from '../pages/Integrations'
-import { MigrationPage } from '../pages/Migration'
 import { NotFoundPage } from '../pages/NotFound'
 import { LoginPage } from '../pages/Login'
 import { RequireSession } from '../auth/RequireSession'
 
 /**
- * P012 / W2-1 · 路由表：七工作区 + 迁移说明 + **旧路由兼容**
+ * 路由表：**七工作区 + 设备详情**（唯一一套正式 UI）。
  *
- * 旧路由（/press/:id、/welder/:id、/history、/diagnostics、/config）在迁移期保持可用，
- * 不做破坏性重定向；新工作区逐步接管（映射见 src/app/workspaces.ts LEGACY_ROUTES）。
+ * 旧 Dashboard 路由与迁移说明页已随旧版页面一并移除；原有能力全部由正式工作区
+ * （`/equipment/diagnostics` 等）提供，不再保留第二套页面。
  */
 export default function App() {
   return (
@@ -42,14 +36,6 @@ export default function App() {
         <Route path="/governance" element={<GovernancePage />} />
         <Route path="/integrations" element={<IntegrationsPage />} />
         <Route path="/copilot" element={<CopilotPage />} />
-        <Route path="/migration" element={<MigrationPage />} />
-
-        {/* 旧 Dashboard 路由（迁移期兼容，保持原行为） */}
-        <Route path="/press/:id" element={<PressDetailPage />} />
-        <Route path="/welder/:id" element={<WelderDetailPage />} />
-        <Route path="/history" element={<HistoryPage />} />
-        <Route path="/diagnostics" element={<DiagnosticsPage />} />
-        <Route path="/config" element={<ConfigWorkbenchPage />} />
 
         {/* 未知路由：显式 404 页面（不静默冒充业务页面） */}
         <Route path="*" element={<NotFoundPage />} />

@@ -10,13 +10,8 @@ export function DeviceCard({ runtime, now }: { runtime: EquipmentRuntime; now: n
   const offline = state.commStatus === 'offline'
   const active = state.phase !== 'idle' && state.phase !== 'unknown'
   const duration = state.phaseSince ? now - state.phaseSince : 0
-  // 未分类设备（产品模型中的新类型）没有专属详情页：跳到采集诊断，避免误导为压力机/焊机
-  const href =
-    config.kind === 'press'
-      ? `/press/${config.id}`
-      : config.kind === 'welder'
-        ? `/welder/${config.id}`
-        : '/diagnostics'
+  // 所有设备类型统一进入设备视图（/equipment/:id）；未归类设备只展示采集状态
+  const href = `/equipment/${config.id}`
   const isPress = config.kind === 'press'
   const isWelder = config.kind === 'welder'
 

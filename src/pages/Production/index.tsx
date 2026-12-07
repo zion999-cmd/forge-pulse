@@ -1,4 +1,4 @@
-/** P012 · 「生产业务」工作区：设备选择 + 事实录入 + 独立确认 + 正式产量 + OEE */
+/** 「生产业务」工作区：设备选择 + 事实录入 + 独立确认 + 正式产量 + OEE */
 import { useEffect, useState } from 'react'
 import { useSnapshot } from '../../app/store'
 import { CycleConfirmationPanel, OeePanel, ProductionPrepPanel } from '../../components/business/BusinessPanels'

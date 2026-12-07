@@ -2,7 +2,7 @@
 /**
  * 正式产品 UI 全页面取证（只做取证：不改页面、不改样式、不写业务数据）
  *
- * 页面清单来源：`src/app/App.tsx` 路由表 + `src/app/workspaces.ts`（WORKSPACES / LEGACY_ROUTES）。
+ * 页面清单来源：`src/app/App.tsx` 路由表 + `src/app/workspaces.ts`（WORKSPACES 唯一导航）；另含已移除旧入口的 404 验证。
  * 登录方式：正式的 Cookie 会话接口（POST /api/v1/auth/login），凭据来自环境变量，不落盘、不入截图。
  *
  * 输出：
@@ -56,14 +56,15 @@ const DETAIL_PAGES = [
   { id: 'd4-equipment-unknown', area: '02-equipment-detail', name: '设备详情 /equipment/no-such-device（未知设备）', path: '/equipment/no-such-device' },
   { id: 'd5-equipment-diagnostics', area: '02-equipment-detail', name: '采集诊断（迁移目标）/equipment/diagnostics', path: '/equipment/diagnostics' },
 ]
-const LEGACY_PAGES = [
-  { id: 'l0-root', area: '03-legacy', name: '根路由 /（重定向到 /overview）', path: '/' },
-  { id: 'l1-press-detail', area: '03-legacy', name: '压力机详情（旧）/press/press01', path: '/press/press01' },
-  { id: 'l2-welder-detail', area: '03-legacy', name: '对焊机详情（旧）/welder/welder01', path: '/welder/welder01' },
-  { id: 'l3-history', area: '03-legacy', name: '历史分析（旧）/history', path: '/history' },
-  { id: 'l4-diagnostics', area: '03-legacy', name: '采集诊断（旧）/diagnostics', path: '/diagnostics' },
-  { id: 'l5-config', area: '03-legacy', name: '配置工作台（旧）/config', path: '/config' },
-  { id: 'l6-migration', area: '03-legacy', name: '迁移说明 /migration', path: '/migration' },
+// 旧 Dashboard / 迁移页入口已在正式产品中移除：这里**验证它们不再可达**（应为 404 页面）
+const REMOVED_ROUTES = [
+  { id: 'x0-root', area: '03-removed-routes', name: '根路由 /（重定向到 /overview，保留）', path: '/' },
+  { id: 'x1-press', area: '03-removed-routes', name: '已移除 /press/press01（应 404）', path: '/press/press01' },
+  { id: 'x2-welder', area: '03-removed-routes', name: '已移除 /welder/welder01（应 404）', path: '/welder/welder01' },
+  { id: 'x3-history', area: '03-removed-routes', name: '已移除 /history（应 404）', path: '/history' },
+  { id: 'x4-diagnostics', area: '03-removed-routes', name: '已移除 /diagnostics（应 404）', path: '/diagnostics' },
+  { id: 'x5-config', area: '03-removed-routes', name: '已移除 /config（应 404）', path: '/config' },
+  { id: 'x6-migration', area: '03-removed-routes', name: '已移除 /migration（应 404）', path: '/migration' },
 ]
 const STATE_PAGES = [
   { id: 's1-notfound', area: '04-states', name: '404 未知路由 /__no_such_route__', path: '/__no_such_route__' },
@@ -251,96 +252,32 @@ try {
     await capturePage(context, spec, WIDE, { suffix: '-1920', suffixLabel: '1920×1080', meta: {} })
   }
 
-  /* ---------- 顶栏下拉菜单（迁移与旧页面）交互 ---------- */
+  /* ---------- 顶栏：七工作区唯一导航（无旧页面菜单） ---------- */
   {
     const page = await context.newPage()
     await page.goto(`${UI}/#/overview`, { waitUntil: 'domcontentloaded' })
     await settle(page)
-    await page.click('header details summary')
-    await page.waitForTimeout(600)
-    const open = await page.evaluate(() => {
-      const details = document.querySelector('header details')
-      if (!details) return null
-      const box = details.querySelector('div')?.getBoundingClientRect()
-      return { open: details.hasAttribute('open'), box: box ? { x: Math.round(box.x), y: Math.round(box.y), w: Math.round(box.width), h: Math.round(box.height) } : null, viewportW: window.innerWidth, overflowX: document.documentElement.scrollWidth > window.innerWidth }
+    const header = await page.evaluate(() => {
+      const nav = document.querySelector('header nav')
+      const links = nav ? [...nav.querySelectorAll('a')].map((a) => (a.textContent ?? '').trim()) : []
+      const text = document.querySelector('header')?.textContent ?? ''
+      return { links, hasLegacyMenu: /迁移与旧页面|查看迁移说明/.test(text), headerHeight: Math.round(document.querySelector('header')?.getBoundingClientRect().height ?? 0) }
     })
-    await page.screenshot({ path: `${OUT}/01-workspaces/i1-header-dropdown.png` })
-    results.push({ id: 'i1-header-dropdown', area: '01-workspaces', name: '顶栏「迁移与旧页面」下拉展开（视口截图）', route: '/overview', finalUrl: '/overview', viewport: '1440x900', file: '01-workspaces/i1-header-dropdown.png', marks: 'dropdown-open', state: open?.open ? '正常' : '展开失败', failedRequests: [], consoleErrors: [], textSample: JSON.stringify(open) })
-    // 点击外部是否关闭
-    await page.mouse.click(40, 600)
-    await page.waitForTimeout(400)
-    const closed = await page.evaluate(() => !document.querySelector('header details')?.hasAttribute('open'))
-    results.push({ id: 'i2-header-dropdown-close', area: '01-workspaces', name: '下拉点击外部关闭', route: '/overview', finalUrl: '/overview', viewport: '1440x900', file: '01-workspaces/i1-header-dropdown.png', marks: closed ? 'closed' : 'stayed-open', state: closed ? '正常' : '未关闭', failedRequests: [], consoleErrors: [], textSample: '' })
-    await page.close()
-  }
-
-  /* ---------- 交互态（关键控件的实际结果） ---------- */
-  const interaction = async (spec, label, action, suffix) => {
-    const page = await context.newPage()
-    await page.setViewportSize(DESKTOP)
-    const consoleErrors = []
-    const failedRequests = []
-    page.on('console', (message) => { if (message.type() === 'error' && !/Failed to load resource/.test(message.text())) consoleErrors.push(message.text().slice(0, 160)) })
-    page.on('response', (response) => { if (response.status() >= 400) failedRequests.push(`${response.status()} ${response.url().replace(/^https?:\/\/[^/]+/, '')}`) })
-    await page.goto(`${UI}/#${spec.path}`, { waitUntil: 'domcontentloaded' })
-    await settle(page)
-    let note = 'interaction-not-run'
-    try {
-      note = await action(page)
-    } catch (error) {
-      note = `interaction-failed: ${String(error?.message ?? error).slice(0, 120)}`
-    }
-    const file = `${spec.area}/${spec.id}-${suffix}.png`
-    await page.screenshot({ path: `${OUT}/${file}`, fullPage: true })
+    await page.screenshot({ path: `${OUT}/01-workspaces/i3-header-final.png`, clip: { x: 0, y: 0, width: 1440, height: 140 } })
     results.push({
-      id: `${spec.id}-${suffix}`, area: spec.area, name: `${spec.name} · ${label}`, route: spec.path,
-      finalUrl: page.url().replace(`${UI}/#`, ''), viewport: '1440x900', file, marks: note,
-      state: /failed/.test(note) ? '交互未完成' : '正常', failedRequests: [...new Set(failedRequests)].slice(0, 8),
-      consoleErrors: consoleErrors.slice(0, 4), textSample: ((await page.textContent('body')) ?? '').replace(/\s+/g, ' ').slice(0, 200),
+      id: 'i3-header-final', area: '01-workspaces', name: '顶栏最终态（七工作区、无旧页面菜单）', route: '/overview', finalUrl: '/overview',
+      viewport: '1440x900', file: '01-workspaces/i3-header-final.png', marks: `nav=${header.links.length}`,
+      state: header.links.length === 7 && !header.hasLegacyMenu ? '正常' : '不符合（入口数或残留菜单）',
+      failedRequests: [], consoleErrors: [], textSample: header.links.join(' | '),
     })
     await page.close()
   }
-
-  await interaction(WORKSPACE_PAGES.find((p) => p.id === 'w3b-oee'), '点击「最近一次正式评价」后的结果',
-    async (page) => {
-      await page.click('[data-testid=oee-board-refresh]', { timeout: 8000 })
-      await page.waitForTimeout(2500)
-      const text = ((await page.textContent('[data-testid=oee-board]')) ?? '').replace(/\s+/g, ' ')
-      return `/oee 刷新后：${/数据不足|INSUFFICIENT/.test(text) ? '数据不足提示' : '有指标值'}`
-    }, 'refresh')
-
-  await interaction(WORKSPACE_PAGES.find((p) => p.id === 'w4-production'), '选择设备 press01 后的业务面板',
-    async (page) => {
-      // 明确等待控件出现（不使用固定 sleep 作为"页面就绪"判据）
-      await page.waitForSelector('[data-testid=production-device-select]', { timeout: 12_000 })
-      const options = await page.$$eval('[data-testid=production-device-select] option', (nodes) => nodes.map((node) => ({ value: node.value, label: node.textContent?.trim() ?? '' })))
-      await page.selectOption('[data-testid=production-device-select]', 'press01')
-      await page.waitForFunction(() => (document.querySelector('[data-testid=production-device-current]')?.textContent ?? '').includes('press01'), null, { timeout: 10_000 })
-      const current = (await page.textContent('[data-testid=production-device-current]').catch(() => '')) ?? ''
-      return `可选设备 ${options.length} 项（${options.map((option) => option.label).join(' / ')}）；已选：${current.trim().slice(0, 40)}`
-    }, 'select-press01')
-
-  await interaction(WORKSPACE_PAGES.find((p) => p.id === 'w7-copilot'), '选中第一个只读能力后的调用表单',
-    async (page) => {
-      // 能力表已收进“高级（工程诊断）”折叠区，交互前需展开
-      const advanced = page.locator('details[data-testid=copilot-advanced]')
-      if (await advanced.count() > 0 && !(await advanced.evaluate((element) => element.hasAttribute('open')))) {
-        await advanced.locator('summary').click()
-        await page.waitForTimeout(300)
-      }
-      const cap = page.locator('[data-testid^=copilot-cap-]').first()
-      if (await cap.count() === 0) return '未发现可调用能力（可能无权限或注册表不可达）'
-      await cap.click()
-      await page.waitForTimeout(1200)
-      const inputs = await page.locator('[data-testid^=copilot-input-]').count()
-      return `能力表单输入项：${inputs}`
-    }, 'capability')
 
   /* ---------- 设备详情 ---------- */
   for (const spec of DETAIL_PAGES) await capturePage(context, spec, DESKTOP, { meta: { note: '只读账号实际权限' } })
 
   /* ---------- 旧路由 ---------- */
-  for (const spec of LEGACY_PAGES) await capturePage(context, spec, DESKTOP, { meta: { note: '迁移期兼容入口' } })
+  for (const spec of REMOVED_ROUTES) await capturePage(context, spec, DESKTOP, { meta: { note: '旧入口已移除验证' } })
 
   /* ---------- 404 ---------- */
   for (const spec of STATE_PAGES) await capturePage(context, spec, DESKTOP, { meta: { note: '未知路由' } })
@@ -434,12 +371,12 @@ lines.push(`**截图总数：${results.length}**（页面/状态 ${new Set(resul
 lines.push('')
 lines.push('## 覆盖率')
 lines.push('')
-lines.push('路由清单来源：`src/app/App.tsx`（Route 表）+ `src/app/workspaces.ts`（WORKSPACES 7 项 / LEGACY_ROUTES 6 项）。')
+lines.push('路由清单来源：`src/app/App.tsx`（Route 表）+ `src/app/workspaces.ts`（WORKSPACES 7 项，唯一导航）+ 已移除旧入口的 404 验证。')
 lines.push('')
 lines.push('| 路由 | 覆盖 |')
 lines.push('| --- | --- |')
 const routed = [...new Set(results.map((r) => r.route))]
-const expected = [...WORKSPACE_PAGES, ...DETAIL_PAGES, ...LEGACY_PAGES, ...STATE_PAGES, { path: '/login' }].map((p) => p.path)
+const expected = [...WORKSPACE_PAGES, ...DETAIL_PAGES, ...REMOVED_ROUTES, ...STATE_PAGES, { path: '/login' }].map((p) => p.path)
 for (const path of expected) {
   lines.push(`| \`${path}\` | ${routed.includes(path) ? '已截图' : '未截图'} |`)
 }

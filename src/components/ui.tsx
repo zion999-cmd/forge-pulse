@@ -261,14 +261,15 @@ export function PageHeader({
 }) {
   return (
     <div className="flex flex-wrap items-start justify-between gap-3">
-      <div>
-        <div className="flex items-center gap-2.5">
-          <h1 className="text-[19px] font-semibold tracking-tight text-slate-100">{title}</h1>
+      {/* 标题与说明占满可用宽度（小屏换行时不压缩文字，避免竖排挤压）；右侧操作区在窄屏另起一行 */}
+      <div className="min-w-0 flex-1 basis-full sm:basis-auto">
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
+          <h1 className="whitespace-nowrap text-[19px] font-semibold tracking-tight text-slate-100">{title}</h1>
           {badge}
         </div>
         {description && <p className="mt-1 max-w-3xl text-[12px] leading-relaxed text-muted">{description}</p>}
       </div>
-      {right && <div className="flex flex-wrap items-center gap-2">{right}</div>}
+      {right && <div className="flex flex-wrap items-center gap-2 sm:shrink-0">{right}</div>}
     </div>
   )
 }

@@ -6,7 +6,7 @@
  *  3. **现场验证**：是否经过现场核实 —— 来自配置运行态 `fieldVerified`。
  *
  * 纪律：任一未知即显示"未知"，不因为连的是 PostgreSQL 就声称数据来自真实 PLC，
- * 也不因为使用模拟从站就把来自正式 API 的数据统称"演示数据"。
+ * 也不因为使用模拟从站就把来自正式 API 的数据统称"演示数据"（旧称法已废弃）。
  */
 import { Badge } from '../ui'
 import { dbLabel, useRuntimeInfo } from '../../app/runtimeInfo'

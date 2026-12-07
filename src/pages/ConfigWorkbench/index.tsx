@@ -1,8 +1,8 @@
 /**
- * P011 W2 · 配置工作台（浏览器端）
+ * 配置与治理工作台（浏览器端）
  *
- * W1：浏览/编辑 PlantConfig JSON、静态校验、保存草稿（带并发基线）、版本历史与载入。
- * W2：受控发布操作面板 —— 历史仿真、独立审批、生效、回滚，以及当前**运行配置状态**。
+ * 浏览/编辑 PlantConfig JSON、静态校验、保存草稿（带并发基线）、版本历史与载入。
+ * 受控发布操作面板：历史仿真、独立审批、生效、回滚，以及当前运行配置状态。
  *    审批/生效/回滚的摘要比对、职责分离、生效区间重叠、并发基线与审计全部在服务端判定；
  *    页面只做参数收集与结果展示，**不自造任何判定逻辑**。
  *
@@ -125,7 +125,7 @@ export function ConfigWorkbenchPage() {
   }
 
   const onApprove = async (version: ConfigVersionDto) => {
-    // P012/W1：**不推算时间**。留空 → 省略 effectiveFromMs，服务端用本次请求的权威时刻；
+    // 不推算时间：留空即省略 effectiveFromMs，由服务端采用本次请求的权威时刻；
     // 显式填写 → 必须 ≥ 审批时刻（早于会被服务端 400 CONFIG_EFFECTIVE_INTERVAL_INVALID 拒绝）。
     const explicit = effectiveFrom.trim().length > 0 ? Number(effectiveFrom) : undefined
     if (explicit !== undefined && !Number.isFinite(explicit)) {
@@ -276,7 +276,7 @@ export function ConfigWorkbenchPage() {
     <div className="mx-auto max-w-[1840px] px-5 py-5">
       <PageHeader
         title="配置工作台"
-        description="P011 W2：配置包编辑/校验/草稿 + 受控发布（历史仿真 · 独立审批 · 生效 · 回滚）"
+        description="配置包编辑 / 校验 / 草稿，以及历史仿真 · 独立审批 · 生效 · 回滚"
         right={
           <div className="flex items-center gap-2">
             <DataSourceChips dataSource={dataSource} compact />
@@ -438,7 +438,7 @@ export function ConfigWorkbenchPage() {
       </div>
 
       <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-[0.9fr_1.1fr]">
-        <Panel title="受控发布（W2）：审批 · 生效 · 回滚">
+        <Panel title="受控发布：审批 · 生效 · 回滚">
           <div className="grid grid-cols-2 gap-2">
             <label className="text-[12px] text-muted">
               生效起点（ms，留空=现在）

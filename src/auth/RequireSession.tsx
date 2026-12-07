@@ -9,7 +9,6 @@
 import type { ReactNode } from 'react'
 import { Navigate, useLocation } from 'react-router-dom'
 import { useSession } from './SessionContext'
-import { isLegacyModeExplicit } from './mode'
 
 export function RequireSession({ children }: { children: ReactNode }) {
   const session = useSession()
@@ -29,7 +28,7 @@ export function RequireSession({ children }: { children: ReactNode }) {
   }
   // 显式旧兼容模式下，认证服务不可用不阻塞（该模式本就不依赖 Cookie 会话）；
   // 正式模式（未声明 legacy）仍必须显示不可用并重试，绝不自动放行。
-  if (session.status === 'unavailable' && !isLegacyModeExplicit()) {
+  if (session.status === 'unavailable') {
     // 认证服务故障：如实报错并提供重试，**不**静默进入正式工作区
     return (
       <div className="login-page" data-testid="session-unavailable">
@@ -43,7 +42,7 @@ export function RequireSession({ children }: { children: ReactNode }) {
       </div>
     )
   }
-  if (session.status === 'disabled' && !isLegacyModeExplicit()) {
+  if (session.status === 'disabled') {
     return (
       <div className="login-page" data-testid="session-disabled">
         <div className="login-card">
@@ -53,9 +52,7 @@ export function RequireSession({ children }: { children: ReactNode }) {
             正式工作区在会话启用前不可访问。
           </p>
           <ul className="muted" style={{ textAlign: 'left', fontSize: 12, lineHeight: 1.7 }}>
-            <li>本地演示：<span className="mono">npm run demo</span>（前端以 <span className="mono">VITE_LEGACY_AUTH=1</span> 启动，无需登录）</li>
             <li>正式使用：服务端设置 <span className="mono">FORGEPULSE_COOKIE_AUTH=1</span> + <span className="mono">FORGEPULSE_ALLOWED_ORIGINS</span>，并初始化平台账号（<span className="mono">seed-admin</span>）</li>
-            <li>仅前端联调（无账号）：启动 Vite 时带 <span className="mono">VITE_LEGACY_AUTH=1</span></li>
           </ul>
         </div>
       </div>

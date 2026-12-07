@@ -19,6 +19,7 @@ import type {
   EquipmentRuntime,
   EventQuery,
   ProviderSnapshot,
+  TrendPoint,
   SignalPointConfig,
   EquipmentConfig,
   RuleConfig,
@@ -516,6 +517,22 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
     this.notify()
   }
 
+  /** 最近 30 分钟、5 分钟一桶的事件计数（数据来自已接收的真实 signal 事件；空窗口返回 0） */
+  private buildTrend(equipmentId: string): TrendPoint[] {
+    const bucketMs = 5 * 60_000
+    const buckets = 6
+    const end = Math.floor(Date.now() / bucketMs) * bucketMs
+    const out: TrendPoint[] = []
+    for (let index = buckets - 1; index >= 0; index -= 1) {
+      const ts = end - index * bucketMs
+      const events = this.events.filter(
+        (event) => event.equipmentId === equipmentId && event.kind === 'signal' && event.ts >= ts && event.ts < ts + bucketMs,
+      ).length
+      out.push({ ts, events, cycles: 0, anomalies: 0, metricAvg: null, activityMs: 0 })
+    }
+    return out
+  }
+
   private toRuntime(config: EquipmentConfig): EquipmentRuntime {
     const points = this.points.get(config.id) ?? config.points ?? []
     const state = this.states.get(config.id) ?? emptyState(config, points)
@@ -540,10 +557,11 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
         metricAvg: cycles.length === 0 ? null : cycles.reduce((sum, cycle) => sum + cycle.totalMs, 0) / cycles.length,
         metricMin: cycles.length === 0 ? null : Math.min(...cycles.map((cycle) => cycle.totalMs)),
         metricMax: cycles.length === 0 ? null : Math.max(...cycles.map((cycle) => cycle.totalMs)),
-        // 演示口径活动占比不适用于正式数据源 → 明确为 null（页面显示 --，不编造）
+        // 正式口径不提供"演示活动占比" → 明确为 null（页面显示 --，不编造）
         activityRatioDemo: null,
       },
-      trend: [],
+      // 采集趋势：用**真实事件**按 5 分钟分桶（最近 30 分钟），空窗口即为空数组（图上显示空态，不造点）
+      trend: this.buildTrend(config.id),
     }
   }
 }

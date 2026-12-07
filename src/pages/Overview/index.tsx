@@ -159,7 +159,7 @@ export function OverviewPage() {
           right={<Badge tone="muted">5 min / 桶</Badge>}
         >
           {trendPoints === 0 ? (
-            <Empty data-testid="events-trend-empty">最近 5 分钟窗口内没有采集事件（各设备事件数为 0）：图表不绘制推测曲线。</Empty>
+            <Empty data-testid="events-trend-empty">最近 30 分钟（6 个 5 分钟桶）内没有采集事件：图表不绘制推测曲线，也不补造数据。</Empty>
           ) : (
             <Chart option={eventsOption} height={252} />
           )}
@@ -190,7 +190,7 @@ export function OverviewPage() {
         <Panel
           className="xl:col-span-5"
           title="设备活动时长占比"
-          subtitle="演示口径：各设备按自身定义统计，未合并为统一工艺指标"
+          subtitle="口径：各设备按自身定义统计，未合并为统一工艺指标"
         >
           <Chart option={activityOption} height={190} />
           <div className="mt-2 grid grid-cols-2 gap-2 text-[10px] text-muted">

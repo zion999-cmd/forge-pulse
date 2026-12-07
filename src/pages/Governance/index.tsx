@@ -1,4 +1,4 @@
-/** P012 / W2-1 · 「配置与治理」工作区（复用既有配置工作台，不新增发布规则） */
+/** 「配置与治理」工作区：配置草稿/审批/生效/回滚与运行配置状态 */
 import { ConfigWorkbenchPage } from '../ConfigWorkbench'
 
 export function GovernancePage() {

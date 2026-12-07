@@ -8,8 +8,7 @@
  */
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { apiRequest, onUnauthorized } from '../services/apiClient'
-import { startDataProvider, stopDataProvider, isMockProvider } from '../app/store'
-import { isLegacyModeExplicit } from './mode'
+import { startDataProvider, stopDataProvider } from '../app/store'
 
 export interface SessionRole {
   role: string
@@ -105,12 +104,9 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     })
   }, [])
 
-  // 受保护数据请求只在**已认证**时运行；未认证/退出/会话失效立即停止（Mock 演示模式不受影响）
+  // 受保护数据请求只在**已认证**时运行；未认证/退出/会话失效立即停止
   useEffect(() => {
-    if (isMockProvider()) return
-    // 已认证 → 启动；显式旧兼容模式（服务端未启用 Cookie 认证）→ 保持既有 Bearer/Mock 行为
-    const legacyAllowed = (status === 'disabled' || status === 'unavailable') && isLegacyModeExplicit()
-    if (status === 'authenticated' || legacyAllowed) startDataProvider()
+    if (status === 'authenticated') startDataProvider()
     else stopDataProvider()
   }, [status])
 

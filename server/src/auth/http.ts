@@ -15,7 +15,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { SqlDatabase } from '../db/database'
 import { IdentityRepository, type AuthenticatedActor, type AuthzIssue } from '../business/identity'
-import { demoSessionDecision, issueDemoSession } from './demoSession'
 import { SessionService, type SessionAuthFailure } from './session'
 
 export interface AuthHttpConfig {
@@ -236,7 +235,6 @@ export function checkOriginAndCsrf(req: IncomingMessage, config: AuthHttpConfig)
 
 export interface AuthHttpDeps {
   /** 演示自动会话：仅在隔离演示环境 + 回环地址 + 非生产 + Cookie 认证启用时可用 */
-  demoSession?: { equipmentIds: readonly string[]; runtime?: { dbTarget?: string; listenHost?: string } }
   db: SqlDatabase
   identity?: IdentityRepository
   sessions?: SessionService
@@ -327,32 +325,6 @@ export async function handleAuthRequest(req: IncomingMessage, res: ServerRespons
     }
     res.setHeader('set-cookie', serializeSessionCookie(result.value.token, config))
     const profile = await profileOf(identity, deps.db, result.value.subject, at, result.value.expiresAt)
-    return sendJson(res, 200, { data: profile })
-  }
-
-  if (path === '/api/v1/auth/demo-session') {
-    if (method !== 'POST') return sendJson(res, 405, { error: { code: 'METHOD_NOT_ALLOWED' } })
-    const decision = demoSessionDecision(process.env, String(req.socket.remoteAddress ?? ''), config.cookieAuthEnabled, {
-      // 绑定"实际运行态"：数据库目标 + 监听地址，而不是用户可任意设置的布尔标志
-      // 由装配层传入"实际打开的那个库"；缺省才回退到环境变量
-      dbTarget: deps.demoSession?.runtime?.dbTarget ?? ((process.env.DATABASE_URL ?? '').trim().length > 0 ? process.env.DATABASE_URL : process.env.P002_DB),
-      listenHost: deps.demoSession?.runtime?.listenHost ?? process.env.HOST,
-    })
-    if (!decision.allowed) {
-      // 明确拒绝并给出原因；**不**降级为免认证访问
-      return sendJson(res, 403, { error: { code: decision.code, message: decision.message } })
-    }
-    const originGuard = checkOriginAndCsrf(req, config)
-    if (!originGuard.ok) return sendJson(res, originGuard.status, { error: { code: originGuard.code, message: originGuard.message } })
-    const issued = await issueDemoSession(
-      { db: deps.db, identity, sessions, now },
-      req,
-      deps.demoSession?.equipmentIds ?? [],
-    )
-    if (!issued.ok) return sendJson(res, 401, { error: { code: issued.code, message: issued.message } })
-    // 仅通过 HttpOnly Cookie 传递会话；**不**在响应体中返回会话令牌或密码
-    res.setHeader('set-cookie', serializeSessionCookie(issued.token, config))
-    const profile = await profileOf(identity, deps.db, issued.subject, now(), issued.expiresAt)
     return sendJson(res, 200, { data: profile })
   }
 

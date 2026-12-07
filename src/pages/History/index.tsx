@@ -555,7 +555,7 @@ export function HistoryPage() {
                       </Badge>
                     </td>
                     <td className="table-cell text-[10.5px] text-muted">
-                      {a.source === 'cycle-rule' ? '周期规则' : a.source === 'signal-rule' ? '信号规则' : '演示注入'}
+                      {a.source === 'cycle-rule' ? '周期规则' : a.source === 'signal-rule' ? '信号规则' : '人工注入'}
                     </td>
                   </tr>
                 ))}
@@ -595,7 +595,7 @@ export function HistoryPage() {
       <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-[10px] text-muted">
         <span>数据质量：正常 = 采集链路与信号均有效；存疑 = 抖动 / 延迟升高；异常 = 通信中断或信号冲突。</span>
         <span>导出的 CSV 含 UTF-8 BOM，可直接用 Excel 打开。</span>
-        <span className="ml-auto">当前演示时间 {formatTime(now)}</span>
+        <span className="ml-auto">当前时间 {formatTime(now)}</span>
       </div>
       <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-2">
         <FactPanel equipmentId="press01" />

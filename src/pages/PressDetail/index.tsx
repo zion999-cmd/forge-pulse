@@ -40,7 +40,7 @@ export function PressDetailPage() {
     return (
       <div className="panel mx-auto mt-16 max-w-md p-8 text-center">
         <div className="text-[15px] font-medium text-slate-200">未找到该压力机</div>
-        <p className="mt-1 text-[12px] text-muted">设备 ID：{id}。当前 POC 仅包含压力机 01–03。</p>
+        <p className="mt-1 text-[12px] text-muted">设备 ID：{id}。未找到该压力机，已配置的压力机见「设备与采集」。</p>
         <Link to="/" className="btn btn-primary mt-4">
           返回设备总览
         </Link>
@@ -80,7 +80,7 @@ export function PressDetailPage() {
               {presses.map((p) => (
                 <Link
                   key={p.config.id}
-                  to={`/press/${p.config.id}`}
+                  to={`/equipment/${p.config.id}`}
                   className={`rounded-[6px] px-2.5 py-1 text-[11.5px] font-medium transition ${
                     p.config.id === config.id
                       ? 'bg-accent/20 text-white shadow-sm'

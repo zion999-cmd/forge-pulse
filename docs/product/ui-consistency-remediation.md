@@ -94,3 +94,60 @@ verify:login.closure confirmer       5/6（A4 "写 403" 断言面向只读账号
 3. **写操作合法路径的浏览器取证**：只读账号下写操作均为禁用/403；具备写权限账号（`acct:confirmer`）的完整写流程
    本轮未做页面级取证（登录闭环已验证会话与读权限路径）。
 4. 真实模型 Copilot、现场 PLC 仍为环境限制（未采购 / 未联调）。
+
+
+---
+
+# 去 Demo / 去旧版收口（本轮）
+
+## 1. 删除清单
+
+| 类别 | 删除内容 |
+| --- | --- |
+| Demo 产品模式 | `scripts/demo.mjs`、`server/src/domain/{demoStack,demoSeed,demoBusinessSeed,demoIsolation}.ts`、`server/src/auth/demoSession.ts`、`POST /api/v1/auth/demo-session` 路由与装配、`src/components/DemoConsole.tsx`、`FORGEPULSE_DEMO_AUTO_SESSION` / `FORGEPULSE_DEMO_ISOLATED` / `FORGEPULSE_DEMO_EQUIPMENT_IDS` 相关代码、`VITE_DEMO_MODE`、`VITE_LEGACY_AUTH` 与 `src/auth/mode.ts` |
+| 旧页面 / 迁移 | `src/pages/Migration/`、`LEGACY_ROUTES`、顶栏「迁移与旧页面」菜单、路由 `/press/:id`、`/welder/:id`、`/history`、`/diagnostics`、`/config`、`/migration` |
+| 演示验证套件 | `verify:product.demo`、`verify:p011.demo`、`verify:p011.w1`、`verify:p011.w5`（依赖已删除的 demo 模块）、`docs/product/demo-guide.md` |
+
+**保留（按要求）**：Modbus TCP 软件模拟器（`npm run sim`）、采集端（`npm run collector`）、
+采集输入来源标识（模拟从站 / 现场设备 / 未知）、以及全部正式业务能力（OEE/Replay/周期/产量/配置治理/Copilot/审计）。
+
+**数据库**：`forgepulse_p012_chain_4` 中历史 `acct:demo-viewer` 记录**未删除**（属测试数据），产品代码不再引用它。
+
+## 2. 代码层面的连带修复
+
+- `server/src/api/index.ts`：未提供 `PLANT_CONFIG` 时改用**内置起始配置**（幂等 `upsertEquipment`），不再走演示种子与演示一致性门禁；
+  日志改为「未提供 PLANT_CONFIG：使用内置起始配置」。
+- `src/app/store.ts` / `AppShell`：移除 `demo` 控制器、`demoPanelOpen`、演示控制按钮、「Mock 运行时长」「当前场景」等演示痕迹；
+  Mock Provider 仍在（测试替身），但只在显式 `VITE_DATA_SOURCE=mock` 时使用，徽标文案改为「本地测试数据（Mock Provider，非产品运行）」。
+- `src/components/DeviceCard.tsx`、`PressDetail`、`Equipment`：链接统一到 `/equipment/:id` 与 `/governance`。
+- `src/pages/Diagnostics`：删除所有前端「演示控制器」调用与 `演示新增/删除演示点位` 文案，改为「点位变更请走配置草稿」。
+- 研发术语清理：`P0xx/W*`、POC、本批/下一阶段、迁移期、演示数据等用户可见文案改为业务表述
+  （代码注释中的历史编号保留，不影响界面）。
+
+## 3. 同时完成的 UI 收口
+
+1. **390px 页头**：`PageHeader` 标题 `whitespace-nowrap` + 右侧操作区窄屏换行，实测无竖排挤压元素（检测 `h > w*2.5` 的文字节点数 = 0）。
+2. **无权设备详情**：不再渲染业务表单/事实面板，只显示采集元数据 + `equipment-business-forbidden` 权限说明。
+3. **采集趋势图**：`LiveEquipmentProvider` 原先 `trend: []`（正式数据源永远空曲线）→ 现按真实 signal 事件做 **6×5 分钟分桶**；
+   全零时显示「最近 30 分钟（6 个 5 分钟桶）内没有采集事件：图表不绘制推测曲线，也不补造数据」。
+4. **合法写操作验证**：新增 `scripts/verify-ui-write.mjs`（`npm run verify:ui.write`）：克隆源库 → Chromium 用 `recorder` 账号
+   在生产业务页提交 DRAFT 事实 → **POST 201**、库内事实 11→12、审计 `acct:recorder` 可追溯 → 删除克隆库。
+   **6/6 PASS**，源库未变（`facts=11 / eval=8 / cv=3`）。
+5. 标题/提示统一：`设备总览`、`配置工作台`、`历史查询与分析`、`采集诊断与点位配置` 等页面标题与操作提示已统一为业务语言。
+
+## 4. 回归
+
+```
+npx tsc -b / tsc -p server / lint / build     PASS
+verify:login.closure（reader）                6/6
+verify:ui.write（recorder，克隆库）           6/6（源库未改）
+capture-ui-review（ui-final）                 44 张 / 22 路由；控制台错误 0；静态资源失败 0
+  旧路由 /press/* /welder/* /history /diagnostics /config /migration → 统一 404
+  顶栏：7 个工作区、无「迁移与旧页面」菜单
+```
+
+## 5. 剩余事项
+
+1. 真实外部模型端到端仍为 `NOT VERIFIED`（未采购服务）。
+2. `acct:demo-viewer` 等历史测试账号仍在验收库中（测试数据），是否清理属数据治理决策。
+3. 现场 PLC / 厂内网络联调待现场验证。

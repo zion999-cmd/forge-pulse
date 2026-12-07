@@ -1,4 +1,4 @@
-/** P012 / W2-1：未知路由必须显式提示，不得静默冒充正常业务页面 */
+/** 未知路由必须显式提示，不得静默冒充正常业务页面 */
 import { Link } from 'react-router-dom'
 import { Empty, Panel } from '../../components/ui'
 
@@ -12,7 +12,7 @@ export function NotFoundPage() {
           {' · '}
           <Link className="text-accent-soft hover:underline" to="/equipment">/equipment</Link>
           {' · '}
-          <Link className="text-accent-soft hover:underline" to="/migration">/migration（旧路由映射）</Link>
+          <Link className="text-accent-soft hover:underline" to="/copilot">/copilot</Link>
         </div>
       </Empty>
     </Panel>

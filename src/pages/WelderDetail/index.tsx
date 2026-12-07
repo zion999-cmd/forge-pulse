@@ -33,7 +33,7 @@ export function WelderDetailPage() {
     return (
       <div className="panel mx-auto mt-16 max-w-md p-8 text-center">
         <div className="text-[15px] font-medium text-slate-200">未找到该对焊机</div>
-        <p className="mt-1 text-[12px] text-muted">设备 ID：{id}。当前 POC 仅包含对焊机 01。</p>
+        <p className="mt-1 text-[12px] text-muted">设备 ID：{id}。未找到该对焊机，已配置的对焊机见「设备与采集」。</p>
         <Link to="/" className="btn btn-primary mt-4">
           返回设备总览
         </Link>
