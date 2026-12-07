@@ -75,7 +75,10 @@
     "verify:accept.mapping": "node scripts/verify-mapping-idempotency.mjs",
     "verify:copilot.chain": "node scripts/verify-copilot-chain.mjs",
     "verify:copilot.ui": "node scripts/verify-copilot-ui.mjs",
-    "verify:copilot.contract": "node scripts/verify-copilot-contract.mjs"
+    "verify:copilot.contract": "node scripts/verify-copilot-contract.mjs",
+    "start": "./scripts/start.sh",
+    "stop": "./scripts/stop.sh",
+    "status": "./scripts/status.sh"
   },
   "dependencies": {
     "echarts": "^6.1.0",

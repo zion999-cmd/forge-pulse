@@ -18,7 +18,11 @@ npm run demo          # 模拟从站 → Collector → API → Dashboard（一�
 | 场景 | 命令 | 登录 |
 | --- | --- | --- |
 | 本地演示（模拟从站 + 采集器 + API + 页面） | `npm run demo` | **不需要**（前端以 `VITE_LEGACY_AUTH=1` 兼容模式启动） |
+| 本机正式栈（无 Docker：API + Web 一键启停） | `npm run start` / `npm run stop` / `npm run status` | 需要，账号由 `seed-admin` 初始化 |
 | 正式/准正式（平台账号 + Cookie 会话） | 见下 | 需要，账号由 `seed-admin` 初始化 |
+
+本机启停脚本（`scripts/start.sh` / `stop.sh` / `status.sh`）的配置项、就绪判定与安全语义见
+`docs/deployment-single-node.md` §2.9；常用：`npm run start -- --build`、`npm run start -- api --force`。
 
 正式方式（单实例 Docker 部署，HTTPS + Cookie）：
 

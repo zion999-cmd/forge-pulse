@@ -55,3 +55,6 @@ deploy/nginx/certs/
 deploy/backups/
 # 本地 Copilot 私有配置（含密钥，禁止入库）
 deploy/.env.copilot
+
+# 本地运行脚本（scripts/start.sh）产生的 pid/日志
+.run/

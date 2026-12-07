@@ -48,6 +48,56 @@ docker exec -e SEED_ADMIN_SUBJECT=acct:admin \
 
 访问 `https://<服务器>:8443`（自签证书需在浏览器信任或使用正式证书）。API 仅容器网络可达，PostgreSQL 未映射宿主机端口。
 
+## 2.9 本地启动/停止脚本（非容器，单机开发与现场试运行）
+
+容器化正式部署用 `deploy/scripts/up.sh` / `down.sh`（见下文 §3）。若只需在本机直接跑
+API + Web（如现场调试、演示机、无 Docker 环境），使用仓库根目录的三个脚本：
+
+| 脚本 | 作用 |
+| --- | --- |
+| `./scripts/start.sh` | 启动 API（`tsx server/src/api/index.ts`）+ UI（`vite preview`，默认服务已构建的 `dist/`） |
+| `./scripts/stop.sh` | 停止（先 SIGTERM，超时 SIGKILL），不删除任何数据 |
+| `./scripts/status.sh` | 显示进程 PID、端口、健康检查、数据库目标（只显示库名）、日志位置 |
+
+常用写法：
+
+```bash
+./scripts/start.sh                # API + UI（UI 无 dist 时自动构建）
+./scripts/start.sh --build        # 强制重新构建前端（注入当前 API 地址）
+./scripts/start.sh --dev          # UI 用 Vite 开发服务器（热更新）
+./scripts/start.sh api            # 只启动 API
+./scripts/start.sh api --force    # 已在运行则先停止再启动
+./scripts/status.sh               # 查看状态（0=健康，1=有未运行/不健康组件）
+./scripts/stop.sh                 # 全部停止
+./scripts/stop.sh api             # 只停 API
+```
+
+配置（环境变量或 `./.env.local`，该文件已 gitignore）：
+
+| 变量 | 默认 | 说明 |
+| --- | --- | --- |
+| `FP_API_HOST` / `FP_API_PORT` | `127.0.0.1` / `8104` | API 监听 |
+| `FP_UI_HOST` / `FP_UI_PORT` | `127.0.0.1` / `5279` | Web 监听 |
+| `FP_UI_MODE` | `preview` | `preview`（构建产物）或 `dev` |
+| `FP_READY_TIMEOUT_MS` | `60000` | 就绪等待上限（轮询健康检查，**不是**固定 sleep） |
+| `FP_STOP_TIMEOUT_MS` | `20000` | 优雅停止等待上限，超时后 SIGKILL |
+| `FP_PLANT_CONFIG` | `server/config/plant.poc.json` | 运行配置包 |
+| `FP_INGEST_TOKEN` | `local-dev-token` | **仅本地**；正式环境用 `deploy/.env` 的随机令牌 |
+| `FP_COOKIE_AUTH` / `FP_COOKIE_SECURE` | `1` / `0` | 本机 http 用 0；生产必须 1（HTTPS） |
+| `DATABASE_URL` | 未设置→SQLite | 设置则连 PostgreSQL，并在启动前做一次 5s 超时连接自检 |
+| `P002_DB` | `.data/p002.sqlite` | 未设置 `DATABASE_URL` 时的 SQLite 文件 |
+
+运行期文件（均 gitignore）：`.run/api.pid`、`.run/ui.pid`、`.run/*.meta`、`.run/logs/{api,ui,ui-build}.log`。
+
+安全语义（脚本实测行为）：
+
+1. **不误杀**：只读自己的 PID 文件，并用「PID 存在 + 命令行特征 + 进程启动时间一致」三重校验；
+   PID 被复用或记录过期时判定为"未运行"并清理状态文件，不会杀别的进程（实测：伪造 PID 指向无关进程 → 该进程存活）。
+2. **端口占用保护**：目标端口被非本脚本进程占用时直接拒绝启动（退出码 4），不会抢占。
+3. **就绪判定**：轮询 `/api/v1/health` 与 UI 根路径，超时打印日志尾部并回滚已启动的部分。
+4. **幂等**：重复 `start.sh` 只报告"已在运行"；`--force` 才重启。
+5. **停止**：SIGTERM → 等待 `FP_STOP_TIMEOUT_MS` → SIGKILL，并复查端口是否真正释放；数据卷/数据库不受影响。
+
 ## 3. 日常操作
 
 | 操作 | 命令 |
