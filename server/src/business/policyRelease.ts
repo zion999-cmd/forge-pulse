@@ -116,6 +116,9 @@ export class PolicyReleaseService {
     db: SqlDatabase,
     input: {
       token: string
+      /** 受控会话 actor（Cookie 模式）；与 token 二选一 */
+      actor?: AuthenticatedActor
+      authAt?: number
       at: number
       policy: {
         policyId: string
@@ -128,7 +131,9 @@ export class PolicyReleaseService {
       runtime?: TestGateRuntimeConfig
     },
   ): Promise<PolicyReleaseResult> {
-    const auth = await this.identity.authenticate(db, { token: input.token, at: input.at, runtime: input.runtime })
+    if (input.actor && input.token.length > 0) return fail('POLICY_AUTH_FAILED', '不得同时使用会话与 Bearer 凭据')
+    const decisionAt = input.actor ? Number(input.authAt ?? input.at) : input.at
+    const auth = input.actor ? { actor: input.actor } : await this.identity.authenticate(db, { token: input.token, at: input.at, runtime: input.runtime })
     if (!auth.actor) return fail('POLICY_AUTH_FAILED', '认证失败：策略发布必须经 B3 认证主体')
     const actor = auth.actor
     const policy = input.policy
@@ -146,7 +151,7 @@ export class PolicyReleaseService {
       return fail('POLICY_INVALID', 'precedence 必须使用受控来源枚举与数值 rank')
     }
     for (const equipmentId of policy.scopeEquipmentIds) {
-      const decision = await this.identity.authorize(db, { actor, action: 'policy.publish', equipmentId, at: input.at })
+      const decision = await this.identity.authorize(db, { actor, action: 'policy.publish', equipmentId, at: decisionAt })
       if (!decision.ok) return fail('POLICY_SCOPE_INSUFFICIENT', `主体 ${actor.subject} 无权在设备 ${equipmentId} 上发布策略`)
     }
 
@@ -258,12 +263,17 @@ export class PolicyReleaseService {
     db: SqlDatabase,
     input: {
       token: string
+      /** 受控会话 actor（Cookie 模式）；与 token 二选一 */
+      actor?: AuthenticatedActor
+      authAt?: number
       at: number
       policy: { policyId: string; version: string; bindings: readonly { source: string; sourceRef: string; approvalRef: string }[]; scopeEquipmentIds: readonly string[] }
       runtime?: TestGateRuntimeConfig
     },
   ): Promise<PolicyReleaseResult> {
-    const auth = await this.identity.authenticate(db, { token: input.token, at: input.at, runtime: input.runtime })
+    if (input.actor && input.token.length > 0) return fail('POLICY_AUTH_FAILED', '不得同时使用会话与 Bearer 凭据')
+    const decisionAt = input.actor ? Number(input.authAt ?? input.at) : input.at
+    const auth = input.actor ? { actor: input.actor } : await this.identity.authenticate(db, { token: input.token, at: input.at, runtime: input.runtime })
     if (!auth.actor) return fail('POLICY_AUTH_FAILED', '认证失败：策略发布必须经 B3 认证主体')
     const actor = auth.actor
     const policy = input.policy
@@ -271,7 +281,7 @@ export class PolicyReleaseService {
     if (policy.scopeEquipmentIds.length === 0) return fail('POLICY_INVALID', '必须显式声明适用设备')
     if (policy.bindings.length === 0) return fail('POLICY_INVALID', 'bindings 不能为空')
     for (const equipmentId of policy.scopeEquipmentIds) {
-      const decision = await this.identity.authorize(db, { actor, action: 'policy.publish', equipmentId, at: input.at })
+      const decision = await this.identity.authorize(db, { actor, action: 'policy.publish', equipmentId, at: decisionAt })
       if (!decision.ok) return fail('POLICY_SCOPE_INSUFFICIENT', `主体 ${actor.subject} 无权在设备 ${equipmentId} 上发布批准策略`)
     }
     const candidate: ApprovalPolicyRow = {

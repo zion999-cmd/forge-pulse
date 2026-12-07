@@ -333,3 +333,26 @@ PASS | 汇总 | 3/3
 
 PG 侧（`forgepulse_p012_chain_4`）：`business_count_mapping` 无重复 `mapping_id@version`；
 映射类审计无重复成功记录。
+
+## 20. 正式 OEE 四项评价已在 PG 持久化（本轮，PASS）
+
+**新修复的真实缺陷（第三次同类）**：`POST /api/v1/business/policies/publish` 只认 Bearer（Cookie 会话 → `401 认证失败：策略发布必须经 B3 认证主体`）。
+修复：路由传受控 `actor` + 用 `credential.authAt`；`publishApprovalPolicy/publishConflictPolicy` 接受 `actor/authAt`，
+会话与 token 二选一，`authorize` 用 `decisionAt`。
+
+实测（保留库 `forgepulse_p012_chain_4`，API 8104，窗口取自已确认产量区间 `16:44:51 → 16:46:22`）：
+
+```
+事实（recorder 提交 / confirmer 独立确认，均 201/200）：
+  ideal.cycle · operating.state · shift.occurrence · quality.count · production.context
+口径：total=10 · good=10 · 计划量=10（与正式产量同口径）
+OEE 评价 -> 201  availability=100.0%/READY  performance=15.4%/READY  quality=100.0%/READY  oee=15.4%/READY
+最近一次评价 -> 200  与上表一致（HTTP）
+PG：metric_evaluation 8 行（两轮评价），oee read的结果摘要 c1ce1695db
+```
+
+**FAIL**：ORIGINAL Replay `POST /oee-evaluations/<oee 的 evaluation_id>/replay` 返回 **404**（verdict 缺失），
+原始摘要与行数未变（`digest` 相同、`rows 8→8`）。原因未定位（可能该路由只接受 Bearer，或 replay 需要按指标/评价键解析），
+记为**未解决的真实缺陷**，下一轮定点排查。
+
+`policies/publish` 的首次调用返回 409 `批准策略已存在且内容不同`（此前轮次残留），不影响本轮评价成功。

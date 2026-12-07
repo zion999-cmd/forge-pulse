@@ -1511,14 +1511,18 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       return true
     }
     const kind = typeof raw.kind === 'string' ? raw.kind : 'conflict_policy'
+    // Cookie 会话：传受控 actor + 会话认证时刻（authorize 要求 actor.authenticatedAt === at）
+    const policyAt = credential.kind === 'session' ? credential.authAt : at
+    const sessionAuth = credential.kind === 'session' ? { actor: credential.actor, authAt: credential.authAt } : {}
     const result =
       kind === 'approval_policy'
         ? await handlers.policyRelease.publishApprovalPolicy(handlers.db, {
             token,
-            at,
+            ...sessionAuth,
+            at: policyAt,
             policy: raw as never,
           })
-        : await handlers.policyRelease.publishConflictPolicy(handlers.db, { token, at, policy: raw as never })
+        : await handlers.policyRelease.publishConflictPolicy(handlers.db, { token, ...sessionAuth, at: policyAt, policy: raw as never })
     if (!result.ok) {
       const status = result.code === 'POLICY_AUTH_FAILED' ? 401 : result.code === 'POLICY_SCOPE_INSUFFICIENT' ? 403 : result.code === 'POLICY_VERSION_CONFLICT' ? 409 : 400
       sendError(res, status, status === 409 ? 'business_conflict' : status === 403 ? 'forbidden' : status === 401 ? 'unauthenticated' : 'invalid_argument', result.issues[0]?.message ?? '策略发布被拒绝', {
