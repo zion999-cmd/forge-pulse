@@ -38,10 +38,32 @@ interface AskResponse {
 
 const QUICK_QUESTIONS = ['本页能做什么？', '这个指标怎么算？', '常见错误怎么处理？', '我的权限能做什么？']
 
+/** 页面上下文（查询提示，不参与授权）：工作区、设备、以及页面自身的设备/窗口选择 */
+function buildPageContext(context: CopilotPageContext): Record<string, unknown> {
+  return {
+    workspace: context.workspace,
+    equipmentId: context.equipmentId,
+    path: context.path,
+    ...(context.detail ? { detail: context.detail } : {}),
+  }
+}
+
 export function CopilotDock() {
-  const { open, setOpen, toggle, messages, push, busy, setBusy, context } = useCopilotSession()
+  const { open, setOpen, toggle, messages, push, busy, setBusy, context, epoch, subject } = useCopilotSession()
   const [question, setQuestion] = useState('')
   const listRef = useRef<HTMLDivElement | null>(null)
+  // 身份纪元同步：异步结果只有在纪元未变时才允许写入会话（A→B 切换后旧请求必须丢弃）
+  const epochRef = useRef(epoch)
+  const abortRef = useRef<AbortController | null>(null)
+  useEffect(() => {
+    epochRef.current = epoch
+  }, [epoch])
+  // 主体变化（含登出）：清空输入、取消在途请求，不复用上一个用户的输入内容
+  useEffect(() => {
+    setQuestion('')
+    abortRef.current?.abort()
+    abortRef.current = null
+  }, [subject])
 
   useEffect(() => {
     if (open) listRef.current?.scrollTo({ top: listRef.current.scrollHeight })
@@ -50,7 +72,7 @@ export function CopilotDock() {
   const askHelp = useCallback(
     async (text: string, page: CopilotPageContext) => {
       const params = new URLSearchParams({ q: text, page: page.path })
-      const res = await apiRequest<HelpResponse>(`/api/v1/business/copilot/help?${params.toString()}`)
+      const res = await apiRequest<HelpResponse>(`/api/v1/business/copilot/help?${params.toString()}`, { signal: abortRef.current?.signal })
       if (res.ok && res.data) {
         push({
           role: 'assistant',
@@ -69,14 +91,20 @@ export function CopilotDock() {
     async (text: string) => {
       const trimmed = text.trim()
       if (trimmed.length === 0 || busy) return
+      const myEpoch = epochRef.current
+      const controller = new AbortController()
+      abortRef.current = controller
       push({ role: 'user', text: trimmed })
       setQuestion('')
       setBusy(true)
       try {
         const res = await apiRequest<AskResponse>('/api/v1/business/copilot/ask', {
           method: 'POST',
-          body: { question: trimmed, pageContext: { workspace: context.workspace, equipmentId: context.equipmentId, path: context.path } },
+          body: { question: trimmed, pageContext: buildPageContext(context) },
+          signal: controller.signal,
         })
+        // 身份已切换（或请求被取消）：丢弃结果，绝不写入新会话
+        if (myEpoch !== epochRef.current) return
         if (res.ok && res.data) {
           push({
             role: 'assistant',
@@ -87,14 +115,27 @@ export function CopilotDock() {
           return
         }
         const code = (res.error as { businessCode?: string } | null)?.businessCode ?? ''
-        if (res.status === 503 || code === 'COPILOT_NOT_CONFIGURED') {
-          // 模型未配置：退回内置帮助（不伪造分析结果）
+        // 只有**明确未配置模型**才回落内置帮助；其它错误必须如实区分，不能被帮助掩盖
+        if (code === 'COPILOT_NOT_CONFIGURED') {
           await askHelp(trimmed, context)
+          if (myEpoch !== epochRef.current) return
           push({ role: 'assistant', text: '（外部模型未配置：以上为内置帮助，不是业务分析结果。）', source: 'help' })
           return
         }
         if (res.status === 401) {
-          push({ role: 'assistant', text: '会话已失效，请重新登录后使用助手。', source: 'error' })
+          push({ role: 'assistant', text: '会话已失效（401）：请重新登录后使用助手。', source: 'error' })
+          return
+        }
+        if (res.status === 403) {
+          push({ role: 'assistant', text: `权限不足（403${code ? ` ${code}` : ''}）：当前账号在该能力或设备上没有授权。`, source: 'error' })
+          return
+        }
+        if (res.status === 0) {
+          push({ role: 'assistant', text: `无法连接服务（网络/服务不可达）：${res.error?.message ?? '请检查后端是否运行'}`, source: 'error' })
+          return
+        }
+        if (res.status >= 500) {
+          push({ role: 'assistant', text: `服务异常（HTTP ${res.status}${code ? ` ${code}` : ''}）：${res.error?.message ?? '请稍后重试'}`, source: 'error' })
           return
         }
         push({
@@ -135,6 +176,12 @@ export function CopilotDock() {
               <div className="truncate text-[10.5px] text-muted" data-testid="copilot-dock-context">
                 {context.workspace ?? '当前页面'}
                 {context.equipmentId ? ` · 设备 ${context.equipmentId}` : ''}
+                {context.detail?.equipmentId && context.detail.equipmentId !== context.equipmentId
+                  ? ` · 已选设备 ${context.detail.equipmentId}`
+                  : ''}
+                {context.detail?.window
+                  ? ` · 窗口 ${new Date(context.detail.window.fromMs).toLocaleTimeString('zh-CN', { hour12: false })}–${new Date(context.detail.window.toMs).toLocaleTimeString('zh-CN', { hour12: false })}`
+                  : ''}
               </div>
             </div>
             <div className="flex items-center gap-1.5">

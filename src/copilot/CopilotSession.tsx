@@ -15,7 +15,10 @@ import { WORKSPACES } from '../app/workspaces'
 export interface CopilotPageContext {
   path: string
   workspace: string | null
+  /** 路由解析出的设备（/equipment/:id） */
   equipmentId: string | null
+  /** 页面自身的当前选择（设备/时间窗口等），由页面通过 setPageDetail 上报；仅作查询提示 */
+  detail?: { equipmentId?: string | null; window?: { fromMs: number; toMs: number } | null; note?: string } | null
 }
 
 export interface CopilotMessage {
@@ -30,6 +33,10 @@ export interface CopilotMessage {
 }
 
 interface CopilotSessionState {
+  /** 身份纪元：主体变化时递增；异步响应若纪元不符必须丢弃（防止旧请求写入新会话） */
+  epoch: number
+  /** 当前已认证主体（未认证为 null） */
+  subject: string | null
   open: boolean
   setOpen: (open: boolean) => void
   toggle: () => void
@@ -38,6 +45,8 @@ interface CopilotSessionState {
   busy: boolean
   setBusy: (busy: boolean) => void
   context: CopilotPageContext
+  /** 页面上报当前选择（设备/窗口）；路由变化时自动清空，避免跨页残留 */
+  setPageDetail: (detail: CopilotPageContext['detail']) => void
 }
 
 const CopilotSessionContext = createContext<CopilotSessionState | null>(null)
@@ -58,16 +67,16 @@ export function CopilotSessionProvider({ children }: { children: ReactNode }) {
   const [open, setOpen] = useState(false)
   const [messages, setMessages] = useState<CopilotMessage[]>([])
   const [busy, setBusy] = useState(false)
+  const [epoch, setEpoch] = useState(0)
   const counter = useRef(0)
   const identity = session.status === 'authenticated' ? (session.profile?.subject ?? 'authenticated') : null
 
-  // 登出 / 切换主体：清空对话与上下文（不跨账号复用）
+  // 登出或**直接切换主体（A→B）**：清空对话与上下文、递增纪元（丢弃在途请求结果）
   useEffect(() => {
-    if (identity === null) {
-      setMessages([])
-      setOpen(false)
-      setBusy(false)
-    }
+    setMessages([])
+    setBusy(false)
+    setEpoch((previous) => previous + 1)
+    if (identity === null) setOpen(false)
   }, [identity])
 
   const push = useCallback((message: Omit<CopilotMessage, 'id' | 'at'>) => {
@@ -75,11 +84,28 @@ export function CopilotSessionProvider({ children }: { children: ReactNode }) {
     setMessages((previous) => [...previous, { ...message, id: `msg-${counter.current}`, at: Date.now() }].slice(-50))
   }, [])
 
-  const context = useMemo(() => currentPageContext(location.pathname), [location.pathname])
+  const [detail, setDetail] = useState<CopilotPageContext['detail']>(null)
+  // 路由变化即清空页面明细，避免把上一页的设备/窗口带过去
+  useEffect(() => {
+    setDetail(null)
+  }, [location.pathname])
+  const context = useMemo(() => ({ ...currentPageContext(location.pathname), detail }), [location.pathname, detail])
 
   const value = useMemo<CopilotSessionState>(
-    () => ({ open, setOpen, toggle: () => setOpen((previous) => !previous), messages, push, busy, setBusy, context }),
-    [open, messages, push, busy, context],
+    () => ({
+      epoch,
+      subject: identity,
+      open,
+      setOpen,
+      toggle: () => setOpen((previous) => !previous),
+      messages,
+      push,
+      busy,
+      setBusy,
+      context,
+      setPageDetail: setDetail,
+    }),
+    [epoch, identity, open, messages, push, busy, context],
   )
   return <CopilotSessionContext.Provider value={value}>{children}</CopilotSessionContext.Provider>
 }

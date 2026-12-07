@@ -32,6 +32,14 @@ export function phaseHeadline(state: Pick<EquipmentState, 'commStatus' | 'stale'
   return state.phaseLabel
 }
 
+/** 底部通信状态行（与顶部徽标同一判定，禁止在 stale 时仍写"Modbus 通信正常"） */
+export function footerCommLabel(state: Pick<EquipmentState, 'commStatus' | 'stale'>): string {
+  if (state.stale === true) return 'Modbus 通信中断 · 数据过期'
+  if (state.commStatus === 'offline') return 'Modbus 连接超时'
+  if (state.commStatus === 'degraded') return '通信质量下降'
+  return 'Modbus 通信正常'
+}
+
 /** 右侧时长下方的说明行 */
 export function durationCaption(state: Pick<EquipmentState, 'commStatus' | 'stale' | 'phase'>, formattedDuration: string): string {
   if (state.stale === true) return '通信中断 · 数据过期'

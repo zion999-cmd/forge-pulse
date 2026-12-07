@@ -212,7 +212,16 @@ function metricList(evaluation: OeeEvaluationDto | null): { key: string; label: 
   }))
 }
 
-export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds: string[]; windowMs?: number }) {
+export function OeePanel({
+  equipmentIds,
+  windowMs = 3_600_000,
+  onSelectionChange,
+}: {
+  equipmentIds: string[]
+  windowMs?: number
+  /** 供页面把「当前设备 + 有效窗口」上报给全局助手（查询提示，不参与授权，也不参与计算） */
+  onSelectionChange?: (selection: { equipmentId: string | null; window: { fromMs: number; toMs: number } | null }) => void
+}) {
   const [token, setToken] = useBusinessToken()
   const cookieMode = useBusinessCookieMode()
   // 设备身份只跟随父级选择：不缓存旧设备、不用 press01 兜底
@@ -268,6 +277,11 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
     }
     return { fromMs, toMs, at: toMs, valid: true }
   }, [authoritativeWindow, windowFromText, windowToText, windowMs])
+
+  // 上报「当前设备 + 有效窗口」给上层（页面 -> 全局助手上下文）；只做提示，不参与授权与计算
+  useEffect(() => {
+    onSelectionChange?.({ equipmentId: equipmentId.length > 0 ? equipmentId : null, window: window.valid ? { fromMs: window.fromMs, toMs: window.toMs } : null })
+  }, [equipmentId, window.valid, window.fromMs, window.toMs, onSelectionChange])
 
   const load = useCallback(async () => {
     if (equipmentId.length === 0) {

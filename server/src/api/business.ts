@@ -1809,6 +1809,24 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     const pageTopics = page.length > 0 ? topicsForPage(page) : []
     const matched = question.length > 0 ? matchTopics(question) : []
     const topics = matched.length > 0 ? matched : pageTopics.length > 0 ? pageTopics : HELP_TOPICS.slice(0, 3)
+    // 动态事实：帮助文本本身不写死设备数量/ID，这里按当前主体的真实授权计算（只读）
+    let readableEquipmentIds: string[] = []
+    if (credential.ok && credential.actor) {
+      const candidates = [...new Set(handlers.configRuntime.describe().equipmentIds ?? [])]
+      for (const equipmentId of candidates) {
+        const decision = await identity.authorize(handlers.db, {
+          actor: credential.actor,
+          action: 'fact.read',
+          equipmentId,
+          at: credential.authAt,
+        })
+        if (decision.ok) readableEquipmentIds.push(equipmentId)
+      }
+    }
+    const dynamicLine =
+      readableEquipmentIds.length > 0
+        ? `· 当前账号可读取业务数据的设备：${readableEquipmentIds.join('、')}（共 ${readableEquipmentIds.length} 台，按设备作用域授权）`
+        : '· 当前账号没有任何设备的业务读授权：可查看采集元数据，但业务数据/查询会被服务端拒绝。'
     sendOk(
       res,
       200,
@@ -1816,7 +1834,10 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
         // 模型是否可用：不可用时前端据此提示"当前为内置帮助"
         modelConfigured: copilotConfigFromEnv().enabled && (process.env.COPILOT_BASE_URL ?? '').trim().length > 0,
         topics: topics.map((topic) => ({ id: topic.id, title: topic.title, body: topic.body, actions: topic.actions ?? [] })),
-        answer: topics.length > 0 ? helpAnswer(topics[0]) : '暂无匹配的帮助主题，可换一种问法或在对应工作区查看页面说明。',
+        facts: { readableEquipmentIds, workspaceCount: 7 },
+        answer:
+          (topics.length > 0 ? helpAnswer(topics[0]) : '暂无匹配的帮助主题，可换一种问法或在对应工作区查看页面说明。') +
+          `\n${dynamicLine}`,
         allTopics: HELP_TOPICS.map((topic) => ({ id: topic.id, title: topic.title })),
       },
       { count: topics.length },

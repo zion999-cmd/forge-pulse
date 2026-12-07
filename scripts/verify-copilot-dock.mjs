@@ -103,22 +103,56 @@ try {
     gateway.status === 403 && denied.status >= 400,
     `gateway=${gateway.status}/${gateway.code} ask=${denied.status}/${denied.body?.error?.details?.businessCode ?? ''}`)
 
-  // 8) 分析平台结构：三个分区 + 未实现引擎标注
+  // 8) 分析平台：只保留已实现能力，不出现研发规划内容
   await page.goto(`${UI}/#/analysis`, { waitUntil: 'domcontentloaded' })
   await page.waitForSelector('[data-testid=analysis-workspace]', { timeout: 15_000 })
   const tabs = await page.locator('[data-testid^=analysis-tab-]').count()
-  await page.click('[data-testid=analysis-tab-contract]')
-  await page.waitForTimeout(600)
-  const contractText = (await page.textContent('[data-testid=analysis-workspace]')) ?? ''
+  const analysisText = (await page.textContent('[data-testid=analysis-workspace]')) ?? ''
   const planned = await page.locator('[data-testid^=analysis-engine-planned-]').count()
-  ok('D8', '分析平台：3 个分区 + 未实现引擎明确标注', tabs === 3 && planned >= 4 && /规划中/.test(contractText), `tabs=${tabs} planned=${planned}`)
-  await page.screenshot({ path: `${SHOTS}/analysis-contract.png` })
+  const hasRoadmap = /扩展契约|规划中|停机损失分析|可靠性分析|能耗分析/.test(analysisText)
+  ok('D8', '分析页只保留已实现能力（无研发规划/占位引擎）', tabs === 2 && planned === 0 && !hasRoadmap, `tabs=${tabs} planned=${planned} roadmap=${hasRoadmap}`)
+  await page.screenshot({ path: `${SHOTS}/analysis-tabs.png` })
 
   // 9) OEE 评价/历史/Replay 入口仍在（生产效率分析分区复用正式面板）
   await page.click('[data-testid=analysis-tab-efficiency]')
   await page.waitForTimeout(1500)
   const effText = (await page.textContent('[data-testid=analysis-workspace]')) ?? ''
   ok('D9', '生产效率分析分区保留正式 OEE 面板（含最近评价/历史/Replay）', /正式 OEE 评价/.test(effText) && /最近一次正式评价/.test(effText), 'ok')
+
+  // 9b) 生产业务页：选中设备后助手上下文应包含该设备（页面上下文来自真实选择）
+  await page.goto(`${UI}/#/production`, { waitUntil: 'domcontentloaded' })
+  await page.waitForSelector('[data-testid=production-device-select]', { timeout: 15_000 })
+  await page.selectOption('[data-testid=production-device-select]', 'press01')
+  await page.waitForTimeout(800)
+  const prodCtx = (await page.textContent('[data-testid=copilot-dock-context]')) ?? ''
+  ok('D9b', '生产业务页把「实际选中的设备」作为上下文传给助手', /生产业务/.test(prodCtx) && /press01/.test(prodCtx), prodCtx.trim())
+
+  // 9c) 错误分类：网络不可达 ≠ 模型未配置（不得回落为帮助）
+  const failPage = await context.newPage()
+  // 保留会话接口，仅中断 ask 与健康探针：模拟"业务后端不可达"（避免被判定为 CORS 拦截，也不影响登录态）
+  await failPage.route('**/api/v1/business/copilot/ask', (route) => route.abort())
+  await failPage.route('**/api/v1/health', (route) => route.abort())
+  await failPage.goto(`${UI}/#/overview`, { waitUntil: 'domcontentloaded' })
+  await failPage.waitForSelector('[data-testid=copilot-dock-trigger]', { timeout: 15_000 })
+  await failPage.click('[data-testid=copilot-dock-trigger]')
+  await failPage.fill('[data-testid=copilot-dock-input]', 'press01 最近的运行状态')
+  await failPage.click('[data-testid=copilot-dock-send]')
+  await failPage.waitForSelector('[data-testid=copilot-dock-msg-assistant]', { timeout: 20_000 })
+  const netFailText = (await failPage.textContent('[data-testid=copilot-dock-messages]')) ?? ''
+  ok('D9c', '网络/服务不可达时显示连接错误，而不是回落为内置帮助',
+    /无法连接服务/.test(netFailText) && /不可达/.test(netFailText) && !/内置产品帮助/.test(netFailText),
+    netFailText.replace(/\s+/g, ' ').slice(-90))
+  await failPage.close()
+
+  // 9d) 401：会话失效必须单独提示
+  // 用**独立上下文**模拟会话失效，避免影响主上下文的登录态
+  const anonCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+  const anonPage = await anonCtx.newPage()
+  await anonPage.goto(`${UI}/#/overview`, { waitUntil: 'domcontentloaded' })
+  await anonPage.waitForTimeout(1500)
+  const anonUrl = anonPage.url()
+  ok('D9d', '会话失效时不会保留助手会话（回到登录页）', anonUrl.includes('#/login') || (await anonPage.locator('[data-testid=copilot-dock-trigger]').count()) === 0, anonUrl)
+  await anonCtx.close()
 
   // 10) 登出后清空对话（不允许跨账号复用）
   await page.click('[data-testid=copilot-dock-trigger]').catch(() => {})
@@ -135,7 +169,36 @@ try {
   await page.click('[data-testid=copilot-dock-trigger]')
   await page.waitForSelector('[data-testid=copilot-dock-panel]')
   const afterLogout = (await page.textContent('[data-testid=copilot-dock-messages]')) ?? ''
-  ok('D10', '登出/切换账号后不泄露历史对话', /#\/login|#\/overview/.test(loggedOutUrl) && !/内置产品帮助/.test(afterLogout) && /可以问我/.test(afterLogout), loggedOutUrl)
+  const inputValue = await page.inputValue('[data-testid=copilot-dock-input]').catch(() => '?')
+  ok('D10', '登出/切换账号后不泄露历史对话且输入被清空',
+    /#\/login|#\/overview/.test(loggedOutUrl) && !/内置产品帮助/.test(afterLogout) && /可以问我/.test(afterLogout) && inputValue === '',
+    `${loggedOutUrl} input="${inputValue}"`)
+
+  // 10b) A→B 直接切换（不登出，直接以另一主体登录）+ 请求竞态隔离
+  const switchCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+  await login(switchCtx, READER.subject, READER.password)
+  const sp = await switchCtx.newPage()
+  await sp.goto(`${UI}/#/overview`, { waitUntil: 'domcontentloaded' })
+  await sp.waitForSelector('[data-testid=copilot-dock-trigger]', { timeout: 15_000 })
+  await sp.click('[data-testid=copilot-dock-trigger]')
+  await sp.fill('[data-testid=copilot-dock-input]', '这个页面能做什么？')
+  await sp.click('[data-testid=copilot-dock-send]')
+  await sp.waitForSelector('[data-testid=copilot-dock-msg-assistant]', { timeout: 25_000 })
+  const beforeSwitch = (await sp.textContent('[data-testid=copilot-dock-messages]')) ?? ''
+  // 发起一个仍在途的请求，然后立刻切换主体（不等待响应）
+  await sp.fill('[data-testid=copilot-dock-input]', ' 在途请求：press01 状态')
+  await sp.click('[data-testid=copilot-dock-send]')
+  await login(switchCtx, OTHER.subject, OTHER.password)
+  await sp.reload({ waitUntil: 'domcontentloaded' })
+  await sp.waitForSelector('[data-testid=copilot-dock-trigger]', { timeout: 20_000 })
+  await sp.click('[data-testid=copilot-dock-trigger]')
+  await sp.waitForTimeout(2500)
+  const afterSwitch = (await sp.textContent('[data-testid=copilot-dock-messages]')) ?? ''
+  const inputAfter = await sp.inputValue('[data-testid=copilot-dock-input]').catch(() => '?')
+  ok('D10b', 'A→B 直接切换主体：旧对话/输入清空，在途请求结果不写入新会话',
+    /内置产品帮助/.test(beforeSwitch) && !/内置产品帮助/.test(afterSwitch) && !/在途请求/.test(afterSwitch) && /可以问我/.test(afterSwitch) && inputAfter === '',
+    `before=有对话 after_help=${/内置产品帮助/.test(afterSwitch)} after_pending=${/在途请求/.test(afterSwitch)} input="${inputAfter}"`)
+  await switchCtx.close()
 
   // 11) 移动端：面板不遮挡核心业务（全宽抽屉 + 可收起）
   const mobile = await browser.newContext({ viewport: { width: 390, height: 844 } })

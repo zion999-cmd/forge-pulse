@@ -1,6 +1,7 @@
 /** 「生产业务」工作区：设备选择 + 事实录入 + 独立确认 + 正式产量 + OEE */
 import { useEffect, useState } from 'react'
 import { useSnapshot } from '../../app/store'
+import { useCopilotSession } from '../../copilot/CopilotSession'
 import { CycleConfirmationPanel, OeePanel, ProductionPrepPanel } from '../../components/business/BusinessPanels'
 import { Empty, Panel } from '../../components/ui'
 
@@ -9,6 +10,11 @@ export function ProductionPage() {
   const equipmentIds = snapshot.equipment.map((entry) => entry.config.id)
   // 设备必须由用户显式选择：不做 `equipmentIds[0]` 之类的静默回退
   const [equipmentId, setEquipmentId] = useState<string>('')
+  const { setPageDetail } = useCopilotSession()
+  // 把「当前选择的设备」上报给全局助手（仅作查询提示；授权仍由服务端 Gateway 判定）
+  useEffect(() => {
+    setPageDetail(equipmentId.length > 0 ? { equipmentId } : null)
+  }, [equipmentId, setPageDetail])
 
   useEffect(() => {
     if (equipmentId.length === 0 && equipmentIds.length === 1) {

@@ -1,6 +1,6 @@
 import { Link } from 'react-router-dom'
 import type { EquipmentRuntime } from '../models/types'
-import { commBadgeLabel, commBadgeTone, durationCaption, isCommInterrupted, phaseHeadline } from './deviceStatus'
+import { commBadgeLabel, commBadgeTone, durationCaption, footerCommLabel, isCommInterrupted, phaseHeadline } from './deviceStatus'
 import { formatDuration, formatTime } from '../services/format'
 import { Badge, Dot } from './ui'
 import { Icon } from './Icon'
@@ -124,7 +124,7 @@ export function DeviceCard({ runtime, now }: { runtime: EquipmentRuntime; now: n
       <div className="flex items-center justify-between border-t border-edge bg-base-850/40 px-4 py-2 text-[10px]">
         <span className="flex items-center gap-1.5 text-muted">
           <Dot tone={offline ? 'danger' : state.commStatus === 'degraded' ? 'warn' : 'ok'} />
-          {state.commStatus === 'offline' ? 'Modbus 连接超时' : state.commStatus === 'degraded' ? '通信质量下降' : 'Modbus 通信正常'}
+          <span data-testid={`card-comm-footer-${config.id}`}>{footerCommLabel(state)}</span>
           {state.lastCommAt && <span className="mono">· {formatTime(state.lastCommAt)}</span>}
         </span>
         <span className="flex items-center gap-1 text-slate-400 transition group-hover:text-accent-soft">
