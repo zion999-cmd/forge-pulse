@@ -58,6 +58,7 @@ API + Web（如现场调试、演示机、无 Docker 环境），使用仓库根
 | `./scripts/start.sh` | 启动 API（`tsx server/src/api/index.ts`）+ UI（`vite preview`，默认服务已构建的 `dist/`） |
 | `./scripts/stop.sh` | 停止（先 SIGTERM，超时 SIGKILL），不删除任何数据 |
 | `./scripts/status.sh` | 显示进程 PID、端口、健康检查、数据库目标（只显示库名）、日志位置 |
+| `./scripts/ps.sh` | 盘点本项目所有相关进程与监听端口（含遗留 demo/verify），用于确认"浏览器里是哪一套" |
 
 常用写法：
 

@@ -80,7 +80,8 @@
     "stop": "./scripts/stop.sh",
     "status": "./scripts/status.sh",
     "verify:ui.login": "node scripts/verify-ui-login.mjs",
-    "verify:login.closure": "node scripts/verify-login-closure.mjs"
+    "verify:login.closure": "node scripts/verify-login-closure.mjs",
+    "ps": "./scripts/ps.sh"
   },
   "dependencies": {
     "echarts": "^6.1.0",
