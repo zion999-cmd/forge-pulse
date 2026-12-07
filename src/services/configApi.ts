@@ -44,7 +44,10 @@ async function call<T>(path: string, init: RequestInit & { token?: string } = {}
   const headers = new Headers(init.headers ?? {})
   if (init.token) headers.set('authorization', `Bearer ${init.token}`)
   if (init.body) headers.set('content-type', 'application/json')
-  const response = await fetch(`${API_BASE}${path}`, { ...init, headers })
+  // 统一走 Cookie 会话（credentials: include）并自动带 CSRF 头；显式 Bearer 仍可用（自动化/兼容）
+  const method = String(init.method ?? 'GET').toUpperCase()
+  if (method !== 'GET' && method !== 'HEAD' && !headers.has('x-forgepulse-csrf')) headers.set('x-forgepulse-csrf', '1')
+  const response = await fetch(`${API_BASE}${path}`, { ...init, headers, credentials: 'include' })
   const text = await response.text()
   let parsed: unknown = text
   try {

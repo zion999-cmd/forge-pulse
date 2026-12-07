@@ -216,11 +216,17 @@ function metricList(evaluation: OeeEvaluationDto | null): { key: string; label: 
 export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds: string[]; windowMs?: number }) {
   const [token, setToken] = useBusinessToken()
   const cookieMode = useBusinessCookieMode()
-  const [equipmentId, setEquipmentId] = useState(equipmentIds[0] ?? 'press01')
+  // 设备身份只跟随父级选择：不缓存旧设备、不用 press01 兜底
+  const [equipmentId, setEquipmentId] = useState(equipmentIds[0] ?? '')
   const [latest, setLatest] = useState<OeeEvaluationDto | null>(null)
   const [history, setHistory] = useState<OeeEvaluationDto | null>(null)
   const [replay, setReplay] = useState<Record<string, unknown> | null>(null)
   const [message, setMessage] = useState<string | null>(null)
+
+  useEffect(() => {
+    const next = equipmentIds[0] ?? ''
+    setEquipmentId((current) => (current === next ? current : next))
+  }, [equipmentIds])
 
   // P012/W1-E5：默认"最近 1 小时"，但允许用户**精确选择已存在的评价窗口**
   // （正式评价按窗口持久化；窗口必须与评价时一致才能查到同一条记录）。
@@ -238,8 +244,14 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
   }, [windowFromText, windowToText, windowMs])
 
   const load = useCallback(async () => {
+    if (equipmentId.length === 0) {
+      setMessage('请先在“当前设备”中选择设备；未选择时不查询任何设备的评价')
+      setLatest(null)
+      setHistory(null)
+      return
+    }
     if (!token && !cookieMode) {
-      setMessage('缺少业务凭据：正式 OEE 查询需要认证（fact.read + 设备 scope）')
+      setMessage('未登录：请使用平台账号登录后查询正式 OEE 评价（需要 fact.read + 设备 scope）')
       return
     }
     if (!window.valid) {

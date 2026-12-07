@@ -192,10 +192,14 @@ export function AppShell() {
             <span className="hidden md:inline">
               异常 <span className={`mono ${anomalies > 0 ? 'text-amber-400' : 'text-slate-300'}`}>{anomalies}</span>
             </span>
-            <span className="ml-auto flex items-center gap-1.5">
-              <span className="h-1.5 w-1.5 animate-pulseSoft rounded-full bg-sky-400" />
-              演示运行时长 {formatClockSpan(now - snapshot.demo.startedAt)}
-            </span>
+            {providerKind === 'mock' ? (
+              <span className="ml-auto flex items-center gap-1.5" data-testid="mock-runtime">
+                <span className="h-1.5 w-1.5 animate-pulseSoft rounded-full bg-sky-400" />
+                Mock 运行时长 {formatClockSpan(now - snapshot.demo.startedAt)}
+              </span>
+            ) : (
+              <span className="ml-auto" />
+            )}
             <span className="hidden lg:inline">最近刷新 {formatTime(snapshot.generatedAt)}</span>
           </div>
         </div>

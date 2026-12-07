@@ -10,6 +10,7 @@
  * 且 Collector 为独立进程，页面会显示其"需重载"状态与重载命令，不虚报已生效。
  */
 
+import { StructuredConfigEditor, configDiff, type PlantConfigShape } from '../../components/config/StructuredConfigEditor'
 import { useEffect, useMemo, useState } from 'react'
 import { Badge, Empty, Kpi, PageHeader, Panel } from '../../components/ui'
 import { Icon } from '../../components/Icon'
@@ -27,11 +28,12 @@ import {
   type ConfigRuntimeDto,
   type ConfigVersionDto,
 } from '../../services/configApi'
-
-const DEMO_TOKEN_KEY = 'forgepulse.config.token'
+import { useBusinessToken } from '../../components/business/BusinessPanels'
 
 export function ConfigWorkbenchPage() {
-  const [token, setToken] = useState<string>(() => localStorage.getItem(DEMO_TOKEN_KEY) ?? '')
+  // 正式产品只用登录会话（Cookie）；不再提供手工 Token 输入或 localStorage 凭据
+  const [token] = useBusinessToken()
+  const [baselineRaw, setBaselineRaw] = useState<string | null>(null)
   const [rawConfig, setRawConfig] = useState<string>('')
   const [note, setNote] = useState('配置草稿（页面创建）')
   const [versions, setVersions] = useState<ConfigVersionDto[]>([])
@@ -60,12 +62,21 @@ export function ConfigWorkbenchPage() {
   }, [versions])
 
   const refresh = async () => {
-    if (!token) return
-    localStorage.setItem(DEMO_TOKEN_KEY, token)
+    // 会话由统一 API Client 携带（Cookie）；未登录时仍可读取空的版本列表，具体写操作由服务端拒绝
     setBusy(true)
     try {
       const listed = await listVersions(token)
       setVersions(listed.versions)
+      // 打开页面即载入生效版本作为可编辑草稿基线（只读 GET，不改变任何配置）
+      const activeVersion = listed.versions.find((entry) => entry.status === 'active')
+      if (baselineRaw === null && activeVersion !== undefined) {
+        const detail = await getVersion(activeVersion.configVersionId, token)
+        if (detail.status === 200 && detail.version?.payload) {
+          const text = JSON.stringify(detail.version.payload, null, 2)
+          setRawConfig(text)
+          setBaselineRaw(text)
+        }
+      }
       const described = await describeRuntime(token)
       setRuntime(described.runtime ?? null)
       setMessage(listed.status === 200 ? null : `版本查询失败（HTTP ${listed.status}）`)
@@ -182,7 +193,7 @@ export function ConfigWorkbenchPage() {
   }
 
   useEffect(() => {
-    if (token) void refresh()
+    void refresh()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
@@ -227,12 +238,21 @@ export function ConfigWorkbenchPage() {
     setBusy(true)
     try {
       const result = await getVersion(configVersionId, token)
-      if (result.version?.payload) setRawConfig(JSON.stringify(result.version.payload, null, 2))
+      if (result.version?.payload) {
+        const text = JSON.stringify(result.version.payload, null, 2)
+        setRawConfig(text)
+        setBaselineRaw(text)
+      }
       setMessage(result.status === 200 ? `已载入版本 ${result.version?.version ?? ''}` : `载入失败（HTTP ${result.status}）`)
     } finally {
       setBusy(false)
     }
   }
+
+  const baselineConfig = useMemo<PlantConfigShape | null>(() => {
+    if (baselineRaw === null) return null
+    try { return JSON.parse(baselineRaw) as PlantConfigShape } catch { return null }
+  }, [baselineRaw])
 
   const sourceLabel = dataSource === null ? '未知' : dataSource.mode === 'SIMULATION' ? '模拟数据' : '现场数据'
   const verifiedLabel = dataSource === null ? '未知' : dataSource.fieldVerified ? '已现场验证' : '未现场验证'
@@ -252,7 +272,7 @@ export function ConfigWorkbenchPage() {
 
       <div className="mt-4 grid grid-cols-1 gap-4 xl:grid-cols-[1.2fr_0.8fr]">
         <Panel
-          title="配置包（PlantConfig JSON）"
+          title="配置编辑（四设备七点）"
           right={
             <div className="flex items-center gap-2">
               <button
@@ -263,9 +283,10 @@ export function ConfigWorkbenchPage() {
                 静态校验
               </button>
               <button
+                data-testid="config-save-draft"
                 className="rounded-md border border-edge px-2.5 py-1 text-[12px] text-slate-200 hover:bg-white/5 disabled:opacity-40"
                 onClick={onSaveDraft}
-                disabled={busy || token.length === 0}
+                disabled={busy}
               >
                 保存草稿
               </button>
@@ -274,28 +295,45 @@ export function ConfigWorkbenchPage() {
         >
           <div className="grid grid-cols-1 gap-3">
             <label className="text-[12px] text-muted">
-              写入凭据（Bearer Token，需 approver 角色 + 设备 scope；仅保存在本机 localStorage）
-              <input
-                className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[12px] text-slate-200"
-                value={token}
-                onChange={(event) => setToken(event.target.value)}
-                placeholder="业务凭据（仅兼容旧模式需要）"
-              />
-            </label>
-            <label className="text-[12px] text-muted">
               草稿说明
               <input
+                data-testid="config-draft-note"
                 className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[12px] text-slate-200"
                 value={note}
                 onChange={(event) => setNote(event.target.value)}
               />
             </label>
-            <textarea
-              className="h-[420px] w-full rounded-md border border-edge bg-base-900 p-2 font-mono text-[11.5px] leading-relaxed text-slate-200"
-              value={rawConfig}
-              onChange={(event) => setRawConfig(event.target.value)}
-              placeholder='粘贴 PlantConfig（例如 server/config/plant.poc.json 的内容）'
-            />
+            {parsed.ok ? (
+              <StructuredConfigEditor
+                config={parsed.value as PlantConfigShape}
+                disabled={busy}
+                onChange={(next) => setRawConfig(JSON.stringify(next, null, 2))}
+              />
+            ) : (
+              <div className="rounded-md border border-amber-400/30 bg-amber-400/10 px-2 py-1.5 text-[11.5px] text-amber-200">
+                当前配置文本无法解析（{parsed.reason}）：请修复下方工程师 JSON 后再使用结构化编辑。
+              </div>
+            )}
+            {parsed.ok && (
+              <div className="rounded-md border border-edge bg-base-950 px-2 py-1.5" data-testid="config-diff">
+                <div className="text-[11px] text-muted">相对载入基线的变更（保存草稿前确认）</div>
+                <ul className="mt-1 space-y-0.5 text-[11px] text-slate-300">
+                  {configDiff(baselineConfig, parsed.value as PlantConfigShape).map((line) => (
+                    <li key={line} className="mono">{line}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+            <details className="rounded-md border border-edge bg-base-950 px-2 py-1">
+              <summary className="cursor-pointer text-[10.5px] text-muted">工程师高级：直接编辑 PlantConfig JSON</summary>
+              <textarea
+                data-testid="config-raw-json"
+                className="mt-1 h-[360px] w-full rounded-md border border-edge bg-base-900 p-2 font-mono text-[11.5px] leading-relaxed text-slate-200"
+                value={rawConfig}
+                onChange={(event) => setRawConfig(event.target.value)}
+                placeholder='粘贴 PlantConfig（例如 server/config/plant.poc.json 的内容）'
+              />
+            </details>
             <div className="text-[11.5px] text-muted">
               草稿基线：<span className="text-slate-300">{activeConfigVersionId ?? '(无生效版本)'}</span>
               （并发保护：基线变化时服务端返回 409，需重新载入）
