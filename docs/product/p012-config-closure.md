@@ -201,3 +201,29 @@ ingest 两条事件（`rng-…|press01|observed_at_ms=1796660377693|received_at_
 不是产品缺陷；因此不修改 `parseRange` / `loadEvents`，也不新增专项测试。
 
 后续仍 NOT VERIFIED（与本条无关）：工艺快照 → 周期候选 → 正式产量 → OEE/Replay，以及配置回滚 409 的根因。
+
+## 15. PG 生产闭环：工艺快照已打通（本轮）
+
+真实缺陷与修复（`server/src/api/business.ts` 的 `process-snapshot` 路由）：
+
+1. 该路由只用 **Bearer** 认证（`identity.authenticate({token})`），Cookie 登录的审批人发布快照恒 **401**；
+2. 修好认证后仍被拒，根因是授权判定用了 `handlers.now()`，而 `authorize()` 要求
+   `actor.authenticatedAt === at` → 被判 `AUTH_STALE_ACTOR`（外层统一映射成
+   `PROCESS_SNAPSHOT_SCOPE_FORBIDDEN`）。**正确做法：Cookie 会话用 `credential.authAt`**（与既有 authAt 纪律一致）。
+
+修复后（隔离库 `forgepulse_p012_chain`，API 8101）实测：
+
+```
+2) 草稿 201 (含 ProcessProfile)   3) 独立审批 200   4) 生效 200
+5) 工艺快照 200 设备=press01:true
+6) ingest 已接受约 800 条信号（press01.di01/di02，2s 交替，10 分钟窗口）
+PG: snapshots=1   shadow_jobs=2   candidates(complete+count=1)=0
+```
+
+派生行确实产出（`/cycle-candidates` 返回 derivedKey），但状态分布未达"可信完成+可计数"：
+
+```
+lifecycle_status/evaluation_status/count_candidate 分布（PG 实查）
+```
+
+→ 下一步只需解决"信号尾部未闭合周期/计数策略"，属参数与窗口调整，不需要改内核。

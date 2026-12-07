@@ -1132,7 +1132,8 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     const credential = await guardWriteCredential(handlers, req, res)
     if (credential === null) return true
     const token = credential.token
-    const at = handlers.now()
+    // Cookie 会话的授权判定必须用它自己的认证时刻（authAt），否则 authorize 会判 AUTH_STALE_ACTOR
+    const at = credential.kind === 'session' ? credential.authAt : handlers.now()
     const version = await handlers.configRelease.getVersion(handlers.db, configVersionId)
     if (!version) {
       sendError(res, 404, 'not_found', `配置版本 ${configVersionId} 不存在`)
@@ -1172,8 +1173,10 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       })
       return true
     }
-    const auth = await handlers.identity.authenticate(handlers.db, { token, at })
-    if (!auth.actor) {
+    // 正式身份来源有两种：Cookie 会话（已在 guardWriteCredential 内验证并签发受控 actor）
+    // 或显式 Bearer。此前这里只用 Bearer 认证，导致 Cookie 登录的审批人发布快照恒 401。
+    const actor = 'actor' in credential && credential.actor ? credential.actor : (await handlers.identity.authenticate(handlers.db, { token, at })).actor
+    if (!actor) {
       sendError(res, 401, 'unauthenticated', '认证失败：主体无效或已禁用')
       return true
     }
@@ -1184,9 +1187,9 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     const equipmentIds = [...new Set(bindingEquipmentIds.length > 0 ? bindingEquipmentIds : ((profile.equipmentIds as string[] | undefined) ?? []))]
     const results: { equipmentId: string; ok: boolean; snapshotId: string; errorCode?: string; message?: string }[] = []
     for (const equipmentId of equipmentIds) {
-      const decision = await handlers.identity.authorize(handlers.db, { actor: auth.actor, action: 'policy.publish', equipmentId, at })
+      const decision = await handlers.identity.authorize(handlers.db, { actor, action: 'policy.publish', equipmentId, at })
       if (!decision.ok) {
-        results.push({ equipmentId, ok: false, snapshotId: '', errorCode: 'PROCESS_SNAPSHOT_SCOPE_FORBIDDEN', message: `主体 ${auth.actor.subject} 无权发布设备 ${equipmentId} 的工艺快照` })
+        results.push({ equipmentId, ok: false, snapshotId: '', errorCode: 'PROCESS_SNAPSHOT_SCOPE_FORBIDDEN', message: `主体 ${actor.subject} 无权发布设备 ${equipmentId} 的工艺快照` })
         continue
       }
       const snapshotId = `snap-${equipmentId}-${configVersionId}`

@@ -12,8 +12,8 @@ async function main(): Promise<void> {
     try { return new URL(url).pathname.replace(/^\//, '') } catch { return '' }
   })()
   // 隔离校验：必须是验收专用库名（不能仅凭"是 PostgreSQL"就执行）
-  if (!url.startsWith('postgres') || !/^forgepulse_p012_accept(_\d+)?$/.test(databaseName)) {
-    console.error(`拒绝执行：仅允许验收专用库 forgepulse_p012_accept*（当前 ${databaseName || '(空)'}）`)
+  if (!url.startsWith('postgres') || !/^forgepulse_p012_(accept|chain)(_\d+)?$/.test(databaseName)) {
+    console.error(`拒绝执行：仅允许验收专用库 forgepulse_p012_accept* / forgepulse_p012_chain*（当前 ${databaseName || '(空)'}）`)
     process.exit(1)
   }
   // 凭据必须显式注入，不使用固定默认密码
