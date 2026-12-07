@@ -1,5 +1,7 @@
 # ForgePulse · 宇翔设备运行数据采集系统
 
+> **长期产品定位与跨 Session 接续入口：** [产品总纲](docs/product/product-charter.md)。ForgePulse 是模块化工业运行智能分析平台，OEE 是首个分析引擎；以下为**当前实现与运行说明**，不能替代长期产品目标。
+
 > 正式产品：**七工作区 + 设备详情 + AI Copilot（只读）**，一套 UI / 一套 API / 一套认证（Cookie Session + RBAC）。
 > 采集协议为**真实 Modbus TCP**；当前输入为**软件模拟从站**（可用 `npm run sim` 启动），界面固定标注
 > 「数据库来源 / 采集输入来源 / 现场验证状态」三件事，**不会**把模拟输入说成现场 PLC，也不会把正式 API 数据说成演示数据。
@@ -94,6 +96,7 @@ docker exec -e SEED_ADMIN_SUBJECT=acct:admin -e SEED_ADMIN_PASSWORD='<强口令>
 
 | 文档 | 内容 |
 | --- | --- |
+| `docs/product/product-charter.md` | **长期产品总纲：定位、架构、Copilot、权限边界、分析模块及交接原则** |
 | `docs/product/operations-manual.md` | 正式用户操作手册（登录、七工作区、OEE、配置回滚、Copilot、故障处理） |
 | `docs/product/ai-copilot-local-poc.md` | Copilot 使用与限制（含 `NOT VERIFIED` 项） |
 | `docs/deployment-single-node.md` | 单实例部署与运维 |
