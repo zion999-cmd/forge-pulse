@@ -78,3 +78,21 @@ OEE 请求设备序列: press02 → press03
 | `verify:product.w2biz` | 未执行 |
 | `verify:product.w2oee` | 未执行 |
 | PostgreSQL 隔离验收 | 未执行（本轮以 SQLite 演示库 + 真实 HTTP 验证） |
+
+## 7. 回归补齐（本轮）
+
+| 套件 | 结果 | 说明 |
+| --- | --- | --- |
+| `verify:product.w2biz` | **5/5 PASS** | 端口 `W2BIZ_UI_PORT=5292`；用例进入 `/production` 后先显式选择设备（页面协议已改为必须选择） |
+| `verify:product.w2oee` | **3/7 PASS**（O1、O4、O5 通过） | 窗口控件改为 `datetime-local` 后，毫秒精度丢失 → 精确窗口查询返回 404，`O2/O3/O6/O7` 因此失败 |
+
+**w2oee 失败根因（真实产品缺口，非测试问题）**：正式评价按**毫秒级窗口**持久化；
+`datetime-local` 只有秒精度，用户无法在 OEE 面板重现某条已持久化评价的窗口，
+于是 O2（查询真实评价）、O3（Replay 入口）、O6（401 复用同一路径）、O7（逐指标对比）全部拿不到响应。
+建议修复（下一轮）：在 `OeePanel` 增加"最近一次正式评价"入口（复用既有 `latestAny` 只读查询），
+用服务端返回的真实窗口回填控件，而不是要求用户手工输入毫秒。
+
+## 8. PostgreSQL 验收
+
+**未执行（NOT VERIFIED）**。本轮全部证据来自隔离 SQLite 演示库 + 真实 HTTP/Chromium。
+PG 实例（`localhost:5433`，`forgepulse_test`）可用，但未在本轮运行浏览器级 PG 验收。

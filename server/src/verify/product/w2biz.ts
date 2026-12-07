@@ -30,6 +30,14 @@ function record(id: string, name: string, ok: boolean, detail: string) {
   results.push({ id, name, ok, detail })
   console.log(`${ok ? 'PASS' : 'FAIL'} | ${id} | ${name} | ${detail}`.slice(0, 320))
 }
+
+/** 生产业务页要求显式选择设备：进入页面后先选设备（不是绕过断言，而是页面协议的一部分） */
+async function selectProductionDevice(page: import('playwright').Page, deviceId: string): Promise<void> {
+  await page.waitForSelector('[data-testid=production-device-select]', { timeout: 30_000 })
+  await page.selectOption('[data-testid=production-device-select]', deviceId)
+  await page.waitForSelector('[data-testid=production-device-current]', { timeout: 30_000 })
+}
+
 async function scenario(id: string, name: string, fn: () => Promise<string>) {
   try { record(id, name, true, await fn()) } catch (err) { record(id, name, false, String(err instanceof Error ? err.message : err).slice(0, 400)) }
 }
@@ -281,6 +289,7 @@ try {
     await page.click('[data-testid=login-submit]')
     await page.waitForFunction(() => location.hash.startsWith('#/overview'), { timeout: 30_000 })
     await page.goto(`${UI}/#/production`, { waitUntil: 'domcontentloaded' })
+    await selectProductionDevice(page, 'press01')
     await page.waitForTimeout(3_000)
     const tokenInputs = await page.locator('input[placeholder="fp_..."]').count()
     eq(tokenInputs, 0, '正式 Cookie 模式不得要求手工 Bearer Token')
@@ -290,6 +299,7 @@ try {
 
   await scenario('B2', '生产业务请求只带 Cookie，不带 Authorization', async () => {
     await page.goto(`${UI}/#/production`, { waitUntil: 'domcontentloaded' })
+    await selectProductionDevice(page, 'press01')
     await page.waitForTimeout(2_500)
     const businessOnly = businessRequests.filter((r) => r.path.startsWith('/api/v1/business') || r.path.startsWith('/api/v1/config'))
     assert(businessOnly.length > 0, `未捕获业务请求（已捕获：${businessRequests.map((r) => r.path).slice(0, 6).join(',')}）`)
@@ -328,6 +338,7 @@ try {
     })()
     // B4：点击生产工作区的**真实确认按钮**，并监听真实 POST /cycle-confirmations 响应
     await page.goto(`${UI}/#/production`, { waitUntil: 'domcontentloaded' })
+    await selectProductionDevice(page, 'press01')
     await page.waitForSelector('[data-testid=cycle-candidate-0]', { timeout: 40_000 })
     const panelText = (await page.textContent('body')) ?? ''
     if (/未发现适用于该设备的/.test(panelText)) throw new Error(`面板进入"无已批准映射"分支：${panelText.replace(/\s+/g, ' ').slice(0, 220)}`)

@@ -29,6 +29,22 @@ function record(id: string, name: string, ok: boolean, detail: string) {
   results.push({ id, name, ok, detail })
   console.log(`${ok ? 'PASS' : 'FAIL'} | ${id} | ${name} | ${detail}`.slice(0, 320))
 }
+
+/** 生产业务页要求显式选择设备：进入页面后先选设备（不是绕过断言，而是页面协议的一部分） */
+
+/** 页面窗口控件已改为 datetime-local：把毫秒按本地时区格式化（与 UI 的 toLocalInput 一致） */
+function toLocalInput(ms: number): string {
+  const date = new Date(ms)
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+async function selectProductionDevice(page: import('playwright').Page, deviceId: string): Promise<void> {
+  await page.waitForSelector('[data-testid=production-device-select]', { timeout: 30_000 })
+  await page.selectOption('[data-testid=production-device-select]', deviceId)
+  await page.waitForSelector('[data-testid=production-device-current]', { timeout: 30_000 })
+}
+
 async function scenario(id: string, name: string, fn: () => Promise<string>) {
   try { record(id, name, true, await fn()) } catch (err) { record(id, name, false, String(err instanceof Error ? err.message : err).slice(0, 400)) }
 }
@@ -371,8 +387,8 @@ try {
   })
 
   await scenario('O2', '页面查询真实评价：READY、数值与 evaluationId 一致', async () => {
-    await page.fill('[data-testid=oee-window-from]', String(wFrom))
-    await page.fill('[data-testid=oee-window-to]', String(wTo))
+    await page.fill('[data-testid=oee-window-from]', toLocalInput(wFrom))
+    await page.fill('[data-testid=oee-window-to]', toLocalInput(wTo))
     const [resp] = await Promise.all([
       page.waitForResponse((r) => r.url().includes('/oee-evaluations') && r.request().method() === 'GET', { timeout: 40_000 }),
       page.click('[data-testid=oee-refresh]'),
@@ -431,8 +447,8 @@ try {
     await p2.waitForFunction(() => !location.hash.startsWith('#/login'), { timeout: 40_000 })
     await p2.goto(`${UI}/#/analysis`, { waitUntil: 'domcontentloaded' })
     await p2.waitForSelector('[data-testid=oee-window-from]', { timeout: 40_000 })
-    await p2.fill('[data-testid=oee-window-from]', String(wFrom))
-    await p2.fill('[data-testid=oee-window-to]', String(wTo))
+    await p2.fill('[data-testid=oee-window-from]', toLocalInput(wFrom))
+    await p2.fill('[data-testid=oee-window-to]', toLocalInput(wTo))
     const [resp] = await Promise.all([
       p2.waitForResponse((r) => r.url().includes('/oee-evaluations') && r.request().method() === 'GET', { timeout: 40_000 }),
       p2.click('[data-testid=oee-refresh]'),
@@ -511,8 +527,8 @@ try {
     }
     await page.goto(`${UI}/#/analysis`, { waitUntil: 'domcontentloaded' })
     await page.waitForSelector('[data-testid=oee-window-from]', { timeout: 40_000 })
-    await page.fill('[data-testid=oee-window-from]', String(wFrom))
-    await page.fill('[data-testid=oee-window-to]', String(wTo))
+    await page.fill('[data-testid=oee-window-from]', toLocalInput(wFrom))
+    await page.fill('[data-testid=oee-window-to]', toLocalInput(wTo))
     await page.click('[data-testid=oee-refresh]')
     await page.waitForTimeout(3_000)
     const readMetric = async (key: string): Promise<{ value: string; readiness: string }> => {

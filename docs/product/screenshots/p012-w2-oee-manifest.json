@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-06T07:33:26.353Z",
+  "generatedAt": "2026-12-07T09:48:11.371Z",
   "suite": "verify:product.w2oee",
   "api": "http://127.0.0.1:8092",
   "ui": "http://127.0.0.1:5174",
@@ -13,14 +13,14 @@
     {
       "id": "O2",
       "name": "页面查询真实评价：READY、数值与 evaluationId 一致",
-      "ok": true,
-      "detail": "READY 已显示；evaluationId 片段 84d029e6"
+      "ok": false,
+      "detail": "OEE 查询必须 200（实际 404）：期望 200，实际 404"
     },
     {
       "id": "O3",
       "name": "页面执行 ORIGINAL Replay：200 / REPRODUCED，原评价不变",
-      "ok": true,
-      "detail": "REPRODUCED；行数 4 不变、摘要不变"
+      "ok": false,
+      "detail": "page.waitForSelector: Timeout 40000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('[data-testid=oee-replay-0]') to be visible\u001b[22m\n"
     },
     {
       "id": "O4",
@@ -37,14 +37,14 @@
     {
       "id": "O6",
       "name": "会话被服务端撤销：业务请求 401 → 退出登录态并可再次登录",
-      "ok": true,
-      "detail": "401 → 回登录 → 重新登录成功（会话 200）"
+      "ok": false,
+      "detail": "page.waitForResponse: Timeout 40000ms exceeded while waiting for event \"response\""
     },
     {
       "id": "O7",
       "name": "页面 A/P/Q/OEE 逐项与正式查询/DB 一致（含负例自检）",
-      "ok": true,
-      "detail": "availability=100.0%[READY] | oee=0.6%[READY] | performance=0.6%[READY] | quality=95.8%[READY]；负例自检通过（错误期望被拒绝）"
+      "ok": false,
+      "detail": "page.click: Timeout 30000ms exceeded.\nCall log:\n\u001b[2m  - waiting for locator('[data-testid=oee-refresh]')\u001b[22m\n\u001b[2m    - locator resolved to <button data-testid=\"oee-refresh\" class=\"w-full rounded-md border border-edge px-2 py-1.5 text-[11.5px] text-slate-200 hover:bg-white/5\">刷新评价</button>\u001b[22m\n\u001b[2m  - attempting click action\u001b[22m\n\u001b[2m    - waiting for element to be visible, enabled and stable\u001b[22"
     }
   ],
   "shots": [
@@ -52,16 +52,6 @@
       "id": "01-analysis-oee-panel",
       "file": "p012-w2-oee-01-analysis-oee-panel.png",
       "note": "分析工作区 OEE 面板（会话模式）"
-    },
-    {
-      "id": "02-oee-ready",
-      "file": "p012-w2-oee-02-oee-ready.png",
-      "note": "真实 OEE READY 与评价编号"
-    },
-    {
-      "id": "03-original-replay",
-      "file": "p012-w2-oee-03-original-replay.png",
-      "note": "ORIGINAL Replay 结果"
     },
     {
       "id": "04-no-data",
@@ -72,21 +62,47 @@
       "id": "05",
       "file": "p012-w2-oee-05-forbidden.png",
       "note": "403 权限不足（会话保持）"
-    },
-    {
-      "id": "06",
-      "file": "p012-w2-oee-06-session-expired.png",
-      "note": "401 会话失效回登录"
-    },
-    {
-      "id": "07",
-      "file": "p012-w2-oee-07-values.png",
-      "note": "A/P/Q/OEE 逐项与正式查询/DB 一致（含负例自检）"
     }
   ],
   "businessRequestSample": [
     {
       "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/facts",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/cycle-candidates",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/oee-evaluations",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/facts",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
+      "path": "/api/v1/business/equipment/press01/cycle-candidates",
+      "hasAuthorization": false,
+      "hasSessionCookie": false
+    },
+    {
+      "method": "GET",
       "path": "/api/v1/business/equipment/press01/facts",
       "hasAuthorization": false,
       "hasSessionCookie": false
@@ -106,42 +122,6 @@
     {
       "method": "GET",
       "path": "/api/v1/business/equipment/press01/oee-evaluations",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/oee-evaluations/history",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/oee-evaluations/history",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/oee-evaluations",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/oee-evaluations/history",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/oee-evaluations",
-      "hasAuthorization": false,
-      "hasSessionCookie": false
-    },
-    {
-      "method": "GET",
-      "path": "/api/v1/business/equipment/press01/oee-evaluations/history",
       "hasAuthorization": false,
       "hasSessionCookie": false
     }
