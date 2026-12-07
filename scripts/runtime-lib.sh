@@ -107,6 +107,36 @@ write_meta() { # $1=metafile $2=pid $3=extra lines
   } > "$1"
 }
 
+# 端口占用者信息：pid|命令行(截断)|工作目录（无占用时输出空）
+port_holder_info() { # $1=port
+  local port="$1" pid cmd cwd
+  pid="$(lsof -nP -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null | head -1 || true)"
+  [[ -n "$pid" ]] || return 0
+  cmd="$(ps -p "$pid" -o command= 2>/dev/null | cut -c1-160 || true)"
+  cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1 || true)"
+  printf '%s|%s|%s\n' "$pid" "$cmd" "$cwd"
+}
+
+# 占用者看起来就是本项目自己的进程（vite / API 入口）才允许接管
+holder_is_ours() { # $1=cmdline
+  [[ "$1" == *"vite"* || "$1" == *"server/src/api/index.ts"* ]]
+}
+
+# 接管：先 SIGTERM，等待 5s，仍在则 SIGKILL
+takeover_pid() { # $1=pid $2=label
+  local pid="$1" label="$2" waited=0
+  kill -TERM "$pid" 2>/dev/null || true
+  while (( waited < 5000 )); do
+    kill -0 "$pid" 2>/dev/null || { echo "[takeover] 已停止占用 $label 的进程 $pid"; return 0; }
+    sleep 0.2; waited=$(( waited + 200 ))
+  done
+  kill -KILL "$pid" 2>/dev/null || true
+  sleep 0.5
+  kill -0 "$pid" 2>/dev/null && return 1
+  echo "[takeover] 已强制停止占用 $label 的进程 $pid"
+  return 0
+}
+
 mask_dsn() { # 只显示库名，不泄露凭据
   local dsn="${DATABASE_URL:-}"
   if [[ -z "$dsn" ]]; then echo "SQLite ${P002_DB:-.data/p002.sqlite}"; return; fi

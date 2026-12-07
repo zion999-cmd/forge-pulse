@@ -67,12 +67,13 @@ API + Web（如现场调试、演示机、无 Docker 环境），使用仓库根
 ./scripts/start.sh --dev          # UI 用 Vite 开发服务器（热更新）
 ./scripts/start.sh api            # 只启动 API
 ./scripts/start.sh api --force    # 已在运行则先停止再启动
+./scripts/start.sh --takeover     # 端口被本项目旧进程（vite / API 入口）占用时接管它
 ./scripts/status.sh               # 查看状态（0=健康，1=有未运行/不健康组件）
 ./scripts/stop.sh                 # 全部停止
 ./scripts/stop.sh api             # 只停 API
 ```
 
-配置（环境变量或 `./.env.local`，该文件已 gitignore）：
+配置（环境变量或 `./.env.local`；可从 `.env.local.example` 复制，该文件已 gitignore）：
 
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
@@ -97,6 +98,12 @@ API + Web（如现场调试、演示机、无 Docker 环境），使用仓库根
 3. **就绪判定**：轮询 `/api/v1/health` 与 UI 根路径，超时打印日志尾部并回滚已启动的部分。
 4. **幂等**：重复 `start.sh` 只报告"已在运行"；`--force` 才重启。
 5. **停止**：SIGTERM → 等待 `FP_STOP_TIMEOUT_MS` → SIGKILL，并复查端口是否真正释放；数据卷/数据库不受影响。
+6. **端口被占用时给出占用者**：打印 `pid / 工作目录 / 命令行`，并提示三种处理方式（停掉它、换端口、`--takeover`）。
+   `--takeover` **只**接管命令行匹配 `vite` 或 `server/src/api/index.ts` 的进程（即本项目旧实例），其它占用者一律拒绝。
+7. **构建产物与 API 地址一致性**：`preview` 服务的是构建产物，API 地址在构建期写死。`start.sh` 会把
+   `VITE_API_BASE` 记进 `dist/.fp-api-base`；下次启动若发现与当前 `FP_API_BASE` 不一致（或记录缺失），
+   自动重建前端。**这是真实踩坑**：旧的 `dist/` 里 baked 的是 `127.0.0.1:8090`，而 API 跑在 8104，
+   页面会报"无法连接正式后端"。
 
 ## 3. 日常操作
 

@@ -7,6 +7,7 @@
 #   ./scripts/start.sh --dev           # UI 用 Vite 开发服务器（热更新）
 #   ./scripts/start.sh api|ui          # 只启动其中一个
 #   ./scripts/start.sh --force         # 已在运行时先停止再启动
+#   ./scripts/start.sh --takeover      # 端口被本项目的旧进程（vite / API）占用时接管它
 #
 # 正式/容器化部署请用 deploy/scripts/up.sh（docker compose + Nginx + PostgreSQL）。
 set -euo pipefail
@@ -18,12 +19,14 @@ ensure_dirs
 TARGETS=()
 DO_BUILD=0
 FORCE=0
+TAKEOVER=0
 for arg in "$@"; do
   case "$arg" in
     api|ui) TARGETS+=("$arg") ;;
     --build) DO_BUILD=1 ;;
     --dev) FP_UI_MODE=dev ;;
     --force) FORCE=1 ;;
+    --takeover) TAKEOVER=1 ;;
     -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     *) echo "[start] 未知参数：$arg" >&2; exit 2 ;;
   esac
@@ -45,8 +48,17 @@ for target in "${TARGETS[@]}"; do
       else log_line "API 已在运行（pid=${pid}）→ http://$FP_API_HOST:$FP_API_PORT"; continue; fi
     }
     if port_busy "$FP_API_PORT" "$FP_API_HOST"; then
-      echo "[start] 端口 $FP_API_PORT 已被其它进程占用（非本脚本管理）；请改 FP_API_PORT 或先释放" >&2
-      exit 4
+      holder="$(port_holder_info "$FP_API_PORT")"
+      IFS='|' read -r hpid hcmd hcwd <<< "$holder"
+      echo "[start] 端口 $FP_API_PORT 已被占用：pid=${hpid:-?} cwd=${hcwd:-?}" >&2
+      echo "        命令：${hcmd:-?}" >&2
+      if [[ "$TAKEOVER" == 1 ]] && holder_is_ours "$hcmd"; then
+        takeover_pid "$hpid" "端口 $FP_API_PORT" || { echo "[start] 接管失败（进程仍存活）" >&2; exit 4; }
+      else
+        echo "        处理：先停止该进程，或改用其它端口（FP_API_PORT=…），或加 --takeover 由脚本接管本项目旧进程" >&2
+        [[ "$TAKEOVER" == 1 ]] && echo "        --takeover 仅接管 vite / server/src/api/index.ts 进程，当前占用者不匹配，拒绝接管" >&2
+        exit 4
+      fi
     fi
   else
     pid="$(pid_alive_ours "$PID_UI" "$META_UI" 'vite' || true)"
@@ -55,8 +67,17 @@ for target in "${TARGETS[@]}"; do
       else log_line "UI 已在运行（pid=${pid}）→ http://$FP_UI_HOST:$FP_UI_PORT"; continue; fi
     }
     if port_busy "$FP_UI_PORT" "$FP_UI_HOST"; then
-      echo "[start] 端口 $FP_UI_PORT 已被其它进程占用（非本脚本管理）；请改 FP_UI_PORT 或先释放" >&2
-      exit 4
+      holder="$(port_holder_info "$FP_UI_PORT")"
+      IFS='|' read -r hpid hcmd hcwd <<< "$holder"
+      echo "[start] 端口 $FP_UI_PORT 已被占用：pid=${hpid:-?} cwd=${hcwd:-?}" >&2
+      echo "        命令：${hcmd:-?}" >&2
+      if [[ "$TAKEOVER" == 1 ]] && holder_is_ours "$hcmd"; then
+        takeover_pid "$hpid" "端口 $FP_UI_PORT" || { echo "[start] 接管失败（进程仍存活）" >&2; exit 4; }
+      else
+        echo "        处理：先停止该进程，或改用其它端口（FP_UI_PORT=…），或加 --takeover 由脚本接管本项目旧进程" >&2
+        [[ "$TAKEOVER" == 1 ]] && echo "        --takeover 仅接管 vite / server/src/api/index.ts 进程，当前占用者不匹配，拒绝接管" >&2
+        exit 4
+      fi
     fi
   fi
 done
@@ -96,10 +117,19 @@ fi
 if [[ " ${TARGETS[*]} " == *" ui "* ]]; then
   if [[ "$(pid_alive_ours "$PID_UI" "$META_UI" 'vite' || true)" == "" ]]; then
     if [[ "$FP_UI_MODE" == preview ]]; then
+      # preview 服务的是**已构建产物**：API 地址在构建期被写死。构建记录缺失或与当前 FP_API_BASE 不一致时
+      # 必须重建，否则页面会请求到旧地址（真实踩坑：dist 里 baked 的是 8090，而 API 跑在 8104）。
+      baked=""
+      [[ -f "$ROOT/dist/.fp-api-base" ]] && baked="$(cat "$ROOT/dist/.fp-api-base" 2>/dev/null || true)"
+      if [[ -f "$ROOT/dist/index.html" && "$baked" != "$FP_API_BASE" ]]; then
+        log_line "检测到构建产物的 API 地址（${baked:-未记录}）与当前（${FP_API_BASE}）不一致 → 需要重建前端"
+        DO_BUILD=1
+      fi
       if [[ "$DO_BUILD" == 1 || ! -f "$ROOT/dist/index.html" ]]; then
         log_line "构建前端（VITE_API_BASE=${FP_API_BASE}）…"
         VITE_API_BASE="$FP_API_BASE" VITE_DATA_SOURCE=live npm run build >> "$LOG_DIR/ui-build.log" 2>&1 \
           || { echo "[start] 前端构建失败，见 $LOG_DIR/ui-build.log" >&2; tail_log "$LOG_DIR/ui-build.log" 20; exit 6; }
+        printf '%s' "$FP_API_BASE" > "$ROOT/dist/.fp-api-base"
       fi
       log_line "启动 UI（preview，$FP_UI_HOST:${FP_UI_PORT}）…"
       {

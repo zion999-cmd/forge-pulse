@@ -74,7 +74,12 @@ done
 # 端口是否真的释放（防止子进程残留）
 check_free() { # $1=port $2=host $3=label
   if port_busy "$1" "$2"; then
-    echo "[stop] 注意：端口 $1（$3）仍被占用（可能有非本脚本启动的进程）" >&2
+    local holder hpid hcmd hcwd
+    holder="$(port_holder_info "$1")"
+    IFS='|' read -r hpid hcmd hcwd <<< "$holder"
+    echo "[stop] 注意：端口 $1（$3）仍被占用：pid=${hpid:-?} cwd=${hcwd:-?}" >&2
+    echo "       命令：${hcmd:-?}" >&2
+    echo "       处理：若是本项目旧进程，可用 ./scripts/start.sh --takeover 接管，或手动 kill ${hpid:-<pid>}" >&2
     return 1
   fi
   echo "[stop] 端口 $1（$3）已释放"
