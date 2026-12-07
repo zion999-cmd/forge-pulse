@@ -93,6 +93,32 @@ npm run ps -- --ports
 
 清理遗留进程：`npm run stop`（只停脚本管理的正式栈）；演示栈用 `Ctrl+C` 结束原 `npm run demo`，或按 `npm run ps` 里的 PID 处理。
 
+## 7.2 账号是跟**数据源**绑定���（常见误解）
+
+主体与口令存在数据库里，换数据源=换账号体系。两套栈的账号**互不通用**：
+
+| 数据源 | 已有主体（示例） | 说明 |
+| --- | --- | --- |
+| 本地 SQLite（`npm run start` 默认） | `acct:demo-viewer`（`reader`，仅 `press01`） | 空库起步，必须先用 §8 的命令初始化；其它主体一律不存在 → 登录 401 |
+| PostgreSQL 验收库（`forgepulse_p012_chain_4` 等） | `acct:admin`、`acct:approver2`、`acct:confirmer`、`acct:recorder`、`acct:demo-viewer`（`reader`/`press01`） | 由 `pg-accept-seed`/`seed-admin` 创建；口令由用户自行设定，不写入本手册 |
+
+判断"某主体是否存在"而不是猜：
+
+```bash
+# SQLite
+node -e "const{DatabaseSync}=require('node:sqlite');console.log(new DatabaseSync('.data/p002.sqlite').prepare('select subject from business_principal').all())"
+# PostgreSQL
+docker exec postgres psql -U postgres -d forgepulse_p012_chain_4 -t -A -c "select subject from business_principal"
+```
+
+要使用 PostgreSQL 库里的账号，就把运行数据源切到 PostgreSQL（不要试图在 SQLite 里"找回"它）：
+
+```bash
+printf 'DATABASE_URL=postgres://<user>:<pass>@<host>:5433/forgepulse_p012_chain_4\n' >> .env.local   # 已 gitignore
+npm run stop && npm run start
+npm run status            # 确认 source 显示 PostgreSQL 才算切换成功
+```
+
 ## 8. 本地账号初始化（SQLite 本地开发库）
 
 本地 SQLite 默认是**空库**：没有任何主体，因此任何账号登录都会返回 401。用正式认证服务初始化（幂等）：
