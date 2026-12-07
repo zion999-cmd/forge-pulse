@@ -32,19 +32,6 @@ function record(id: string, name: string, ok: boolean, detail: string) {
 
 /** 生产业务页要求显式选择设备：进入页面后先选设备（不是绕过断言，而是页面协议的一部分） */
 
-/** 页面窗口控件已改为 datetime-local：把毫秒按本地时区格式化（与 UI 的 toLocalInput 一致） */
-function toLocalInput(ms: number): string {
-  const date = new Date(ms)
-  const pad = (value: number): string => String(value).padStart(2, '0')
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
-}
-
-async function selectProductionDevice(page: import('playwright').Page, deviceId: string): Promise<void> {
-  await page.waitForSelector('[data-testid=production-device-select]', { timeout: 30_000 })
-  await page.selectOption('[data-testid=production-device-select]', deviceId)
-  await page.waitForSelector('[data-testid=production-device-current]', { timeout: 30_000 })
-}
-
 async function scenario(id: string, name: string, fn: () => Promise<string>) {
   try { record(id, name, true, await fn()) } catch (err) { record(id, name, false, String(err instanceof Error ? err.message : err).slice(0, 400)) }
 }
@@ -201,12 +188,6 @@ try {
     .filter((p) => p.equipmentId === 'press01').map((p) => p.pointId)
   assert(points.length > 0, '未能解析 press01 信号点')
   // 事件必须落在快照生效之后（P009 以快照区间裁剪证据）；不使用夹具的历史 timeline
-  const snapshotFrom = await (async () => {
-    const db2 = await openDatabase(dbPath, { migrate: false })
-    const row = await db2.get<{ effective_from_ms: number }>("SELECT effective_from_ms FROM process_snapshot WHERE equipment_id = 'press01' ORDER BY effective_from_ms DESC LIMIT 1")
-    await db2.close()
-    return Number(row?.effective_from_ms ?? Date.now())
-  })()
   const nowMs = Date.now()
   // 复用 S24 已验证的编排：事件时间取夹具 timeline 起点（早于快照生效点亦可，
   // 影子任务按窗口读取持久化事件，不要求事件晚于快照），跨度 300s。

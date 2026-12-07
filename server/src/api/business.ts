@@ -12,7 +12,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { CopilotError, copilotConfigFromEnv, requestPlan } from '../copilot/model'
-import { discoverCapabilities, executePlan, validatePlanCalls } from '../copilot/agent'
+import { auditPlanRejection, composeAnswer, discoverCapabilities, executePlan, validatePlanCalls } from '../copilot/agent'
 import type { SqlDatabase } from '../db/database'
 import type { BusinessAction } from './../business/identity'
 import { IdentityRepository, type AuthenticatedActor } from '../business/identity'
@@ -30,6 +30,8 @@ import { MetricEvaluationService, type MetricEvaluationErrorCode, type OeeEvalua
 import type { EvaluationPolicyRefs } from '../business/evaluationInputs'
 import { MetricReplayService, type ReplayErrorCode } from '../business/metricReplay'
 import { CapabilityGateway, type GatewayErrorCode } from '../capabilities/gateway'
+import { BusinessAuditService } from '../business/audit'
+import { currentContext } from '../observability/logger'
 import { BusinessFactEntryService, ENTRY_FACT_KINDS, type FactEntryErrorCode } from '../business/factEntry'
 import { ConfigWorkbenchService, type ConfigWorkbenchErrorCode } from '../config/workbench'
 import { ConfigReleaseService, type ConfigReleaseErrorCode } from '../config/release'
@@ -1832,13 +1834,29 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       id: entry.id,
       description: `${entry.title}｜${entry.description}；可用设备：${entry.equipmentIds.join(',')}`,
     }))
+    const audit = new BusinessAuditService()
+    const context = currentContext()
+    const reject = async (status: number, apiCode: string, code: string, message: string, extra: Record<string, unknown> = {}) => {
+      // 计划/参数被拒绝 → B4 审计（可追溯主体、能力与原因；不含模型原文与密钥）
+      const recorded = await auditPlanRejection({
+        audit,
+        db: handlers.db,
+        actor,
+        requestId: context?.requestId ?? null,
+        traceId: context?.traceId ?? null,
+        code,
+        message,
+        discovered,
+        rejections: Array.isArray(extra.rejections) ? (extra.rejections as never) : [],
+      })
+      sendError(res, status, apiCode as never, message, { businessCode: code, ...extra, audit: recorded })
+    }
     try {
       const plan = await requestPlan(copilotConfigFromEnv(), { question, actor, allowedCapabilities: allowed })
       // ② 计划严格校验（未知能力/未知字段/类型/必填/作用域）→ 不合规则整份拒绝
       const validation = validatePlanCalls(plan.toolCalls, discovered)
       if (!validation.ok) {
-        sendError(res, 400, 'invalid_argument', validation.rejections[0]?.message ?? 'Copilot 计划校验失败', {
-          businessCode: validation.rejections[0]?.code ?? 'COPILOT_PLAN_INVALID',
+        await reject(400, 'invalid_argument', validation.rejections[0]?.code ?? 'COPILOT_PLAN_INVALID', validation.rejections[0]?.message ?? 'Copilot 计划校验失败', {
           rejections: validation.rejections,
           discovered: discovered.map((entry) => entry.id),
         })
@@ -1850,8 +1868,11 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
         accepted: validation.accepted,
         credentials: { actor },
       })
+      // ④ 结果驱动解释：只依据 Gateway 真实返回（data/readiness/reasonCodes），不使用模型措辞
+      const answer = composeAnswer(executions)
       sendOk(res, 200, {
         explanation: plan.explanation,
+        answer,
         discovered: discovered.map((entry) => ({ id: entry.id, equipmentIds: entry.equipmentIds })),
         executions,
         rejections: [],
@@ -1861,7 +1882,12 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       const code = error instanceof CopilotError ? error.code : 'COPILOT_MODEL_ERROR'
       const status = code === 'COPILOT_NOT_CONFIGURED' ? 503 : code === 'COPILOT_TOOL_NOT_ALLOWED' ? 403 : code === 'COPILOT_PLAN_INVALID' ? 400 : 502
       const apiCode = code === 'COPILOT_TOOL_NOT_ALLOWED' ? 'forbidden' : code === 'COPILOT_PLAN_INVALID' ? 'invalid_argument' : 'internal'
-      sendError(res, status, apiCode as never, error instanceof Error ? error.message : 'Copilot 调用失败', { businessCode: code })
+      const message = error instanceof Error ? error.message : 'Copilot 调用失败'
+      if (code === 'COPILOT_TOOL_NOT_ALLOWED' || code === 'COPILOT_PLAN_INVALID') {
+        await reject(status, apiCode, code, message)
+        return true
+      }
+      sendError(res, status, apiCode as never, message, { businessCode: code })
       return true
     }
   }

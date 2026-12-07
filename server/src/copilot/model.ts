@@ -71,7 +71,16 @@ const PLAN_SYSTEM_PROMPT = [
   'toolCalls 最多 MAX 条；不需要调用时返回空数组。',
 ].join(' ')
 
-/** 解析模型输出 → 计划；只接受白名单能力，越界一律拒绝（不静默过滤） */
+/**
+ * 解析模型输出 → 计划。
+ *
+ * 严格结构校验（缺一项即 `COPILOT_PLAN_INVALID`，**不得**静默降级为"零次调用"）：
+ *  - 顶层必须是 JSON 对象；
+ *  - `explanation` 必须是字符串；
+ *  - `toolCalls` 必须存在且是数组（不得缺失/null/非数组），长度不超过上限；
+ *  - 每个调用必须是对象，`capabilityId` 必须是非空字符串且在允许集合内；
+ *  - `payload` 必须是**普通对象**（不得为 null/数组/标量），字段存在于 Schema 由后续校验负责。
+ */
 export function parsePlan(raw: string, allowedIds: ReadonlySet<string>, maxToolCalls: number): CopilotPlan {
   let parsed: unknown
   try {
@@ -79,23 +88,44 @@ export function parsePlan(raw: string, allowedIds: ReadonlySet<string>, maxToolC
   } catch {
     throw new CopilotError('COPILOT_PLAN_INVALID', '模型输出不是合法 JSON 计划')
   }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new CopilotError('COPILOT_PLAN_INVALID', '模型输出必须是 JSON 对象（不得为数组或标量）')
+  }
   const record = parsed as { explanation?: unknown; toolCalls?: unknown }
-  const explanation = typeof record.explanation === 'string' ? record.explanation.trim() : ''
-  const calls = Array.isArray(record.toolCalls) ? record.toolCalls : []
+  if (typeof record.explanation !== 'string') {
+    throw new CopilotError('COPILOT_PLAN_INVALID', '计划缺少字符串字段 explanation')
+  }
+  if (!Array.isArray(record.toolCalls)) {
+    throw new CopilotError('COPILOT_PLAN_INVALID', '计划缺少数组字段 toolCalls（不接受缺失/null/非数组）')
+  }
+  const calls = record.toolCalls
   if (calls.length > maxToolCalls) {
     throw new CopilotError('COPILOT_PLAN_INVALID', `计划中的能力调用数 ${calls.length} 超过上限 ${maxToolCalls}`)
   }
   const toolCalls: CopilotToolCall[] = []
-  for (const entry of calls) {
-    const call = entry as { capabilityId?: unknown; payload?: unknown }
-    const capabilityId = typeof call.capabilityId === 'string' ? call.capabilityId : ''
-    if (!allowedIds.has(capabilityId)) {
-      throw new CopilotError('COPILOT_TOOL_NOT_ALLOWED', `能力 ${capabilityId || '(空)'} 不在当前主体的只读白名单内`)
+  const seen = new Set<string>()
+  for (const [index, entry] of calls.entries()) {
+    if (entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new CopilotError('COPILOT_PLAN_INVALID', `toolCalls[${index}] 必须是对象`)
     }
-    const payload = call.payload !== null && typeof call.payload === 'object' ? (call.payload as Record<string, unknown>) : {}
-    toolCalls.push({ capabilityId, payload })
+    const call = entry as { capabilityId?: unknown; payload?: unknown }
+    if (typeof call.capabilityId !== 'string' || call.capabilityId.trim().length === 0) {
+      throw new CopilotError('COPILOT_PLAN_INVALID', `toolCalls[${index}].capabilityId 必须是非空字符串`)
+    }
+    const capabilityId = call.capabilityId.trim()
+    if (!allowedIds.has(capabilityId)) {
+      throw new CopilotError('COPILOT_TOOL_NOT_ALLOWED', `能力 ${capabilityId} 不在当前主体的只读白名单内`)
+    }
+    if (call.payload === null || typeof call.payload !== 'object' || Array.isArray(call.payload)) {
+      throw new CopilotError('COPILOT_PLAN_INVALID', `toolCalls[${index}].payload 必须是 JSON 对象（不得为 null/数组/标量）`)
+    }
+    if (seen.has(capabilityId)) {
+      throw new CopilotError('COPILOT_PLAN_INVALID', `计划中重复调用能力 ${capabilityId}`)
+    }
+    seen.add(capabilityId)
+    toolCalls.push({ capabilityId, payload: call.payload as Record<string, unknown> })
   }
-  return { explanation, toolCalls }
+  return { explanation: record.explanation.trim(), toolCalls }
 }
 
 /** 调用模型服务（OpenAI 兼容 /chat/completions）；超时/失败一律显式报错 */

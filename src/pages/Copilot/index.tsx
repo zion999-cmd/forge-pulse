@@ -50,6 +50,7 @@ interface CopilotExecution {
 }
 interface CopilotAskResponse {
   explanation: string
+  answer?: string
   discovered: Array<{ id: string; equipmentIds: readonly string[] }>
   executions: CopilotExecution[]
   rejections: readonly { capabilityId: string; code: string; message: string }[]
@@ -170,8 +171,14 @@ export function CopilotPage() {
         ) : null}
         {askResult ? (
           <div className="mt-2 grid gap-2" data-testid="copilot-nl-result">
+            {askResult.answer ? (
+              <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-1.5 text-[11.5px] text-emerald-100" data-testid="copilot-nl-answer">
+                <div className="text-[10.5px] text-emerald-300/80">回答（依据下方 Gateway 实际返回生成，非模型措辞）</div>
+                <div className="mt-0.5 whitespace-pre-wrap">{askResult.answer}</div>
+              </div>
+            ) : null}
             <div className="rounded-md border border-edge bg-base-950 px-2 py-1.5 text-[11.5px] text-slate-200" data-testid="copilot-nl-explanation">
-              <span className="text-muted">解释：</span>{askResult.explanation || '（模型未给出解释）'}
+              <span className="text-muted">模型说明（计划意图，不是业务结论）：</span>{askResult.explanation || '（模型未给出解释）'}
             </div>
             <div className="text-[10.5px] text-muted" data-testid="copilot-nl-discovered">
               当前可见能力：{(askResult.discovered ?? []).map((entry) => `${entry.id}（${entry.equipmentIds.join(',')}）`).join('；') || '无'}

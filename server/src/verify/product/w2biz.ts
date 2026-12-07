@@ -192,12 +192,6 @@ try {
     .filter((p) => p.equipmentId === 'press01').map((p) => p.pointId)
   assert(points.length > 0, '未能解析 press01 信号点')
   // 事件必须落在快照生效之后（P009 以快照区间裁剪证据）；不使用夹具的历史 timeline
-  const snapshotFrom = await (async () => {
-    const db2 = await openDatabase(dbPath, { migrate: false })
-    const row = await db2.get<{ effective_from_ms: number }>("SELECT effective_from_ms FROM process_snapshot WHERE equipment_id = 'press01' ORDER BY effective_from_ms DESC LIMIT 1")
-    await db2.close()
-    return Number(row?.effective_from_ms ?? Date.now())
-  })()
   const nowMs = Date.now()
   // 复用 S24 已验证的编排：事件时间取夹具 timeline 起点（早于快照生效点亦可，
   // 影子任务按窗口读取持久化事件，不要求事件晚于快照），跨度 300s。

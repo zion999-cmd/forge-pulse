@@ -46,14 +46,18 @@ function record(id, name, ok, detail) {
 /* ---------------- 受控模型替身（OpenAI 兼容，仅 /chat/completions） ---------------- */
 let stubPlan = { explanation: '', toolCalls: [] }
 let stubMode = 'ok' // ok | badjson | http500
+let stubDelayMs = 0
+let stubRaw = null
 const stub = createServer((req, res) => {
   let body = ''
   req.on('data', (chunk) => (body += chunk))
   req.on('end', () => {
     if (req.url === '/__plan' && req.method === 'POST') {
       const parsed = JSON.parse(body || '{}')
-      if (parsed.plan) stubPlan = parsed.plan
+      if (parsed.plan !== undefined) stubPlan = parsed.plan
       if (parsed.mode) stubMode = parsed.mode
+      if (parsed.delayMs !== undefined) stubDelayMs = Number(parsed.delayMs)
+      if (parsed.raw !== undefined) stubRaw = parsed.raw
       res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}')
       return
     }
@@ -62,8 +66,10 @@ const stub = createServer((req, res) => {
         res.writeHead(500, { 'content-type': 'application/json' }).end('{"error":"stub failure"}')
         return
       }
-      const content = stubMode === 'badjson' ? '这不是 JSON' : JSON.stringify(stubPlan)
-      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ choices: [{ message: { content } }] }))
+      const content = stubRaw !== null ? String(stubRaw) : stubMode === 'badjson' ? '这不是 JSON' : JSON.stringify(stubPlan)
+      const send = () => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ choices: [{ message: { content } }] }))
+      if (stubDelayMs > 0) setTimeout(send, stubDelayMs)
+      else send()
       return
     }
     res.writeHead(404).end('{}')
@@ -311,6 +317,71 @@ try {
   const after = await psql("select (select count(*) from business_fact)||'|'||(select count(*) from metric_evaluation)")
   record('C12', 'Copilot 只读：不写业务事实/正式评价', before === after,
     `oee_ask=${oeeCall.status} facts|evals ${before} -> ${after}`)
+
+  /* C16–C20 计划结构严格校验（不得静默降级为 0 次调用） */
+  const structural = [
+    ['C16', '顶层为数组', '[{"capabilityId":"forgepulse.equipment.status.get","payload":{}}]'],
+    ['C17', '缺少 toolCalls', JSON.stringify({ explanation: 'x' })],
+    ['C18', 'payload 为 null', JSON.stringify({ explanation: 'x', toolCalls: [{ capabilityId: 'forgepulse.equipment.status.get', payload: null }] })],
+    ['C19', 'payload 为数组', JSON.stringify({ explanation: 'x', toolCalls: [{ capabilityId: 'forgepulse.equipment.status.get', payload: [] }] })],
+    ['C20', '缺少 explanation', JSON.stringify({ toolCalls: [] })],
+  ]
+  for (const [id, name, raw] of structural) {
+    await setStub({ raw })
+    const res = await ask(confirmer, `结构负例：${name}`)
+    record(id, `计划结构非法被拒绝：${name}`, res.status === 400 && (res.json?.error?.details?.businessCode === 'COPILOT_PLAN_INVALID'),
+      `${res.status} ${res.json?.error?.details?.businessCode ?? ''} — ${String(res.json?.error?.message ?? '').slice(0, 60)}`)
+  }
+  await setStub({ raw: null })
+
+  /* C21 回答由 Gateway 真实数据生成（含 readiness/状态，非模型措辞） */
+  await setStub({
+    plan: {
+      explanation: '模型说明：我要查一下状态。',
+      toolCalls: [{ capabilityId: 'forgepulse.equipment.status.get', payload: { equipmentId: 'press01', window: dataWindow, at: now } }],
+    },
+  })
+  const answered = await ask(confirmer, 'press01 状态如何？')
+  const answerText = answered.json?.data?.answer ?? ''
+  const answerGrounded =
+    answered.status === 200 &&
+    typeof answerText === 'string' &&
+    answerText.includes('设备运行状态') &&
+    answerText.includes('press01') &&
+    /status=|readiness=/i.test(answerText)
+  record('C21', '结果驱动回答（只依据 Gateway 数据）', answerGrounded, String(answerText).replace(/\s+/g, ' ').slice(0, 120))
+
+  /* C22 计划拒绝写入 B4 审计 */
+  await setStub({ raw: '{"explanation":"x","toolCalls":[{"capabilityId":"forgepulse.sql.exec","payload":{}}]}' })
+  const rejected = await ask(confirmer, '越权能力（审计检查）')
+  await setStub({ raw: null })
+  const rejectionAudit = await psql(
+    "select count(*)||'|'||coalesce(max(actor),'-') from config_audit where operation='copilot.plan.rejected' and actor='acct:confirmer'",
+  )
+  const [rejectCount, rejectActor] = String(rejectionAudit).split('|')
+  record('C22', '计划拒绝可追溯（B4 审计）', rejected.status === 403 && Number(rejectCount) > 0 && rejectActor === 'acct:confirmer',
+    `${rejected.status} audit=${rejectionAudit}`)
+
+  /* C23 执行前撤权：发现/计划完成后、Gateway 执行前撤销授权 → 拒绝且无数据泄露 */
+  await setStub({
+    plan: {
+      explanation: '查询 press01 状态',
+      toolCalls: [{ capabilityId: 'forgepulse.equipment.status.get', payload: { equipmentId: 'press01', window: dataWindow, at: now } }],
+    },
+    delayMs: 4000,
+  })
+  const pending = ask(viewer ?? '', 'press01 状态（撤权时序）')
+  await sleep(1200)
+  await psql("update business_role_grant set revoked_at_ms=" + Date.now() + " where subject='acct:demo-viewer' and role='reader' and scope_id='press01' and revoked_at_ms is null")
+  const raceResult = await pending
+  await setStub({ delayMs: 0 })
+  await psql("update business_role_grant set revoked_at_ms=null where subject='acct:demo-viewer' and role='reader' and scope_id='press01'")
+  const raceExec = raceResult.json?.data?.executions?.[0]
+  const noLeak = raceExec === undefined || raceExec.result === null
+  const executed = raceExec?.ok === false
+  record('C23', '执行时撤权 → 拒绝且不泄露数据', raceResult.status === 200 && executed && noLeak,
+    `${raceResult.status} ok=${raceExec?.ok} code=${raceExec?.code} result=${raceExec?.result === null ? 'null' : 'HAS_DATA'}`)
+
   /* C13 执行时重新授权：撤销授权后即使能力已发现也无法执行 */
   await psql("update business_role_grant set revoked_at_ms=" + Date.now() + " where subject='acct:demo-viewer' and role='reader' and scope_id='press01' and revoked_at_ms is null")
   const viewerAfterRevoke = await login('acct:demo-viewer', 'Demo-Viewer-P012-Str0ng')

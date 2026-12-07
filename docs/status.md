@@ -1,10 +1,22 @@
 # 项目状态 · ForgePulse / 宇翔钢圈厂采集 POC
 
-- 最后更新：2026-12-06
-> **P012 最终产品化（进行中）：已完成 Demo 去工程化、生产业务结构化表单、文案清理、本地 Copilot 边界与模板（模型交互 NOT VERIFIED）。**
-> 已完成并验证：演示栈隐藏开发/模式文案（`VITE_DEMO_MODE=1` 仅注入 demo）、页面无 P0xx/Wxx 编号与旧 Bearer 文案；生产业务「数据准备」以结构化表单录入（班次/节拍/上下文/质量/运行状态/停机原因），JSON 仅保留在折叠的工程师区域；OEE 面板标题等文案业务化。
-> **未完成（如实保留）**：配置治理的可视化 PlantConfig 编辑器（仍为 JSON + 高级区）；AI Copilot 真实模型调用（仅交付配置模板 `deploy/.env.copilot.example` 与 `docs/product/ai-copilot-local-poc.md`，7 项验证中 1/5 为 NOT VERIFIED）；软著材料（仅清单骨架）。
-> 证据：截图 `docs/screenshots/demo-factory-clean.png`、`docs/screenshots/production-structured-forms.png`；lint/tsc/build 通过。
+- 最后更新：2026-12-08
+
+> **P012 当前状态（以本节为准；下方历史记录保留不改写）**
+>
+> **已完成并有实测证据**：
+> - **配置回滚闭环**：正例 200（生成 `origin=rollback` 新版本）+ 两个 409 反例（`CONFIG_RELEASE_STALE_BASE` / `CONFIG_DIGEST_MISMATCH`）+ PG 版本/审批历史 + Chromium 配置历史页。
+> - **PostgreSQL 持久化与恢复**：真实容器重启前后数据一致；`pg_dump`/`pg_restore` 隔离恢复到独立库，恢复库经第二套 API 验证（`pg_stat_activity` 证明连接目标）OEE 查询 200、Replay `REPRODUCED`、评价行数与摘要不变。修复 PG 重启导致空闲连接 `57P01` 未处理而退出进程的缺陷（`pool.on('error')`）。
+> - **AI Copilot 只读闭环**：服务端按 RBAC + 设备作用域发现能力 → 模型只产出计划 → 计划严格结构校验（未知能力/未知字段/类型/必填/重复/作用域，非法结构一律 400 而非降级） → **经 Capability Gateway 实际执行（执行时再鉴权）** → B4 审计（成功/失败/计划拒绝均可追溯，不含密钥） → **结果驱动回答**（只依据 Gateway 返回的 data/readiness/reasonCodes）→ 正式 UI 自然语言入口。验证：`verify:copilot.chain` 24/24、`verify:copilot.ui` 6/6、`verify:copilot.contract` 3/3。
+> - **单一正式产品**：`acct:demo-viewer` 为普通 `reader`（仅 press01）；越权设备读取 403、配置草稿/事实提交/周期确认/策略发布均 403；`/auth/demo-session` 未开门禁时 403。
+> - **交付材料**：`docs/product/operations-manual.md`、`docs/product/ai-copilot-local-poc.md`、`docs/delivery/third-party-licenses.md`、`docs/delivery/copyright-preparation.md`、`docs/deployment-single-node.md`。
+>
+> **未完成 / 如实标注**：
+> - 真实外部模型端到端：**NOT VERIFIED**（需 `COPILOT_BASE_URL`/`COPILOT_MODEL`/`COPILOT_API_KEY`，未采购付费服务）。
+> - 软著登记与实际商业授权：**未办理**（仅准备材料目录，权利归属待产品负责人确认）。
+> - 现场 PLC/采集边界、厂内网络与真实设备联调：**待现场验证**。
+>
+> **P012 整体技术验收未宣布通过**，由技术负责人独立审查、产品负责人业务验收。
 
 > **P012/W2-3 产品工作台（设备与采集 / 系统集成 / AI Copilot 只读）已完成并通过 Chromium 验收 11/11（`verify:product.w3`）。**
 > 交付：设备统一视图（类型/通信/质量/点位/跨工作区入口）、系统集成只读工作区（来源健康+导入收据，如实标注后端缺口）、AI Copilot 只读能力工作台（Registry 发现 + 受控 Gateway 调用 + 结果结构化展示）、业务引导链路。
@@ -456,10 +468,10 @@
 - 截图：`docs/screenshots/demo-oee-board.png`、`docs/screenshots/demo-device-detail.png`
 - 说明文档：`docs/product/demo-guide.md`（含模拟节拍/数量/业务假设与追溯链）
 
-**仍未完成（如实）**
-1. Chrome 端到端回归五套（w2login/w2nav/w2biz/w2oee/w3）本轮未执行（UI 已改动，选择器风险已知）
-2. PostgreSQL 隔离回归本轮未执行
-3. 生产业务结构化表单（设备选择器、日期时间控件）未做
-4. 配置治理可视化编辑器未做
-5. Copilot 服务端模型接入未做（真实模型 NOT VERIFIED）
-6. 功能矩阵/用户手册/依赖许可证/软著材料未更新
+**该轮遗留（后续已解决，见文件顶部当前状态）**
+1. ~~Chrome 端到端回归未执行~~ → 后续已执行：w2biz 5/5、w2oee 7/7、copilot 24+6+3 全绿
+2. ~~PostgreSQL 隔离回归未执行~~ → 后续已完成重启/备份恢复/恢复库业务验证
+3. ~~生产业务结构化表单未做~~ → 已完成（`production-device-select`、datetime-local）
+4. ~~配置治理可视化编辑器未做~~ → 已完成（`StructuredConfigEditor`）
+5. ~~Copilot 服务端模型接入未做~~ → 已完成只读执行链（真实外部模型仍 NOT VERIFIED）
+6. ~~许可证/软著材料未更新~~ → 已完成 `docs/delivery/*`（登记未办理）

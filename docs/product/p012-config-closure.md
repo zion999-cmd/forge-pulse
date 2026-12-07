@@ -645,3 +645,69 @@ verify:accept.mapping              3/3 PASS
 ```
 
 编排注意：`w2biz`/`w2oee` 默认 UI 端口 5173 被本机其它项目占用，首次 0/5 是**我的编排错误**（未设 `W2BIZ_UI_PORT`），换端口后立即 5/5；不是产品回归。
+
+## 30. P012 最终收口整改（本轮）
+
+### 30.1 计划解析严格结构校验（真实缺陷修复）
+
+`server/src/copilot/model.ts#parsePlan` 此前对结构缺陷**静默降级**（`toolCalls` 缺失 → 当作 0 次调用并返回 200）。
+现在一律 `COPILOT_PLAN_INVALID`：
+
+| 情形 | 结果 |
+| --- | --- |
+| 顶层为数组/标量 | 400 `COPILOT_PLAN_INVALID` |
+| 缺少 `toolCalls` 或非数组 | 400 `COPILOT_PLAN_INVALID` |
+| 缺少字符串 `explanation` | 400 `COPILOT_PLAN_INVALID` |
+| `toolCalls[i]` 非对象 / `capabilityId` 非字符串 | 400 `COPILOT_PLAN_INVALID` |
+| `payload` 为 null / 数组 / 标量 | 400 `COPILOT_PLAN_INVALID` |
+| 重复能力、超上限 | 400 `COPILOT_PLAN_INVALID` |
+
+验证：C16–C20（5 个负例，见 §31）。
+
+### 30.2 结果驱动回答
+
+新增 `composeAnswer()`（`server/src/copilot/agent.ts`）：**只**依据 Gateway 返回的 `data` / `readiness` / `reasonCodes` 生成面向用户的文本，
+逐条形如"设备运行状态（press01）：status=AVAILABLE，verifiedRunningMs=91034。"；非 READY 时明确写"数据不足（readiness=…，原因码=…），不给出结论"。
+前端 `copilot-nl-answer` 与"模型说明（计划意图，不是业务结论）"分区展示，原始结构化执行结果保留在下方可核验。
+模型输出仅作为计划意图展示，不参与答案生成，故不可能编造设备状态/停机原因/指标。
+
+验证：C21（答案含能力名/设备/真实字段）、U3b（Chromium 呈现答案区）。
+
+### 30.3 Copilot 审计追溯
+
+| 事件 | 审计 operation | 记录内容 |
+| --- | --- | --- |
+| 计划/参数被拒 | `copilot.plan.rejected` | actor、错误码、拒绝项（能力+码）、可发现能力、requestId/traceId |
+| 执行成功 | `capability.*`（Gateway 写入） | actor、能力、设备、readiness、reasonCodes、auditId |
+| 执行失败 | `capability.*_failed`（Gateway 写入） | actor、能力、设备、错误码与 issues |
+
+密钥/模型原文不进入审计（C15 断言 0 行匹配；拒绝审计只记 `code`/`reason` 截断 200 字符）。
+
+验证：C11 / C15 / C22。
+
+### 30.4 真正的执行时撤权测试
+
+C23：受控模型替身延迟 4s 返回计划 → 发现与计划阶段授权仍有效 → 在模型返回后、Gateway 执行前
+用 SQL 撤销 `acct:demo-viewer` 的 press01 reader 授权 → 结果 `200`，`executions[0].ok=false`、
+`code=CAPABILITY_AUTH_FAILED`、`result=null`（无业务数据泄露）→ 测试内立即恢复授权，库状态复原。
+隔离门禁：`ACCEPT_CONFIRM=isolated-test` + 库名必须匹配 `forgepulse_p012_(accept|chain)*`。
+
+### 30.5 交付材料
+
+- `docs/delivery/third-party-licenses.md`：21 个直接依赖（MIT 17 / Apache-2.0 3 / ISC 1）+ 义务摘要 + 运行时外部组件（PG/Nginx/Docker）。
+- `docs/delivery/copyright-preparation.md`：软件信息、功能说明、技术结构、操作材料、源码材料生成命令；明确**未提交登记、未取得证书、权利归属待定**。
+- `docs/status.md` 顶部改为"P012 当前状态（以本节为准）"，并把历史一轮的"仍未完成"逐条标记为已解决；历史记录保留不改写。
+
+## 31. 集中回归（本轮最终）
+
+```
+npx tsc -b                          PASS
+npx tsc -p server/tsconfig.json     PASS（清理 5 处 verify 脚本未使用变量）
+npm run lint                        PASS（无新增 warning）
+npm run build                       PASS
+verify:copilot.chain                24/24 PASS（含 C16-C23 新增 8 项）
+verify:copilot.ui                   6/6   PASS（含 U3b 回答区）
+verify:copilot.contract             3/3   PASS
+verify:product.w2biz                5/5   PASS（W2BIZ_UI_PORT=5283）
+verify:product.w2oee                7/7   PASS（W2OEE_UI_PORT=5284）
+```

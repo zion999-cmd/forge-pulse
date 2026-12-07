@@ -9,6 +9,7 @@
  *  - 不直接读写数据库、不拼 SQL、不执行写操作；模型输出永远只是"计划"，不是业务结果。
  */
 import type { AuthenticatedActor, IdentityRepository } from '../business/identity'
+import type { BusinessAuditService } from '../business/audit'
 import { capabilityRegistry, validateAgainstSchema, type CapabilityDefinition } from '../capabilities/registry'
 import type { CapabilityGateway, GatewayResponse } from '../capabilities/gateway'
 import type { SqlDatabase } from '../db/database'
@@ -193,4 +194,82 @@ export async function executePlan(input: {
     executions.push(toExecution(call.capability.id, equipmentId, response))
   }
   return executions
+}
+
+/* ------------------------------------------------------------------ */
+/* 结果驱动解释（确定性生成，只读 Gateway 真实返回）                  */
+/* ------------------------------------------------------------------ */
+
+const CAPABILITY_LABEL: Record<string, string> = {
+  'forgepulse.equipment.status.get': '设备运行状态',
+  'forgepulse.process.cycles.query': '工艺周期',
+  'forgepulse.diagnostics.explain': '采集诊断',
+  'forgepulse.oee.evaluate': 'OEE 只读评价',
+}
+
+function pickNumbers(data: Record<string, unknown> | null): string[] {
+  if (!data) return []
+  const parts: string[] = []
+  for (const [key, value] of Object.entries(data)) {
+    if (typeof value === 'number' && Number.isFinite(value)) parts.push(`${key}=${value}`)
+    else if (typeof value === 'string' && value.length > 0 && value.length <= 40) parts.push(`${key}=${value}`)
+    if (parts.length >= 4) break
+  }
+  return parts
+}
+
+/**
+ * 面向用户的回答：**全部来自** Gateway 返回的 data/readiness/reasonCodes，
+ * 不含模型生成内容，缺失即明说"数据不足"，绝不推测停机原因或指标。
+ */
+export function composeAnswer(executions: readonly CopilotExecution[]): string {
+  if (executions.length === 0) return '本次没有执行业务查询（模型判断无需调用能力）。'
+  const lines: string[] = []
+  for (const execution of executions) {
+    const label = CAPABILITY_LABEL[execution.capabilityId] ?? execution.capabilityId
+    const device = execution.equipmentId ?? '未指定设备'
+    if (!execution.ok) {
+      lines.push(`${label}（${device}）：查询未完成（${execution.code ?? '未知错误'}）。${execution.issues[0]?.message ?? ''}`.trim())
+      continue
+    }
+    if (execution.readiness !== 'READY') {
+      const reasons = execution.reasonCodes.length > 0 ? `原因码：${execution.reasonCodes.join('、')}` : '未给出原因码'
+      lines.push(`${label}（${device}）：数据不足（readiness=${execution.readiness ?? 'UNKNOWN'}，${reasons}），不给出结论。`)
+      continue
+    }
+    const numbers = pickNumbers(execution.result)
+    lines.push(`${label}（${device}）：${numbers.length > 0 ? numbers.join('，') : '查询成功，返回结构见下方原始结果'}。`)
+  }
+  return lines.join('\n')
+}
+
+/** 计划拒绝的审计（B4；只记录结构信息，不记录模型输出原文与任何密钥） */
+export async function auditPlanRejection(input: {
+  audit: BusinessAuditService
+  db: SqlDatabase
+  actor: AuthenticatedActor
+  requestId: string | null
+  traceId: string | null
+  code: string
+  message: string
+  discovered: readonly DiscoveredCapability[]
+  rejections: readonly CopilotCallFailure[]
+}): Promise<{ auditId: string | null; auditDegraded: boolean }> {
+  const result = await input.audit.recordReplayReadOnly(input.db, {
+    operation: 'copilot.plan.rejected',
+    targetKind: 'copilot',
+    targetId: 'copilot.ask',
+    scopeEquipmentId: null,
+    actor: input.actor,
+    errorCode: input.code,
+    detail: {
+      code: input.code,
+      reason: input.message.slice(0, 200),
+      rejections: input.rejections.map((entry) => ({ capabilityId: entry.capabilityId, code: entry.code })),
+      discovered: input.discovered.map((entry) => entry.id),
+    },
+    requestId: input.requestId,
+    traceId: input.traceId,
+  })
+  return { auditId: result.auditId, auditDegraded: result.auditDegraded }
 }

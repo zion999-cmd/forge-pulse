@@ -162,6 +162,10 @@ try {
     execCount > 0 && /已执行/.test(execText) && /press01/.test(execText) && /audit/.test(execText),
     execText.replace(/\s+/g, ' ').slice(0, 110))
 
+  const answerText = ((await page.textContent('[data-testid=copilot-nl-answer]').catch(() => '')) ?? '').replace(/\s+/g, ' ')
+  record('U3b', '展示结果驱动回答（依据 Gateway 数据）', /设备运行状态/.test(answerText) && /press01/.test(answerText) && /status=|readiness=/i.test(answerText),
+    answerText.slice(0, 100))
+
   const bodyText = (await page.textContent('body')) ?? ''
   record('U4', '页面呈现业务数据（非模型编造）', /AVAILABLE|INSUFFICIENT|CONFLICT/.test(bodyText), /AVAILABLE/.test(bodyText) ? 'AVAILABLE' : '有状态字段')
 

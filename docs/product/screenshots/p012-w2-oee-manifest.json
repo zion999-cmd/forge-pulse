@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-07T18:19:54.553Z",
+  "generatedAt": "2026-12-07T18:30:28.205Z",
   "suite": "verify:product.w2oee",
   "api": "http://127.0.0.1:8092",
   "ui": "http://127.0.0.1:5174",
@@ -14,7 +14,7 @@
       "id": "O2",
       "name": "页面查询真实评价：READY、数值与 evaluationId 一致",
       "ok": true,
-      "detail": "READY 已显示；evaluationId 片段 64a3482c"
+      "detail": "READY 已显示；evaluationId 片段 60ba33dc"
     },
     {
       "id": "O3",
