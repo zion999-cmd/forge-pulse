@@ -162,3 +162,21 @@ PG 记录（`psql` 实测）：`business_principal=2`、`business_role_grant=20`
 | E 设备历史 | **NOT VERIFIED** | 同一批 ingest 后 `GET /api/v1/events?equipmentId=press01…` 返回 **200 但 0 行**，未取得"页面/接口确实返回 PG 采集记录"的证据 |
 
 结论：3 项 PASS、1 项部分 PASS（回滚 409 待查）、3 项 NOT VERIFIED。**不满足关闭条件。**
+
+## 13. PG 事件链路定点诊断（本轮，结论明确）
+
+环境：全新隔离库 `forgepulse_p012_accept2`（验收后已 DROP），API `127.0.0.1:8099`（`DATABASE_URL` 指向该库）。
+
+逐层核对结果：
+
+| 层 | 结果 |
+| --- | --- |
+| 1. ingest HTTP | **200**，`status=persisted, accepted=2, inserted=2, duplicates=0, rejected=[]` |
+| 2. PostgreSQL `signal_event` | **2 行落库**：`pgx-…|press01|press01.di01|1796660203156`、`pgx2-…|…|1796660204156`（确实入库，不是"200 但没写"） |
+| 3. `GET /api/v1/events?from=…&to=…` | **200 但 0 行**（同一设备、窗口完全覆盖上述 observedAt） |
+| 3b. `GET /api/v1/events?limit=5`（**不带时间窗**） | **200 且返回 2 行**（`eventId=pgx-1796660205156 …`） |
+
+**结论**：事件已正确持久化到 PG，问题在**按时间范围读取**这一层 —— 不带 `from/to` 能读出同样的行，
+带上覆盖真实事件的窗口却返回空。这不是"影子派生失败"，也不是 ingest 未落库。
+下一步只需定点核对 `/api/v1/events` 的 `parseRange` 与 `Repository.loadEvents` 的时间过滤语义
+（参数名/单位/边界），属于单点修复，不涉及业务内核。
