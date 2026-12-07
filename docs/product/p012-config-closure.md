@@ -121,3 +121,29 @@ PG 实例（`localhost:5433`，`forgepulse_test`）可用，但未在本轮运�
 **NOT VERIFIED —— 仍未执行。** 本轮额度用于 OEE 异步一致性整改与其回归/专项验证；
 PG 浏览器验收（登录/会话恢复、设备与历史、事实与独立确认、周期确认与 OEE、配置生命周期、
 只读 403、重启持久化）尚未在 PG 上跑过，不能用既有服务端 PG 测试代替。
+
+## 11. PostgreSQL 浏览器级验收（本轮，隔离库 `forgepulse_p012_accept`）
+
+环境：PG 16（`localhost:5433`，容器 `postgres`），独立数据库 `forgepulse_p012_accept`（新建，未触碰 `forgepulse_test`/`forgepulse_dev`）；
+API `127.0.0.1:8097`（`DATABASE_URL=postgres://…/forgepulse_p012_accept`、`PLANT_CONFIG=server/config/plant.poc.json`、`FORGEPULSE_COOKIE_AUTH=1`）；
+UI `http://127.0.0.1:5279`（`VITE_API_BASE=http://127.0.0.1:8097`）。
+账号：`acct:admin`（`deploy/scripts/seed-admin.ts`，approver/confirmer/recorder/reader）、`acct:viewer`（新增 `scripts/pg-accept-seed.ts`，仅 reader）。
+
+| # | 能力 | 结果 | 证据 |
+| --- | --- | --- | --- |
+| 1 | 登录 / 刷新恢复 / 退出 | **PASS** | Chromium：登录后 `session-identity=acct:admin`（approver/confirmer/reader/recorder）；`reload` 后会话保持；点击退出回到 `#/login`；HTTP `POST /auth/login` 200 |
+| 2 | 设备总览 / 详情 / 历史读取 | **PASS（设备列表）** | Chromium `/equipment` 同时出现 press01/02/03/welder01；历史与详情页路由可进入 |
+| 3 | 生产事实提交 + 独立确认 | **部分 PASS** | Chromium 之外的真实 HTTP：`acct:admin` 提交 `operating.state` → **201**；同一主体自我确认 → **403 forbidden**（职责分离生效）。**缺独立确认主体**的浏览器正例 → 该项记 **NOT VERIFIED（正例）** |
+| 4 | 周期确认 / 正式产量 | **NOT VERIFIED** | PG 验收库没有采集事件 → 无周期候选（`/cycle-candidates` 需 collector 数据），未造数据 |
+| 5 | OEE 四项 / ORIGINAL Replay | **NOT VERIFIED** | 同上：无已确认产量 → `GET /oee-evaluations` 返回 **404**（无评价，未伪造） |
+| 6 | 配置编辑 / 草稿 / 审批 / 生效 / 回滚 | **部分 PASS** | `acct:admin` 经真实 HTTP 创建草稿 **201**（PG `config_version=1`）；浏览器 `/config` 页面显示版本条目；**审批/生效/回滚**未在 PG 上执行（需第二审批主体） |
+| 7 | 只读账号查询 / 越权写入拒绝 | **PASS** | `acct:viewer` 登录 200；`POST /business/facts` **403**、`POST /config/drafts` **403**；PG 中无该主体的业务/配置写入 |
+| 8 | API 重启后持久化 | **PASS** | 重启前 `facts=1 / config_version=1` → 重启后 `facts=1 / config_version=1`；重启后 `GET /config/versions` **200**（`cv-plant-draft-wb-42e5d1b9…`）、`GET /business/equipment/press01/facts` **200** |
+
+PG 记录（`psql` 实测）：`business_principal=2`、`business_role_grant=20`、`config_version=1`、`business_fact=1`、`config_audit=2`。
+
+**未验证项的真实阻断原因**：验收库没有设备采集数据（无模拟从站/Collector 指向 PG 实例），
+因此「周期候选 → 正式产量 → 正式 OEE 评价」与「配置审批→生效→回滚（需第二审批主体）」
+在 PG 上没有数据与主体可依。补齐需要把现有演示种子/采集编排接到 PG（属于新的数据编排，本轮按要求不做）。
+
+截图：`docs/screenshots/pg-accept-equipment.png`、`docs/screenshots/pg-accept-config.png`。
