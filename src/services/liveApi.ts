@@ -87,6 +87,8 @@ export interface EquipmentDto {
 }
 
 export interface StateDto {
+  stale?: boolean
+  ageMs?: number | null
   equipmentId: string
   commStatus: string
   phase: string

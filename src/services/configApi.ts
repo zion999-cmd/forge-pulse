@@ -9,7 +9,7 @@
  * API 基址：浏览器用 `VITE_API_BASE`；该文件也被 `server/tsconfig.json` 收录（不含 vite 类型），
  * 因此通过 `import.meta` 的结构化读取避免依赖 `vite/client` 声明。
  */
-const API_BASE = ((import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_API_BASE ?? 'http://127.0.0.1:8090')
+const API_BASE = ((import.meta as unknown as { env?: Record<string, string | undefined> }).env?.VITE_API_BASE ?? 'http://127.0.0.1:8104')
 
 export interface ConfigIssueDto {
   severity: 'error' | 'warning'

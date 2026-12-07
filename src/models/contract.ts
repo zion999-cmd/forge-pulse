@@ -317,6 +317,10 @@ export interface EquipmentStateDto {
   lastCommAt: TimePair | null
   evaluatedAt: TimePair
   activeCycle: { cycleKey: string; startedAt: TimePair; elapsedMs: number } | null
+  /** 状态记录是否已过期（采集停止）：true 时不得显示为"通信正常" */
+  stale?: boolean
+  /** 距最近一次通信的毫秒数（无记录时为 null） */
+  ageMs?: number | null
 }
 
 export interface HealthDto {
@@ -334,6 +338,13 @@ export interface HealthDto {
   gap: { id: string; fromAt: string; toAt: string | null; reason: GapReason } | null
   /** record：有真实采集健康记录；none：未知（未上报） */
   healthSource: 'record' | 'none'
+  /**
+   * 健康记录是否已过期（采集停止）。
+   * `true` 时记录中的 `online` 只是**历史状态**，页面不得显示为"设备通信正常"。
+   */
+  stale?: boolean
+  /** 距最近信号/成功采集的毫秒数（无记录时为 null） */
+  ageMs?: number | null
   unknownReason?: string
 }
 

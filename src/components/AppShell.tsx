@@ -36,7 +36,8 @@ export function AppShell() {
   const scopes = [...new Set((session.profile?.roles ?? []).map((r) => r.scopeId ?? r.scopeKind))]
   const roles = [...new Set((session.profile?.roles ?? []).map((r) => r.role))]
 
-  const online = snapshot.equipment.filter((e) => e.state.commStatus === 'online').length
+  // "在线"必须是**当前**通信正常：采集停止后持久化状态里的 online 属历史值（stale），不计入在线
+  const online = snapshot.equipment.filter((e) => e.state.commStatus === 'online' && e.state.stale !== true).length
   const total = snapshot.equipment.length
   const anomalies = snapshot.equipment.reduce((a, e) => a + e.stats.anomalies, 0)
   const events = snapshot.equipment.reduce((a, e) => a + e.stats.signalEvents, 0)
@@ -146,11 +147,11 @@ export function AppShell() {
             </span>
 
             <span className="h-3 w-px bg-edge" />
-            <span>
-              观测窗口事件 <span className="mono text-slate-300">{events.toLocaleString('zh-CN')}</span>
+            <span title="服务端数据库累计（含历史，来自 /api/v1/health counts）">
+              数据库累计事件 <span className="mono text-slate-300">{(snapshot.dbCounts?.signal_event ?? events).toLocaleString('zh-CN')}</span>
             </span>
             <span className="hidden md:inline">
-              周期 <span className="mono text-slate-300">{snapshot.equipment.reduce((a, e) => a + e.stats.cycles, 0)}</span>
+              累计周期 <span className="mono text-slate-300">{(snapshot.dbCounts?.cycle_record ?? snapshot.equipment.reduce((a, e) => a + e.stats.cycles, 0)).toLocaleString('zh-CN')}</span>
             </span>
             <span className="hidden md:inline">
               异常 <span className={`mono ${anomalies > 0 ? 'text-amber-400' : 'text-slate-300'}`}>{anomalies}</span>

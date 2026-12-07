@@ -1,6 +1,6 @@
 {
   "collectorId": "collector-01",
-  "ingestUrl": "http://127.0.0.1:8090/api/v1/ingest",
+  "ingestUrl": "http://127.0.0.1:8104/api/v1/ingest",
   "ingestToken": "",
   "flushIntervalMs": 400,
   "maxBatchSize": 200,

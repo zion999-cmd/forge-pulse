@@ -12,9 +12,13 @@ import { Collector } from '../modbus/collector/collector'
  * 采集端只负责「读寄存器 → 边沿识别 → 去抖 → 事件 → 投递」，
  * 不做阶段/周期计算（规则引擎唯一权威在服务端）。
  */
-const configPath = process.argv[2] ?? 'server/config/collector.example.json'
+const configPath = process.argv[2] ?? process.env.COLLECTOR_CONFIG ?? 'server/config/collector.example.json'
 const config = loadCollectorConfig(configPath)
 if (!config.ingestToken) config.ingestToken = process.env.INGEST_TOKEN ?? ''
+// 投递地址必须来自**明确的运行配置**：显式 INGEST_URL > 配置文件里的 ingestUrl
+// （不用隐式固定端口；chain 脚本会按实际 API 端口注入 INGEST_URL）
+const ingestUrlFromEnv = (process.env.INGEST_URL ?? '').trim()
+if (ingestUrlFromEnv.length > 0) config.ingestUrl = ingestUrlFromEnv
 
 const collector = new Collector(config, { onLog: (line) => console.log(`[collector] ${line}`) })
 collector.start()

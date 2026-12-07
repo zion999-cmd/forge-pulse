@@ -27,6 +27,18 @@ npx tsx deploy/scripts/seed-admin.ts
 - 连 PostgreSQL：在 `.env.local` 写入 `DATABASE_URL=postgres://…`（该文件已 gitignore），`npm run status` 显示 `source PostgreSQL …` 才算生效。
 - UI 与 API 的地址在启动时注入（`dist/fp-runtime.json` + `index.html` 内联），端口变更后无需手工改构建产物。
 
+**本地完整采集链路（模拟从站 + Collector + API + UI）**：
+
+```bash
+npm run start -- --with-sim   # 一次启动四段；Collector 投递地址按实际 API 端口注入（不再固定 8090）
+npm run status                # api / ui / sim / collector 状态 + 数据源
+npm run stop                  # 全停（也可 `npm run stop -- sim`）
+```
+
+Collector 配置由 `scripts/gen-collector-local.mjs` **从正式配置包派生**（设备/unitId/点位/寄存器一致，仅 host/port
+指向模拟从站），避免联调参数与正式配置各写一套。正式环境不加 `--with-sim`，模拟器不会自动启动。
+核对与联调证据见 `docs/product/runtime-chain-consistency.md`。
+
 ## 2. 正式工作区（唯一导航）
 
 | 工作区 | 路由 | 说明 |
@@ -86,6 +98,7 @@ docker exec -e SEED_ADMIN_SUBJECT=acct:admin -e SEED_ADMIN_PASSWORD='<强口令>
 | `docs/product/ai-copilot-local-poc.md` | Copilot 使用与限制（含 `NOT VERIFIED` 项） |
 | `docs/deployment-single-node.md` | 单实例部署与运维 |
 | `docs/delivery/` | 第三方许可证清单、软著准备材料 |
+| `docs/product/runtime-chain-consistency.md` | 运行链路一致性核对与联合验证（模拟从站 → Collector → API → UI） |
 | `docs/status.md` | 项目状态（顶部为当前状态，下面是历史记录） |
 | `docs/screenshots/ui-final/` | 本轮最终 UI 取证（manifest + observations） |
 

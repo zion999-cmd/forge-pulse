@@ -25,13 +25,13 @@ _ui_port="$(meta_get "$META_UI" port)";  [[ -n "$_ui_port" ]] && FP_UI_PORT="$_u
 TARGETS=()
 for arg in "$@"; do
   case "$arg" in
-    api|ui) TARGETS+=("$arg") ;;
+    api|ui|sim|collector) TARGETS+=("$arg") ;;
     --all) ;;
     -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *) echo "[stop] 未知参数：$arg" >&2; exit 2 ;;
   esac
 done
-[[ ${#TARGETS[@]} -gt 0 ]] || TARGETS=(api ui)
+[[ ${#TARGETS[@]} -gt 0 ]] || TARGETS=(collector sim api ui)
 
 stop_one() { # $1=name $2=pidfile $3=metafile $4=feature
   local name="$1" pidfile="$2" metafile="$3" feature="$4"
@@ -64,11 +64,12 @@ stop_one() { # $1=name $2=pidfile $3=metafile $4=feature
 
 rc=0
 for target in "${TARGETS[@]}"; do
-  if [[ "$target" == api ]]; then
-    stop_one api "$PID_API" "$META_API" 'server/src/api/index.ts' || rc=1
-  else
-    stop_one ui "$PID_UI" "$META_UI" 'vite' || rc=1
-  fi
+  case "$target" in
+    api) stop_one api "$PID_API" "$META_API" 'server/src/api/index.ts' || rc=1 ;;
+    ui) stop_one ui "$PID_UI" "$META_UI" 'vite' || rc=1 ;;
+    sim) stop_one sim "$PID_SIM" "$META_SIM" 'server/src/modbus/sim/index.ts' || rc=1 ;;
+    collector) stop_one collector "$PID_COLLECTOR" "$META_COLLECTOR" 'server/src/collector/index.ts' || rc=1 ;;
+  esac
 done
 
 # 端口是否真的释放（防止子进程残留）

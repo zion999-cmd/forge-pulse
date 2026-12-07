@@ -76,9 +76,14 @@ export function phaseToDto(p: EquipmentRuntime['phases'][number]): PhaseDto {
 
 export function stateToDto(runtime: EquipmentRuntime): EquipmentStateDto {
   const { state, config } = runtime
+  // 设备状态来自持久化记录：`lastCommAt` 过旧说明采集已停止，记录里的 online 属历史状态
+  const ageMs = state.lastCommAt == null ? null : Date.now() - state.lastCommAt
+  const stale = ageMs === null ? state.commStatus !== 'offline' : ageMs > COMM_STALE_MS
   return {
     equipmentId: config.id,
     commStatus: state.commStatus,
+    stale,
+    ageMs,
     phase: state.phase,
     phaseLabel: state.phaseLabel,
     phaseSince: state.phaseSince == null ? null : timePair(state.phaseSince),
@@ -114,7 +119,12 @@ export function stateToDto(runtime: EquipmentRuntime): EquipmentStateDto {
  * 采集健康 DTO。
  * `health === null` 表示**没有采集健康记录**（Collector 未上报 / 服务刚启动）：
  * 此时必须返回 unknown，不得默认 online/good（P005.3 F04）。
+ *
+ * **新鲜度**：健康记录是 Collector 上报的**最后状态**；若其信号/更新时间超过阈值，说明采集已停止，
+ * 记录里的 `online` 属于历史状态。DTO 增加 `stale` / `ageMs`，UI 不得把过期记录当成"设备通信正常"。
  */
+const COMM_STALE_MS = Number(process.env.FORGEPULSE_COMM_STALE_MS ?? 120_000)
+
 export function healthToDto(
   health: AcquisitionHealthRecord | null,
   gaps: DataGap[],
@@ -135,12 +145,18 @@ export function healthToDto(
       updatedAtIso: new Date(0).toISOString(),
       gap: null,
       healthSource: 'none',
+      stale: true,
+      ageMs: null,
       unknownReason: unknown?.reason ?? '尚无采集健康记录',
     }
   }
+  const newestSignal = health.lastSignalAt ?? health.lastSuccessAt ?? health.updatedAt
+  const ageMs = Number.isFinite(newestSignal) && newestSignal > 0 ? Date.now() - newestSignal : null
   return {
     ...health,
     updatedAtIso: new Date(health.updatedAt).toISOString(),
+    stale: ageMs === null ? true : ageMs > COMM_STALE_MS,
+    ageMs,
     gap: openGap
       ? {
           id: openGap.id,

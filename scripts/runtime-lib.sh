@@ -14,8 +14,12 @@ RUN_DIR="${FP_RUN_DIR:-$ROOT/.run}"
 LOG_DIR="$RUN_DIR/logs"
 PID_API="$RUN_DIR/api.pid"
 PID_UI="$RUN_DIR/ui.pid"
+PID_SIM="$RUN_DIR/sim.pid"
+PID_COLLECTOR="$RUN_DIR/collector.pid"
 META_API="$RUN_DIR/api.meta"
 META_UI="$RUN_DIR/ui.meta"
+META_SIM="$RUN_DIR/sim.meta"
+META_COLLECTOR="$RUN_DIR/collector.meta"
 
 # ---- 可覆盖配置（也可写入 .env.local，见 load_env） ----
 load_env() {
@@ -38,6 +42,10 @@ config() {
   FP_READY_TIMEOUT_MS="${FP_READY_TIMEOUT_MS:-60000}"
   FP_STOP_TIMEOUT_MS="${FP_STOP_TIMEOUT_MS:-20000}"
   FP_PLANT_CONFIG="${FP_PLANT_CONFIG:-server/config/plant.poc.json}"
+  # 本地联调链路（模拟从站 + Collector）默认端口与配置
+  FP_SIM_CONFIG="${FP_SIM_CONFIG:-server/config/simulator.example.json}"
+  FP_SIM_PORTS="${FP_SIM_PORTS:-15021,15022,15023,15024}"
+  FP_COLLECTOR_CONFIG="${FP_COLLECTOR_CONFIG:-$RUN_DIR/collector.local.json}"
   FP_INGEST_TOKEN="${FP_INGEST_TOKEN:-local-dev-token}"      # 仅本地；正式环境用 deploy/.env
   FP_COOKIE_AUTH="${FP_COOKIE_AUTH:-1}"
   FP_COOKIE_SECURE="${FP_COOKIE_SECURE:-0}"                  # 本机 http；生产必须 1（见 deploy/）

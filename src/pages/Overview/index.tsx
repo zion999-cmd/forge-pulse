@@ -102,23 +102,23 @@ export function OverviewPage() {
           label="采集在线设备"
           value={`${online}/${total}`}
           tone={online === total ? 'ok' : online > 0 ? 'warn' : 'danger'}
-          hint={`通信中断 ${total - online} 台 · Modbus TCP`}
+          hint={`通信中断/数据过期 ${total - online} 台 · Modbus TCP`}
           icon={<Icon name="link" size={14} />}
         />
         <Kpi
           testId="kpi-events"
-          label="今日采集事件"
-          value={events.toLocaleString('zh-CN')}
+          label="采集事件（数据库累计）"
+          value={(snapshot.dbCounts?.signal_event ?? events).toLocaleString('zh-CN')}
           tone="accent"
-          hint={`观测窗口 ${formatClockSpan(now - windowStart)}`}
+          hint={`含历史；下拉缓冲 ${events.toLocaleString('zh-CN')}（观测窗口 ${formatClockSpan(now - windowStart)}）`}
           icon={<Icon name="signal" size={14} />}
         />
         <Kpi
           testId="kpi-cycles"
-          label="已识别周期"
-          value={cycles}
+          label="识别周期（数据库累计）"
+          value={(snapshot.dbCounts?.cycle_record ?? cycles).toLocaleString('zh-CN')}
           tone="info"
-          hint={`压力机 ${pressCycles} · 对焊机 ${weldCycles}`}
+          hint={`压力机 ${pressCycles} · 对焊机 ${weldCycles}（观测窗口口径）`}
           icon={<Icon name="activity" size={14} />}
         />
         <Kpi

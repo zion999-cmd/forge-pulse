@@ -12,7 +12,7 @@ function injectedApiBase(): string | null {
   return typeof value === 'string' && value.trim().length > 0 ? value.trim() : null
 }
 
-let base = injectedApiBase() ?? env?.VITE_API_BASE ?? 'http://127.0.0.1:8090'
+let base = injectedApiBase() ?? env?.VITE_API_BASE ?? 'http://127.0.0.1:8104'
 
 /** 环回地址别名集合：同一台机器的不同写法，但**在浏览器里是不同站点** */
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
@@ -75,5 +75,5 @@ export function setApiBase(next: string): void {
 }
 
 export function resetApiBase(): void {
-  base = injectedApiBase() ?? env?.VITE_API_BASE ?? 'http://127.0.0.1:8090'
+  base = injectedApiBase() ?? env?.VITE_API_BASE ?? 'http://127.0.0.1:8104'
 }

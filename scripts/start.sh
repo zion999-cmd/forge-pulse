@@ -8,6 +8,7 @@
 #   ./scripts/start.sh api|ui          # 只启动其中一个
 #   ./scripts/start.sh --force         # 已在运行时先停止再启动
 #   ./scripts/start.sh --takeover      # 端口被本项目的旧进程（vite / API）占用时接管它
+#   ./scripts/start.sh --with-sim      # 本地联调：额外启动 Modbus 模拟从站 + Collector（正式环境不要用）
 #
 # 正式/容器化部署请用 deploy/scripts/up.sh（docker compose + Nginx + PostgreSQL）。
 set -euo pipefail
@@ -20,6 +21,7 @@ TARGETS=()
 DO_BUILD=0
 FORCE=0
 TAKEOVER=0
+WITH_SIM=0
 for arg in "$@"; do
   case "$arg" in
     api|ui) TARGETS+=("$arg") ;;
@@ -27,6 +29,7 @@ for arg in "$@"; do
     --dev) FP_UI_MODE=dev ;;
     --force) FORCE=1 ;;
     --takeover) TAKEOVER=1 ;;
+    --with-sim) WITH_SIM=1 ;;
     -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
     *) echo "[start] 未知参数：$arg" >&2; exit 2 ;;
   esac
@@ -113,6 +116,45 @@ dbTarget=$(mask_dsn)"
       exit 5
     fi
     log_line "API 就绪：http://$FP_API_HOST:${FP_API_PORT}（日志 $LOG_DIR/api.log）"
+  fi
+fi
+
+# ---------- 本地联调：模拟从站 + Collector（仅 --with-sim） ----------
+if [[ "$WITH_SIM" == 1 ]]; then
+  if [[ "$(pid_alive_ours "$PID_SIM" "$META_SIM" 'server/src/modbus/sim/index.ts' || true)" == "" ]]; then
+    log_line "启动 Modbus 模拟从站（${FP_SIM_CONFIG}）…"
+    : > "$LOG_DIR/sim.log"
+    nohup "$ROOT/node_modules/.bin/tsx" server/src/modbus/sim/index.ts "$FP_SIM_CONFIG" >> "$LOG_DIR/sim.log" 2>&1 &
+    echo $! > "$PID_SIM"
+    write_meta "$META_SIM" "$(cat "$PID_SIM")" "config=$FP_SIM_CONFIG"
+    # 就绪判据：从站端口可连（不是固定 sleep）
+    sim_ready=0
+    for attempt in $(seq 1 60); do
+      if node -e '
+        const net=require("node:net");const ports=process.argv[1].split(",").map(Number);
+        let ok=0;for(const port of ports){const s=net.createConnection({host:"127.0.0.1",port});s.on("connect",()=>{s.destroy();if(++ok===ports.length)process.exit(0)});s.on("error",()=>process.exit(1));}
+      ' "$FP_SIM_PORTS" 2>/dev/null; then sim_ready=1; break; fi
+      sleep 0.5
+    done
+    if [[ "$sim_ready" == 1 ]]; then log_line "模拟从站就绪：$FP_SIM_PORTS"; else echo "[start] 模拟从站未就绪，见 $LOG_DIR/sim.log" >&2; tail_log "$LOG_DIR/sim.log" 20; "$(dirname "$0")/stop.sh" sim || true; exit 8; fi
+  fi
+  if [[ "$(pid_alive_ours "$PID_COLLECTOR" "$META_COLLECTOR" 'server/src/collector/index.ts' || true)" == "" ]]; then
+    log_line "生成本地 Collector 配置（设备/unitId/寄存器取自正式配置，host/port 指向模拟从站）…"
+    INGEST_URL="http://$FP_API_HOST:$FP_API_PORT/api/v1/ingest" \
+    INGEST_TOKEN="$FP_INGEST_TOKEN" \
+    PLANT_CONFIG="$FP_PLANT_CONFIG" \
+    SIMULATOR_CONFIG="$FP_SIM_CONFIG" \
+    COLLECTOR_CONFIG_OUT="$FP_COLLECTOR_CONFIG" \
+      node "$ROOT/scripts/gen-collector-local.mjs" >> "$LOG_DIR/collector.log" 2>&1 \
+      || { echo "[start] 生成 Collector 配置失败，见 $LOG_DIR/collector.log" >&2; tail_log "$LOG_DIR/collector.log" 20; exit 9; }
+    log_line "启动 Collector（投递 $FP_API_BASE/api/v1/ingest）…"
+    INGEST_URL="http://$FP_API_HOST:$FP_API_PORT/api/v1/ingest" \
+    INGEST_TOKEN="$FP_INGEST_TOKEN" \
+    COLLECTOR_CONFIG="$FP_COLLECTOR_CONFIG" \
+      nohup "$ROOT/node_modules/.bin/tsx" server/src/collector/index.ts "$FP_COLLECTOR_CONFIG" >> "$LOG_DIR/collector.log" 2>&1 &
+    echo $! > "$PID_COLLECTOR"
+    write_meta "$META_COLLECTOR" "$(cat "$PID_COLLECTOR")" "ingestUrl=http://$FP_API_HOST:$FP_API_PORT/api/v1/ingest"
+    log_line "Collector 已启动（日志 $LOG_DIR/collector.log）"
   fi
 fi
 

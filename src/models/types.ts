@@ -363,7 +363,11 @@ export interface EquipmentState {
   /** 数据质量 */
   quality: DataQuality
   qualityReason: string | null
-  /** 是否处于数据陈旧状态 */
+  /**
+   * 是否处于数据陈旧状态（采集停止 / 记录过期）。
+   * `commStatus` 是持久化记录里的最后值；`stale=true` 时它只是历史状态，
+   * 界面必须显示"通信中断 / 数据过期"，不得显示为设备通信正常。
+   */
   stale: boolean
   /** 当前进行中的周期（未闭合） */
   activeCycle: CycleRecord | null
@@ -453,6 +457,11 @@ export interface ProviderSnapshot {
   equipment: EquipmentRuntime[]
   /** 全局事件日志（升序），历史查询基于此数组 */
   events: EquipmentEvent[]
+  /**
+   * 服务端数据库累计计数（来自 `/api/v1/health` 的 `counts`，含历史数据）。
+   * 与 `equipment[].stats`（本页缓冲/观测窗口口径）**不是同一个口径**，界面必须分别标注。
+   */
+  dbCounts?: Record<string, number>
 }
 
 /* ------------------------------------------------------------------ */

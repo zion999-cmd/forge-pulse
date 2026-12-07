@@ -185,6 +185,8 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
   private states = new Map<string, EquipmentState>()
   private events: EquipmentEvent[] = []
   private cycles: CycleRecord[] = []
+  /** 服务端数据库累计计数（health.counts） */
+  private dbCounts: Record<string, number> = {}
   private listeners = new Set<() => void>()
   private timers: ReturnType<typeof setInterval>[] = []
   private stream: StreamHandle | null = null
@@ -274,6 +276,7 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
       scenarios: [],
       equipment: runtime,
       events: this.events,
+      dbCounts: this.dbCounts,
     }
   }
 
@@ -360,6 +363,8 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
       this.scheduleBootstrapRetry()
       return
     }
+    // 数据库累计计数（含历史）：用于把界面"累计"与"缓冲/窗口"口径分开显示
+    this.dbCounts = (health.data?.counts ?? {}) as Record<string, number>
     // 首次/恢复成功：复位重试与 SSE 退避，并重建实时通道（可能此前未连上）
     this.bootstrapAttempts = 0
     this.streamAttempts = 0
@@ -438,6 +443,8 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
       quality: dto.quality,
       qualityReason: dto.qualityReason,
       lastCommAt: dto.lastCommAt?.epochMs ?? null,
+      // 采集停止时记录里的 online 只是历史状态：标记 stale，UI 不得显示为"通信正常"
+      stale: dto.stale === true,
       // 运行中周期由后端 cycles 列表提供，前端不推导
       activeCycle: null,
     } as unknown as EquipmentState

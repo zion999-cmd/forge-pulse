@@ -42,15 +42,55 @@ _recorded_kind="$(meta_get "$META_API" dbKind)"
 _recorded_target="$(meta_get "$META_API" dbTarget)"
 if [[ -n "$_recorded_kind" ]]; then
   if [[ "$_recorded_kind" == PostgreSQL ]]; then
-    echo "source  ${_recorded_target}（正式库：API 启动时由 DATABASE_URL 指定）"
+    # 本地联调组件（模拟从站 / Collector）：按进程判断，不用 HTTP 健康检查
+describe_proc() { # $1=name $2=pidfile $3=metafile $4=feature $5=note
+  local name="$1" pidfile="$2" metafile="$3" feature="$4" note="$5" pid
+  pid="$(pid_alive_ours "$pidfile" "$metafile" "$feature" || true)"
+  if [[ -z "$pid" ]]; then printf '%-4s %-10s %s\n' "$name" "未运行" "$note"; return; fi
+  printf '%-4s pid=%-7s %s\n' "$name" "$pid" "$note"
+}
+describe_proc sim "$PID_SIM" "$META_SIM" 'server/src/modbus/sim/index.ts' "模拟从站（Modbus TCP ${FP_SIM_PORTS}）"
+describe_proc collector "$PID_COLLECTOR" "$META_COLLECTOR" 'server/src/collector/index.ts' "Collector（ingest http://${FP_API_HOST}:${FP_API_PORT}/api/v1/ingest）"
+
+echo "source  ${_recorded_target}（正式库：API 启动时由 DATABASE_URL 指定）"
   else
-    echo "source  SQLite 本地开发数据源 → ${_recorded_target#SQLite }（非 PostgreSQL 正式验收库）"
+    # 本地联调组件（模拟从站 / Collector）：按进程判断，不用 HTTP 健康检查
+describe_proc() { # $1=name $2=pidfile $3=metafile $4=feature $5=note
+  local name="$1" pidfile="$2" metafile="$3" feature="$4" note="$5" pid
+  pid="$(pid_alive_ours "$pidfile" "$metafile" "$feature" || true)"
+  if [[ -z "$pid" ]]; then printf '%-4s %-10s %s\n' "$name" "未运行" "$note"; return; fi
+  printf '%-4s pid=%-7s %s\n' "$name" "$pid" "$note"
+}
+describe_proc sim "$PID_SIM" "$META_SIM" 'server/src/modbus/sim/index.ts' "模拟从站（Modbus TCP ${FP_SIM_PORTS}）"
+describe_proc collector "$PID_COLLECTOR" "$META_COLLECTOR" 'server/src/collector/index.ts' "Collector（ingest http://${FP_API_HOST}:${FP_API_PORT}/api/v1/ingest）"
+
+echo "source  SQLite 本地开发数据源 → ${_recorded_target#SQLite }（非 PostgreSQL 正式验收库）"
     echo "⚠ 运行中的 API 使用本地 SQLite：页面数据不代表 PostgreSQL 正式验收数据。"
   fi
 elif [[ -n "$(pid_alive_ours "$PID_API" "$META_API" 'server/src/api/index.ts' || true)" ]]; then
-  echo "source  （运行中但启动记录缺失）$(db_summary)"
+  # 本地联调组件（模拟从站 / Collector）：按进程判断，不用 HTTP 健康检查
+describe_proc() { # $1=name $2=pidfile $3=metafile $4=feature $5=note
+  local name="$1" pidfile="$2" metafile="$3" feature="$4" note="$5" pid
+  pid="$(pid_alive_ours "$pidfile" "$metafile" "$feature" || true)"
+  if [[ -z "$pid" ]]; then printf '%-4s %-10s %s\n' "$name" "未运行" "$note"; return; fi
+  printf '%-4s pid=%-7s %s\n' "$name" "$pid" "$note"
+}
+describe_proc sim "$PID_SIM" "$META_SIM" 'server/src/modbus/sim/index.ts' "模拟从站（Modbus TCP ${FP_SIM_PORTS}）"
+describe_proc collector "$PID_COLLECTOR" "$META_COLLECTOR" 'server/src/collector/index.ts' "Collector（ingest http://${FP_API_HOST}:${FP_API_PORT}/api/v1/ingest）"
+
+echo "source  （运行中但启动记录缺失）$(db_summary)"
 else
-  echo "source  （API 未运行）$(db_summary)"
+  # 本地联调组件（模拟从站 / Collector）：按进程判断，不用 HTTP 健康检查
+describe_proc() { # $1=name $2=pidfile $3=metafile $4=feature $5=note
+  local name="$1" pidfile="$2" metafile="$3" feature="$4" note="$5" pid
+  pid="$(pid_alive_ours "$pidfile" "$metafile" "$feature" || true)"
+  if [[ -z "$pid" ]]; then printf '%-4s %-10s %s\n' "$name" "未运行" "$note"; return; fi
+  printf '%-4s pid=%-7s %s\n' "$name" "$pid" "$note"
+}
+describe_proc sim "$PID_SIM" "$META_SIM" 'server/src/modbus/sim/index.ts' "模拟从站（Modbus TCP ${FP_SIM_PORTS}）"
+describe_proc collector "$PID_COLLECTOR" "$META_COLLECTOR" 'server/src/collector/index.ts' "Collector（ingest http://${FP_API_HOST}:${FP_API_PORT}/api/v1/ingest）"
+
+echo "source  （API 未运行）$(db_summary)"
   db_warning || true
 fi
 echo "logs    ${LOG_DIR}（api.log / ui.log / ui-build.log）"

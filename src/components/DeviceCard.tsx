@@ -7,7 +7,9 @@ import { CycleSpark } from './equipment'
 
 export function DeviceCard({ runtime, now }: { runtime: EquipmentRuntime; now: number }) {
   const { config, state, stats } = runtime
-  const offline = state.commStatus === 'offline'
+  // 采集停止时持久化状态里的 online 只是历史值：stale 视为通信中断
+  const stale = state.stale === true
+  const offline = state.commStatus === 'offline' || stale
   const active = state.phase !== 'idle' && state.phase !== 'unknown'
   const duration = state.phaseSince ? now - state.phaseSince : 0
   // 所有设备类型统一进入设备视图（/equipment/:id）；未归类设备只展示采集状态
@@ -49,7 +51,15 @@ export function DeviceCard({ runtime, now }: { runtime: EquipmentRuntime; now: n
           </div>
         </div>
         <Badge tone={offline ? 'danger' : state.commStatus === 'degraded' ? 'warn' : 'ok'} dot>
-          {offline ? '通信中断' : state.commStatus === 'degraded' ? '通信质量下降' : state.phase === 'idle' ? '在线 · 待机' : '在线 · 运行中'}
+          {stale
+            ? '通信中断 · 数据过期'
+            : offline
+              ? '通信中断'
+              : state.commStatus === 'degraded'
+                ? '通信质量下降'
+                : state.phase === 'idle'
+                  ? '在线 · 待机'
+                  : '在线 · 运行中'}
         </Badge>
       </div>
 
