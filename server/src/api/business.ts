@@ -2067,7 +2067,13 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     }
     const code = String(result.code ?? 'COUNT_MAPPING_INVALID')
     const forbiddenCodes = new Set(['COUNT_MAPPING_AUTH_FAILED', 'COUNT_MAPPING_SCOPE_FORBIDDEN', 'AUTH_FORBIDDEN'])
-    const conflictCodes = new Set(['COUNT_MAPPING_CONFLICT', 'COUNT_MAPPING_IMMUTABLE', 'COUNT_MAPPING_DIGEST_MISMATCH'])
+    // 版本不可变冲突必须是 409（此前 COUNT_MAPPING_PUBLISH_CONFLICT 未登记 → 同键异内容被当成 400）
+    const conflictCodes = new Set([
+      'COUNT_MAPPING_CONFLICT',
+      'COUNT_MAPPING_IMMUTABLE',
+      'COUNT_MAPPING_DIGEST_MISMATCH',
+      'COUNT_MAPPING_PUBLISH_CONFLICT',
+    ])
     const httpStatus = forbiddenCodes.has(code) ? 403 : conflictCodes.has(code) ? 409 : 400
     sendError(res, httpStatus, httpStatus === 403 ? 'forbidden' : httpStatus === 409 ? 'business_conflict' : 'invalid_argument', result.issues?.[0]?.message ?? '计数映射发布被拒绝', {
       businessCode: code,

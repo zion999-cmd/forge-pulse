@@ -300,3 +300,22 @@ PG: count_facts=1  qty=10 · claims=10 distinct=10 · audit=business.cycle.confi
 - 配置回滚 409：**未定位**。
 - Chromium 历史页：**未做**。
 - Copilot 真实模型：**未开始**；交付材料：**未开始**。
+
+## 18. 计数映射幂等收口（本轮，PASS）
+
+**根因澄清**：上一轮"同一内容重放第一次 400、第二次 200"是**我的测试内容不一致**（第一次用了伪造的
+`approvedAt`，与库内行的摘要不同 → 内容冲突；第二次用库内真实 `approvedAt` → 幂等）。产品侧幂等判定本身正确。
+
+**真实缺陷**：HTTP 层冲突码未登记，导致"同键异内容"返回 **400** 而不是 **409**。
+修复：`COUNT_MAPPING_PUBLISH_CONFLICT` 加入 `conflictCodes`（`server/src/api/business.ts`）。
+
+复验（隔离库 `forgepulse_p012_chain_4`，Cookie 会话）：
+
+```
+同内容重放 1 -> 200
+同内容重放 2 -> 200
+异内容（同 mappingId@version，qty 1→2） -> 409 COUNT_MAPPING_PUBLISH_CONFLICT
+PG: business_count_mapping=1（无重复行）  config_audit(mapping)=1（无重复成功审计）
+```
+
+遗留（非阻断）：成功响应未在响应体暴露 `idempotentReplay` 布尔（仅以 200/201 区分），可读性可后续优化。
