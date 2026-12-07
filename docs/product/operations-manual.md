@@ -90,7 +90,11 @@ npm run status                  # 四段状态（api/ui/sim/collector）
 npm run stop -- collector       # 只停某段
 ```
 
-- **在线**判定：设备状态以持久化采集记录为准，并带**新鲜度**（`stale`/`ageMs`，默认 120 秒）。
+- **Collector 配置权威性**：`--with-sim` 生成的 Collector 配置以 **API 当前有效设备配置**（`GET /api/v1/equipment`）为准，
+  模拟器只提供 host/port；设备集合或 Unit ID 与模拟器不一致时启动直接失败（不会静默用默认值）。
+- **在线**判定：以**通信时间**为准（Collector 心跳/轮询成功的 `lastSuccessAt`，退化为健康上报 `updatedAt`），
+  与「最近信号变化 `signalAgeMs`」分开；设备静止不判为通信中断，采集停止超过 `FORGEPULSE_COMM_STALE_MS`（默认 120s）
+  才标记 `stale` 并显示「通信中断 · 数据过期」。
   记录过期时设备卡显示「通信中断 · 数据过期」，顶部「在线」不计入该设备——**API/SSE 连得上不代表设备通信正常**。
 - **统计口径**：顶部「数据库累计事件 / 累计周期」来自服务端计数（含历史）；KPI 里的「下拉缓冲」与
   「观测窗口」是页面侧另外两个口径，三者不应强行相等。

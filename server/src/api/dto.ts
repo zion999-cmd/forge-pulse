@@ -147,16 +147,21 @@ export function healthToDto(
       healthSource: 'none',
       stale: true,
       ageMs: null,
+      signalAgeMs: null,
       unknownReason: unknown?.reason ?? '尚无采集健康记录',
     }
   }
-  const newestSignal = health.lastSignalAt ?? health.lastSuccessAt ?? health.updatedAt
-  const ageMs = Number.isFinite(newestSignal) && newestSignal > 0 ? Date.now() - newestSignal : null
+  // 新鲜度只看**通信**（Collector 心跳/轮询成功的 lastSuccessAt，其次健康上报时间 updatedAt），
+  // 与"最近信号变化 lastSignalAt"分开：设备静止但轮询正常时，lastSignalAt 很旧也不代表通信中断。
+  const newestComm = health.lastSuccessAt ?? health.updatedAt
+  const ageMs = Number.isFinite(newestComm) && newestComm > 0 ? Date.now() - newestComm : null
+  const signalAgeMs = health.lastSignalAt === null ? null : Date.now() - health.lastSignalAt
   return {
     ...health,
     updatedAtIso: new Date(health.updatedAt).toISOString(),
     stale: ageMs === null ? true : ageMs > COMM_STALE_MS,
     ageMs,
+    signalAgeMs,
     gap: openGap
       ? {
           id: openGap.id,

@@ -10,8 +10,10 @@ export function DeviceCard({ runtime, now }: { runtime: EquipmentRuntime; now: n
   // 采集停止时持久化状态里的 online 只是历史值：stale 视为通信中断
   const stale = state.stale === true
   const offline = state.commStatus === 'offline' || stale
+
   const active = state.phase !== 'idle' && state.phase !== 'unknown'
   const duration = state.phaseSince ? now - state.phaseSince : 0
+
   // 所有设备类型统一进入设备视图（/equipment/:id）；未归类设备只展示采集状态
   const href = `/equipment/${config.id}`
   const isPress = config.kind === 'press'

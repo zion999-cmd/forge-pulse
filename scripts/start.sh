@@ -139,10 +139,10 @@ if [[ "$WITH_SIM" == 1 ]]; then
     if [[ "$sim_ready" == 1 ]]; then log_line "模拟从站就绪：$FP_SIM_PORTS"; else echo "[start] 模拟从站未就绪，见 $LOG_DIR/sim.log" >&2; tail_log "$LOG_DIR/sim.log" 20; "$(dirname "$0")/stop.sh" sim || true; exit 8; fi
   fi
   if [[ "$(pid_alive_ours "$PID_COLLECTOR" "$META_COLLECTOR" 'server/src/collector/index.ts' || true)" == "" ]]; then
-    log_line "生成本地 Collector 配置（设备/unitId/寄存器取自正式配置，host/port 指向模拟从站）…"
+    log_line "生成本地 Collector 配置（设备/unitId/寄存器取自 API **当前有效**配置，host/port 指向模拟从站）…"
+    API_BASE="http://$FP_API_HOST:$FP_API_PORT" \
     INGEST_URL="http://$FP_API_HOST:$FP_API_PORT/api/v1/ingest" \
     INGEST_TOKEN="$FP_INGEST_TOKEN" \
-    PLANT_CONFIG="$FP_PLANT_CONFIG" \
     SIMULATOR_CONFIG="$FP_SIM_CONFIG" \
     COLLECTOR_CONFIG_OUT="$FP_COLLECTOR_CONFIG" \
       node "$ROOT/scripts/gen-collector-local.mjs" >> "$LOG_DIR/collector.log" 2>&1 \

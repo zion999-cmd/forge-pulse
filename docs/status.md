@@ -19,6 +19,9 @@
 > SQLite 本地库使用内置起始配置并标记 `BUILTIN`/`UNSIGNED`。`FORGEPULSE_DEMO=1` 已移除。
 > 生产构建的数据源恒为正式 API（`VITE_DATA_SOURCE=mock` 在生产构建被忽略，Mock 仅 `npm run dev:mock`）。
 >
+> **运行一致性**：Collector 配置以 API 当前有效配置为权威（模拟器仅 host/port；身份/Unit ID 不一致即拒绝启动）；
+> 通信健康以心跳/轮询时间为准、与信号变化分开（静止不判中断），新增 `npm run verify:chain` 7/7。
+>
 > **运行链路**：`npm run start -- --with-sim` 一次启动 模拟从站 + Collector + API + UI；Collector 投递地址按实际 API 端口注入
 > （不再固定 8090），设备/unitId/点位/寄存器由正式配置包派生；「在线」带新鲜度判定（记录过期显示通信中断），
 > 顶部统计区分「数据库累计」与页面缓冲口径。核对表与联调证据：`docs/product/runtime-chain-consistency.md`。

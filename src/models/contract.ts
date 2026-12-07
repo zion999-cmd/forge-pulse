@@ -343,8 +343,10 @@ export interface HealthDto {
    * `true` 时记录中的 `online` 只是**历史状态**，页面不得显示为"设备通信正常"。
    */
   stale?: boolean
-  /** 距最近信号/成功采集的毫秒数（无记录时为 null） */
+  /** 距最近一次**成功通信**（Collector 心跳/轮询）的毫秒数（无记录时为 null） */
   ageMs?: number | null
+  /** 距最近一次**信号变化**的毫秒数；设备静止时该值会持续增大，不代表通信中断 */
+  signalAgeMs?: number | null
   unknownReason?: string
 }
 

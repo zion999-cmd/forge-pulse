@@ -80,7 +80,8 @@
     "ui:review": "node scripts/capture-ui-review.mjs",
     "verify:ui.write": "node scripts/verify-ui-write.mjs",
     "dev:mock": "VITE_DATA_SOURCE=mock vite",
-    "verify:startup": "node scripts/verify-startup-paths.mjs"
+    "verify:startup": "node scripts/verify-startup-paths.mjs",
+    "verify:chain": "node scripts/verify-chain-authority.mjs"
   },
   "dependencies": {
     "echarts": "^6.1.0",
