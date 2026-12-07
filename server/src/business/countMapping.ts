@@ -44,6 +44,10 @@ export type CountMappingPublishCode =
 
 export interface CountMappingPublishInput {
   token: string
+  /** 受控会话 actor（Cookie 模式）：与 token 二选一，禁止同时提供 */
+  actor?: AuthenticatedActor
+  /** Cookie 会话的认证时刻（authorize 要求 actor.authenticatedAt === at） */
+  authAt?: number
   at: number
   runtime?: TestGateRuntimeConfig
   mapping: {
@@ -277,14 +281,22 @@ export class CountMappingPublisher {
       outcome = await withFactTransaction(db, async (tx) => {
         const exec = tx.db
         // ① B3 认证 + 授权（设备 scope，`policy.publish` → approver）
-        const auth = await this.identity.authenticate(exec, { token: input.token, at: input.at, runtime: input.runtime })
+        // 身份来源：受控 actor（Cookie 会话）或显式 Bearer；两者同时提供视为混用而拒绝
+        if (input.actor && input.token.length > 0) {
+          state.rejected = { code: 'COUNT_MAPPING_AUTH_FAILED', issues: [{ code: 'AUTH_CREDENTIAL_AMBIGUOUS', path: 'token', message: '不得同时使用会话与 Bearer 凭据' }] }
+          return null
+        }
+        const decisionAt = input.actor ? Number(input.authAt ?? input.at) : input.at
+        const auth = input.actor
+          ? { actor: input.actor, issues: [] as readonly { code: string; path: string; message: string }[] }
+          : await this.identity.authenticate(exec, { token: input.token, at: input.at, runtime: input.runtime })
         if (!auth.actor) {
           state.rejected = { code: 'COUNT_MAPPING_AUTH_FAILED', issues: auth.issues.map((issue) => ({ code: issue.code, path: issue.path, message: issue.message })) }
           return null
         }
         const actor: AuthenticatedActor = auth.actor
         const decisions = await Promise.all(
-          record.equipmentIds.map((equipmentId) => this.identity.authorize(exec, { actor, action: 'policy.publish', equipmentId, at: input.at })),
+          record.equipmentIds.map((equipmentId) => this.identity.authorize(exec, { actor, action: 'policy.publish', equipmentId, at: decisionAt })),
         )
         const denied = decisions.filter((decision) => !decision.ok)[0]
         if (denied !== undefined) {

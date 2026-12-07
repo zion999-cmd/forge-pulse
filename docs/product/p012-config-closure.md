@@ -270,3 +270,33 @@ PG: derived complete/ok/1 x19   ← 可信周期候选真实落库
 
 于是周期确认被拒：`404 CYCLE_MAPPING_NOT_FOUND`（未批准映射不得生成正式产量），PG `claims=0`。
 这与本轮已修复的 `process-snapshot` 属同类接线缺陷（该路由仍只认 Bearer）。**下一步定点修复该路由的会话认证 + authAt 后，产量/OEE/Replay 才能继续。**
+
+## 17. 计数映射 Cookie 发布 + 正式产量闭环（本轮，PASS）
+
+### 缺陷与修复（`server/src/api/business.ts`、`server/src/business/countMapping.ts`）
+
+`POST /api/v1/business/count-mappings` 原先只认 Bearer（Cookie 会话返回 `403 缺少 Bearer Token`）：
+- 路由：Cookie 会话传入受控 `actor`，授权判定用 `credential.authAt`；
+- 服务层：`publish()` 接受 `actor/authAt`，`authenticate` 与会话 **二选一**（同时提供 → `AUTH_CREDENTIAL_AMBIGUOUS`）；
+  `authorize` 使用 `decisionAt`；
+- `approvedBy` 仍仅为业务声明，授权主体由服务端会话/RBAC 判定；审批与角色约束未放宽。
+
+### 正式产量闭环实测（隔离库 `forgepulse_p012_chain_4`，API 8104）
+
+```
+mapping 201  map-press01-1cycle@v1 / APPROVED
+候选 21–23  全部 complete/ok/countCandidate=1（快照生效后、顺序相位信号：di01↑→di02↑→di01↓→di02↓）
+cycle-confirmation 201  status=CONFIRMED  factId=production-count:map-press01-1cycle@v1:2c27…
+PG: count_facts=1  qty=10 · claims=10 distinct=10 · audit=business.cycle.confirm actor=acct:confirmer
+重复确认 409（幂等键已存在，防重生效）
+职责分离：映射批准人 acct:admin 亲自确认 → 409 CYCLE_DUTY_SEPARATION；改用 acct:confirmer → 201
+```
+
+### 未通过 / 未验证
+
+- **计数映射同内容重放行为不一致**：以完全相同内容重放首次返回 `400 COUNT_MAPPING_PUBLISH_CONFLICT`，
+  第二次返回 `200`。该幂等语义**未达验收**，需单独定位（不属本轮已修复范围）。
+- OEE 四项与 ORIGINAL Replay：**NOT VERIFIED**。
+- 配置回滚 409：**未定位**。
+- Chromium 历史页：**未做**。
+- Copilot 真实模型：**未开始**；交付材料：**未开始**。

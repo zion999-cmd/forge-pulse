@@ -2035,9 +2035,11 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       sendError(res, 400, 'invalid_argument', 'mapping 必须是对象（mappingId/version/quantityPerCandidate/unit/countSlotId/status/approvedBy/approvedAt/approvalRef/equipmentIds）')
       return true
     }
-    const at = handlers.now()
+    // Cookie 会话：用会话认证时刻（authorize 要求 actor.authenticatedAt === at），并传受控 actor
+    const at = credential.kind === 'session' ? credential.authAt : handlers.now()
     const result = await handlers.countMappings.publish(handlers.db, {
       token,
+      ...(credential.kind === 'session' ? { actor: credential.actor, authAt: credential.authAt } : {}),
       at,
       mapping: {
         mappingId: String(mapping.mappingId ?? ''),
