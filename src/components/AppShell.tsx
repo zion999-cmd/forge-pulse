@@ -8,17 +8,6 @@ import { useNow } from '../hooks/useNow'
 import { formatClockSpan, formatTime } from '../services/format'
 import { LEGACY_ROUTES, WORKSPACES, isWorkspaceActive } from '../app/workspaces'
 
-/**
- * 工厂演示导航（仅 `npm run demo` 生效）：设备总览 / 设备详情 / 历史分析 / 采集诊断 / OEE 看板。
- * 七工作区管理入口、迁移与旧页面、配置审批、Copilot 技术工作台在演示模式下不出现。
- */
-const DEMO_NAV: readonly { key: string; to: string; label: string; match: string; status: 'live' | 'planned' }[] = [
-  { key: 'overview', to: '/overview', label: '设备总览', match: '/overview', status: 'live' as const },
-  { key: 'equipment', to: '/press/press01', label: '设备详情', match: '/press', status: 'live' as const },
-  { key: 'analysis', to: '/history', label: '历史分析', match: '/history', status: 'live' as const },
-  { key: 'oee', to: '/oee', label: 'OEE 看板', match: '/oee', status: 'live' as const },
-  { key: 'diagnostics', to: '/diagnostics', label: '采集诊断', match: '/diagnostics', status: 'live' as const },
-] as const
 import { useSession } from '../auth/SessionContext'
 import { useNavigate } from 'react-router-dom'
 
@@ -47,8 +36,6 @@ export function AppShell() {
   const session = useSession()
   const navigate = useNavigate()
   // 身份、角色与作用域一律来自后端 `/api/v1/auth/session`，前端不推断、不伪造
-  // 工厂演示模式（npm run demo）：隐藏开发/模式类文案，只保留"模拟演示数据"提示
-  const demoMode = (import.meta as unknown as { env?: Record<string, string> }).env?.VITE_DEMO_MODE === '1'
   const scopes = [...new Set((session.profile?.roles ?? []).map((r) => r.scopeId ?? r.scopeKind))]
   const roles = [...new Set((session.profile?.roles ?? []).map((r) => r.role))]
 
@@ -100,18 +87,14 @@ export function AppShell() {
                 退出
               </button>
             </div>
-          ) : demoMode ? (
-            <div className="ml-3 text-[11px] text-amber-300/80" data-testid="demo-mode-badge">
-              模拟演示数据 · 尚未经现场验证
-            </div>
           ) : session.status === 'disabled' || session.status === 'unavailable' ? (
             <div className="ml-3 text-[11px] text-muted" data-testid="session-unavailable">
-              {session.status === 'disabled' ? '会话未启用（兼容模式）' : '会话服务不可用'}
+              {session.status === 'disabled' ? '平台会话未启用（请检查服务端认证配置）' : '会话服务不可用'}
             </div>
           ) : null}
 
           <nav className="ml-2 flex min-w-0 items-center gap-0.5 overflow-x-auto">
-            {(demoMode ? DEMO_NAV : WORKSPACES).map((item) => {
+            {WORKSPACES.map((item) => {
               const active = isActive(item)
               return (
                 <NavLink
@@ -131,7 +114,6 @@ export function AppShell() {
             })}
           </nav>
 
-          {demoMode ? null : (
           <details className="relative ml-2 text-[12px]">
             <summary className="cursor-pointer list-none rounded-lg px-2.5 py-[7px] text-[12px] text-slate-400 hover:bg-white/[0.04] hover:text-slate-200">
               迁移与旧页面 ▾
@@ -152,14 +134,9 @@ export function AppShell() {
               </NavLink>
             </div>
           </details>
-          )}
 
           <div className="ml-auto flex items-center gap-2.5">
-            {demoMode ? (
-              <Badge tone="warn" dot className="px-2 py-1">
-                模拟演示数据 · 未经现场验证
-              </Badge>
-            ) : providerKind === 'mock' ? (
+            {providerKind === 'mock' ? (
               <Badge tone="warn" dot className="px-2 py-1">
                 演示模式 · Mock 数据
               </Badge>
@@ -193,7 +170,7 @@ export function AppShell() {
           <div className="mx-auto flex h-[27px] max-w-[1840px] items-center gap-4 px-5 text-[10.5px] text-muted">
             <span className="flex items-center gap-1.5">
               <Icon name="cpu" size={11} className="opacity-60" />
-              数据源：{demoMode ? '模拟演示数据' : providerKind === 'live' ? '正式采集链路（采集器 → 数据接收 → 业务层）' : 'Mock 演示（非产品运行）'}
+              数据源：{providerKind === 'live' ? '正式采集链路（采集器 → 数据接收 → 业务层）' : 'Mock 演示（仅开发/组件测试）'}
               {providerKind === 'live' && liveState ? (
                 <Badge tone={liveState.status === 'online' ? 'ok' : liveState.status === 'degraded' ? 'warn' : 'danger'}>
                   {liveState.status === 'online' ? '实时通道已连接' : liveState.status === 'degraded' ? '降级（轮询）' : '离线'}
@@ -239,18 +216,12 @@ export function AppShell() {
       <footer className="mx-auto w-full max-w-[1840px] px-5 pb-4 pt-1">
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-edge pt-3 text-[10.5px] text-muted">
           <span>
-            {demoMode ? '宇翔设备运行阶段数据采集系统 · 演示环境' : '宇翔设备运行阶段数据采集系统'}
+            宇翔设备运行阶段数据采集系统
           </span>
           <span className="flex items-center gap-3">
-            {demoMode ? (
-              <span>模拟演示数据，未经现场验证</span>
-            ) : (
-              <>
-                <span>采集方式：Modbus TCP</span>
-                <span className="h-2.5 w-px bg-edge" />
-                <span>尚未接入现场设备</span>
-              </>
-            )}
+            <span>采集方式：Modbus TCP</span>
+            <span className="h-2.5 w-px bg-edge" />
+            <span>未接入真实设备或未完成现场验证时，界面数据仅供联调</span>
             <span className="h-2.5 w-px bg-edge" />
             {providerKind === 'mock' && demo !== null ? (
               <button

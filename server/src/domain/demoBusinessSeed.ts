@@ -89,6 +89,50 @@ function mergedProcessProfile(devices: readonly string[]): Record<string, unknow
   }
 }
 
+/**
+ * 标准只读账号 `acct:demo-viewer`：普通账号 + 密码登录（Cookie Session + RBAC），无免登录通道。
+ * 密码首次随机生成并写 `.data/demo/viewer-password.txt`（0600），重启复用，`--fresh` 重新生成。
+ */
+async function ensureDemoViewer(root: string, dbPath: string, equipmentIds: readonly string[]): Promise<void> {
+  const fs = await import('node:fs')
+  const path = await import('node:path')
+  const crypto = await import('node:crypto')
+  const { SessionService } = await import('../auth/session')
+  const subject = 'acct:demo-viewer'
+  const passwordFile = path.join(root, '.data', 'demo', 'viewer-password.txt')
+  const db = await openDatabase(dbPath, { migrate: false })
+  try {
+    const identity = new IdentityRepository()
+    const at = Date.now()
+    if (!(await identity.findPrincipal(db, subject))) {
+      await identity.createPrincipal(db, { subject, displayName: '只读演示账号', kind: 'USER', createdAt: at })
+    }
+    for (const deviceId of equipmentIds) {
+      const grantId = `demo-viewer-reader-${deviceId}`
+      if (await db.get('SELECT grant_id FROM business_role_grant WHERE grant_id = ?', [grantId])) continue
+      await identity.grantRole(db, {
+        grantId, subject, role: 'reader', scopeKind: 'EQUIPMENT', scopeId: deviceId,
+        grantedBy: 'demo:seed', grantedAt: at,
+      })
+    }
+    const sessions = new SessionService({ identity })
+    const existing = await db.get('SELECT subject FROM business_password_credential WHERE subject = ?', [subject])
+    if (!existing) {
+      const password = `ro-${crypto.randomBytes(9).toString('base64url')}`
+      const set = await sessions.setPassword(db, { subject, password, at })
+      if (!set.ok) throw new Error(`只读账号密码初始化失败：${set.code ?? 'unknown'}`)
+      fs.writeFileSync(passwordFile, password, { mode: 0o600 })
+      console.log(`[demo-seed] 只读账号 ${subject} 已创建；初始密码见 .data/demo/viewer-password.txt（本机 0600）`)
+    } else if (fs.existsSync(passwordFile)) {
+      console.log('[demo-seed] 只读账号已存在，沿用 .data/demo/viewer-password.txt')
+    } else {
+      console.log('[demo-seed] 只读账号已存在但本机无密码文件；如需重置请 npm run demo -- --fresh')
+    }
+  } finally {
+    await db.close()
+  }
+}
+
 async function loadPointIds(root: string, equipmentId: string): Promise<string[]> {
   const fs = await import('node:fs/promises')
   const raw = JSON.parse(await fs.readFile(join(root, 'server/config/plant.poc.json'), 'utf8')) as {
@@ -195,6 +239,7 @@ export async function seedDemoBusiness(options: SeedOptions): Promise<{ ok: bool
   }
 
   if (options.phase === 'bootstrap') {
+    await ensureDemoViewer(options.root, dbPath, grantScopes)
     const devices = (options.devices ?? PRESS_DEVICES).filter((deviceId) => PRESS_DEVICES.includes(deviceId as never))
     const db = await openDatabase(dbPath, { migrate: false })
     let activeVersionId: string | null = null

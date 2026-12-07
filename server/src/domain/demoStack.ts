@@ -294,7 +294,6 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
       FORGEPULSE_COOKIE_AUTH: '1',
       FORGEPULSE_ALLOWED_ORIGINS: `http://127.0.0.1:${uiPort},http://localhost:${uiPort}`,
       FORGEPULSE_COOKIE_SECURE: '0',
-      FORGEPULSE_DEMO_AUTO_SESSION: '1',
       FORGEPULSE_DEMO_ISOLATED: '1',
       FORGEPULSE_DEMO_EQUIPMENT_IDS: 'press01,press02,press03,welder01',
       // 工艺派生：仅对具备周期工艺契约的设备开放（焊机不套用压力机规则）
@@ -334,10 +333,7 @@ export async function startDemoStack(options: DemoStackOptions): Promise<DemoSta
           ...process.env,
           VITE_DATA_SOURCE: 'live',
           VITE_API_BASE: `http://127.0.0.1:${apiPort}`,
-          // 演示栈使用"演示自动会话"（复用正式 Cookie 会话），因此不再需要旧兼容模式
-          // （保留 VITE_LEGACY_AUTH 语义仅用于纯 Mock 联调，演示模式不设置）。
-          // 工厂演示模式：界面上隐藏开发/模式类文案，仅保留"模拟演示数据"提示
-          VITE_DEMO_MODE: '1',
+          // 前端不再有"演示产品模式"：同一套正式 UI，用标准账号登录。
         },
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: true,

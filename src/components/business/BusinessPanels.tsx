@@ -101,6 +101,20 @@ function factSummary(fact: BusinessFactDto): string {
   return parts.join(' · ')
 }
 
+/** 毫秒 → `datetime-local` 值（本地时区，秒精度） */
+export function toLocalInput(ms: number): string {
+  const date = new Date(ms)
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+/** `datetime-local` 值 → 毫秒（非法输入返回 null，不猜默认时间） */
+export function fromLocalInput(value: string): number | null {
+  if (value.trim().length === 0) return null
+  const ms = new Date(value).getTime()
+  return Number.isFinite(ms) ? ms : null
+}
+
 /**
  * P012/W2-2：正式 Cookie 模式下**不再**需要手工 Bearer Token。
  * - 会话已认证（Cookie 模式）→ token 恒为空串、且**不读不写** `forgepulse.business.token`，
@@ -131,33 +145,20 @@ export function useBusinessToken(): [string, (value: string) => void] {
   return [cookieMode ? '' : token, update]
 }
 
-function TokenInput({ token, onChange }: { token: string; onChange: (value: string) => void }) {
+function TokenInput({ token: _token, onChange: _onChange }: { token: string; onChange: (value: string) => void }) {
   const cookieMode = useBusinessCookieMode()
   if (cookieMode) {
     return (
       <div className="text-[11.5px] text-muted" data-testid="business-session-mode">
-        使用当前登录会话（Cookie）执行正式业务操作；权限、职责分离与审计由服务端判定。
+        使用当前登录会话执行正式业务操作；权限、职责分离与审计由服务端判定。
       </div>
     )
   }
-  if (isDemoUi()) {
-    // 隔离演示环境免登录：不展示凭据输入（正式部署必须走 Cookie 会话或显式 Bearer）
-    return (
-      <div className="text-[11.5px] text-muted" data-testid="business-demo-mode">
-        演示环境：无需登录即可查看设备与采集数据（仅隔离演示环境；正式部署必须登录）。
-      </div>
-    )
-  }
+  // 正式产品只有一种身份来源（平台账号登录）。不再提供手工 Token 输入，避免"第二套身份"。
   return (
-    <label className="text-[11.5px] text-muted">
-      业务凭据（仅存本机，权限与审计由服务端判定）
-      <input
-        className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-200"
-        value={token}
-        onChange={(event) => onChange(event.target.value)}
-        placeholder="fp_..."
-      />
-    </label>
+    <div className="rounded-md border border-amber-400/30 bg-amber-400/10 px-2 py-1.5 text-[11.5px] text-amber-200" data-testid="business-login-required">
+      未登录：请先使用平台账号登录后再执行正式业务操作。
+    </div>
   )
 }
 
@@ -223,12 +224,13 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
 
   // P012/W1-E5：默认"最近 1 小时"，但允许用户**精确选择已存在的评价窗口**
   // （正式评价按窗口持久化；窗口必须与评价时一致才能查到同一条记录）。
-  const [windowFromText, setWindowFromText] = useState(() => String(Date.now() - windowMs))
-  const [windowToText, setWindowToText] = useState(() => String(Date.now()))
+  // 业务人员用日期时间选择；毫秒只作为提交给服务端的内部表示（不在界面暴露）
+  const [windowFromText, setWindowFromText] = useState(() => toLocalInput(Date.now() - windowMs))
+  const [windowToText, setWindowToText] = useState(() => toLocalInput(Date.now()))
   const window = useMemo(() => {
-    const fromMs = Number(windowFromText)
-    const toMs = Number(windowToText)
-    if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || toMs <= fromMs) {
+    const fromMs = fromLocalInput(windowFromText)
+    const toMs = fromLocalInput(windowToText)
+    if (fromMs === null || toMs === null || toMs <= fromMs) {
       const now = Date.now()
       return { fromMs: now - windowMs, toMs: now, at: now, valid: false }
     }
@@ -283,8 +285,10 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
     <Panel title="正式 OEE 评价">
       <div className="mt-2 grid grid-cols-1 gap-2 md:grid-cols-4">
         <label className="text-[11.5px] text-muted">
-          评价窗口起点（ms）
+          评价窗口起点
           <input
+            type="datetime-local"
+            step="1"
             data-testid="oee-window-from"
             className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-200"
             value={windowFromText}
@@ -292,8 +296,10 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
           />
         </label>
         <label className="text-[11.5px] text-muted">
-          评价窗口终点（ms）
+          评价窗口终点
           <input
+            type="datetime-local"
+            step="1"
             data-testid="oee-window-to"
             className="mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-200"
             value={windowToText}
@@ -306,8 +312,8 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
             className="w-full rounded-md border border-edge px-2 py-1.5 text-[11.5px] text-slate-300 hover:bg-white/5"
             onClick={() => {
               const now = Date.now()
-              setWindowFromText(String(now - windowMs))
-              setWindowToText(String(now))
+              setWindowFromText(toLocalInput(now - windowMs))
+              setWindowToText(toLocalInput(now))
             }}
           >
             最近 1 小时
