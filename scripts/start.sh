@@ -142,6 +142,20 @@ if [[ " ${TARGETS[*]} " == *" ui "* ]]; then
       fi
       # 运行时 API 地址：让 UI 始终请求**实际启动的 API**（即使 dist 是旧构建或改过端口）
       printf '{"apiBase":"%s","generatedAt":%s}\n' "$FP_API_BASE" "$(now_ms)" > "$ROOT/dist/fp-runtime.json"
+      # 同时注入 index.html：内联同步可用（不依赖异步读取），并给静态资源加版本参数，
+      # 避免浏览器继续使用上一次启动时缓存的 html/js（旧包可能仍指向旧端口）。
+      node - "$ROOT/dist" "$FP_API_BASE" "$(now_ms)" <<'NODEINJECT'
+const fs = require('node:fs')
+const path = require('node:path')
+const [distDir, apiBase, stamp] = process.argv.slice(2)
+const file = path.join(distDir, 'index.html')
+let html = fs.readFileSync(file, 'utf8')
+html = html.replace(/(src|href)="(\/(?:assets|favicon)[^"?]*)(\?[^"]*)?"/g, (_m, attr, url) => `${attr}="${url}?v=${stamp}"`)
+const inline = `<script>window.__FP_API_BASE__=${JSON.stringify(apiBase)};</script>`
+html = html.includes('__FP_API_BASE__') ? html.replace(/<script>window\.__FP_API_BASE__=[^<]*<\/script>/, inline) : html.replace('</head>', `  ${inline}\n</head>`)
+fs.writeFileSync(file, html)
+process.stdout.write(`[start] index.html 已注入运行时 API 地址与资源版本 ${stamp}\n`)
+NODEINJECT
       log_line "启动 UI（preview，$FP_UI_HOST:${FP_UI_PORT}，运行时 API 地址=${FP_API_BASE}）…"
       {
         echo "=== $(date '+%F %T') start ui (preview) ==="
@@ -170,5 +184,8 @@ mode=$FP_UI_MODE"
     log_line "UI 就绪：http://$FP_UI_HOST:${FP_UI_PORT}（日志 $LOG_DIR/ui.log）"
   fi
 fi
+
+log_line "打开页面：http://$FP_UI_HOST:$FP_UI_PORT/  （API：${FP_API_BASE}）"
+log_line "提示：若浏览器此前已打开该页面，请强制刷新一次（⌘⇧R / Ctrl+F5）以加载本次构建与运行时 API 地址"
 
 "$(dirname "$0")/status.sh" || true

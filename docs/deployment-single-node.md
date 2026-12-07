@@ -104,7 +104,11 @@ API + Web（如现场调试、演示机、无 Docker 环境），使用仓库根
    `SQLite 本地开发数据源 → <文件>（非 PostgreSQL 正式验收库）` 并给出 ⚠ 提示；`status.sh` 以**运行中 API 的记录**为准
    （启动时的 `DATABASE_URL` 可能已不在当前 shell 环境），避免把本地 SQLite 误当成正式库。设置 `DATABASE_URL` 时启动前会做
    一次 5 秒超时的连接自检，连不上直接失败。
-8. **运行时 API 地址（`dist/fp-runtime.json`）**：`start.sh` 每次启动 UI 前写入
+8. **运行时 API 地址注入**：`start.sh` 每次启动会 ①写 `dist/fp-runtime.json`；②在 `dist/index.html` 内联
+   `window.__FP_API_BASE__`（同步生效，优先级高于构建期 `VITE_API_BASE`）；③给 `assets/*` 加 `?v=<启动时间戳>`
+   版本参数。实测：即使 `dist` 是被 `:8190` 构建的旧包，页面请求仍落到实际启动的 `:8104`。
+   **注意**：已打开页面不会自动重载，改端口/重建后需强制刷新一次（脚本启动末尾会提示）。
+   原始设计（等价能力）：`dist/fp-runtime.json`：`start.sh` 每次启动 UI 前写入
    `{"apiBase":"http://<api-host>:<port>"}`，页面在挂载前读取它并覆盖构建期常量。因此即使 `dist` 是旧构建
    （例如曾被另一个端口构建过）或临时改了 `FP_API_PORT`，UI 也始终请求**实际启动的 API**；读取不到时回退到
    构建期 `VITE_API_BASE`。

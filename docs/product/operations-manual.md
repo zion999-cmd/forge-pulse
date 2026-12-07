@@ -97,7 +97,8 @@ npx tsx deploy/scripts/seed-admin.ts
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
-| 页面提示"无法连接正式后端…不可达" | API 未启动/端口不符 | `npm run status` 看 health；确认 `fp-runtime.json` 的 `apiBase` 与 API 端口一致 |
+| 页面提示"无法连接正式后端…不可达" | API 未启动/端口不符 | `npm run status` 看 health；`curl /fp-runtime.json` 的 `apiBase` 应等于 `npm run status` 里的 api 端口 |
+| 报错里的端口是旧端口（如 8190） | 浏览器仍在运行上一次构建的旧页面（SPA 不会自动重载） | 强制刷新一次（⌘⇧R / Ctrl+F5）；`npm run start` 已把实际 API 地址内联注入 `index.html` 并给静态资源加版本参数 |
 | 页面提示"跨域被拦截（后端可达…）" | 页面 Origin 不在服务端白名单（常见：页面用 `localhost`，白名单只有 `127.0.0.1`） | 用与服务端 `FORGEPULSE_ALLOWED_ORIGINS` 一致的地址打开；`npm run start` 默认已同时放行两个环回别名 |
 | 登录后仍停在登录页 | 页面与 API 跨站点导致 `SameSite=Strict` 会话 Cookie 未被保存 | 前端会把环回别名对齐到页面 Host；如自定义了地址请保持同站 |
 | 登录返回 401 | 主体不存在或口令错误（本地 SQLite 默认无账号） | 见 §8 初始化账号；提示文案不会区分"账号不存在/口令错误"（防枚举） |
