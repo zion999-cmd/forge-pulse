@@ -9,6 +9,7 @@
 > - **PostgreSQL 持久化与恢复**：真实容器重启前后数据一致；`pg_dump`/`pg_restore` 隔离恢复到独立库，恢复库经第二套 API 验证（`pg_stat_activity` 证明连接目标）OEE 查询 200、Replay `REPRODUCED`、评价行数与摘要不变。修复 PG 重启导致空闲连接 `57P01` 未处理而退出进程的缺陷（`pool.on('error')`）。
 > - **AI Copilot 只读闭环**：服务端按 RBAC + 设备作用域发现能力 → 模型只产出计划 → 计划严格结构校验（未知能力/未知字段/类型/必填/重复/作用域，非法结构一律 400 而非降级） → **经 Capability Gateway 实际执行（执行时再鉴权）** → B4 审计（成功/失败/计划拒绝均可追溯，不含密钥） → **结果驱动回答**（只依据 Gateway 返回的 data/readiness/reasonCodes）→ 正式 UI 自然语言入口。验证：`verify:copilot.chain` 24/24、`verify:copilot.ui` 6/6、`verify:copilot.contract` 3/3。
 > - **单一正式产品**：`acct:demo-viewer` 为普通 `reader`（仅 press01）；越权设备读取 403、配置草稿/事实提交/周期确认/策略发布均 403；`/auth/demo-session` 未开门禁时 403。
+> - **验收隔离**：`verify:copilot.chain` 现从源库克隆**自建验证库**运行（身份+标记+功能三重校验），撤权仅针对自建 `grant_id`、用替身挂起/释放的确定性同步点、`finally` 强制清理并比对源库前后快照；源库 `forgepulse_p012_chain_4` 授权/事实/评价经核对未被改写。
 > - **交付材料**：`docs/product/operations-manual.md`、`docs/product/ai-copilot-local-poc.md`、`docs/delivery/third-party-licenses.md`、`docs/delivery/copyright-preparation.md`、`docs/deployment-single-node.md`。
 >
 > **未完成 / 如实标注**：

@@ -711,3 +711,55 @@ verify:copilot.contract             3/3   PASS
 verify:product.w2biz                5/5   PASS（W2BIZ_UI_PORT=5283）
 verify:product.w2oee                7/7   PASS（W2OEE_UI_PORT=5284）
 ```
+
+## 32. 验收隔离整改（本轮，安全收口）
+
+### 32.1 问题（审查发现，已确认为真实风险）
+
+旧版 `scripts/verify-copilot-chain.mjs` 直接在**业务验收库** `forgepulse_p012_chain_4` 上：
+- 用 `update business_role_grant set revoked_at_ms=… where subject='acct:demo-viewer' and scope_id='press01'`
+  撤销真实授权，再用 `set revoked_at_ms=null` **批量恢复**；
+- 用固定 `sleep(1200)` 判断"发现已完成、执行未开始"的竞态；
+- 隔离仅靠 `ACCEPT_CONFIRM` 环境变量 + 库名正则。
+
+### 32.2 现在的实现
+
+| 要求 | 实现 |
+| --- | --- |
+| 不修改真实授权 | 脚本从源库 `pg_dump` → `pg_restore` 到**自建** `forgepulse_p012_copilotverify_<nonce>`；源库只读，测试结束删库 |
+| 校验实际连接身份 | `select current_database()、current_user、inet_server_addr()、current_setting('port')` + 写入随机 nonce 标记表并回读（C0a） |
+| 不只靠环境变量/库名 | 功能证明：在验证库中创建**仅该库存在**的测试主体 → 通过 API 登录成功（C0b），证明 API 连的就是验证库 |
+| 只操作自己的 grant | 测试主体用 `pg-accept-seed` 创建，`grant_id` 精确为 `copilot-verify-<nonce>-press01`；撤权 `where grant_id=? and revoked_at_ms is null`，**无批量恢复** |
+| 确定性同步点 | 受控替身 `hold` 模式挂起计划响应；测试轮询 `/__status` 确认"计划请求已到达"（=发现已完成）→ 撤权 → `/__release` 释放 → Gateway 执行 |
+| 无遗留 | `finally` 中按精确 subject/grant 删除授权/凭据/主体、`drop table` 标记、`DROP DATABASE`；清理失败则记录 FAIL 并以非零退出 |
+| 源库未被改写 | 前后快照 `facts|eval|audit|active grants|principals` 比对（C25） |
+
+### 32.3 实测（29/29 PASS）
+
+```
+C0a 验证库连接身份与标记          db=forgepulse_p012_copilotverify_<nonce> user=postgres addr=local marker=1
+C0b API 确实连接验证库            仅验证库存在的主体登录 200
+C23 执行前撤权（确定性同步点）     sync=true revoke=copilot-verify-<nonce>-press01 status=200 ok=false
+                                  code=CAPABILITY_AUTH_FAILED result=null（无数据泄露）
+C24 验证库授权状态自洽            subject=acct:copilot-verify-<nonce> state=1|true
+C25 源验收库未被改写              11|8|98|29|5 → 11|8|98|29|5（facts|eval|audit|active grants|principals）
+C26 清理无遗留                    grant=1 → 0|0|0；验证库 DROP 后仍存在=0
+其余 C1–C22 全部 PASS
+=== 29/29 PASS ===
+```
+
+补充核对（人工 PG 查询）：`acct:demo-viewer` 在 `forgepulse_p012_chain_4` 的授权仍为 `revoked_at_ms = NULL`；
+库列表仅 `forgepulse_p012_chain_4` 与 `forgepulse_p012_chain_4_restore`，**无验证库残留**。
+
+### 32.4 附带改动
+
+- `scripts/pg-accept-seed.ts`：允许库名模式扩展为 `forgepulse_p012_(accept|chain|copilotverify)*`（仍拒绝其它库）。
+- `verify:copilot.ui` 本轮复跑 6/6 PASS（该测试只读业务数据，写的是正常能力调用审计）。
+
+### 32.5 回归
+
+```
+verify:copilot.chain    29/29 PASS（含隔离 4 项 C0a/C0b/C24/C25/C26）
+verify:copilot.ui        6/6  PASS
+tsc -b / tsc -p server / lint / build  PASS
+```
