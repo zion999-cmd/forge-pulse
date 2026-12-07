@@ -227,3 +227,46 @@ lifecycle_status/evaluation_status/count_candidate 分布（PG 实查）
 ```
 
 → 下一步只需解决"信号尾部未闭合周期/计数策略"，属参数与窗口调整，不需要改内核。
+
+## 16. PG 周期候选已打通（本轮，四联证据）
+
+同一隔离库 `forgepulse_p012_chain_3`（API 8103，`FORGEPULSE_PROCESS_SHADOW=1` 白名单 press01–03），
+admin 授权覆盖四台设备、approver2 独立审批。
+
+### 四联诊断（第一次尝试：失败）
+
+```
+snap   | press01 | from=1796661098046 | to=null | policy=process-exec@1
+events | n=600 | min=1796660498440 | max=1796661096440 | points=press01.di01,press01.di02
+job    | SUCCEEDED | from=1796657498444 | to=1796661098444 | watermark=1796660896440 | err=-
+derived| complete/ok/null x449 · incomplete/undetermined/null x150 · unknown x250 · count_candidate=1 x0
+```
+
+**根因**：`snapshot.effective_from = 1796661098046` **晚于**全部事件（`max=1796661096440`）——
+我先前把"过去 10 分钟"的数据灌进库，全部落在规则生效之前，派生自然没有可计数周期。
+
+### 第二次：快照生效后实时灌入（相位同时）→ 仍是 0
+
+`候选=23，全部 incomplete/undetermined/null` —— 两个点位同相位翻转，缺少 `下压→到底` 的**顺序**证据。
+
+### 第三次：**顺序相位**（di01↑ → di02↑ → di01↓ → di02↓，周期 4s，1s 步进）→ 成功
+
+```
+顺序相位灌入：80 批 / 98 条事件
+候选=28  可信=16   key=296326a64b0c
+分布: {"incomplete/undetermined/null":12,"complete/ok/1":16}
+PG: derived complete/ok/1 x19   ← 可信周期候选真实落库
+```
+
+**结论**：可信周期候选 **PASS**；正确信号契约 = 快照生效之后 + 两个角色信号**顺序错开**（不是同相位交替、也不是历史窗口回填）。
+
+### 后续阻断（新发现的真实产品缺陷）
+
+`POST /api/v1/business/count-mappings`（发布计数映射）在 **Cookie 会话**下返回：
+
+```
+403 {"error":{"code":"forbidden","message":"缺少 Bearer Token"}}
+```
+
+于是周期确认被拒：`404 CYCLE_MAPPING_NOT_FOUND`（未批准映射不得生成正式产量），PG `claims=0`。
+这与本轮已修复的 `process-snapshot` 属同类接线缺陷（该路由仍只认 Bearer）。**下一步定点修复该路由的会话认证 + authAt 后，产量/OEE/Replay 才能继续。**
