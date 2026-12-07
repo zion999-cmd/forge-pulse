@@ -380,3 +380,37 @@ oee          =  15.4% / READY
 
 与 HTTP `GET /oee-evaluations?at=…`（最近一次正式评价）返回的数值一致；Chromium 页面核对与其余项目（回滚、历史页、
 PG 重启、Copilot 接线、交付材料）仍按清单待办。
+
+## 22. OEE 三端对照 + 独立手算（本轮，PASS）
+
+Chromium（`http://127.0.0.1:5279` → API 8104，主体 `acct:confirmer`，生产业务页选择 press01 → 「最近一次正式评价」）：
+
+```
+availability = 100.0% | READY
+performance  =  15.4% | READY
+quality      = 100.0% | READY
+oee          =  15.4% | READY
+```
+
+HTTP `GET /oee-evaluations?at=…` 与 PG `metric_evaluation` 三处数值、readiness 完全一致；截图 `docs/screenshots/pg-oee-panel.png`。
+
+### 独立手算（PG 中的已确认事实）
+
+| 输入 | 值 |
+| --- | --- |
+| 班次/评价窗口 | 91,034 ms |
+| 正式产量 `production.count.quantity` | 10 |
+| 标准节拍 `ideal.cycle.idealCycleMs` | 1,400 ms |
+| 质量 `quality.count` | good 10 / total 10 |
+| 运行状态 | RUNNING（覆盖窗口） |
+
+```
+A = 运行时间 / 计划生产时间 = 91,034 / 91,034 = 100.0%      ✔ 与评价一致
+P = (1,400 × 10) / 91,034 = 15.38% ≈ 15.4%                 ✔ 与评价一致
+Q = 10 / 10 = 100.0%                                        ✔ 与评价一致
+OEE = 1.000 × 0.1538 × 1.000 = 15.4%                        ✔ 与评价一致
+```
+
+**口径说明（不是公式错误）**：15.4% 的 Performance 来自"评价窗口 91 秒 vs 仅确认 10 个周期所需 14 秒"——
+窗口内大部分时间没有已确认产量。这是**演示数据的窗口口径**问题（窗口取自已确认产量区间，但该区间远长于 10 个周期的实际加工时间）。
+若要体现更高 Performance，需要让确认的周期数与窗口时长相称（例如按实际生产时段收窄窗口），这属于演示数据编排，不改 OEE 算法。
