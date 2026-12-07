@@ -147,3 +147,18 @@ PG 记录（`psql` 实测）：`business_principal=2`、`business_role_grant=20`
 在 PG 上没有数据与主体可依。补齐需要把现有演示种子/采集编排接到 PG（属于新的数据编排，本轮按要求不做）。
 
 截图：`docs/screenshots/pg-accept-equipment.png`、`docs/screenshots/pg-accept-config.png`。
+
+## 12. PG 剩余业务项补齐（本轮）
+
+环境重建：隔离库 `forgepulse_p012_accept`（新建），API `127.0.0.1:8098`（`DATABASE_URL` + `PLANT_CONFIG` + `FORGEPULSE_COOKIE_AUTH=1` + `FORGEPULSE_PROCESS_SHADOW=1` 白名单 press01–03）。
+主体：`acct:admin`（seed-admin）、`acct:viewer`(reader)、`acct:recorder`、`acct:confirmer`、`acct:approver2`（均经 `scripts/pg-accept-seed.ts`，密码**显式注入**，脚本现在校验库名必须是 `forgepulse_p012_accept*`）。
+
+| 项 | 结果 | 证据 |
+| --- | --- | --- |
+| 3 独立确认 | **PASS** | recorder 提交 `operating.state` → **201**；同主体自我确认 → **403**；confirmer 独立确认 → **200**。PG：`operating.state DRAFT r1 recorded_by=acct:recorder` + `CONFIRMED r2 confirmed_by=acct:confirmer`（真实修订链） |
+| 6 配置治理 | **部分 PASS** | admin 草稿 **201** → admin 自审批 **403** → approver2 独立审批 **200** → 生效 **200**，`/config/runtime` 等于该版本 ✔；PG：`active sub=acct:admin appr=acct:approver2`、`config_audit=6`。**回滚 409**（未通过，原因未定位完） |
+| 4 周期确认/正式产量 | **NOT VERIFIED** | 已启用影子派生并向 `/api/v1/ingest` 灌入 press01 信号（**200**），但在验收窗口内未产出可信周期候选，因此没有正式产量 |
+| 5 OEE / Replay | **NOT VERIFIED** | 依赖第 4 项（无产量 → 无正式评价） |
+| E 设备历史 | **NOT VERIFIED** | 同一批 ingest 后 `GET /api/v1/events?equipmentId=press01…` 返回 **200 但 0 行**，未取得"页面/接口确实返回 PG 采集记录"的证据 |
+
+结论：3 项 PASS、1 项部分 PASS（回滚 409 待查）、3 项 NOT VERIFIED。**不满足关闭条件。**

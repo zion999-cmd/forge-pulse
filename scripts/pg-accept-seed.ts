@@ -8,13 +8,23 @@ import { SessionService } from '../server/src/auth/session'
 
 async function main(): Promise<void> {
   const url = process.env.DATABASE_URL ?? ''
-  if (!url.startsWith('postgres')) {
-    console.error('拒绝执行：DATABASE_URL 必须是 PostgreSQL（本脚本只用于 PG 验收）')
+  const databaseName = (() => {
+    try { return new URL(url).pathname.replace(/^\//, '') } catch { return '' }
+  })()
+  // 隔离校验：必须是验收专用库名（不能仅凭"是 PostgreSQL"就执行）
+  if (!url.startsWith('postgres') || !/^forgepulse_p012_accept(_\d+)?$/.test(databaseName)) {
+    console.error(`拒绝执行：仅允许验收专用库 forgepulse_p012_accept*（当前 ${databaseName || '(空)'}）`)
+    process.exit(1)
+  }
+  // 凭据必须显式注入，不使用固定默认密码
+  const password = process.env.SEED_PASSWORD ?? ''
+  if (password.length < 12) {
+    console.error('拒绝执行：必须显式提供 SEED_PASSWORD（≥12 位）')
     process.exit(1)
   }
   const devices = (process.env.SEED_EQUIPMENT ?? 'press01,press02,press03,welder01').split(',').map((s) => s.trim()).filter(Boolean)
   const subject = process.env.SEED_SUBJECT ?? 'acct:viewer'
-  const password = process.env.SEED_PASSWORD ?? 'Viewer-P012-Str0ng'
+  const role = (process.env.SEED_ROLE ?? 'reader') as 'reader' | 'recorder' | 'confirmer' | 'approver'
   const db = await openDatabase(url, { migrate: false })
   try {
     const identity = new IdentityRepository()
@@ -23,9 +33,9 @@ async function main(): Promise<void> {
       await identity.createPrincipal(db, { subject, displayName: '只读验收账号', kind: 'USER', createdAt: at })
     }
     for (const deviceId of devices) {
-      const grantId = `accept-reader-${subject}-${deviceId}`
+      const grantId = `accept-${role}-${subject}-${deviceId}`
       if (await db.get('SELECT grant_id FROM business_role_grant WHERE grant_id = ?', [grantId])) continue
-      await identity.grantRole(db, { grantId, subject, role: 'reader', scopeKind: 'EQUIPMENT', scopeId: deviceId, grantedBy: 'accept:seed', grantedAt: at })
+      await identity.grantRole(db, { grantId, subject, role, scopeKind: 'EQUIPMENT', scopeId: deviceId, grantedBy: 'accept:seed', grantedAt: at })
     }
     const sessions = new SessionService({ identity })
     const set = await sessions.setPassword(db, { subject, password, at })
