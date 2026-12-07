@@ -50,7 +50,7 @@ export function AppShell() {
   return (
     <div className="flex min-h-screen flex-col">
       <header className="sticky top-0 z-30 border-b border-edge bg-base-950/85 backdrop-blur-xl">
-        <div className="mx-auto flex h-[58px] max-w-[1840px] items-center gap-5 px-5">
+        <div className="mx-auto flex max-w-[1840px] flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-2 lg:gap-x-5 lg:px-5">
           <div className="flex items-center gap-2.5">
             <div className="relative grid h-8 w-8 place-items-center rounded-[9px] bg-gradient-to-br from-blue-500 to-sky-400 shadow-[0_0_22px_-4px_rgba(59,130,246,0.7)]">
               <Icon name="bolt" size={16} className="text-white" strokeWidth={1.8} />
@@ -66,20 +66,20 @@ export function AppShell() {
           </div>
 
           {session.status === 'authenticated' && session.profile !== null ? (
-            <div className="ml-3 flex min-w-0 items-center gap-2" data-testid="session-identity">
-              <span className="truncate text-[12px] text-slate-200" title={session.profile.subject}>
+            <div className="ml-1 flex min-w-0 shrink items-center gap-2 lg:ml-3" data-testid="session-identity">
+              <span className="max-w-[110px] truncate whitespace-nowrap text-[12px] text-slate-200 lg:max-w-[180px]" title={session.profile.subject}>
                 {session.profile.displayName ?? session.profile.subject}
               </span>
               {roles.length > 0 ? <span className="text-[11px] text-muted">{roles.join('/')}</span> : null}
               {scopes.length > 0 ? (
-                <span className="truncate text-[11px] text-muted" title={scopes.join(', ')}>
+                <span className="hidden max-w-[150px] truncate whitespace-nowrap text-[11px] text-muted xl:inline" title={scopes.join(', ')}>
                   {scopes.join(', ')}
                 </span>
               ) : null}
               <button
                 type="button"
                 data-testid="session-logout"
-                className="rounded-md px-2 py-1 text-[11.5px] text-slate-300 hover:bg-white/[0.06]"
+                className="shrink-0 whitespace-nowrap rounded-md px-2 py-1 text-[11.5px] text-slate-300 hover:bg-white/[0.06]"
                 onClick={() => {
                   void session.logout().then(() => navigate('/login', { replace: true }))
                 }}
@@ -93,7 +93,7 @@ export function AppShell() {
             </div>
           ) : null}
 
-          <nav className="ml-2 flex min-w-0 items-center gap-0.5 overflow-x-auto">
+          <nav className="order-last flex w-full min-w-0 items-center gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             {WORKSPACES.map((item) => {
               const active = isActive(item)
               return (
@@ -115,7 +115,7 @@ export function AppShell() {
           </nav>
 
           <details className="relative ml-2 text-[12px]">
-            <summary className="cursor-pointer list-none rounded-lg px-2.5 py-[7px] text-[12px] text-slate-400 hover:bg-white/[0.04] hover:text-slate-200">
+            <summary className="cursor-pointer list-none whitespace-nowrap rounded-lg px-2.5 py-[7px] text-[12px] text-slate-400 hover:bg-white/[0.04] hover:text-slate-200">
               迁移与旧页面 ▾
             </summary>
             <div className="absolute left-0 z-20 mt-1 w-[268px] rounded-lg border border-edge bg-base-900 p-1.5 shadow-xl">

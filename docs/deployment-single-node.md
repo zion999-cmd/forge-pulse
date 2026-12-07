@@ -100,9 +100,14 @@ API + Web（如现场调试、演示机、无 Docker 环境），使用仓库根
 5. **停止**：SIGTERM → 等待 `FP_STOP_TIMEOUT_MS` → SIGKILL，并复查端口是否真正释放；数据卷/数据库不受影响。
 6. **端口被占用时给出占用者**：打印 `pid / 工作目录 / 命令行`，并提示三种处理方式（停掉它、换端口、`--takeover`）。
    `--takeover` **只**接管命令行匹配 `vite` 或 `server/src/api/index.ts` 的进程（即本项目旧实例），其它占用者一律拒绝。
-7. **构建产物与 API 地址一致性**：`preview` 服务的是构建产物，API 地址在构建期写死。`start.sh` 会把
+7. **数据源可见性**：`start.sh` 启动时打印数据源类型与目标（仅库名，不含凭据）；未设置 `DATABASE_URL` 时明确输出
+   `SQLite 本地开发数据源 → <文件>（非 PostgreSQL 正式验收库）` 并给出 ⚠ 提示；`status.sh` 以**运行中 API 的记录**为准
+   （启动时的 `DATABASE_URL` 可能已不在当前 shell 环境），避免把本地 SQLite 误当成正式库。设置 `DATABASE_URL` 时启动前会做
+   一次 5 秒超时的连接自检，连不上直接失败。
+8. **构建产物与 API 地址一致性**：`preview` 服务的是构建产物，API 地址在构建期写死。`start.sh` 会把
    `VITE_API_BASE` 记进 `dist/.fp-api-base`；下次启动若发现与当前 `FP_API_BASE` 不一致（或记录缺失），
-   自动重建前端。**这是真实踩坑**：旧的 `dist/` 里 baked 的是 `127.0.0.1:8090`，而 API 跑在 8104，
+   自动重建前端；并且**以产物实际内容为准**再校验一次（防止记录文件与产物不一致，例如另跑过一次不带
+   `VITE_API_BASE` 的 `npm run build`）。**这是真实踩坑**：旧的 `dist/` 里 baked 的是 `127.0.0.1:8090`，而 API 跑在 8104，
    页面会报"无法连接正式后端"。
 
 ## 3. 日常操作

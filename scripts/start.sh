@@ -82,7 +82,8 @@ for target in "${TARGETS[@]}"; do
   fi
 done
 
-log_line "数据库目标：$(mask_dsn)"
+log_line "数据源：$(db_summary)"
+db_warning || true
 check_db
 
 # ---------- 启动 API ----------
@@ -102,7 +103,9 @@ if [[ " ${TARGETS[*]} " == *" api "* ]]; then
       nohup "$ROOT/node_modules/.bin/tsx" server/src/api/index.ts >> "$LOG_DIR/api.log" 2>&1 &
     echo $! > "$PID_API"
     write_meta "$META_API" "$(cat "$PID_API")" "port=$FP_API_PORT
-host=$FP_API_HOST"
+host=$FP_API_HOST
+dbKind=$(db_kind)
+dbTarget=$(mask_dsn)"
     if ! wait_healthy "http://$FP_API_HOST:$FP_API_PORT/api/v1/health" "$FP_READY_TIMEOUT_MS" api; then
       echo "[start] API 未能就绪，日志尾部：" >&2
       tail_log "$LOG_DIR/api.log" 30
@@ -123,6 +126,12 @@ if [[ " ${TARGETS[*]} " == *" ui "* ]]; then
       [[ -f "$ROOT/dist/.fp-api-base" ]] && baked="$(cat "$ROOT/dist/.fp-api-base" 2>/dev/null || true)"
       if [[ -f "$ROOT/dist/index.html" && "$baked" != "$FP_API_BASE" ]]; then
         log_line "检测到构建产物的 API 地址（${baked:-未记录}）与当前（${FP_API_BASE}）不一致 → 需要重建前端"
+        DO_BUILD=1
+      fi
+      # 记录文件可能被手工改动（例如另一次不带 VITE_API_BASE 的 `npm run build` 覆盖了 dist）：
+      # 以**产物实际内容**为准再校验一次，避免页面请求到错误地址。
+      if [[ "$DO_BUILD" == 0 && -f "$ROOT/dist/index.html" ]] && ! grep -rqsF "$FP_API_BASE" "$ROOT/dist/assets"; then
+        log_line "构建产物内未找到当前 API 地址（${FP_API_BASE}）→ 需要重建前端"
         DO_BUILD=1
       fi
       if [[ "$DO_BUILD" == 1 || ! -f "$ROOT/dist/index.html" ]]; then

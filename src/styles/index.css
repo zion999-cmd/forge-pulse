@@ -92,6 +92,58 @@ body {
       linear-gradient(to bottom, rgba(120, 160, 220, 0.06) 1px, transparent 1px);
     background-size: 32px 32px;
   }
+  /* ---------------- 登录页（P012：此前 .login-page/.login-card/.login-error 无任何样式） ---------------- */
+  .login-page {
+    @apply flex min-h-full w-full items-center justify-center px-4 py-10;
+  }
+  .login-card {
+    @apply w-full max-w-[420px] rounded-2xl border border-edge bg-base-800/80 p-6 shadow-panel backdrop-blur-md sm:p-8;
+  }
+  .login-brand {
+    @apply mb-4 flex items-center gap-2.5;
+  }
+  .login-brand-mark {
+    @apply inline-flex h-9 w-9 items-center justify-center rounded-lg border border-accent/50 bg-accent/15
+      text-[12px] font-bold tracking-wider text-accent-soft shadow-glow;
+  }
+  .login-brand-text {
+    @apply flex flex-col leading-tight;
+  }
+  .login-brand-name {
+    @apply text-[11px] font-semibold tracking-[0.22em] text-slate-300;
+  }
+  .login-brand-sub {
+    @apply text-[10.5px] text-muted;
+  }
+  .login-card h1 {
+    @apply m-0 text-[17px] font-semibold tracking-wide text-slate-100;
+  }
+  .login-card .muted {
+    @apply mt-2 mb-5 block text-[11.5px] leading-5 text-muted;
+  }
+  .login-card label {
+    @apply mt-3 block text-[11px] font-medium uppercase tracking-[0.12em] text-muted;
+  }
+  .login-card input {
+    @apply mt-1.5 block h-10 w-full rounded-lg border border-edge bg-base-850 px-3 text-[13px] font-normal tracking-normal text-slate-100
+      normal-case outline-none transition placeholder:text-muted/70
+      focus:border-accent/70 focus:ring-1 focus:ring-accent/30;
+  }
+  .login-card button {
+    @apply mt-6 inline-flex h-10 w-full items-center justify-center gap-2 rounded-lg border border-accent/60 bg-accent/20
+      text-[13px] font-semibold text-accent-soft transition hover:border-accent hover:bg-accent/30
+      disabled:cursor-progress disabled:opacity-50;
+  }
+  .login-card ul {
+    @apply mt-3 list-disc space-y-1 pl-5 text-[11.5px] leading-5 text-muted;
+  }
+  .login-card .mono {
+    @apply rounded bg-base-850 px-1 py-0.5 text-[10.5px] text-slate-300;
+  }
+  .login-error {
+    @apply mt-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[11.5px] leading-5 text-rose-200;
+  }
+
 }
 
 .echarts-tip {

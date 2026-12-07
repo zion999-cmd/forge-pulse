@@ -4,6 +4,14 @@
 
 ## 1. 登录与身份
 
+登录页（深色工业风）：品牌标识 + 「平台登录」标题，账号/密码输入框带标签与焦点高亮，提交按钮为整体宽度主按钮。
+口令错误时表单内出现红色错误条并给出可行动文案（"账号或密码不正确，请重新输入。"），不区分"账号不存在/密码错误"以避免账号枚举。
+窄屏（≤390px）下卡片自适应且无横向滚动。截图：`docs/screenshots/login-desktop.png`、`login-error.png`、`login-mobile.png`。
+
+> **先确认在看哪套数据**：`npm run status` 会打印 API 实际使用的数据源。
+> 显示 `SQLite 本地开发数据源` 时，页面里的设备/事实/OEE 来自本地文件库（`.data/*.sqlite`），**不是** PostgreSQL 正式验收数据；
+> 显示 `PostgreSQL <host>:<port>/<db>` 才是正式库。启动日志同样会打印并给出 ⚠ 提示。
+
 - 入口：浏览器访问部署地址 → 登录页。
 - 账号体系为**正式 B3 身份**：主体 + 口令 → 服务端签发 Cookie 会话（HttpOnly；不写 localStorage）。
 - 角色：`reader`（只读）、`recorder`（录入事实）、`confirmer`（确认事实/确认产量）、`approver`（审批配置/策略）。

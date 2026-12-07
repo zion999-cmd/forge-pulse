@@ -40,7 +40,14 @@ export function LoginPage() {
   return (
     <div className="login-page" data-testid="login-page">
       <form className="login-card" onSubmit={onSubmit} aria-label="平台登录">
-        <h1>ForgePulse 平台登录</h1>
+        <div className="login-brand">
+          <span className="login-brand-mark" aria-hidden="true">FP</span>
+          <span className="login-brand-text">
+            <span className="login-brand-name">FORGEPULSE</span>
+            <span className="login-brand-sub">设备 OEE 采集与运营分析</span>
+          </span>
+        </div>
+        <h1>平台登录</h1>
         <p className="muted">使用平台账号进入七工作区。凭据仅提交到后端，不以任何形式保存在浏览器存储中。</p>
         <label>
           平台账号

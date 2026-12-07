@@ -78,7 +78,8 @@
     "verify:copilot.contract": "node scripts/verify-copilot-contract.mjs",
     "start": "./scripts/start.sh",
     "stop": "./scripts/stop.sh",
-    "status": "./scripts/status.sh"
+    "status": "./scripts/status.sh",
+    "verify:ui.login": "node scripts/verify-ui-login.mjs"
   },
   "dependencies": {
     "echarts": "^6.1.0",

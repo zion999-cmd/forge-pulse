@@ -37,6 +37,21 @@ describe() { # $1=name $2=pidfile $3=metafile $4=feature $5=url
 describe api "$PID_API" "$META_API" 'server/src/api/index.ts' "http://$FP_API_HOST:$FP_API_PORT/api/v1/health"
 describe ui  "$PID_UI"  "$META_UI"  'vite'                        "http://$FP_UI_HOST:$FP_UI_PORT/"
 
-echo "db      $(mask_dsn)"
+# 数据源以**运行中的 API 记录**为准（启动时的 DATABASE_URL 可能已不在当前 shell 环境里）
+_recorded_kind="$(meta_get "$META_API" dbKind)"
+_recorded_target="$(meta_get "$META_API" dbTarget)"
+if [[ -n "$_recorded_kind" ]]; then
+  if [[ "$_recorded_kind" == PostgreSQL ]]; then
+    echo "source  ${_recorded_target}（正式库：API 启动时由 DATABASE_URL 指定）"
+  else
+    echo "source  SQLite 本地开发数据源 → ${_recorded_target#SQLite }（非 PostgreSQL 正式验收库）"
+    echo "⚠ 运行中的 API 使用本地 SQLite：页面数据不代表 PostgreSQL 正式验收数据。"
+  fi
+elif [[ -n "$(pid_alive_ours "$PID_API" "$META_API" 'server/src/api/index.ts' || true)" ]]; then
+  echo "source  （运行中但启动记录缺失）$(db_summary)"
+else
+  echo "source  （API 未运行）$(db_summary)"
+  db_warning || true
+fi
 echo "logs    ${LOG_DIR}（api.log / ui.log / ui-build.log）"
 exit "$rc"

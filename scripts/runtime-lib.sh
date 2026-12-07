@@ -141,20 +141,44 @@ mask_dsn() { # 只显示库名，不泄露凭据
   local dsn="${DATABASE_URL:-}"
   if [[ -z "$dsn" ]]; then echo "SQLite ${P002_DB:-.data/p002.sqlite}"; return; fi
   node -e '
-    try { const u = new URL(process.argv[1]); console.log(`postgres ${u.hostname}:${u.port || 5432}/${u.pathname.replace(/^\//, "")}`) }
-    catch { console.log("postgres (unparsable DATABASE_URL)") }
+    try { const u = new URL(process.argv[1]); console.log(`PostgreSQL ${u.hostname}:${u.port || 5432}/${u.pathname.replace(/^\//, "")}`) }
+    catch { console.log("PostgreSQL (DATABASE_URL 无法解析)") }
   ' "$dsn"
+}
+
+# 数据源类型与性质（供启动/状态输出；避免把本地 SQLite 误当成 PostgreSQL 正式数据）
+db_kind() {
+  if [[ -n "${DATABASE_URL:-}" ]]; then echo "PostgreSQL"; else echo "SQLite"; fi
+}
+db_summary() {
+  if [[ -n "${DATABASE_URL:-}" ]]; then
+    echo "$(mask_dsn)（正式库：由 DATABASE_URL 指定）"
+  else
+    echo "SQLite 本地开发数据源 → $(mask_dsn | sed 's/^SQLite //')（非 PostgreSQL 正式验收库）"
+  fi
+}
+db_warning() {
+  [[ -n "${DATABASE_URL:-}" ]] && return 0
+  echo "⚠ 当前是本地开发数据源（SQLite）：页面里的设备/事实/OEE 来自本地文件库，不代表 PostgreSQL 正式验收数据。"
+  echo "  如需正式库：在 .env.local 设置 DATABASE_URL=postgres://<user>:<pass>@<host>:5433/<db> 后重启。"
 }
 
 check_db() {
   # 有 DATABASE_URL 时用项目自带的 pg 驱动做一次连接自检（5s 超时，失败即明确报错）
   if [[ -n "${DATABASE_URL:-}" ]]; then
-    node -e '
-      const { default: pg } = require("pg")
+    node --input-type=module -e '
+      const { default: pg } = await import("pg")
       const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, connectionTimeoutMillis: 5000, max: 1 })
-      pool.query("select 1").then(() => { console.log("db=ok"); return pool.end() })
-        .catch((e) => { console.error(`db=fail ${e.code || ""} ${e.message}`); process.exit(3) })
-    ' || { echo "[preflight] 无法连接 DATABASE_URL 指定的 PostgreSQL" >&2; return 1; }
+      try {
+        const r = await pool.query("select current_database() as db")
+        console.log(`db=ok name=${r.rows[0].db}`)
+      } catch (e) {
+        console.error(`db=fail code=${e.code || ""} ${e.message}`)
+        process.exit(3)
+      } finally {
+        await pool.end()
+      }
+    ' || { echo "[preflight] 无法连接 DATABASE_URL 指定的 PostgreSQL（检查地址/库名/口令与网络）" >&2; return 1; }
   fi
   return 0
 }
