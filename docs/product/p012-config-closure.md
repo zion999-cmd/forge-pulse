@@ -498,3 +498,50 @@ pg_restore -U postgres -d forgepulse_p012_chain_4_restore --no-owner /tmp/chain4
 
 - 恢复库仅做了数据层核对，未在恢复库上单独起第二套 API 做业务查询（下一轮可补）；
 - Replay 首次 404 再现了一次（用旧 evaluation_id），改用最近评价的 `oee` 指标 id 后 200 REPRODUCED —— 语义与 §21 一致。
+
+## 25. Gate B 补验：恢复库业务验证 + PG 重连缺陷修复（本轮）
+
+### 25.1 恢复库业务验证（PASS）
+
+第二套受控 API 实例连接到**恢复库**（`DATABASE_URL=…/forgepulse_p012_chain_4_restore`，端口 8105），
+并用 `pg_stat_activity` 证明连接目标（避免"其实还在查源库"）：
+
+```
+pg_stat_activity（datname like 'forgepulse_p012_%'）: forgepulse_p012_chain_4_restore
+login(restore API) -> 200
+GET /oee-evaluations?at=… -> 200  A=100.0%/READY  P=15.4%/READY  Q=100.0%/READY  OEE=15.4%/READY
+POST /oee-evaluations/<oee id>/replay -> 200 REPRODUCED
+恢复库：metric_evaluation=8 行、oee_digest=c1ce1695db71（与源库一致）
+```
+
+### 25.2 API 随 PG 重启退出的真实原因与修复
+
+日志证据：`error: terminating connection due to administrator command`，`code: '57P01'`，
+触发点 `throw er; // Unhandled 'error' event` —— pg 把空闲连接被服务端断开的事件发到 client/pool，
+而 `PostgresDatabase` 没有注册 `pool.on('error')`，于是成为未处理事件、进程退出。
+
+**修复（定点、不改数据库层架构）**：`server/src/db/postgresDatabase.ts` 在创建连接池时注册
+`pool.on('error')`，记录 `db.pool_error`（含 SQLSTATE）并让连接池自行回收/重连；不重试写操作、不猜测成功。
+
+复验（同一进程内重启 PG）：
+
+```
+before_restart_health=200
+docker restart postgres -> exit 0
+api_pid_alive=2（进程存活）   after_restart_health=200
+db.pool_error 日志 1 条
+重启后查询(同进程): 200  A=100.0%  P=15.4%  Q=100.0%  OEE=15.4%
+```
+
+### 25.3 审计计数变化的更正说明
+
+§24 中"重启前后 audit 28→29"**不是同一时刻的快照**：增加的 1 条是重启前那次 Replay 尝试写入的调用审计。
+对应记录（`config_audit`，按 at_ms 倒序）：
+
+```
+01:29:21 | business.metric.replay            | acct:confirmer
+01:28:23 | business.metric.replay_integrity_failed | acct:confirmer
+01:22:30 | config.rollback                   | acct:approver2
+```
+
+即：`28` 是更早快照的计数，`29` 已包含 01:29:21 那条 Replay 审计；两者不是"完全一致"，此前表述有误，已在此更正。

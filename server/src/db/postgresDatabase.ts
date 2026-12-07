@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import pg from 'pg'
+import { log } from '../observability/logger'
 import type { SqlDatabase, SqlResult } from './database'
 import { METRIC, inc } from '../observability/metrics'
 
@@ -183,6 +184,16 @@ export class PostgresDatabase extends PgExecutor {
       connectionTimeoutMillis: options.connectionTimeoutMs ?? 5_000,
       application_name: options.applicationName ?? 'forgepulse',
       ...(options.timezone ? { options: `-c timezone=${options.timezone}` } : {}),
+    })
+    // 空闲连接被服务端断开（例如 PostgreSQL 重启，SQLSTATE 57P01）时，pg 会向 client/pool 发 'error'；
+    // 没有监听器就会变成未处理事件并终止进程。这里显式记录并丢弃该连接，由池在下次取用时重连，
+    // 不改变任何业务语义（不重试写操作、不猜测成功）。
+    pool.on('error', (error: Error & { code?: string }) => {
+      log().warn('db.pool_error', '空闲数据库连接异常，已由连接池回收', {
+        component: 'db',
+        code: error.code ?? 'UNKNOWN',
+        message: error.message,
+      })
     })
     super(pool)
     this.pool = pool
