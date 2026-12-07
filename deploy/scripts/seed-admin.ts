@@ -10,14 +10,27 @@ import { openDatabase } from '../../server/src/db/database'
 import { IdentityRepository } from '../../server/src/business/identity'
 import { SessionService } from '../../server/src/auth/session'
 
-const url = process.env.DATABASE_URL ?? process.env.P002_DB
-if (!url || !url.startsWith('postgres')) {
-  console.error('拒绝执行：必须提供 PostgreSQL 连接串（DATABASE_URL）')
+// PostgreSQL（DATABASE_URL）或本地 SQLite（P002_DB）。SQLite 仅用于**本地开发数据源**：
+// 账号同样经 IdentityRepository/SessionService 创建，不绕过正式登录流程。
+const url = process.env.DATABASE_URL ?? process.env.P002_DB ?? ''
+const isPostgres = url.startsWith('postgres')
+const isSqlite = url.length > 0 && !isPostgres
+if (!isPostgres && !isSqlite) {
+  console.error('拒绝执行：需要 DATABASE_URL（PostgreSQL）或 P002_DB（本地 SQLite 文件路径）')
   process.exit(78)
 }
 const subject = process.env.SEED_ADMIN_SUBJECT ?? ''
 const password = process.env.SEED_ADMIN_PASSWORD ?? ''
 const equipmentIds = (process.env.SEED_ADMIN_EQUIPMENT ?? '').split(',').map((s) => s.trim()).filter(Boolean)
+// 角色显式指定：默认仍是完整管理集合；创建只读账号时传 SEED_ROLES=reader（最小权限）
+const roles = (process.env.SEED_ROLES ?? 'approver,confirmer,recorder,reader')
+  .split(',')
+  .map((entry) => entry.trim())
+  .filter(Boolean) as Array<'reader' | 'recorder' | 'confirmer' | 'approver'>
+if (roles.length === 0) {
+  console.error('拒绝执行：SEED_ROLES 不能为空')
+  process.exit(78)
+}
 if (subject.length === 0 || password.length < 12) {
   console.error('拒绝执行：SEED_ADMIN_SUBJECT 必填，SEED_ADMIN_PASSWORD 至少 12 位')
   process.exit(78)
@@ -34,7 +47,7 @@ if (!(await identity.findPrincipal(db, subject))) {
   await identity.createPrincipal(db, { subject, displayName: subject, kind: 'USER', createdAt: at })
 }
 for (const equipmentId of equipmentIds) {
-  for (const role of ['approver', 'confirmer', 'recorder', 'reader'] as const) {
+  for (const role of roles) {
     const existing = await identity.listGrants(db, subject, at)
     if (existing.some((g) => g.role === role && g.scope_id === equipmentId)) continue
     await identity.grantRole(db, {
@@ -48,5 +61,5 @@ if (!setResult.ok) {
   console.error(`设置密码失败：${String(setResult.code)}`)
   process.exit(1)
 }
-console.log(`[seed] 账号 ${subject} 已就绪；设备 ${equipmentIds.join(',')}（approver/confirmer/recorder/reader）`)
+console.log(`[seed] 账号 ${subject} 已就绪；数据源 ${isPostgres ? 'PostgreSQL' : 'SQLite(本地开发)'}；设备 ${equipmentIds.join(',')}；角色 ${roles.join('/')}`)
 await db.close()

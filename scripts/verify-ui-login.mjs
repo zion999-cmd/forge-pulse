@@ -15,15 +15,16 @@
  *  X1  无 CSS/静态资源加载失败   X2 无脚本控制台错误
  *
  * 用法：
- *   UI_BASE=http://127.0.0.1:5279 UI_SUBJECT=acct:confirmer UI_PASSWORD=... node scripts/verify-ui-login.mjs
+ *   UI_BASE=http://127.0.0.1:5279 UI_SUBJECT=acct:demo-viewer UI_PASSWORD=... node scripts/verify-ui-login.mjs
+ * 账号需与**当前运行的数据源**匹配：SQLite 本地库用 §8 初始化的账号，PostgreSQL 用库内已有主体。
  * 截图输出：docs/screenshots/{login-desktop,login-error,login-mobile,ui-check-*}.png
  */
 import { chromium } from 'playwright'
-import { existsSync, mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync } from 'node:fs'
 
 const UI = process.env.UI_BASE ?? 'http://127.0.0.1:5279'
-const SUBJECT = process.env.UI_SUBJECT ?? 'acct:confirmer'
-const PASSWORD = process.env.UI_PASSWORD ?? ''
+const SUBJECT = process.env.UI_SUBJECT ?? 'acct:demo-viewer'
+const PASSWORD = process.env.UI_PASSWORD ?? (existsSync('.run/local-viewer-password.txt') ? readFileSync('.run/local-viewer-password.txt', 'utf8').trim() : '')
 const SHOT_DIR = process.env.UI_SHOT_DIR ?? 'docs/screenshots'
 if (PASSWORD.length === 0) {
   console.error('需要 UI_PASSWORD（可用账号口令；脚本不会打印口令）')

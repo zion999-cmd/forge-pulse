@@ -74,11 +74,33 @@
 
 见 `docs/product/ai-copilot-local-poc.md`。要点：只读、经 Gateway 执行、执行时再授权、模型不可用时显式报错、不开放写操作。
 
-## 8. 常见错误与处理
+## 8. 本地账号初始化（SQLite 本地开发库）
+
+本地 SQLite 默认是**空库**：没有任何主体，因此任何账号登录都会返回 401。用正式认证服务初始化（幂等）：
+
+```bash
+# 只读演示账号（最小权限：仅 reader，且仅 press01）
+P002_DB=.data/p002.sqlite \
+SEED_ADMIN_SUBJECT=acct:demo-viewer \
+SEED_ADMIN_PASSWORD='<自己设定的强口令，≥12 位，勿提交>' \
+SEED_ADMIN_EQUIPMENT=press01 \
+SEED_ROLES=reader \
+npx tsx deploy/scripts/seed-admin.ts
+```
+
+- `SEED_ROLES` 缺省为 `approver,confirmer,recorder,reader`（管理账号）；创建只读账号请显式传 `reader`。
+- 口令由 IdentityRepository 加盐哈希存储，脚本不会输出或记录口令；**不要把口令写进代码或文档**。
+- 该命令同样支持 PostgreSQL：把 `P002_DB=...` 换成 `DATABASE_URL=postgres://...`。
+- 登录时主体名要写**完整**（`acct:demo-viewer`，不是 `demo-viewer`）。
+
+## 9. 常见错误与处理
 
 | 现象 | 原因 | 处理 |
 | --- | --- | --- |
-| 页面提示"无法连接正式后端" | API 未启动/端口不符 | 检查 API 健康检查 `/api/v1/health` 与 `VITE_API_BASE` |
+| 页面提示"无法连接正式后端…不可达" | API 未启动/端口不符 | `npm run status` 看 health；确认 `fp-runtime.json` 的 `apiBase` 与 API 端口一致 |
+| 页面提示"跨域被拦截（后端可达…）" | 页面 Origin 不在服务端白名单（常见：页面用 `localhost`，白名单只有 `127.0.0.1`） | 用与服务端 `FORGEPULSE_ALLOWED_ORIGINS` 一致的地址打开；`npm run start` 默认已同时放行两个环回别名 |
+| 登录后仍停在登录页 | 页面与 API 跨站点导致 `SameSite=Strict` 会话 Cookie 未被保存 | 前端会把环回别名对齐到页面 Host；如自定义了地址请保持同站 |
+| 登录返回 401 | 主体不存在或口令错误（本地 SQLite 默认无账号） | 见 §8 初始化账号；提示文案不会区分"账号不存在/口令错误"（防枚举） |
 | 401 会话失效 | Cookie 过期或服务重启 | 重新登录 |
 | 403 `CONFIG_SCOPE_INSUFFICIENT` | 无该设备配置写权限 | 换有权限的账号或让管理员授权 |
 | 403 `CYCLE_DUTY_SEPARATION` | 映射审批人不得同时确认产量 | 换另一 confirmer |

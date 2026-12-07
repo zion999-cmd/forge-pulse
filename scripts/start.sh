@@ -140,7 +140,9 @@ if [[ " ${TARGETS[*]} " == *" ui "* ]]; then
           || { echo "[start] 前端构建失败，见 $LOG_DIR/ui-build.log" >&2; tail_log "$LOG_DIR/ui-build.log" 20; exit 6; }
         printf '%s' "$FP_API_BASE" > "$ROOT/dist/.fp-api-base"
       fi
-      log_line "启动 UI（preview，$FP_UI_HOST:${FP_UI_PORT}）…"
+      # 运行时 API 地址：让 UI 始终请求**实际启动的 API**（即使 dist 是旧构建或改过端口）
+      printf '{"apiBase":"%s","generatedAt":%s}\n' "$FP_API_BASE" "$(now_ms)" > "$ROOT/dist/fp-runtime.json"
+      log_line "启动 UI（preview，$FP_UI_HOST:${FP_UI_PORT}，运行时 API 地址=${FP_API_BASE}）…"
       {
         echo "=== $(date '+%F %T') start ui (preview) ==="
         echo "apiBase=$FP_API_BASE  dist=dist/"

@@ -65,6 +65,27 @@ export function classifyFailure(status: number): ApiFailureKind {
   return status === 0 ? 'network' : 'client'
 }
 
+function originOfPage(): string {
+  try {
+    return typeof location === 'undefined' ? '(unknown)' : location.origin
+  } catch {
+    return '(unknown)'
+  }
+}
+
+/**
+ * 后端是否可达：用 `no-cors` 探针请求健康检查。
+ * 说明：`no-cors` 拿不到响应内容，但**能**区分"TCP/HTTP 可达（即使被 CORS 拦截）"与"根本连不上"。
+ */
+async function probeReachable(base: string): Promise<boolean> {
+  try {
+    await fetch(`${base}/api/v1/health`, { mode: 'no-cors', cache: 'no-store' })
+    return true
+  } catch {
+    return false
+  }
+}
+
 export async function apiRequest<T>(path: string, options: RequestOptions = {}): Promise<ApiResponse<T>> {
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? 8_000)
@@ -109,11 +130,28 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
       },
     }
   } catch (err) {
+    // 区分"后端不可达"与"被浏览器 CORS 拦截"：两者都表现为 TypeError: Failed to fetch，
+    // 但处置完全不同（前者去启动后端，后者是页面 Origin 不在服务端白名单）。
+    const reachable = await probeReachable(getApiBase())
+    const detail = err instanceof Error ? err.message : String(err)
+    if (reachable) {
+      return {
+        ok: false,
+        status: 0,
+        data: null,
+        error: {
+          message:
+            `跨域被拦截（后端可达，但页面来源 ${originOfPage()} 不在服务端白名单）。` +
+            `请用 http://127.0.0.1 或 http://localhost 中与服务端 FORGEPULSE_ALLOWED_ORIGINS 一致的那个地址打开页面（${detail}）。`,
+          kind: 'network',
+        },
+      }
+    }
     return {
       ok: false,
       status: 0,
       data: null,
-      error: { message: `无法连接正式后端：${err instanceof Error ? err.message : String(err)}`, kind: 'network' },
+      error: { message: `无法连接正式后端：${detail}（后端 ${getApiBase()} 不可达，请确认已启动）`, kind: 'network' },
     }
   } finally {
     clearTimeout(timeout)

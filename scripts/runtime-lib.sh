@@ -42,7 +42,16 @@ config() {
   FP_COOKIE_AUTH="${FP_COOKIE_AUTH:-1}"
   FP_COOKIE_SECURE="${FP_COOKIE_SECURE:-0}"                  # 本机 http；生产必须 1（见 deploy/）
   export FP_API_BASE="${FP_API_BASE:-http://$FP_API_HOST:$FP_API_PORT}"
-  export FP_ALLOWED_ORIGIN="${FP_ALLOWED_ORIGIN:-http://$FP_UI_HOST:$FP_UI_PORT}"
+  # 允许来源：**显式白名单**（不使用通配）。本机 UI 同时可通过 127.0.0.1 与 localhost 访问，
+  # 两者是不同的 Origin；只放行其中一个会让另一个在浏览器里表现为 "Failed to fetch"（CORS 拦截）。
+  if [[ -z "${FP_ALLOWED_ORIGIN:-}" ]]; then
+    if [[ "$FP_UI_HOST" == "127.0.0.1" || "$FP_UI_HOST" == "localhost" ]]; then
+      FP_ALLOWED_ORIGIN="http://127.0.0.1:$FP_UI_PORT,http://localhost:$FP_UI_PORT"
+    else
+      FP_ALLOWED_ORIGIN="http://$FP_UI_HOST:$FP_UI_PORT"
+    fi
+  fi
+  export FP_ALLOWED_ORIGIN
 }
 
 ensure_dirs() { mkdir -p "$RUN_DIR" "$LOG_DIR"; }

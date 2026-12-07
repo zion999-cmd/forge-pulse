@@ -104,7 +104,15 @@ API + Web（如现场调试、演示机、无 Docker 环境），使用仓库根
    `SQLite 本地开发数据源 → <文件>（非 PostgreSQL 正式验收库）` 并给出 ⚠ 提示；`status.sh` 以**运行中 API 的记录**为准
    （启动时的 `DATABASE_URL` 可能已不在当前 shell 环境），避免把本地 SQLite 误当成正式库。设置 `DATABASE_URL` 时启动前会做
    一次 5 秒超时的连接自检，连不上直接失败。
-8. **构建产物与 API 地址一致性**：`preview` 服务的是构建产物，API 地址在构建期写死。`start.sh` 会把
+8. **运行时 API 地址（`dist/fp-runtime.json`）**：`start.sh` 每次启动 UI 前写入
+   `{"apiBase":"http://<api-host>:<port>"}`，页面在挂载前读取它并覆盖构建期常量。因此即使 `dist` 是旧构建
+   （例如曾被另一个端口构建过）或临时改了 `FP_API_PORT`，UI 也始终请求**实际启动的 API**；读取不到时回退到
+   构建期 `VITE_API_BASE`。
+9. **环回别名同站**：页面用 `localhost:5279` 而 API 用 `127.0.0.1:8104` 时两者是跨站点，`SameSite=Strict`
+   会话 Cookie 不会被浏览器保存/回传（表现为"登录 200 但仍在登录页"）。前端会把 API 的环回 Host 对齐成页面
+   Host，服务端白名单默认同时放行 `127.0.0.1` 与 `localhost`（仍为显式白名单，不是通配）。Cookie 的
+   `Secure/HttpOnly/SameSite` 与 CSRF 校验均未放宽。
+10. **构建产物与 API 地址一致性**：`preview` 服务的是构建产物，API 地址在构建期写死。`start.sh` 会把
    `VITE_API_BASE` 记进 `dist/.fp-api-base`；下次启动若发现与当前 `FP_API_BASE` 不一致（或记录缺失），
    自动重建前端；并且**以产物实际内容为准**再校验一次（防止记录文件与产物不一致，例如另跑过一次不带
    `VITE_API_BASE` 的 `npm run build`）。**这是真实踩坑**：旧的 `dist/` 里 baked 的是 `127.0.0.1:8090`，而 API 跑在 8104，

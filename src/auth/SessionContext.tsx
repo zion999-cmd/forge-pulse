@@ -124,7 +124,8 @@ export function SessionProvider({ children }: { children: ReactNode }) {
       return { ok: true }
     }
     if (res.error?.kind === 'network') {
-      return { ok: false, message: `无法连接平台服务（${res.error.message}）。请确认后端已启动且前端 API 地址正确。` }
+      // apiClient 已区分"后端不可达"与"跨域被拦截"，这里不再追加泛化建议
+      return { ok: false, message: res.error.message }
     }
     // 登录失败按状态码给出可行动文案（不回显服务端内部细节，也不区分"账号不存在/密码错误"以防枚举）
     const code = (res.error as { businessCode?: string } | null)?.businessCode ?? ''
