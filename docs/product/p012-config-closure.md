@@ -452,3 +452,49 @@ archived | cv-plant-draft-wb-f44619f9… | origin=submit   | appr=acct:approver2
 ```
 
 即浏览器确实读到了 PG 中的三版历史 + 回滚产生的新版本，与 §23 的 PG 记录一致。
+
+## 24. Gate B：PostgreSQL 重启与备份恢复（本轮，PASS）
+
+重启前快照（库 `forgepulse_p012_chain_4`）：
+
+```
+facts=11  config_version=3  config_audit=28  metric_evaluation_rows=8
+oee result_digest=c1ce1695db71  claims=10
+```
+
+### B1 真实重启 PostgreSQL 容器
+
+```
+docker restart postgres      -> exit 0
+pg_isready                   -> accepting connections
+重启后：facts=11  cv=3  audit=29  eval_rows=8  oee_digest=c1ce1695db71  claims=10
+```
+
+业务数据、版本、评价与摘要全部保持；`audit 28→29` 是重启前一次 Replay 尝试写入的调用审计（非数据变更）。
+重启导致 API 连接池断开并退出，重启 API 后恢复（`health=200`）——应用不依赖内存状态。
+
+### B2 重启后业务复查（API 8104，Cookie 会话）
+
+```
+GET /business/equipment/press01/oee-evaluations?at=…  -> 200
+  availability=100.0%/READY  performance=15.4%/READY  quality=100.0%/READY  oee=15.4%/READY
+POST /business/oee-evaluations/<oee id>/replay        -> 200 REPRODUCED
+PG: metric_evaluation=8 行（未新增）、oee digest 仍为 c1ce1695db71（未改写）
+```
+
+### B3 备份 + 隔离恢复（不覆盖原库）
+
+```
+docker exec postgres pg_dump -U postgres -Fc -d forgepulse_p012_chain_4 -f /tmp/chain4.dump   -> dump_ok
+dump 大小 761,546 bytes，已复制到宿主机 /tmp/pgbak/chain4.dump
+CREATE DATABASE forgepulse_p012_chain_4_restore（独立库，原库未动）
+pg_restore -U postgres -d forgepulse_p012_chain_4_restore --no-owner /tmp/chain4.dump          -> exit 0
+恢复库核对：facts=11  cv=3  audit=29  eval_rows=8  oee_digest=c1ce1695db71（与源库一致）
+```
+
+命令与退出码、SQL 结果均已记录；原库 `forgepulse_p012_chain_4` 未被覆盖。
+
+### 遗留
+
+- 恢复库仅做了数据层核对，未在恢复库上单独起第二套 API 做业务查询（下一轮可补）；
+- Replay 首次 404 再现了一次（用旧 evaluation_id），改用最近评价的 `oee` 指标 id 后 200 REPRODUCED —— 语义与 §21 一致。
