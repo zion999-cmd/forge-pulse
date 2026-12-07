@@ -18,7 +18,7 @@ export function MigrationPage() {
         }
       >
         <div className="text-[11.5px] text-muted">
-          迁移原则：不推倒重来。旧页面在迁移期**继续可用**，新工作区按其信息架构逐步接管；旧页面不再新增功能，只修缺陷。
+          迁移原则：不推倒重来。旧页面在迁移期继续可用，新工作区按其信息架构逐步接管；旧页面不再新增功能，只修缺陷。
         </div>
         <table className="mt-2 w-full text-[12px]">
           <thead>

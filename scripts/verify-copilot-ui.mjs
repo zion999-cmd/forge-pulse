@@ -138,8 +138,8 @@ try {
   await page.goto(`${UI}/#/login`, { waitUntil: 'domcontentloaded' })
   await page.waitForTimeout(1500)
   const inputs = page.locator('input')
-  await inputs.nth(0).fill('acct:confirmer')
-  await inputs.nth(1).fill('Confirmer-P012-Strong')
+  await inputs.nth(0).fill(SUBJECT)
+  await inputs.nth(1).fill(PASSWORD)
   await page.click('button[type=submit]')
   await page.waitForTimeout(2500)
 

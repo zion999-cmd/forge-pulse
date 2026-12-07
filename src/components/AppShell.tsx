@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react'
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import { useAppStore, useDemo, useLiveState, useProviderKind, useSnapshot } from '../app/store'
 import { Icon } from './Icon'
@@ -47,6 +48,34 @@ export function AppShell() {
 
   const isActive = (workspace: { key: string; match: string }) => isWorkspaceActive(workspace, location.pathname)
 
+  // 「迁移与旧页面」下拉：支持点击外部与 Escape 关闭（原生 <details> 只响应再次点击 summary）
+  const legacyMenuRef = useRef<HTMLDetailsElement | null>(null)
+  useEffect(() => {
+    const close = () => legacyMenuRef.current?.removeAttribute('open')
+    const onPointerDown = (event: MouseEvent | TouchEvent) => {
+      const menu = legacyMenuRef.current
+      if (menu === null || !menu.hasAttribute('open')) return
+      if (event.target instanceof Node && menu.contains(event.target)) return
+      close()
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') close()
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('touchstart', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('touchstart', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [])
+
+  // 路由变化时收起菜单，避免遮挡新页面内容
+  useEffect(() => {
+    legacyMenuRef.current?.removeAttribute('open')
+  }, [location.pathname])
+
   return (
     <div className="flex min-h-screen flex-col">
       <header className="sticky top-0 z-30 border-b border-edge bg-base-950/85 backdrop-blur-xl">
@@ -93,7 +122,7 @@ export function AppShell() {
             </div>
           ) : null}
 
-          <nav className="order-last flex w-full min-w-0 items-center gap-0.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+          <nav className="order-last flex w-full min-w-0 flex-wrap items-center gap-0.5 sm:flex-nowrap sm:overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             {WORKSPACES.map((item) => {
               const active = isActive(item)
               return (
@@ -114,7 +143,7 @@ export function AppShell() {
             })}
           </nav>
 
-          <details className="relative ml-2 text-[12px]">
+          <details ref={legacyMenuRef} className="relative z-40 ml-2 text-[12px]">
             <summary className="cursor-pointer list-none whitespace-nowrap rounded-lg px-2.5 py-[7px] text-[12px] text-slate-400 hover:bg-white/[0.04] hover:text-slate-200">
               迁移与旧页面 ▾
             </summary>

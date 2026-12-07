@@ -74,7 +74,7 @@ export function DiagnosticsPage() {
     }
     if (!demo) return
     demo.renamePoint(runtime.config.id, editingId, next)
-    notify(`点位名称已更新为「${next}」（仅演示配置）`)
+    notify(`点位名称已更新为「${next}」（仅前端临时生效）`)
     setEditingId(null)
   }
 
@@ -86,7 +86,7 @@ export function DiagnosticsPage() {
     }
     if (!demo) return
     demo.addPoint(runtime.config.id, { channel, name: newName })
-    notify(`已新增「仅前端演示」点位 ${channel}：不写入设备配置、不产生配置草稿、刷新即失效；正式点位变更请走配置草稿流程`, 'warn')
+    notify(`已新增临时点位 ${channel}：不写入设备配置、不产生配置草稿、刷新即失效；正式点位变更请走配置草稿流程`, 'warn')
     setNewChannel('')
     setNewName('')
   }
@@ -113,10 +113,10 @@ export function DiagnosticsPage() {
         title="采集诊断与点位配置"
         description={
         canDemo
-          ? '查看 Modbus TCP 通道、轮询参数、点位映射与信号变化，并在演示配置中新增 / 重命名采集点。'
+          ? '查看 Modbus TCP 通道、轮询参数、点位映射与信号变化；本页的点位新增/重命名仅在前端内存生效，不写库。'
           : '查看 Modbus TCP 通道、轮询参数、点位映射与信号变化；点位修改请在配置工作台完成（Live 模式不提供演示操作）。'
       }
-        badge={<Badge tone="warn" dot>演示配置</Badge>}
+        badge={<Badge tone="warn">前端临时调整（不写库）</Badge>}
         right={
           <div className="flex items-center gap-2">
             <Badge tone={online === snapshot.equipment.length ? 'ok' : 'warn'} dot>
@@ -128,7 +128,7 @@ export function DiagnosticsPage() {
       />
 
       <DemoHint>
-        <b>本页的点位新增 / 重命名 / 恢复默认 = 仅前端演示（内存态）</b>：不写入数据库、不修改设备采集配置、不产生配置草稿、
+        <b>本页的点位新增 / 重命名 / 恢复默认 = 仅前端临时生效（内存态）</b>：不写入数据库、不修改设备采集配置、不产生配置草稿、
         刷新页面即恢复；<b>不构成正式配置变更</b>。正式的结构化点位编辑将在配置工作台（草稿 → 校验 → 审批 → 发布）中提供，
         当前请勿把这里的操作当作已下发到现场。
       </DemoHint>
@@ -268,7 +268,7 @@ export function DiagnosticsPage() {
                     className="btn h-[26px] text-[11px]"
                     onClick={() => {
                       demo?.restorePoints(runtime.config.id)
-                      notify('已恢复「仅前端演示」点位列（未写入设备配置）', 'warn')
+                      notify('已恢复临时点位列（未写入设备配置）', 'warn')
                     }}
                   >
                     <Icon name="refresh" size={11} />

@@ -5,7 +5,8 @@
  * 不新造采集逻辑（数据全部来自 Provider / 正式 API）。
  */
 import { Link, useParams } from 'react-router-dom'
-import { useSnapshot } from '../../app/store'
+import { useLiveState, useSnapshot } from '../../app/store'
+import { useAuthz } from '../../auth/useAuthz'
 import { Badge, Empty, Panel } from '../../components/ui'
 import { formatTime } from '../../services/format'
 import { PressDetailPage } from '../PressDetail'
@@ -13,6 +14,9 @@ import { WelderDetailPage } from '../WelderDetail'
 
 export function EquipmentPage() {
   const snapshot = useSnapshot()
+  const live = useLiveState()
+  const loading = snapshot.equipment.length === 0 && live !== null && live.status === 'connecting' && live.lastSuccessAt === null
+  const offline = snapshot.equipment.length === 0 && live !== null && (live.status === 'offline' || (live.status === 'degraded' && live.lastSuccessAt === null))
   return (
     <div className="grid gap-3">
       <Panel title="设备与采集">
@@ -20,7 +24,15 @@ export function EquipmentPage() {
           统一设备模型：设备类型（压力机 / 对焊机 / 未归类）只是模型的实例；端点、点位、实时信号与采集诊断在设备视图中查看。
         </div>
         {snapshot.equipment.length === 0 ? (
-          <Empty>尚未加载设备（后端离线时页面不显示 Mock 数据）</Empty>
+          loading ? (
+            <Empty data-testid="equipment-loading">正在加载设备清单…（首次加载完成后自动显示；不是后端离线）</Empty>
+          ) : offline ? (
+            <Empty data-testid="equipment-offline">
+              无法从正式后端读取设备清单{live?.lastError ? `：${live.lastError}` : ''}。离线时不显示 Mock 数据。
+            </Empty>
+          ) : (
+            <Empty data-testid="equipment-empty">后端已连接，但当前没有配置任何设备。</Empty>
+          )
         ) : (
           <ul className="mt-2 divide-y divide-edge/60 text-[12px]">
             {snapshot.equipment.map((runtime) => (
@@ -57,15 +69,30 @@ export function EquipmentPage() {
 export function EquipmentDetailRoute() {
   const { id } = useParams<{ id: string }>()
   const snapshot = useSnapshot()
+  // hooks 必须先于任何条件返回执行（react-hooks 规则）
+  const live = useLiveState()
+  const authz = useAuthz()
   if (id === 'diagnostics') return <DiagnosticsRoute />
   const runtime = snapshot.equipment.find((entry) => entry.config.id === id)
   if (!runtime) {
+    const loading = live !== null && live.status === 'connecting' && live.lastSuccessAt === null
     return (
       <Panel title="设备视图">
-        <Empty>未找到设备 {id}（设备清单来自正式 API；离线时不显示 Mock 数据）</Empty>
+        {loading ? (
+          <Empty>正在加载设备清单…（首次加载完成后自动显示；不是"设备不存在"）</Empty>
+        ) : (
+          <Empty>
+            未找到设备 {id}（设备清单来自正式 API；离线时不显示 Mock 数据）
+            <div className="mt-2 text-[11px] text-muted">
+              若确定该设备存在，请检查：① 后端是否在线；② 你是否拥有该设备的作用域（无权限时本页不会展示业务数据）。
+            </div>
+          </Empty>
+        )}
       </Panel>
     )
   }
+  // 采集元数据（旧 `/api/v1/equipment*`，按现有契约不做作用域过滤）与业务数据可读性是两个概念，这里如实标注
+  const businessReadable = authz.ready && authz.can('fact.read', runtime.config.id)
   // 统一设备视图头部：所有类型共享（设备身份/通信/质量/采集点位 + 跨工作区入口）
   const unified = (
     <Panel
@@ -79,6 +106,12 @@ export function EquipmentDetailRoute() {
         <div>采集点位：{runtime.points.length} 个</div>
         <div>规则版本：{runtime.rule?.version ?? '未配置'}</div>
       </div>
+      {businessReadable ? null : (
+        <div className="mt-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-200" data-testid="equipment-scope-note">
+          本页的采集元数据（通信状态 / 数据质量 / 点位数 / 规则版本）来自正式采集 API；
+          <b className="font-medium">业务数据（事实 / 周期 / OEE）对当前账号不可读</b>——你的角色在该设备上没有被授权。
+        </div>
+      )}
       <div className="mt-2 flex flex-wrap gap-3 text-[10.5px]">
         <Link className="text-accent-soft hover:underline" to="/production">进入生产业务</Link>
         <Link className="text-accent-soft hover:underline" to="/analysis">进入工艺与分析</Link>

@@ -2,6 +2,8 @@ import { Link, useParams } from 'react-router-dom'
 import { useSnapshot } from '../../app/store'
 import { FactPanel } from '../../components/business/BusinessPanels'
 import { useNow } from '../../hooks/useNow'
+import { DataSourceChips } from '../../components/ui/DataSourceChips'
+import { useConfigRuntime } from '../../app/configRuntime'
 import { Badge, DemoHint, Dot, Empty, PageHeader, Panel, type Tone } from '../../components/ui'
 import { Chart } from '../../charts/Chart'
 import { cycleDurationOption } from '../../charts/options'
@@ -30,9 +32,9 @@ const phaseTone: Record<string, Tone> = {
 export function PressDetailPage() {
   const { id } = useParams<{ id: string }>()
   const snapshot = useSnapshot()
-  const selectedId = snapshot.equipment.find((entry) => entry.config.kind === 'press')?.config.id
   const now = useNow(250)
 
+  const configRuntime = useConfigRuntime()
   const runtime = snapshot.equipment.find((e) => e.config.id === id && e.config.kind === 'press')
   if (!runtime) {
     return (
@@ -47,6 +49,8 @@ export function PressDetailPage() {
   }
 
   const { config, rule, state, stats } = runtime
+  // 设备 ID 一致性：只用**当前路由解析出的设备**，不回落其它设备（避免 press02 详情展示 press01 的事实）
+  const selectedId = config.id
   const pressRule = rule.type === 'press' ? rule : null
   const tone = phaseToneOf(runtime)
   const presses = snapshot.equipment.filter((e) => e.config.kind === 'press')
@@ -87,13 +91,13 @@ export function PressDetailPage() {
                 </Link>
               ))}
             </div>
-            <Badge tone="warn">演示数据</Badge>
+            <DataSourceChips dataSource={configRuntime.dataSource} compact />
           </div>
         }
       />
 
       <DemoHint>
-        以下动作时长、事件与通信参数均为<strong className="font-medium text-amber-200">模拟数据</strong>。动作识别采用配置驱动规则（{rule.version}）。DI 有效电平、触发边沿以及“到底/回位”的具体判定条件仍需现场核实，
+        本页动作时长、事件与通信参数来自<b className="font-medium text-slate-200">正式 API</b>（采集输入为软件模拟从站，未经现场验证）。动作识别采用配置驱动规则（{rule.version}）。DI 有效电平、触发边沿以及“到底/回位”的具体判定条件仍需现场核实，
         因此界面中展示的阶段均来自这两个信号的可观测组合，未虚构加压、保压、抬升等未实际采集的阶段。
       </DemoHint>
 
@@ -212,7 +216,7 @@ export function PressDetailPage() {
           <Panel title="阶段分解" subtitle="最近 8 个周期的可观测分段（不含未采集阶段）">
             <PhaseBreakdown cycles={runtime.cycles} limit={8} />
           </Panel>
-          <Panel title="当前阶段规则" subtitle={`${rule.version} · ${rule.verified ? '已现场核实' : '未核实（演示配置）'}`}>
+          <Panel title="当前阶段规则" subtitle={`${rule.version} · ${rule.verified ? '已现场核实' : '未核实'}`}>
             <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[10.5px]">
               {describeRule(rule).map((item) => (
                 <div key={item.key} className="flex items-center justify-between gap-2 border-b border-edge/40 pb-1">
@@ -239,7 +243,7 @@ export function PressDetailPage() {
         <span>规则版本 {rule.version} · 通信规划 Modbus TCP</span>
       </div>
       <div className="mt-4">
-        <FactPanel equipmentId={selectedId ?? 'press01'} />
+        <FactPanel equipmentId={selectedId} />
       </div>
     </div>
   )

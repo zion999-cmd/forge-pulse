@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useSnapshot } from '../../app/store'
-import { CycleConfirmationPanel, OeePanel, ProductionPrepPanel, SourceBadges } from '../../components/business/BusinessPanels'
+import { OeePanel, SourceBadges } from '../../components/business/BusinessPanels'
+import { DataSourceChips } from '../../components/ui/DataSourceChips'
+import { Link } from 'react-router-dom'
 import { getConfigRuntime } from '../../services/liveApi'
 import { useNow } from '../../hooks/useNow'
 import { DeviceCard } from '../../components/DeviceCard'
@@ -56,6 +58,16 @@ export function OverviewPage() {
   }, [equipment])
 
   const eventsOption = useMemo(() => eventsTrendOption(equipment), [equipment])
+  // 5 分钟分桶窗口内是否真的有点：为空时显示明确空态，而不是画一张空白图
+  const trendPoints = useMemo(
+    () =>
+      equipment.reduce(
+        (total, runtime) =>
+          total + runtime.trend.reduce((sum, point) => sum + (point.ts >= windowStart ? point.events : 0), 0),
+        0,
+      ),
+    [equipment, windowStart],
+  )
   const activityOption = useMemo(() => activityRatioOption(equipment), [equipment])
 
   return (
@@ -63,7 +75,7 @@ export function OverviewPage() {
       <PageHeader
         title="设备总览"
         description="四台设备（压力机 01–03、对焊机 01）的采集在线状态、当前可识别动作、事件与周期统计。所有数值均由统一事件日志派生。"
-        badge={<Badge tone="warn" dot>演示数据</Badge>}
+        badge={<DataSourceChips dataSource={runtime?.dataSource ?? null} compact />}
         right={
           <div className="flex items-center gap-2 text-[11px] text-muted">
             <Icon name="clock" size={12} className="opacity-60" />
@@ -146,7 +158,11 @@ export function OverviewPage() {
           subtitle="按 5 分钟分桶统计各设备原始信号变化事件数（同一事件日志派生）"
           right={<Badge tone="muted">5 min / 桶</Badge>}
         >
-          <Chart option={eventsOption} height={252} />
+          {trendPoints === 0 ? (
+            <Empty data-testid="events-trend-empty">最近 5 分钟窗口内没有采集事件（各设备事件数为 0）：图表不绘制推测曲线。</Empty>
+          ) : (
+            <Chart option={eventsOption} height={252} />
+          )}
         </Panel>
 
         <Panel
@@ -254,9 +270,15 @@ export function OverviewPage() {
         <SourceBadges runtime={runtime} providerKind={snapshot.mode === 'live' ? 'live' : 'mock'} />
       </div>
       <div className="mt-4">
-        <OeePanel equipmentIds={equipmentIds.length > 0 ? equipmentIds : ['press01']} />
-        <ProductionPrepPanel equipmentId={equipmentIds[0] ?? 'press01'} />
-        <CycleConfirmationPanel equipmentId={equipmentIds[0] ?? 'press01'} />
+        <OeePanel equipmentIds={equipmentIds} />
+        {/* 总览只做运行监控与业务摘要；生产写操作（事实录入 / 周期确认 / 正式产量）统一在「生产业务」工作区 */}
+        <div className="mt-3 rounded-xl border border-edge bg-base-800/50 px-4 py-3 text-[12px] text-muted" data-testid="overview-production-link">
+          生产数据录入与周期确认已统一收口到「生产业务」工作区：
+          <Link className="ml-1 text-accent-soft hover:underline" to="/production">前往生产业务 →</Link>
+          <div className="mt-1 text-[11px] text-muted/80">
+            总览仅展示运行状态、事件/周期统计与最近一次正式 OEE 评价；此处不提供任何写操作入口。
+          </div>
+        </div>
       </div>
     </div>
   )

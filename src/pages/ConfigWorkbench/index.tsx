@@ -13,6 +13,7 @@
 import { StructuredConfigEditor, configDiff, type PlantConfigShape } from '../../components/config/StructuredConfigEditor'
 import { useEffect, useMemo, useState } from 'react'
 import { Badge, Empty, Kpi, PageHeader, Panel } from '../../components/ui'
+import { DataSourceChips } from '../../components/ui/DataSourceChips'
 import { Icon } from '../../components/Icon'
 import {
   activateVersion,
@@ -61,9 +62,13 @@ export function ConfigWorkbenchPage() {
     return active?.configVersionId ?? null
   }, [versions])
 
+  /** 版本/运行态查询结果（用于把 403 与"确实为空"区分开，避免把无权限显示成空配置） */
+  const [loadState, setLoadState] = useState<'idle' | 'loading' | 'ok' | 'forbidden' | 'error'>('idle')
+
   const refresh = async () => {
     // 会话由统一 API Client 携带（Cookie）；未登录时仍可读取空的版本列表，具体写操作由服务端拒绝
     setBusy(true)
+    setLoadState('loading')
     try {
       const listed = await listVersions(token)
       setVersions(listed.versions)
@@ -79,7 +84,19 @@ export function ConfigWorkbenchPage() {
       }
       const described = await describeRuntime(token)
       setRuntime(described.runtime ?? null)
-      setMessage(listed.status === 200 ? null : `版本查询失败（HTTP ${listed.status}）`)
+      if (listed.status === 200) {
+        setLoadState('ok')
+        setMessage(null)
+      } else if (listed.status === 403) {
+        setLoadState('forbidden')
+        setMessage(`权限不足（403）：当前账号在该设备上没有配置读权限，无法查看版本与运行配置。`)
+      } else {
+        setLoadState('error')
+        setMessage(`版本查询失败（HTTP ${listed.status}）`)
+      }
+    } catch (error) {
+      setLoadState('error')
+      setMessage(`版本查询异常：${error instanceof Error ? error.message : String(error)}`)
     } finally {
       setBusy(false)
     }
@@ -254,8 +271,6 @@ export function ConfigWorkbenchPage() {
     try { return JSON.parse(baselineRaw) as PlantConfigShape } catch { return null }
   }, [baselineRaw])
 
-  const sourceLabel = dataSource === null ? '未知' : dataSource.mode === 'SIMULATION' ? '模拟数据' : '现场数据'
-  const verifiedLabel = dataSource === null ? '未知' : dataSource.fieldVerified ? '已现场验证' : '未现场验证'
 
   return (
     <div className="mx-auto max-w-[1840px] px-5 py-5">
@@ -264,8 +279,7 @@ export function ConfigWorkbenchPage() {
         description="P011 W2：配置包编辑/校验/草稿 + 受控发布（历史仿真 · 独立审批 · 生效 · 回滚）"
         right={
           <div className="flex items-center gap-2">
-            <Badge tone={dataSource?.mode === 'FIELD' ? 'ok' : 'warn'}>{sourceLabel}</Badge>
-            <Badge tone={dataSource?.fieldVerified ? 'ok' : 'warn'}>{verifiedLabel}</Badge>
+            <DataSourceChips dataSource={dataSource} compact />
           </div>
         }
       />
@@ -367,7 +381,13 @@ export function ConfigWorkbenchPage() {
           </div>
           <div className="mt-3 max-h-[260px] overflow-auto rounded-md border border-edge">
             {versions.length === 0 ? (
-              <Empty>尚未加载版本（先填写凭据并刷新）</Empty>
+              loadState === 'forbidden' ? (
+                <Empty data-testid="config-forbidden">权限不足（403）：当前账号无配置读权限，无法查看版本（服务端已拒绝，页面不显示"空配置"）</Empty>
+              ) : loadState === 'error' ? (
+                <Empty data-testid="config-error">版本查询失败：{message ?? '未知原因'}</Empty>
+              ) : (
+                <Empty data-testid="config-empty">尚未加载版本（点击「刷新」读取版本列表）</Empty>
+              )
             ) : (
               <ul className="divide-y divide-edge/60 text-[12px]">
                 {versions.map((version) => (
@@ -436,7 +456,7 @@ export function ConfigWorkbenchPage() {
           </div>
           <div className="mt-3 max-h-[300px] overflow-auto rounded-md border border-edge">
             {versions.length === 0 ? (
-              <Empty>尚无版本</Empty>
+              loadState === 'forbidden' ? <Empty>权限不足（403）：无法查看发布历史</Empty> : <Empty>尚无版本</Empty>
             ) : (
               <ul className="divide-y divide-edge/60 text-[12px]">
                 {versions.map((version) => (

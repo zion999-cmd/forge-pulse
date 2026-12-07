@@ -54,6 +54,7 @@ const DETAIL_PAGES = [
   { id: 'd2-equipment-press02', area: '02-equipment-detail', name: '设备详情 /equipment/press02（未授权，预期拒绝）', path: '/equipment/press02' },
   { id: 'd3-equipment-welder01', area: '02-equipment-detail', name: '设备详情 /equipment/welder01（未授权，预期拒绝）', path: '/equipment/welder01' },
   { id: 'd4-equipment-unknown', area: '02-equipment-detail', name: '设备详情 /equipment/no-such-device（未知设备）', path: '/equipment/no-such-device' },
+  { id: 'd5-equipment-diagnostics', area: '02-equipment-detail', name: '采集诊断（迁移目标）/equipment/diagnostics', path: '/equipment/diagnostics' },
 ]
 const LEGACY_PAGES = [
   { id: 'l0-root', area: '03-legacy', name: '根路由 /（重定向到 /overview）', path: '/' },
@@ -321,6 +322,12 @@ try {
 
   await interaction(WORKSPACE_PAGES.find((p) => p.id === 'w7-copilot'), '选中第一个只读能力后的调用表单',
     async (page) => {
+      // 能力表已收进“高级（工程诊断）”折叠区，交互前需展开
+      const advanced = page.locator('details[data-testid=copilot-advanced]')
+      if (await advanced.count() > 0 && !(await advanced.evaluate((element) => element.hasAttribute('open')))) {
+        await advanced.locator('summary').click()
+        await page.waitForTimeout(300)
+      }
       const cap = page.locator('[data-testid^=copilot-cap-]').first()
       if (await cap.count() === 0) return '未发现可调用能力（可能无权限或注册表不可达）'
       await cap.click()

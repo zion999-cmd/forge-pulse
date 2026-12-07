@@ -2,6 +2,8 @@ import { Link, useParams } from 'react-router-dom'
 import { useSnapshot } from '../../app/store'
 import { FactPanel } from '../../components/business/BusinessPanels'
 import { useNow } from '../../hooks/useNow'
+import { DataSourceChips } from '../../components/ui/DataSourceChips'
+import { useConfigRuntime } from '../../app/configRuntime'
 import { Badge, DemoHint, PageHeader, Panel, type Tone } from '../../components/ui'
 import { Icon } from '../../components/Icon'
 import { Chart } from '../../charts/Chart'
@@ -25,6 +27,7 @@ export function WelderDetailPage() {
   const selectedId = snapshot.equipment.find((entry) => entry.config.kind === 'welder')?.config.id
   const now = useNow(250)
 
+  const configRuntime = useConfigRuntime()
   const runtime = snapshot.equipment.find((e) => e.config.id === id && e.config.kind === 'welder')
   if (!runtime) {
     return (
@@ -67,13 +70,13 @@ export function WelderDetailPage() {
             <span className="rounded-lg border border-edge bg-base-850/80 px-2.5 py-1 text-[11px] text-slate-300">
               焊弧通道 DI-01
             </span>
-            <Badge tone="warn">演示数据</Badge>
+            <DataSourceChips dataSource={configRuntime.dataSource} compact />
           </div>
         }
       />
 
       <DemoHint>
-        本页焊接时长、事件与通信参数均为<strong className="font-medium text-amber-200">模拟数据</strong>。当前仅确认焊弧检测一路信号，焊接电流、焊接电压、门位、夹紧等信号尚未确认，因此界面不展示相关数值。
+        本页焊接时长、事件与通信参数来自<b className="font-medium text-slate-200">正式 API</b>（采集输入为软件模拟从站，未经现场验证）。当前仅确认焊弧检测一路信号，焊接电流、焊接电压、门位、夹紧等信号尚未确认，因此界面不展示相关数值。
         后续增加采集点时通过点位配置扩展，无需修改动作模型。规则版本 {rule.version}，判定条件待现场核实。
       </DemoHint>
 
@@ -223,7 +226,7 @@ export function WelderDetailPage() {
           </div>
         </Panel>
 
-        <Panel className="xl:col-span-5" title="当前焊接规则" subtitle={`${rule.version} · ${rule.verified ? '已现场核实' : '未核实（演示配置）'}`}>
+        <Panel className="xl:col-span-5" title="当前焊接规则" subtitle={`${rule.version} · ${rule.verified ? '已现场核实' : '未核实'}`}>
           <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5 text-[10.5px]">
             {describeRule(rule).map((item) => (
               <div key={item.key} className="flex items-center justify-between gap-2 border-b border-edge/40 pb-1">

@@ -77,7 +77,15 @@ try {
     await page.screenshot({ path: `${SHOT_DIR}/login-diag-cors.png` })
   } else {
     // A0 运行时 API 地址
-    const runtime = await page.evaluate(async () => (await fetch('/fp-runtime.json', { cache: 'no-store' })).json())
+    const runtime = await page.evaluate(async () => {
+      try {
+        const response = await fetch('/fp-runtime.json', { cache: 'no-store' })
+        if (!response.ok || !/json/.test(response.headers.get('content-type') ?? '')) return { apiBase: '' }
+        return await response.json()
+      } catch {
+        return { apiBase: '' }
+      }
+    })
     const runtimeBase = typeof runtime?.apiBase === 'string' ? runtime.apiBase : ''
     const runtimePort = runtimeBase.match(/:(\d+)$/)?.[1] ?? ''
     const observedHosts = [...new Set(api.filter((line) => line.startsWith('GET') || line.startsWith('POST')).map((line) => line.split(' ')[1].replace(/\/api\/v1\/.*/, '')))]
@@ -114,7 +122,11 @@ try {
       const host = location.hostname
       const runtime = await (await fetch('/fp-runtime.json', { cache: 'no-store' })).json()
       // 与前端 getApiBase() 的环回别名对齐规则一致：页面与 API 都是环回时用页面 Host（同站才带 Strict Cookie）
-      const raw = typeof runtime?.apiBase === 'string' ? runtime.apiBase : `http://${host}:8104`
+      let raw = typeof runtime?.apiBase === 'string' ? runtime.apiBase : ''
+      if (raw.length === 0) {
+        // 运行时配置缺失（例如 dist 刚被重建）：退回同源猜测不可靠，直接用页面已发出的请求目标
+        raw = `http://${host}:${location.port === '5279' ? 8104 : location.port}`
+      }
       const loopback = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
       const base = (() => {
         try {

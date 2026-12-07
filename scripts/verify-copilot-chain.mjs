@@ -52,6 +52,9 @@ const API_PORT = Number(process.env.COPILOT_API_PORT ?? 8106)
 const ORIGIN = process.env.COPILOT_ORIGIN ?? 'http://127.0.0.1:5279'
 const API = `http://127.0.0.1:${API_PORT}`
 const STUB_PORT = Number(process.env.COPILOT_STUB_PORT ?? 8199)
+const ACCEPT_SUBJECT = process.env.ACCEPT_SUBJECT ?? 'acct:confirmer'
+// 凭据只从环境读取（不在代码/文档中保存任何口令）
+const ACCEPT_PASSWORD = process.env.ACCEPT_PASSWORD ?? ''
 const TEST_SUBJECT = `acct:copilot-verify-${NONCE}`
 const TEST_PASSWORD = `Copilot-Verify-${NONCE}-Str0ng`
 const TEST_GRANT_ID = `copilot-verify-${NONCE}-press01`
@@ -292,7 +295,8 @@ try {
     testSubjectCreated && String(testGrantCount).trim() === '1' && apiReadsVerifyDb !== null,
     `grant=${TEST_GRANT_ID} count=${testGrantCount} login=${apiReadsVerifyDb === null ? 'FAIL' : '200'}`)
 
-  const confirmer = await login('acct:confirmer', 'Confirmer-P012-Strong')
+  if (ACCEPT_PASSWORD.length === 0) throw new Error('需要 ACCEPT_PASSWORD（验证库中具备读权限的账号口令）')
+  const confirmer = await login(ACCEPT_SUBJECT, ACCEPT_PASSWORD)
   if (!confirmer) throw new Error('acct:confirmer 登录失败（验证库应保留源库主体）')
 
   const now = Date.now()

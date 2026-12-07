@@ -2,6 +2,8 @@ import { useMemo, useState, type ReactNode } from 'react'
 import { useSnapshot } from '../../app/store'
 import { FactPanel, OeePanel } from '../../components/business/BusinessPanels'
 import { useNow } from '../../hooks/useNow'
+import { DataSourceChips } from '../../components/ui/DataSourceChips'
+import { useConfigRuntime } from '../../app/configRuntime'
 import { Badge, Empty, Kpi, PageHeader, Panel, type Tone } from '../../components/ui'
 import { Icon } from '../../components/Icon'
 import { Chart } from '../../charts/Chart'
@@ -62,6 +64,7 @@ export function HistoryPage() {
   const snapshot = useSnapshot()
   const now = useNow(1000)
 
+  const configRuntime = useConfigRuntime()
   const [deviceIds, setDeviceIds] = useState<string[]>([])
   const [range, setRange] = useState<RangeKey>('1h')
   const [customFrom, setCustomFrom] = useState(() => toLocalInputValue(Date.now() - 30 * 60_000))
@@ -193,7 +196,7 @@ export function HistoryPage() {
       <PageHeader
         title="历史查询与分析"
         description="基于统一事件日志的原始信号、周期记录与异常查询，支持按设备 / 时间 / 事件类型 / 数据质量筛选并导出 CSV。"
-        badge={<Badge tone="warn" dot>演示数据</Badge>}
+        badge={<DataSourceChips dataSource={configRuntime.dataSource} compact />}
         right={
           <div className="flex flex-wrap items-center gap-2">
             <button type="button" className="btn" onClick={exportEvents} disabled={events.length === 0}>
@@ -407,7 +410,7 @@ export function HistoryPage() {
       <Panel
         noBodyPad
         title="明细数据"
-        subtitle={`${rangeLabel} · ${formatTime(from)}–${formatTime(to)} · 演示数据`}
+        subtitle={`${rangeLabel} · ${formatTime(from)}–${formatTime(to)}`}
         right={
           <div className="inline-flex rounded-lg border border-edge bg-base-850/80 p-0.5">
             {([

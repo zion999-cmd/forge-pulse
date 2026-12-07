@@ -141,7 +141,8 @@ if [[ " ${TARGETS[*]} " == *" ui "* ]]; then
         printf '%s' "$FP_API_BASE" > "$ROOT/dist/.fp-api-base"
       fi
       # 运行时 API 地址：让 UI 始终请求**实际启动的 API**（即使 dist 是旧构建或改过端口）
-      printf '{"apiBase":"%s","generatedAt":%s}\n' "$FP_API_BASE" "$(now_ms)" > "$ROOT/dist/fp-runtime.json"
+      printf '{"apiBase":"%s","dbKind":"%s","dbTarget":"%s","generatedAt":%s}\n' \
+        "$FP_API_BASE" "$(db_kind)" "$(mask_dsn)" "$(now_ms)" > "$ROOT/dist/fp-runtime.json"
       # 同时注入 index.html：内联同步可用（不依赖异步读取），并给静态资源加版本参数，
       # 避免浏览器继续使用上一次启动时缓存的 html/js（旧包可能仍指向旧端口）。
       node - "$ROOT/dist" "$FP_API_BASE" "$(now_ms)" <<'NODEINJECT'

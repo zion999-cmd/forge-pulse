@@ -222,6 +222,9 @@ export function CopilotPage() {
         {state === 'unavailable' ? <Empty>能力注册表不可达（服务未启动或网络故障）</Empty> : null}
         {state === 'ready' && registry.length === 0 ? <Empty>Registry 为空：服务端未注册任何只读能力</Empty> : null}
 
+        <details className="mt-3 rounded-md border border-edge bg-base-950/60 px-3 py-2" data-testid="copilot-advanced">
+          <summary className="cursor-pointer text-[11.5px] text-slate-300">高级（工程诊断）：能力注册表与业务能力契约</summary>
+          <div className="mt-1 text-[10.5px] text-muted">以下是服务端 Registry 与业务能力目录的原始契约，供工程诊断与联调使用；日常使用只需上方的自然语言查询。</div>
         {state === 'ready' && registry.length > 0 ? (
           <div className="mt-3 grid gap-2 md:grid-cols-2">
             <div className="rounded-md border border-edge">
@@ -262,6 +265,7 @@ export function CopilotPage() {
             </div>
           </div>
         ) : null}
+        </details>
       </Panel>
 
       {capability ? (

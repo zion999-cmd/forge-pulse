@@ -25,6 +25,8 @@ interface Props {
   config: PlantConfigShape
   onChange: (next: PlantConfigShape) => void
   disabled?: boolean
+  /** 读取配置被服务端拒绝（403）时为 true：空列表必须说明是无权限，而不是"没有设备" */
+  forbidden?: boolean
 }
 
 const toNumber = (value: string): number | null => {
@@ -32,7 +34,7 @@ const toNumber = (value: string): number | null => {
   return Number.isFinite(parsed) ? parsed : null
 }
 
-export function StructuredConfigEditor({ config, onChange, disabled = false }: Props) {
+export function StructuredConfigEditor({ config, onChange, disabled = false, forbidden = false }: Props) {
   const equipment = config.equipment ?? []
   const [equipmentId, setEquipmentId] = useState<string>(equipment[0]?.equipmentId ?? '')
 
@@ -84,7 +86,14 @@ export function StructuredConfigEditor({ config, onChange, disabled = false }: P
   const fieldClass = 'mt-1 w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-200 disabled:opacity-50'
 
   if (equipment.length === 0) {
-    return <div className="text-[11.5px] text-muted">配置中没有任何设备：先用工程师 JSON 编辑补齐设备基线。</div>
+    // 区分"确实没有设备"与"没有权限读取配置（403）"：后者不得显示成空配置
+    return (
+      <div className="text-[11.5px] text-muted" data-testid="structured-config-empty">
+        {forbidden
+          ? '权限不足（403）：当前账号无配置读权限，无法载入设备基线（不是"配置中没有任何设备"）。'
+          : '配置中没有任何设备：先用工程师 JSON 编辑补齐设备基线。'}
+      </div>
+    )
   }
 
   return (

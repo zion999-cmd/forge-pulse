@@ -11,6 +11,7 @@
  */
 
 import { useSession } from '../../auth/SessionContext'
+import { useAuthz } from '../../auth/useAuthz'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Badge, Empty, Kpi, Panel } from '../ui'
 import {
@@ -37,6 +38,7 @@ import {
   type CycleDto,
   type OeeEvaluationDto,
 } from '../../services/liveApi'
+
 
 const TOKEN_KEY = 'forgepulse.business.token'
 
@@ -544,6 +546,9 @@ export function OeePanel({ equipmentIds, windowMs = 3_600_000 }: { equipmentIds:
 /* ------------------------------------------------------------------ */
 
 export function FactPanel({ equipmentId }: { equipmentId: string }) {
+  const authz = useAuthz()
+  const canSubmitFact = authz.ready && authz.can('fact.submit', equipmentId)
+  const canConfirmFact = authz.ready && authz.can('fact.confirm', equipmentId)
   const [token, setToken] = useBusinessToken()
   const cookieMode = useBusinessCookieMode()
   const [facts, setFacts] = useState<BusinessFactDto[]>([])
@@ -661,7 +666,8 @@ export function FactPanel({ equipmentId }: { equipmentId: string }) {
         <div className="flex items-end">
           <button
             className="w-full rounded-md border border-edge px-2 py-1.5 text-[11.5px] text-slate-200 hover:bg-white/5 disabled:opacity-40"
-            disabled={busy || (!cookieMode && token.length === 0)}
+            disabled={busy || !canSubmitFact || (!cookieMode && token.length === 0)}
+            title={canSubmitFact ? undefined : '当前账号在该设备上没有 recorder 角色'}
             onClick={() => void submit()}
           >
             提交 DRAFT
@@ -700,14 +706,15 @@ export function FactPanel({ equipmentId }: { equipmentId: string }) {
                   <div className="mt-1 flex flex-wrap items-center gap-1">
                     <button
                       className="rounded-md border border-edge px-2 py-0.5 text-[10.5px] text-slate-300 hover:bg-white/5 disabled:opacity-40"
-                      disabled={busy || reasonFor !== null}
+                      disabled={busy || reasonFor !== null || !canConfirmFact}
+                      title={canConfirmFact ? undefined : '当前账号在该设备上没有 confirmer 角色'}
                       onClick={() => void decide(fact, 'confirm')}
                     >
                       确认
                     </button>
                     <button
                       className="rounded-md border border-edge px-2 py-0.5 text-[10.5px] text-slate-300 hover:bg-white/5 disabled:opacity-40"
-                      disabled={busy || reasonFor !== null}
+                      disabled={busy || reasonFor !== null || !canConfirmFact}
                       onClick={() => setReasonFor(fact.factId)}
                     >
                       拒绝…
@@ -1063,6 +1070,8 @@ function PrepFields({ kind, value, onChange }: { kind: string; value: string; on
 }
 
 export function ProductionPrepPanel({ equipmentId }: { equipmentId: string }) {
+  const authz = useAuthz()
+  const canSubmit = authz.ready && authz.can('fact.submit', equipmentId)
   const [token, setToken] = useBusinessToken()
   const cookieMode = useBusinessCookieMode()
   const [kind, setKind] = useState('shift.occurrence')
@@ -1192,10 +1201,15 @@ export function ProductionPrepPanel({ equipmentId }: { equipmentId: string }) {
           onChange={(event) => setPayloadText(event.target.value)}
         />
       </details>
+      {canSubmit ? null : (
+        <div className="mt-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-200" data-testid="write-denied-fact.submit">
+          当前账号在该设备上没有 recorder 角色：事实提交按钮已禁用（服务端仍会再次校验并拒绝越权请求）。
+        </div>
+      )}
       <div className="mt-2 flex items-center gap-2">
         <button
           className="rounded-md border border-edge px-2.5 py-1 text-[11.5px] text-slate-200 hover:bg-white/5 disabled:opacity-40"
-          disabled={busy || (!cookieMode && token.length === 0)}
+          disabled={busy || !canSubmit || (!cookieMode && token.length === 0)}
           onClick={() => void submit()}
         >
           提交 DRAFT
@@ -1236,6 +1250,8 @@ export function ProductionPrepPanel({ equipmentId }: { equipmentId: string }) {
 /* ------------------------------------------------------------------ */
 
 export function CycleConfirmationPanel({ equipmentId }: { equipmentId: string }) {
+  const authz = useAuthz()
+  const canConfirm = authz.ready && authz.can('cycle.confirm', equipmentId)
   const [token, setToken] = useBusinessToken()
   const cookieMode = useBusinessCookieMode()
   const [candidates, setCandidates] = useState<CycleCandidateDto[]>([])
@@ -1346,12 +1362,17 @@ export function CycleConfirmationPanel({ equipmentId }: { equipmentId: string })
         <button
           data-testid="cycle-confirm-submit"
           className="rounded-md border border-edge px-2.5 py-1 text-[11.5px] text-slate-200 hover:bg-white/5 disabled:opacity-40"
-          disabled={busy || (!cookieMode && token.length === 0)}
+          disabled={busy || !canConfirm || (!cookieMode && token.length === 0)}
           onClick={() => void confirm()}
         >
           确认所选周期（{selected.length}）
         </button>
       </div>
+      {canConfirm ? null : (
+        <div className="mt-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-200" data-testid="write-denied-cycle.confirm">
+          当前账号在该设备上没有 confirmer 角色：周期确认按钮已禁用（服务端仍会再次校验并拒绝越权请求）。
+        </div>
+      )}
       {message !== null && <div className="mt-2 rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-200">{message}</div>}
       {mappings.length === 0 && (
         <div className="mt-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-200">
