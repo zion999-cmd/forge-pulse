@@ -439,3 +439,16 @@ archived | cv-plant-draft-wb-f44619f9… | origin=submit   | appr=acct:approver2
 ```
 
 未授权主体（viewer）此前已验证 `POST /config/drafts` **403**；本轮回滚请求均由 `acct:approver2` 执行，未绕过 RBAC。
+
+### Gate A · Chromium 配置历史页（本轮补充证据）
+
+以 `acct:approver2` 登录正式 UI（`http://127.0.0.1:5279` → API 8104），进入「配置工作台」：
+
+```
+版本条目：4 条（含 cv-plant-rollback-… 回滚版本）
+显示内容：版本 ID / 状态（active、archived、draft）/ 发布操作按钮
+运行配置区块：存在（来源=PLANT_CONFIG）
+截图：docs/screenshots/pg-config-history.png
+```
+
+即浏览器确实读到了 PG 中的三版历史 + 回滚产生的新版本，与 §23 的 PG 记录一致。
