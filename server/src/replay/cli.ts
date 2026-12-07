@@ -56,7 +56,7 @@ if (configPath) {
       ruleTimeline: [{ from: 0, to: null, ruleVersionId: c.rule.version, rule: c.rule }],
     })),
   )
-  configVersionId = 'demo-default'
+  configVersionId = 'builtin-start'
 }
 
 const equipmentIds = (equipmentArg ?? '').split(',').map((s) => s.trim()).filter(Boolean)

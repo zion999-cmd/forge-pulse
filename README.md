@@ -42,14 +42,30 @@ npx tsx deploy/scripts/seed-admin.ts
 设备详情统一走 `/equipment/:id`（压力机 / 对焊机 / 未归类设备），不再有 `/press/*`、`/welder/*`、`/history`、
 `/diagnostics`、`/config` 等旧入口，也没有「迁移说明」页。
 
-## 3. 其它常用命令
+## 3. 配置来源与运行边界（无演示分支）
+
+API 启动时只有三种配置来源，**没有** `FORGEPULSE_DEMO` 之类的旁路开关：
+
+| 来源 | 条件 | 行为 |
+| --- | --- | --- |
+| 数据库生效版本 | `config_version`（kind=plant, status=active）存在且已生效 | 按既有启动恢复流程加载；到期计划/回滚机制不变 |
+| 显式配置包 | 设置 `PLANT_CONFIG=<正式配置包>` | 按正式配置包契约严格校验后加载（失败即退出） |
+| 内置起始配置 | 仅 **SQLite 本地开发库**且上面两者都不存在 | 加载内置起始配置，运行来源标记 `BUILTIN` / 审批 `UNSIGNED`，日志明确提示"不适用于正式库" |
+
+**PostgreSQL 上两者都不存在时拒绝启动**，且不会写入任何预设设备（`npm run verify:startup` 覆盖该场景）。
+
+数据源边界：`MockEquipmentProvider` 只作为开发/测试替身，**生产构建恒为正式 API（live）**——
+即使构建时误传 `VITE_DATA_SOURCE=mock` 也不会切到 Mock 业务界面；需要 Mock 时用 `npm run dev:mock`（仅 dev）。
+Mock 不经过正式 Cookie 会话与 RBAC，不得作为业务结果。
+
+## 4. 其它常用命令
 
 ```bash
 npm run sim          # 软件 Modbus TCP 从站（开发/联调输入）
 npm run collector    # 正式采集端（轮询 → HTTP ingest）
 npm run dev          # 仅前端（Vite；数据仍来自正式 API）
 npm run build        # 生产构建（tsc -b + vite build）
-## 4. 部署（单实例，Docker + Nginx + PostgreSQL）
+## 5. 部署（单实例，Docker + Nginx + PostgreSQL）
 
 ```bash
 cd deploy && cp .env.example .env    # 填 POSTGRES_PASSWORD / INGEST_TOKEN / PUBLIC_ORIGIN
@@ -62,7 +78,7 @@ docker exec -e SEED_ADMIN_SUBJECT=acct:admin -e SEED_ADMIN_PASSWORD='<强口令>
 
 细节见 `docs/deployment-single-node.md`（含备份/恢复、健康检查、故障排查）。
 
-## 5. 文档索引
+## 6. 文档索引
 
 | 文档 | 内容 |
 | --- | --- |

@@ -69,6 +69,11 @@ if (import.meta.env.DEV) {
   }
 }
 
+// 供自动化断言"产品运行的数据源类型"（生产构建恒为 live；mock 仅开发/测试入口）
+if (typeof document !== 'undefined') {
+  document.documentElement.dataset.providerKind = dataProvider instanceof LiveEquipmentProvider ? 'live' : 'mock'
+}
+
 export const useSnapshot = () => useAppStore((s) => s.snapshot)
 export const useLiveState = () => useAppStore((s) => s.liveState)
 export const useProviderKind = () => (dataProvider instanceof LiveEquipmentProvider ? 'live' : 'mock')

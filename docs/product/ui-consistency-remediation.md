@@ -151,3 +151,58 @@ capture-ui-review（ui-final）                 44 张 / 22 路由；控制台�
 1. 真实外部模型端到端仍为 `NOT VERIFIED`（未采购服务）。
 2. `acct:demo-viewer` 等历史测试账号仍在验收库中（测试数据），是否清理属数据治理决策。
 3. 现场 PLC / 厂内网络联调待现场验证。
+
+
+---
+
+# 单一运行路径收口（本轮）
+
+## 1. 服务端配置来源（删除 Demo 分支）
+
+`server/src/api/index.ts` 只有三条路径，`FORGEPULSE_DEMO` 支持已删除：
+
+| 场景 | 行为 |
+| --- | --- |
+| PG 有 active 生效版本 | 按既有恢复流程加载（版本/审批/生效区间读取，不改写） |
+| 显式 `PLANT_CONFIG` | 按正式配置包契约校验加载，失败即退出 |
+| PG 无版本且无 `PLANT_CONFIG` | **拒绝启动**（exit 1），提示"先发布并生效配置版本或提供 PLANT_CONFIG"，**零设备写入** |
+| SQLite 本地库无 `PLANT_CONFIG` | 内置起始配置，运行来源 `BUILTIN`、审批 `UNSIGNED`、日志标注"不适用于正式库" |
+
+## 2. 运行来源语义
+
+- `RuntimeSource` 由 `DEMO` 改为 `BUILTIN`；`approval` 联合类型移除 `DEMO`（内置起始配置记 `UNSIGNED`）。
+- `replayConfigVersionId` 的 `'demo-default'` 改为 `'builtin-start'`（`server/src/replay/cli.ts` 同步）。
+- 数据来源基串改为「从数据库生效配置版本恢复」「内置起始配置（本地开发库，软件模拟输入，未现场验证）」；
+  启动日志去掉 `W2` 等研发编号。
+- 未改写任何已有历史数据（验收库 `facts=11 / eval=8 / cv=3` 前后一致）。
+
+## 3. Mock 边界
+
+- `src/providers/index.ts`：生产构建（`import.meta.env.PROD`）恒为 `live`，`VITE_DATA_SOURCE=mock` 被忽略；
+  Mock 仅在 DEV + 显式 `VITE_DATA_SOURCE=mock`（`npm run dev:mock`）时启用。
+- `document.documentElement.dataset.providerKind` 暴露运行期数据源类型，供自动化断言（生产构建实测 `live`，dev:mock 实测 `mock`）。
+
+## 4. 验证（隔离环境）
+
+```
+npm run verify:startup（新脚本 scripts/verify-startup-paths.mjs）    6/6 PASS
+  S1 PG 已有 active 配置 → 恢复启动，版本未改写
+  S2 PG 无配置无 PLANT_CONFIG → 拒绝启动（exit 1）且 equipment=0
+  S3 空库 + 合法 PLANT_CONFIG → 启动成功（equipment=4）
+  S4 FORGEPULSE_DEMO=1 → 仍拒绝启动、零写入（不再有演示模式）
+  S5 SQLite 本地库 → source=BUILTIN approval=UNSIGNED version=builtin-start
+  C1 隔离库清理无遗留（既有验收库未触碰）
+生产构建（构建期 VITE_DATA_SOURCE=mock）providerKind = live；npm run dev:mock providerKind = mock
+verify:login.closure        6/6
+verify:ui.write（克隆库）    6/6
+OEE latest / Replay        200 / REPRODUCED true
+/api/v1/capabilities       4 项 READ_ONLY_ONLY
+/config/versions           active,archived,archived
+capture-ui-review（ui-final）44 张 / 22 路由，控制台错误 0，旧路由 7 张 404
+tsc -b / tsc -p server / lint / build  PASS
+```
+
+## 5. 剩余事项
+
+- 真实外部模型端到端仍 `NOT VERIFIED`。
+- 现场 PLC / 厂内网络待现场验证。

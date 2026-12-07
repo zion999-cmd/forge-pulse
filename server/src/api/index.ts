@@ -61,18 +61,19 @@ const ingestToken = process.env.INGEST_TOKEN ?? ''
 
 const plantConfigPath = process.env.PLANT_CONFIG ?? ''
 
-// 实际数据库目标（空串不参与判定）：演示自动会话的门禁必须绑定这个值，而不是环境变量是否存在
+// 实际数据库目标（空串不参与判定）：用于运行来源与自检，不依赖环境变量是否存在
 const dbTargetUsed = (process.env.DATABASE_URL ?? '').trim().length > 0 ? String(process.env.DATABASE_URL) : dbFile
 const db = await openDatabase(dbTargetUsed)
 const repo = new Repository(db)
 
 /**
- * 设备配置来源（P004 / P005.1 R06）：
- *  - 设置 PLANT_CONFIG 时从正式配置包加载（严格校验，失败即退出）；
- *  - 未设置时：
- *      · SQLite（本地开发）→ 允许 POC 默认配置；
- *      · PostgreSQL（正式运行）→ **拒绝启动**，除非显式声明演示模式 FORGEPULSE_DEMO=1。
- *    生产库自动加载 4 台演示设备会造成"假数据入库"，因此必须显式配置。
+ * 设备配置来源（唯一三条路径，无演示分支）：
+ *  1. 数据库存在有效正式配置版本（`config_version` kind=plant & status=active）→ 按启动恢复流程加载；
+ *  2. 显式 `PLANT_CONFIG` → 按正式配置包契约校验并加载（失败即退出）；
+ *  3. 两者都不存在：
+ *      · PostgreSQL（正式运行）→ **拒绝启动**，且不写入任何预设设备（避免假数据入库）；
+ *      · SQLite（本地开发库）→ 使用内置起始配置（仅本地开发，日志明确标注）。
+ * 不存在 `FORGEPULSE_DEMO` 之类的旁路开关。
  */
 /**
  * P011 W2 / W2-R01：**启动恢复顺序**
@@ -80,7 +81,7 @@ const repo = new Repository(db)
  *  ① 先执行**已到期的未来发布计划**（`applyDuePlans`，trigger=STARTUP）——真正切换投影与版本状态；
  *  ② 再按"当前时刻覆盖的 active 版本"恢复运行配置（到期前重启 → 恢复旧版；到期后重启 → 恢复新版）；
  *  ③ 若仍有未到期计划 → 以旧版运行并**重新建立切换任务**（`schedulePlan`）；
- *  ④ 无库内版本时才回退到 `PLANT_CONFIG` / 演示路径。
+ *  ④ 无库内版本时才回退到显式 `PLANT_CONFIG`（SQLite 本地库另允许内置起始配置）。
  */
 const startupAt = Date.now()
 /**
@@ -122,7 +123,7 @@ try {
     console.error(`[forge-pulse] 启动时执行到期计划失败：${failure.configVersionId} ${failure.code} ${failure.message}`)
   }
 } catch (err) {
-  console.error(`[forge-pulse] 启动时执行到期计划异常（已隔离，不静默回退 Demo）：${String((err as Error)?.message ?? err)}`)
+  console.error(`[forge-pulse] 启动时执行到期计划异常（已隔离，不静默回退默认配置）：${String((err as Error)?.message ?? err)}`)
 }
 
 const restoredRow = await db.get<Record<string, unknown>>(
@@ -150,16 +151,16 @@ const pendingInfo =
     : undefined
 const restoredPlant = effectiveRow ? (JSON.parse(String(effectiveRow.payload)) as import('../../../src/models/domain/plantConfig').PlantConfig) : null
 
-if (db.dialect === 'postgres' && !plantConfigPath && !restoredPlant && process.env.FORGEPULSE_DEMO !== '1') {
+if (db.dialect === 'postgres' && !plantConfigPath && !restoredPlant) {
+  // 正式库既没有生效配置版本、也没有显式配置包 → 拒绝启动，且**不写入任何预设设备**
   console.error(
-    '[forge-pulse] 拒绝启动：PostgreSQL 正式运行必须显式提供 PLANT_CONFIG（正式设备配置）。\n' +
-      '  如确需在该库运行演示数据，请显式设置 FORGEPULSE_DEMO=1。',
+    '[forge-pulse] 拒绝启动：PostgreSQL 上没有可用的正式配置。\n' +
+      '  请任选其一：① 先发布并生效一个正式配置版本（配置治理流程）后重启；' +
+      '② 显式提供 PLANT_CONFIG=<正式配置包路径>。\n' +
+      '  不会在该库自动写入任何预设设备，也不存在演示模式旁路。',
   )
   await db.close()
   process.exit(1)
-}
-if (!plantConfigPath && db.dialect === 'postgres') {
-  console.warn('[forge-pulse] 警告：PostgreSQL 处于演示模式（FORGEPULSE_DEMO=1），加载的是 POC 演示设备，请勿用于生产。')
 }
 let configs
 let declaredDataSource: { mode?: string; fieldVerified?: boolean; basis?: string } | null = null
@@ -216,10 +217,13 @@ if (restoredPlant && effectiveRow) {
       ruleTimeline: [{ from: 0, to: null, ruleVersionId: c.rule.version, rule: c.rule }],
     })),
   )
-  replayConfigVersionId = 'demo-default'
-  // 未提供 PLANT_CONFIG 时使用**内置起始配置**（配置包缺失时的引导用；与已发布配置版本一致时零写入）
+  replayConfigVersionId = 'builtin-start'
+  // 仅在 SQLite 本地开发库出现（PostgreSQL 已在上面拒绝启动）：内置起始配置用于本地引导
   await repo.upsertEquipment(configs, Date.now())
-  console.log(`[forge-pulse] 未提供 PLANT_CONFIG：使用内置起始配置（设备 ${configs.length} 台）`)
+  console.warn(
+    `[forge-pulse] 本地开发库（SQLite）未提供 PLANT_CONFIG：使用内置起始配置（设备 ${configs.length} 台）。` +
+      '该来源不是已批准/已发布的正式配置版本，不适用于正式库。',
+  )
   void DEFAULT_EQUIPMENT
 }
 
@@ -408,7 +412,7 @@ if (effectiveRow) {
       ? {
           mode: (effectiveRow.data_source_mode ?? restoredPlant.dataSource?.mode ?? 'SIMULATION') as 'SIMULATION' | 'FIELD',
           fieldVerified: effectiveRow.field_verified === true || Number(effectiveRow.field_verified) === 1,
-          basis: restoredPlant.dataSource?.basis ?? 'P011 W2 从 config_version 恢复（库内生效版本）',
+          basis: restoredPlant.dataSource?.basis ?? '从数据库生效配置版本恢复',
         }
       : null,
     effectiveFromMs: effectiveRow.effective_from_ms == null ? null : Number(effectiveRow.effective_from_ms),
@@ -420,17 +424,18 @@ if (effectiveRow) {
 if (!effectiveRow) {
   // W5-R01：PLANT_CONFIG / Demo 启动时也必须登记运行来源，否则 /api/v1/config/runtime 会报 NONE
   runtimeController.markSource({
-    source: plantConfigPath ? 'PLANT_CONFIG' : 'DEMO',
+    source: plantConfigPath ? 'PLANT_CONFIG' : 'BUILTIN',
     configs,
-    version: plantConfigPath ? replayConfigVersionId : 'demo-default',
-    approval: 'DEMO',
+    version: plantConfigPath ? replayConfigVersionId : 'builtin-start',
+    // 配置包未带审批信息；内置起始配置没有审批证据 → UNSIGNED（不伪造 SIGNED）
+    approval: 'UNSIGNED',
     dataSource: resolveDataSourceDeclaration({
       // 来源以**配置包声明**为准（不得因为"用了 PLANT_CONFIG"就宣称 FIELD）
       mode: plantConfigPath ? declaredDataSource?.mode : 'SIMULATION',
       fieldVerified: plantConfigPath ? (declaredDataSource?.fieldVerified ?? false) : false,
       basis: plantConfigPath
         ? (declaredDataSource?.basis ?? `PLANT_CONFIG 启动（${plantConfigPath}）`)
-        : 'P011 Demo 启动（软件模拟输入，未现场验证）',
+        : '内置起始配置（本地开发库，软件模拟输入，未现场验证）',
     }).declaration,
   })
 }
@@ -528,7 +533,7 @@ console.log('[forge-pulse] AI-Ready 只读能力：GET /api/v1/capabilities 发�
 console.log('[forge-pulse] 业务录入：POST /api/v1/business/facts（DRAFT）、/facts/<id>/{revise,confirm,reject}、GET /equipment/<id>/facts')
 console.log('[forge-pulse] 配置工作台：POST /api/v1/config/validate、POST /api/v1/config/drafts、GET /api/v1/config/versions[/:id]')
 console.log(
-  '[forge-pulse] 配置受控发布（W2）：POST /api/v1/config/versions/<id>/{simulate,approve,activate,rollback}、GET /api/v1/config/runtime' +
+  '[forge-pulse] 配置受控发布：POST /api/v1/config/versions/<id>/{simulate,approve,activate,rollback}、GET /api/v1/config/runtime' +
     `（当前运行配置来源=${runtimeController.describe().source}）`,
 )
 

@@ -15,6 +15,10 @@
 > - 权限呈现：写按钮按真实授权禁用；403 显示为"权限不足"而非空配置；无权设备详情只给采集元数据
 > - 本地启停脚本 `npm run start|stop|status`、进程盘点 `npm run ps`、运行时 API 地址注入
 >
+> **运行来源（无演示分支）**：正式库只接受①库内生效配置版本②显式 `PLANT_CONFIG`；两者都无 → 拒绝启动且零写入；
+> SQLite 本地库使用内置起始配置并标记 `BUILTIN`/`UNSIGNED`。`FORGEPULSE_DEMO=1` 已移除。
+> 生产构建的数据源恒为正式 API（`VITE_DATA_SOURCE=mock` 在生产构建被忽略，Mock 仅 `npm run dev:mock`）。
+>
 > **取证**：`docs/screenshots/ui-review/`（基线）、`ui-review-after/`（整改后）、`ui-final/`（去 Demo/旧版后最终态）
 >
 > **未完成 / 环境限制**：

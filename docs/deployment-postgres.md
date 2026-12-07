@@ -101,7 +101,7 @@ SQLite → PostgreSQL 的历史数据导入（保留 eventId / dedupeKey / 时�
 ## 4.1 正式启动必须提供配置（R06）
 
 - PostgreSQL：**必须**设置 `PLANT_CONFIG`，否则拒绝启动（退出码 1），避免把 POC 演示设备写进生产库；
-- 需要在 PG 上跑演示数据时，显式 `FORGEPULSE_DEMO=1`（会打印警告）；
+- 该库上不再支持演示数据模式（`FORGEPULSE_DEMO` 已移除）：必须提供已生效配置版本或显式 `PLANT_CONFIG`，否则拒绝启动；
 - SQLite（本地开发）无需配置。
 
 ## 5. 启动服务

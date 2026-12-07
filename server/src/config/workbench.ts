@@ -169,7 +169,7 @@ export class ConfigWorkbenchService {
     })
     for (const warning of source.warnings) warnings.push(warning)
     if (config.dataSource?.mode === undefined) {
-      warnings.push('未声明 dataSource：按 SIMULATION + 未现场验证处理（演示默认）')
+      warnings.push('未声明 dataSource：按 SIMULATION + 未现场验证处理（保守默认）')
     }
     // ②-b W1 附加规则：有规则绑定的设备必须至少有一个有效点位绑定（缺失绑定 → 拒绝）
     const ruleBoundEquipment = new Set(config.equipmentRuleBindings.map((entry) => entry.equipmentId))

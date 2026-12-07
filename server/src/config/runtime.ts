@@ -20,7 +20,7 @@ import type { CompiledEquipment, PlantConfig, RuleTimelineEntry } from '../../..
 import type { DataSourceDeclaration } from '../../../src/models/domain/dataSource'
 import { canonicalStringify } from '../../../src/models/process/canonical'
 
-export type RuntimeSource = 'CONFIG_VERSION' | 'PLANT_CONFIG' | 'DEMO' | 'NONE'
+export type RuntimeSource = 'CONFIG_VERSION' | 'PLANT_CONFIG' | 'BUILTIN' | 'NONE'
 
 export type CollectorRuntimeStatus = 'NOT_APPLICABLE' | 'RELOAD_REQUIRED' | 'APPLIED'
 
@@ -45,7 +45,7 @@ export interface RuntimeConfigState {
   configVersionId: string | null
   version: string | null
   contentDigest: string | null
-  approval: 'SIGNED' | 'LEGACY_UNVERIFIED' | 'UNSIGNED' | 'DEMO' | 'NONE'
+  approval: 'SIGNED' | 'LEGACY_UNVERIFIED' | 'UNSIGNED' | 'NONE'
   dataSource: DataSourceDeclaration | null
   effectiveFromMs: number | null
   effectiveToMs: number | null
@@ -253,12 +253,12 @@ export class ConfigRuntimeController implements RuntimeConfigSink {
     }
   }
 
-  /** 启动/无发布时登记当前运行来源（PLANT_CONFIG / DEMO） */
+  /** 启动/无发布时登记当前运行来源（PLANT_CONFIG / BUILTIN 内置起始配置） */
   markSource(input: {
     source: Exclude<RuntimeSource, 'CONFIG_VERSION' | 'NONE'>
     configs: readonly EquipmentConfig[]
     version: string | null
-    approval: 'DEMO'
+    approval: 'UNSIGNED' | 'LEGACY_UNVERIFIED'
     dataSource: DataSourceDeclaration | null
   }): void {
     this.state = {

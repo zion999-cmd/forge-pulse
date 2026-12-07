@@ -78,7 +78,9 @@
     "verify:login.closure": "node scripts/verify-login-closure.mjs",
     "ps": "./scripts/ps.sh",
     "ui:review": "node scripts/capture-ui-review.mjs",
-    "verify:ui.write": "node scripts/verify-ui-write.mjs"
+    "verify:ui.write": "node scripts/verify-ui-write.mjs",
+    "dev:mock": "VITE_DATA_SOURCE=mock vite",
+    "verify:startup": "node scripts/verify-startup-paths.mjs"
   },
   "dependencies": {
     "echarts": "^6.1.0",
