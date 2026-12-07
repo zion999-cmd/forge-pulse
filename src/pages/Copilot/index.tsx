@@ -5,7 +5,9 @@
  *  - Registered：`GET /api/v1/capabilities`（本阶段注册表恒为 READ_ONLY）
  *  - 受控调用：`POST /api/v1/capabilities/<id>:invoke`（Cookie 会话 + CSRF，由统一 API Client 处理）
  *  - Catalog：`GET /api/v1/business/capabilities` 仅供发现与阅读契约，**无执行入口**
- * 明确不做：自然语言、LLM、自主规划、写操作、自动确认产量。
+ * 自然语言入口：`POST /api/v1/business/copilot/ask` —— 服务端按 RBAC/设备作用域发现能力、模型只产出计划、
+ * 计划经严格 Schema 校验后**由服务端经 Gateway 实际执行**（执行时重新鉴权 + B4 审计）。模型不可用时显式报错。
+ * 明确不做：写操作、自动确认产量、模型直接访问数据库或旁路 Gateway。
  */
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { apiRequest } from '../../services/apiClient'
@@ -41,6 +43,26 @@ interface InvokeResult {
   capabilityId?: string; data?: Record<string, unknown>; readiness?: string
   reasonCodes?: string[]; evidenceRefs?: string[]; definitionVersion?: string
 }
+interface CopilotExecution {
+  capabilityId: string; equipmentId: string | null; ok: boolean; code: string | null
+  result: Record<string, unknown> | null; readiness: string | null; reasonCodes: readonly string[]
+  auditId: string | null; auditDegraded: boolean; issues: readonly { code: string; path: string; message: string }[]
+}
+interface CopilotAskResponse {
+  explanation: string
+  discovered: Array<{ id: string; equipmentIds: readonly string[] }>
+  executions: CopilotExecution[]
+  rejections: readonly { capabilityId: string; code: string; message: string }[]
+}
+const ASK_ERROR_TEXT: Record<string, string> = {
+  COPILOT_NOT_CONFIGURED: '模型服务未配置（需要服务端 COPILOT_ENABLED / COPILOT_BASE_URL / COPILOT_MODEL / COPILOT_API_KEY）',
+  COPILOT_TIMEOUT: '模型调用超时',
+  COPILOT_MODEL_ERROR: '模型调用失败（模型服务不可达或返回错误）',
+  COPILOT_PLAN_INVALID: '模型给出的计划不合法（参数或结构不符合能力契约），已拒绝执行',
+  COPILOT_TOOL_NOT_ALLOWED: '计划请求了当前主体不可用或未注册的能力，已拒绝',
+  COPILOT_SCOPE_FORBIDDEN: '计划请求了当前主体作用域外的设备，已拒绝',
+  COPILOT_NO_CAPABILITY: '当前主体在任何设备上都没有只读能力授权',
+}
 const tone = (r: string): 'ok' | 'warn' | 'danger' | 'muted' =>
   r === 'READY' ? 'ok' : r === 'ESTIMATED' ? 'warn' : r === 'INSUFFICIENT_DATA' ? 'danger' : 'muted'
 
@@ -54,6 +76,10 @@ export function CopilotPage() {
   const [result, setResult] = useState<InvokeResult | null>(null)
   const [error, setError] = useState<{ kind: string; message: string; code?: string } | null>(null)
   const [requestText, setRequestText] = useState('')
+  const [question, setQuestion] = useState('')
+  const [askBusy, setAskBusy] = useState(false)
+  const [askResult, setAskResult] = useState<CopilotAskResponse | null>(null)
+  const [askError, setAskError] = useState<{ status: number; code?: string; message: string } | null>(null)
 
   const load = useCallback(async () => {
     setState('loading')
@@ -99,8 +125,85 @@ export function CopilotPage() {
     })
   }
 
+  const ask = async () => {
+    const text = question.trim()
+    if (text.length === 0) { setAskError({ status: 400, message: '请输入问题' }); return }
+    setAskBusy(true); setAskError(null); setAskResult(null)
+    const res = await apiRequest<CopilotAskResponse>('/api/v1/business/copilot/ask', { method: 'POST', body: { question: text } })
+    setAskBusy(false)
+    if (res.ok && res.data) { setAskResult(res.data); return }
+    const code = (res.error as { businessCode?: string } | null)?.businessCode
+    setAskError({ status: res.status, message: res.error?.message ?? `HTTP ${res.status}`, ...(code ? { code } : {}) })
+  }
+
   return (
     <div className="grid gap-3" data-testid="copilot-workspace">
+      <Panel title="自然语言查询（只读）" right={<Badge tone="info">经 Gateway 执行</Badge>}>
+        <div className="text-[11.5px] text-muted">
+          用中文描述要查的设备与时间窗口。服务端按你的权限与设备作用域发现能力，模型只生成调用计划，
+          <b className="text-slate-300">真正执行由服务端 Gateway 完成</b>（执行时重新鉴权并写入调用审计）。
+          模型不直接访问数据库，也不允许任何写操作。
+        </div>
+        <div className="mt-2 flex flex-col gap-2 md:flex-row">
+          <input data-testid="copilot-nl-input"
+            className="w-full rounded-md border border-edge bg-base-900 px-2 py-1.5 text-[11.5px] text-slate-200"
+            placeholder="例如：press01 最近的运行状态怎么样？"
+            value={question}
+            onChange={(event) => setQuestion(event.target.value)}
+            onKeyDown={(event) => { if (event.key === 'Enter' && !askBusy) void ask() }} />
+          <button type="button" data-testid="copilot-nl-ask"
+            className="shrink-0 rounded-md border border-edge px-2.5 py-1 text-[11.5px] text-slate-200 hover:bg-white/5 disabled:opacity-40"
+            disabled={askBusy} onClick={() => void ask()}>
+            {askBusy ? '查询中…' : '提问'}
+          </button>
+        </div>
+        {askError ? (
+          <div className="mt-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[11px] text-amber-200" data-testid="copilot-nl-error">
+            {askError.status === 401 ? '会话已失效（401）：请先登录' : null}
+            {askError.status === 403 ? '权限不足（403）：' : null}
+            {askError.status === 503 ? '模型未配置（503）：' : null}
+            {askError.status === 502 ? '模型调用失败（502）：' : null}
+            {askError.status === 400 ? '请求被拒绝（400）：' : null}
+            {askError.code ? ` [${askError.code}] ` : ' '}
+            {askError.code && ASK_ERROR_TEXT[askError.code] ? ASK_ERROR_TEXT[askError.code] : askError.message}
+          </div>
+        ) : null}
+        {askResult ? (
+          <div className="mt-2 grid gap-2" data-testid="copilot-nl-result">
+            <div className="rounded-md border border-edge bg-base-950 px-2 py-1.5 text-[11.5px] text-slate-200" data-testid="copilot-nl-explanation">
+              <span className="text-muted">解释：</span>{askResult.explanation || '（模型未给出解释）'}
+            </div>
+            <div className="text-[10.5px] text-muted" data-testid="copilot-nl-discovered">
+              当前可见能力：{(askResult.discovered ?? []).map((entry) => `${entry.id}（${entry.equipmentIds.join(',')}）`).join('；') || '无'}
+            </div>
+            {(askResult.executions ?? []).length === 0 ? (
+              <div className="text-[11px] text-muted">本次未执行业务能力（模型判断无需查询）</div>
+            ) : null}
+            {(askResult.executions ?? []).map((execution, index) => (
+              <div key={`${execution.capabilityId}-${index}`} className="rounded-md border border-edge bg-base-950 px-2 py-1.5" data-testid={`copilot-nl-exec-${execution.capabilityId}`}>
+                <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                  <span className="mono text-slate-200">{execution.capabilityId}</span>
+                  <Badge tone={execution.ok ? 'ok' : 'danger'}>{execution.ok ? '已执行' : `失败 ${execution.code ?? ''}`}</Badge>
+                  {execution.equipmentId ? <span className="text-[10.5px] text-muted">设备 {execution.equipmentId}</span> : null}
+                  {execution.readiness ? <Badge tone={tone(execution.readiness)}>{execution.readiness}</Badge> : null}
+                  {execution.auditId ? <span className="mono text-[10px] text-muted">audit {execution.auditId.slice(0, 12)}</span> : null}
+                  {execution.auditDegraded ? <Badge tone="warn">审计降级</Badge> : null}
+                </div>
+                {execution.reasonCodes.length > 0 ? (
+                  <div className="mt-1 text-[10.5px] text-amber-300">原因码：{execution.reasonCodes.join(', ')}</div>
+                ) : null}
+                {execution.issues.length > 0 ? (
+                  <div className="mt-1 text-[10.5px] text-rose-300">{execution.issues.map((issue) => `${issue.code}: ${issue.message}`).join('；')}</div>
+                ) : null}
+                {execution.result ? (
+                  <pre className="mono mt-1 max-h-[260px] overflow-auto text-[10.5px] text-slate-200">{JSON.stringify(execution.result, null, 2)}</pre>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </Panel>
+
       <Panel title="AI Copilot · 只读能力工作台" right={<Badge tone="info">Registry {registry.length} 项</Badge>}>
         <div className="text-[11.5px] text-muted">
           能力由服务端 Registry 与 Gateway 提供；本工作台**只**调用 READ_ONLY 能力，不提供写操作、自动确认或规划代理。

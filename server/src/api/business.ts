@@ -12,6 +12,7 @@
 
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { CopilotError, copilotConfigFromEnv, requestPlan } from '../copilot/model'
+import { discoverCapabilities, executePlan, validatePlanCalls } from '../copilot/agent'
 import type { SqlDatabase } from '../db/database'
 import type { BusinessAction } from './../business/identity'
 import { IdentityRepository, type AuthenticatedActor } from '../business/identity'
@@ -1792,7 +1793,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     return true
   }
 
-  // ---------------- Copilot（只读、可选、默认关闭；模型仅产出计划） ----------------
+  // ---------------- Copilot（只读；模型只产出计划，执行一律经 Gateway） ----------------
   if (path === `${PREFIX}/copilot/ask` && req.method === 'POST') {
     const at = now()
     const credential = await resolveBusinessCredential(handlers, req, at)
@@ -1811,22 +1812,55 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       sendError(res, 400, 'invalid_argument', 'question 必填且不超过 2000 字')
       return true
     }
-    // 只读白名单：业务能力清单中非写能力（模型不得扩展该集合；真正调用的授权仍由 Gateway 判定）
-    const allowed = BUSINESS_CAPABILITIES
-      .filter((capability) => capability.mutation === false)
-      .map((capability) => ({ id: capability.name, description: capability.path }))
-    try {
-      const plan = await requestPlan(copilotConfigFromEnv(), {
-        question,
-        actor: credential.actor,
-        allowedCapabilities: allowed,
+    // ① 权限化能力发现：注册表 × 当前主体 B3 授权（设备作用域），不另建白名单
+    const actor = credential.actor
+    const candidateEquipmentIds = [...new Set(handlers.configRuntime.describe().equipmentIds ?? [])]
+    const discovered = await discoverCapabilities({
+      identity,
+      db: handlers.db,
+      actor,
+      at: credential.authAt,
+      candidateEquipmentIds,
+    })
+    if (discovered.length === 0) {
+      sendError(res, 403, 'forbidden', '当前主体在任何设备上都没有只读能力授权，Copilot 无可执行能力', {
+        businessCode: 'COPILOT_NO_CAPABILITY',
       })
-      sendOk(res, 200, { explanation: plan.explanation, toolCalls: plan.toolCalls, allowedCapabilities: allowed.map((entry) => entry.id) })
+      return true
+    }
+    const allowed = discovered.map((entry) => ({
+      id: entry.id,
+      description: `${entry.title}｜${entry.description}；可用设备：${entry.equipmentIds.join(',')}`,
+    }))
+    try {
+      const plan = await requestPlan(copilotConfigFromEnv(), { question, actor, allowedCapabilities: allowed })
+      // ② 计划严格校验（未知能力/未知字段/类型/必填/作用域）→ 不合规则整份拒绝
+      const validation = validatePlanCalls(plan.toolCalls, discovered)
+      if (!validation.ok) {
+        sendError(res, 400, 'invalid_argument', validation.rejections[0]?.message ?? 'Copilot 计划校验失败', {
+          businessCode: validation.rejections[0]?.code ?? 'COPILOT_PLAN_INVALID',
+          rejections: validation.rejections,
+          discovered: discovered.map((entry) => entry.id),
+        })
+        return true
+      }
+      // ③ 经 Gateway 真实执行（Gateway 内部重新鉴权/授权 + 正式业务服务 + B4 调用审计）
+      const executions = await executePlan({
+        gateway,
+        accepted: validation.accepted,
+        credentials: { actor },
+      })
+      sendOk(res, 200, {
+        explanation: plan.explanation,
+        discovered: discovered.map((entry) => ({ id: entry.id, equipmentIds: entry.equipmentIds })),
+        executions,
+        rejections: [],
+      }, { executed: executions.length, failed: executions.filter((entry) => !entry.ok).length })
       return true
     } catch (error) {
       const code = error instanceof CopilotError ? error.code : 'COPILOT_MODEL_ERROR'
-      const status = code === 'COPILOT_NOT_CONFIGURED' ? 503 : code === 'COPILOT_TOOL_NOT_ALLOWED' ? 403 : 502
-      const apiCode = code === 'COPILOT_TOOL_NOT_ALLOWED' ? 'forbidden' : 'internal'
+      const status = code === 'COPILOT_NOT_CONFIGURED' ? 503 : code === 'COPILOT_TOOL_NOT_ALLOWED' ? 403 : code === 'COPILOT_PLAN_INVALID' ? 400 : 502
+      const apiCode = code === 'COPILOT_TOOL_NOT_ALLOWED' ? 'forbidden' : code === 'COPILOT_PLAN_INVALID' ? 'invalid_argument' : 'internal'
       sendError(res, status, apiCode as never, error instanceof Error ? error.message : 'Copilot 调用失败', { businessCode: code })
       return true
     }

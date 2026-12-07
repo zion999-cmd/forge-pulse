@@ -1,0 +1,80 @@
+# 正式用户操作手册（ForgePulse）
+
+> 覆盖已交付功能。所有截图/数值均来自真实运行（PostgreSQL 验收库）。未验证事项单独标注。
+
+## 1. 登录与身份
+
+- 入口：浏览器访问部署地址 → 登录页。
+- 账号体系为**正式 B3 身份**：主体 + 口令 → 服务端签发 Cookie 会话（HttpOnly；不写 localStorage）。
+- 角色：`reader`（只读）、`recorder`（录入事实）、`confirmer`（确认事实/确认产量）、`approver`（审批配置/策略）。
+- 设备作用域按 `EQUIPMENT` 授权：账号只能看/操作被授权的设备。
+- **演示账号**：`acct:demo-viewer`，角色 `reader`，仅授权 `press01`。它是普通 RBAC 账号，不是特殊的"演示模式"。
+
+会话失效（401）时页面提示重新登录；登出后会话立即失效。
+
+## 2. 工作区导航
+
+正式产品共七个工作区 + 迁移与旧页面：
+
+| 工作区 | 用途 |
+| --- | --- |
+| 设备总览 | 设备卡、运行/停机/故障状态、关键计数 |
+| 设备详情 | 单台设备的时间线、采集点、派生结果 |
+| 历史分析 | 事件与周期的历史窗口查询 |
+| OEE 看板 | A/P/Q/OEE 四项 + 设备对比 + 趋势（数值全部来自服务端评价） |
+| 采集诊断 | 采集链路健康、诊断解释 |
+| 生产业务 | 事实录入/确认、周期确认、生产产量、策略 |
+| 配置治理 | 配置草稿、校验、审批、生效、**回滚**、版本历史 |
+| Copilot | 只读能力工作台 + 自然语言查询（见《AI Copilot 使用与限制》） |
+
+## 3. 设备与生产数据查看
+
+1. 设备总览按设备卡展示状态；点击进入详情。
+2. 详情页选择时间窗口（`datetime-local`），服务端返回区间与事实证据。
+3. 数据不足时显示明确状态（如 `INSUFFICIENT`），**不会**用估算值填充。
+
+## 4. OEE 评价与历史
+
+1. 进入 `OEE 看板` 或 `生产业务 → OEE`。
+2. 选择设备与窗口，或点"最近一次正式评价"（服务端返回其真实窗口，前端不自造秒级窗口）。
+3. 结果包含 Availability / Performance / Quality / OEE 与 `readiness`（`READY` / `ESTIMATED` / `INSUFFICIENT_DATA`）。
+4. 历史与 Replay：Replay 使用历史规则版本与显式 `evaluationAt`，只读，不写任何事实/评价。
+
+> 口径提示：Performance 低常见于"评价窗口远大于已确认周期覆盖"。窗口 91 秒、仅 14 秒有已确认加工（10 件 × 1400ms）时，Performance ≈ 15.4%。这是窗口口径，不是公式错误。
+
+## 5. 配置与历史回滚
+
+1. `配置治理` → 以当前生效版本为基线编辑（结构化表单；JSON 在"工程师高级"）。
+2. 提交草稿（需 `baseActiveConfigVersionId`：并发保护）。
+3. 另一账号审批（提交者不得自审自批 → 403）。
+4. 生效：提交 `expectedContentDigest` + `expectedActiveConfigVersionId`（并发基线）。
+5. **回滚**：选择历史版本 → 提交同样的两要素。成功返回 200 并生成 `origin=rollback` 的新版本；历史版本不删除。
+6. 冲突语义：并发基线过期 → 409 `CONFIG_RELEASE_STALE_BASE`；内容摘要不符 → 409 `CONFIG_DIGEST_MISMATCH`。
+7. 所有动作写入 `config_audit`（主体、动作、版本、时间）。
+
+## 6. 只读演示账号
+
+- 可做：登录、设备总览/详情、历史、OEE 读取、Copilot 只读查询（仅 press01）。
+- 不可做（直接构造 HTTP 请求同样被拒）：
+  - 配置草稿 → 403 `CONFIG_SCOPE_INSUFFICIENT`
+  - 事实提交 → 403 `FACT_ENTRY_AUTH_FAILED`（缺少 recorder）
+  - 周期确认 → 403 `CYCLE_AUTH_FAILED`（缺少 confirmer）
+  - 策略发布 → 403 `POLICY_SCOPE_INSUFFICIENT`
+  - 跨设备读取 → 403（OEE / Gateway 均拒绝）
+
+## 7. Copilot 使用与限制
+
+见 `docs/product/ai-copilot-local-poc.md`。要点：只读、经 Gateway 执行、执行时再授权、模型不可用时显式报错、不开放写操作。
+
+## 8. 常见错误与处理
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 页面提示"无法连接正式后端" | API 未启动/端口不符 | 检查 API 健康检查 `/api/v1/health` 与 `VITE_API_BASE` |
+| 401 会话失效 | Cookie 过期或服务重启 | 重新登录 |
+| 403 `CONFIG_SCOPE_INSUFFICIENT` | 无该设备配置写权限 | 换有权限的账号或让管理员授权 |
+| 403 `CYCLE_DUTY_SEPARATION` | 映射审批人不得同时确认产量 | 换另一 confirmer |
+| 409 `CONFIG_RELEASE_STALE_BASE` | 并发基线过期 | 刷新版本后重试 |
+| 409 `CONFIG_DIGEST_MISMATCH` | 目标内容已变更 | 重新读取摘要后重试 |
+| OEE 显示 `INSUFFICIENT_DATA` | 事实/策略不足 | 查看 `reasonCodes`；补齐事实或策略引用 |
+| Copilot 503 `COPILOT_NOT_CONFIGURED` | 服务端未配置模型 | 配置 `COPILOT_*` 后重启 API |

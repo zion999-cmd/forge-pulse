@@ -545,3 +545,103 @@ db.pool_error 日志 1 条
 ```
 
 即：`28` 是更早快照的计数，`29` 已包含 01:29:21 那条 Replay 审计；两者不是"完全一致"，此前表述有误，已在此更正。
+
+## 26. Gate C：Copilot 完整业务闭环（本轮，PASS；真实外部模型 NOT VERIFIED）
+
+### 实现（复用既有契约，未新建平行架构）
+
+| 文件 | 变更 |
+| --- | --- |
+| `server/src/copilot/agent.ts`（新增） | 权限化能力发现（注册表 × `identity.authorize`）、计划严格校验（Schema/未知字段/类型/必填/作用域/重复）、经 `CapabilityGateway.invoke` 执行 |
+| `server/src/api/business.ts` | `POST /business/copilot/ask` 改为：会话认证 → 发现 → 模型计划 → 严格校验 → Gateway 执行 → 返回解释与逐条执行结果；新增 `COPILOT_SCOPE_FORBIDDEN`/`COPILOT_NO_CAPABILITY` |
+| `src/pages/Copilot/index.tsx` | 新增"自然语言查询（只读）"入口，展示解释、可见能力、逐条执行（能力/设备/readiness/审计 id/业务数据）与错误语义 |
+| `server/src/business/policyRelease.ts` | 修复真实缺陷：`scopeEquipmentIds`/`precedence`/`bindings` 缺失时抛 TypeError → 500；现返回 400 `POLICY_INVALID` |
+
+关键约束执行情况：
+- 能力发现与执行**同一注册表**（`capabilityRegistry`），Copilot 内无第二份白名单；
+- 模型只产出计划；执行一律经 Gateway，Gateway 内部**执行时再次认证/授权**；
+- 无写操作：白名单由 `effect === 'READ_ONLY'` 决定；
+- 审计复用 B4（Gateway 调 `BusinessAuditService`），不写普通日志冒充审计；密钥不入审计。
+
+### 服务端执行链验证（`npm run verify:copilot.chain`，受控模型替身 + 真实 Gateway + 真实 PG）
+
+```
+PASS C1  权限化能力发现（注册表 × B3 授权）           4 能力 × 4 设备
+PASS C2  自然语言 → Gateway 真实执行 → 与正式能力 API 一致  copilot=AVAILABLE direct=AVAILABLE readiness=READY
+PASS C3  未注册能力被拒绝                              403 COPILOT_TOOL_NOT_ALLOWED
+PASS C4  未知字段被拒绝（严格 Schema）                 400 COPILOT_PLAN_INVALID
+PASS C5  参数类型错误被拒绝                            400 COPILOT_PLAN_INVALID
+PASS C6  重复调用同一能力被拒绝                        400 COPILOT_PLAN_INVALID
+PASS C7  作用域外设备被拒绝                            400 COPILOT_SCOPE_FORBIDDEN
+PASS C8  只读账号能力发现按设备作用域过滤              4 能力 × press01（仅此一台）
+PASS C8b 只读账号跨设备请求被拒绝                      400 COPILOT_SCOPE_FORBIDDEN
+PASS C9  未登录被拒绝                                  401
+PASS C10 模型失败/不可达显式报错                       502 COPILOT_MODEL_ERROR（业务 API 仍 200）
+PASS C11 Gateway 调用审计可追溯主体与能力              config_audit 12 行 actor=acct:confirmer
+PASS C12 Copilot 只读：不写业务事实/正式评价           facts|evals 11|8 → 11|8
+PASS C13 授权撤销后能力立即不可用（执行前重新判定）     403 COPILOT_NO_CAPABILITY
+PASS C14 数据/策略不足时如实返回（不伪装成功）          readiness=INSUFFICIENT_DATA reasonCodes=1
+PASS C15 审计不记录模型密钥                            匹配 0 行
+=== 16/16 PASS ===
+```
+
+### 正式 UI 闭环（`npm run verify:copilot.ui`，Chromium + 真实 API/PG）
+
+```
+PASS U1 Copilot 工作区提供自然语言入口
+PASS U2 展示模型解释（不等于业务结果）
+PASS U3 展示真实执行结果（能力/设备/就绪度/审计）  forgepulse.equipment.status.get 已执行 设备 press01 READY audit aud-45560bb7
+PASS U4 页面呈现业务数据（非模型编造）              AVAILABLE
+PASS U5 模型/服务不可用时显式报错                   无法连接正式后端
+=== 5/5 PASS ===   截图：docs/screenshots/copilot-nl.png
+```
+
+契约专项（`npm run verify:copilot.contract`）：**3/3 PASS**（401 / 503 `COPILOT_NOT_CONFIGURED` / 只读能力可发现 4 项）。
+
+**真实外部模型端到端：`NOT VERIFIED`**（需 `COPILOT_BASE_URL`/`COPILOT_MODEL`/`COPILOT_API_KEY`，未采购付费服务）。
+
+## 27. Gate D：单一正式产品一致性（本轮）
+
+`acct:demo-viewer`（`reader`，仅 `press01`）在**正式** PG + Cookie 会话下的实测：
+
+| 动作 | 结果 |
+| --- | --- |
+| 登录 | 200 |
+| OEE 读取 press01 | 200 |
+| OEE 读取 press02（越权设备） | 403 `METRIC_AUTH_FAILED` |
+| Gateway 状态查询 press01 | 200 |
+| Gateway 状态查询 press02 | 403 |
+| 配置草稿（合法形） | 403 `CONFIG_SCOPE_INSUFFICIENT` |
+| 事实提交 | 403 `FACT_ENTRY_AUTH_FAILED`（缺少 recorder） |
+| 周期确认 | 403 `CYCLE_AUTH_FAILED`（缺少 confirmer） |
+| 冲突裁决策略发布 | 403 `POLICY_SCOPE_INSUFFICIENT` |
+| `POST /auth/demo-session`（未开门禁） | 403 `DEMO_AUTO_SESSION_DISABLED` |
+
+结论：只读能力经正式 RBAC 生效，写操作在服务端被拒（不是隐藏按钮）；演示自动会话端点在正式产品中默认关闭且需多重门禁（隔离库 + loopback + 非生产 + Cookie 认证）。`VITE_DEMO_MODE` 仅剩 `BusinessPanels` 内的 UI 简化开关（不影响服务端鉴权），不构成产品分叉。
+
+## 28. Gate E：交付材料（本轮）
+
+| 文件 | 内容 |
+| --- | --- |
+| `docs/product/ai-copilot-local-poc.md`（重写） | Copilot 调用链、4 项能力、使用方式、错误语义表、配置、验证状态（含 `NOT VERIFIED`）、安全边界 |
+| `docs/product/operations-manual.md`（新增） | 登录/角色、七工作区、设备与生产数据、OEE 与 Replay、配置与回滚、演示账号边界、常见错误处理 |
+| `docs/deployment-single-node.md`（既有） | 部署、环境变量、迁移、健康检查 |
+| `docs/product/p012-config-closure.md` §23–§28 | 回滚、PG 重启/恢复、Copilot、一致性的实测证据 |
+
+未虚构：软著登记与实际商业授权未办理，仅提供可整理材料（功能说明/技术结构/操作说明见上述文档）。
+
+## 29. 回归（本轮受影响范围）
+
+```
+npm run build                      PASS
+npm run lint                       PASS（既有 warning，未新增）
+npx tsc -b                         PASS
+verify:copilot.chain               16/16 PASS
+verify:copilot.ui                  5/5 PASS
+verify:copilot.contract            3/3 PASS
+verify:product.w2biz               5/5 PASS（W2BIZ_UI_PORT=5281）
+verify:product.w2oee               7/7 PASS（W2OEE_UI_PORT=5282）
+verify:accept.mapping              3/3 PASS
+```
+
+编排注意：`w2biz`/`w2oee` 默认 UI 端口 5173 被本机其它项目占用，首次 0/5 是**我的编排错误**（未设 `W2BIZ_UI_PORT`），换端口后立即 5/5；不是产品回归。

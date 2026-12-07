@@ -142,12 +142,16 @@ export class PolicyReleaseService {
     if (kind !== 'conflict_precedence') {
       return fail('POLICY_INVALID', `不支持的策略类型 ${kind}（D-C-1 仅开放既有冲突裁决策略）`)
     }
-    if (policy.scopeEquipmentIds.length === 0) return fail('POLICY_INVALID', '必须显式声明适用设备（不得隐式全局生效）')
-    if (policy.scopeKinds.some((value) => !KNOWN_FACT_SOURCES.includes(value as never) && value.length > 0)) {
+    // 形状护栏：缺失/非数组一律 POLICY_INVALID（此前会抛 TypeError → HTTP 500）
+    if (!Array.isArray(policy.scopeEquipmentIds) || policy.scopeEquipmentIds.length === 0) {
+      return fail('POLICY_INVALID', '必须显式声明适用设备（不得隐式全局生效）')
+    }
+    if (policy.scopeKinds !== undefined && !Array.isArray(policy.scopeKinds)) return fail('POLICY_INVALID', 'scopeKinds 必须是数组')
+    if (Array.isArray(policy.scopeKinds) && policy.scopeKinds.some((value) => !KNOWN_FACT_SOURCES.includes(value as never) && String(value).length > 0)) {
       return fail('POLICY_INVALID', `scopeKinds 含非法来源：${policy.scopeKinds.join(',')}`)
     }
-    if (policy.precedence.length === 0) return fail('POLICY_INVALID', 'precedence 不能为空')
-    if (policy.precedence.some((entry) => !KNOWN_FACT_SOURCES.includes(entry.source as never) || !Number.isFinite(entry.rank))) {
+    if (!Array.isArray(policy.precedence) || policy.precedence.length === 0) return fail('POLICY_INVALID', 'precedence 不能为空')
+    if (policy.precedence.some((entry) => !KNOWN_FACT_SOURCES.includes(entry?.source as never) || !Number.isFinite(entry?.rank))) {
       return fail('POLICY_INVALID', 'precedence 必须使用受控来源枚举与数值 rank')
     }
     for (const equipmentId of policy.scopeEquipmentIds) {
@@ -278,8 +282,10 @@ export class PolicyReleaseService {
     const actor = auth.actor
     const policy = input.policy
     if (!policy.policyId || !policy.version) return fail('POLICY_INVALID', 'policyId/version 必填')
-    if (policy.scopeEquipmentIds.length === 0) return fail('POLICY_INVALID', '必须显式声明适用设备')
-    if (policy.bindings.length === 0) return fail('POLICY_INVALID', 'bindings 不能为空')
+    if (!Array.isArray(policy.scopeEquipmentIds) || policy.scopeEquipmentIds.length === 0) {
+      return fail('POLICY_INVALID', '必须显式声明适用设备')
+    }
+    if (!Array.isArray(policy.bindings) || policy.bindings.length === 0) return fail('POLICY_INVALID', 'bindings 不能为空')
     for (const equipmentId of policy.scopeEquipmentIds) {
       const decision = await this.identity.authorize(db, { actor, action: 'policy.publish', equipmentId, at: decisionAt })
       if (!decision.ok) return fail('POLICY_SCOPE_INSUFFICIENT', `主体 ${actor.subject} 无权在设备 ${equipmentId} 上发布批准策略`)

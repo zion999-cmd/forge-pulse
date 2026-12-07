@@ -1,8 +1,8 @@
 {
-  "generatedAt": "2026-12-07T09:38:34.322Z",
+  "generatedAt": "2026-12-07T18:16:46.991Z",
   "suite": "verify:product.w2biz",
   "api": "http://127.0.0.1:8090",
-  "ui": "http://127.0.0.1:5292",
+  "ui": "http://127.0.0.1:5281",
   "results": [
     {
       "id": "B1",
