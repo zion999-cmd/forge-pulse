@@ -319,3 +319,17 @@ PG: business_count_mapping=1（无重复行）  config_audit(mapping)=1（无重
 ```
 
 遗留（非阻断）：成功响应未在响应体暴露 `idempotentReplay` 布尔（仅以 200/201 区分），可读性可后续优化。
+
+## 19. 计数映射幂等自动化专项（本轮，3/3 PASS）
+
+新增 `scripts/verify-mapping-idempotency.mjs`（`npm run verify:accept.mapping`，针对运行中的正式 API + Cookie 会话）：
+
+```
+PASS | M1 | 新映射 201 + idempotentReplay=false
+PASS | M2 | 同键同内容 200 + idempotentReplay=true
+PASS | M3 | 同键异内容 409 + COUNT_MAPPING_PUBLISH_CONFLICT
+PASS | 汇总 | 3/3
+```
+
+PG 侧（`forgepulse_p012_chain_4`）：`business_count_mapping` 无重复 `mapping_id@version`；
+映射类审计无重复成功记录。
