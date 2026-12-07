@@ -1,0 +1,80 @@
+# P012 · 配置治理闭环与权限验收（实测记录）
+
+环境：隔离演示库 `.data/demo/factory-demo.sqlite`（SQLite），API `127.0.0.1:8190`，UI `127.0.0.1:5273`。
+主体（均为标准账号 + Cookie 会话 + RBAC，无免登通道）：
+
+| 主体 | 角色 | 密码来源 |
+| --- | --- | --- |
+| `acct:demo-approver` | approver（配置提交） | `.data/demo/approver-a-password.txt`（0600） |
+| `acct:demo-approver2` | approver（独立审批） | `.data/demo/approver-b-password.txt`（0600） |
+| `acct:demo-viewer` | reader（只读） | `.data/demo/viewer-password.txt`（0600） |
+
+## 1. 配置闭环（真实 HTTP）
+
+```
+validate=200 issues=0
+draft=201 id=8bcc5e035dd6 digest=1af6824dd8  （ch-press01.di01.address 1 → 0）
+draftReadBack=200 address=0
+selfApprove(A 审自己)=403 "主体 acct:demo-approver 是本次配置的提交者，不得自审自批"
+approveB=200
+activateB=200   runtime.configVersionId == draft ✔
+rollbackB=200   运行态 → 04fc774ad48f（origin=rollback），content_digest 与回滚目标一致 ✔
+```
+
+数据库前后状态（`config_version`）：
+
+```
+04fc774ad48f active   origin=rollback  digest=4ba4dad605   ← 回滚后生效
+8bcc5e035dd6 archived origin=submit    digest=1af6824dd8   ← 本轮草稿（地址 0）
+35722fb7a5b3 archived origin=submit    digest=4ba4dad605   ← 上一轮草稿（地址 1）
+历史版本全部保留，未删除。
+```
+
+## 2. 只读账号权限反例（HTTP + DB）
+
+| 操作 | 结果 |
+| --- | --- |
+| 读取 OEE 评价（`/oee-evaluations`） | **200**，returns 4 metrics（只读正例） |
+| 提交业务事实（`POST /business/facts`） | **403** `主体缺少 fact.submit 所需角色（recorder）` / `FACT_ENTRY` |
+| 确认正式产量（`POST /business/cycle-confirmations`） | **403** `主体缺少 cycle.confirm 所需角色（confirmer）` / `CYCLE_AUTH_FAILED` |
+| 保存配置草稿（`POST /config/drafts`） | **403** `forbidden` |
+| 审批配置（`POST /config/versions/:id/approve`） | **404**（非授权主体看不到该资源；不泄露存在性） |
+
+数据库未产生越权变更：`business_fact` 中 `recorded_by='acct:demo-viewer'` 计数 **0**；
+`config_version` 中 `submitted_by='acct:demo-viewer'` 计数 **0**。
+
+## 3. 多设备切换一致性（Chromium，网络层证据）
+
+在生产业务页依次选择 press02 → press03，捕获到的 OEE 请求设备序列：
+
+```
+OEE 请求设备序列: press02 → press03
+```
+
+即页面设备身份与 HTTP `equipmentId` 完全一致，无缓存旧设备、无静默回退。
+
+## 4. 本轮修复
+
+1. `ConfigWorkbench`「刷新版本」在 Cookie 会话下不可用 → 去掉多余的 `token.length` 判断。
+2. `configApi` 全部请求补 `credentials: 'include'` + CSRF 头（此前 Cookie 会话下配置接口 401）。
+3. `configDiff()` 对实体新增/删除（设备/端点/通道/点位/绑定）给出结构变化提示，不再误报"无字段变更"。
+4. `StructuredConfigEditor` 在配置异步载入后同步设备选择（此前停在空值 → 显示"无点位/无端点"）。
+5. `w2login` / `w2biz` UI 端口可配置（默认 5173 可能被开发者本机其它项目占用）；`w2nav` N4 断言更新为"必须显式选择设备"。
+
+## 5. 设备-端点关系（现状与边界）
+
+当前 PlantConfig：4 个设备、7 个点位、4 个端点（`ep-press01/02/03`、`ep-welder01`），每个点位经
+`bindings → channels → endpoints` 唯一解析到一个端点。编辑器按"该设备首个点位的绑定"定位端点；
+**一个设备挂多个端点（共享/拆分端点）时编辑器只展示解析到的那一个**——这是当前契约下的展示边界，
+未新增配置模型。
+
+## 6. 回归结果
+
+| 套件 | 结果 |
+| --- | --- |
+| `verify:product.w2login` | **11/11 PASS**（端口 5282；先前失败是 8090 残留 API 的 CORS 环境问题） |
+| `verify:product.w2nav` | **15/15 PASS**（端口 5285，N4 断言按新页面结构更新） |
+| `verify:product.w3` | **11/11 PASS**（端口 5284） |
+| `verify:product.w2biz` | 未执行 |
+| `verify:product.w2oee` | 未执行 |
+| PostgreSQL 隔离验收 | 未执行（本轮以 SQLite 演示库 + 真实 HTTP 验证） |

@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-06T16:05:24.298Z",
+  "generatedAt": "2026-12-07T09:14:38.583Z",
   "suite": "verify:product.w3",
   "api": "http://127.0.0.1:8094",
   "ui": "http://127.0.0.1:5176",
@@ -21,7 +21,7 @@
       "id": "W3-3",
       "name": "采集诊断：真实服务端状态（无数据不伪造在线）",
       "ok": true,
-      "detail": "诊断页渲染；正文长度 3026"
+      "detail": "诊断页渲染；正文长度 2964"
     },
     {
       "id": "W3-4",
@@ -69,7 +69,7 @@
       "id": "W3-11",
       "name": "控制台无阻断性错误",
       "ok": true,
-      "detail": "阻断性错误 0（共采集 35 条，均为预期 4xx）"
+      "detail": "阻断性错误 0（共采集 26 条，均为预期 4xx）"
     }
   ],
   "shots": [
@@ -98,10 +98,6 @@
     "Failed to load resource: the server responded with a status of 404 (Not Found)",
     "Failed to load resource: the server responded with a status of 404 (Not Found)",
     "Failed to load resource: the server responded with a status of 404 (Not Found)",
-    "Failed to load resource: the server responded with a status of 404 (Not Found)",
-    "Failed to load resource: the server responded with a status of 404 (Not Found)",
-    "Failed to load resource: the server responded with a status of 404 (Not Found)",
-    "Failed to load resource: the server responded with a status of 404 (Not Found)",
     "Failed to load resource: the server responded with a status of 403 (Forbidden)",
     "Failed to load resource: the server responded with a status of 404 (Not Found)",
     "Failed to load resource: the server responded with a status of 404 (Not Found)",
@@ -111,11 +107,6 @@
     "Failed to load resource: the server responded with a status of 404 (Not Found)",
     "Failed to load resource: the server responded with a status of 404 (Not Found)",
     "Failed to load resource: the server responded with a status of 404 (Not Found)",
-    "Failed to load resource: the server responded with a status of 404 (Not Found)",
-    "Failed to load resource: the server responded with a status of 404 (Not Found)",
-    "Failed to load resource: the server responded with a status of 404 (Not Found)",
-    "Failed to load resource: the server responded with a status of 404 (Not Found)",
-    "Failed to load resource: net::ERR_CONNECTION_REFUSED",
     "Failed to load resource: net::ERR_CONNECTION_REFUSED",
     "Failed to load resource: net::ERR_CONNECTION_REFUSED",
     "Failed to load resource: net::ERR_CONNECTION_REFUSED"

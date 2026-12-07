@@ -396,7 +396,7 @@ export function ConfigWorkbenchPage() {
             <button
               className="rounded-md border border-edge px-2.5 py-1 text-[12px] text-slate-200 hover:bg-white/5 disabled:opacity-40"
               onClick={() => void refresh()}
-              disabled={busy || token.length === 0}
+              disabled={busy}
             >
               <Icon name="history" size={13} className="mr-1 inline-block" />
               刷新版本

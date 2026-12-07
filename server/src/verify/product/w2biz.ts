@@ -22,7 +22,8 @@ import { adaptProcessFixture } from '../p012/fixtures'
 const ROOT = resolve(import.meta.dirname, '../../../..')
 const SHOTS = resolve(ROOT, 'docs/product/screenshots')
 const API = 'http://127.0.0.1:8090'
-const UI = 'http://127.0.0.1:5173'
+const UI_PORT = Number(process.env.W2BIZ_UI_PORT ?? 5173)  // 5173 可能被开发者本机其它项目占用
+const UI = `http://127.0.0.1:${UI_PORT}`
 const ORIGIN = UI
 const results: { id: string; name: string; ok: boolean; detail: string }[] = []
 function record(id: string, name: string, ok: boolean, detail: string) {
@@ -94,7 +95,7 @@ children.push(api)
 api.stdout?.on('data', (c: Buffer) => (apiLog += String(c)))
 api.stderr?.on('data', (c: Buffer) => (apiLog += String(c)))
 let uiLog = ''
-const ui = spawn(process.execPath, [resolve(ROOT, 'node_modules/vite/bin/vite.js'), '--host', '127.0.0.1', '--port', '5173', '--strictPort'], {
+const ui = spawn(process.execPath, [resolve(ROOT, 'node_modules/vite/bin/vite.js'), '--host', '127.0.0.1', '--port', String(UI_PORT), '--strictPort'], {
   cwd: ROOT, env: { ...process.env, VITE_DATA_SOURCE: 'live', VITE_API_BASE: API, NODE_ENV: 'development' },
   stdio: ['ignore', 'pipe', 'pipe'],
 })

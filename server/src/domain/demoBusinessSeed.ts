@@ -116,6 +116,18 @@ async function ensureDemoViewer(root: string, dbPath: string, equipmentIds: read
       })
     }
     const sessions = new SessionService({ identity })
+    // 配置提交/审批主体需要能通过 UI 登录（Cookie 会话）：各自独立密码，职责分离仍由服务端判定
+    for (const [configSubject, fileName] of [['acct:demo-approver', 'approver-a-password.txt'], ['acct:demo-approver2', 'approver-b-password.txt']] as const) {
+      const exists = await db.get('SELECT subject FROM business_password_credential WHERE subject = ?', [configSubject])
+      const file = path.join(root, '.data', 'demo', fileName)
+      if (!exists) {
+        const password = `cf-${crypto.randomBytes(9).toString('base64url')}`
+        const set = await sessions.setPassword(db, { subject: configSubject, password, at })
+        if (!set.ok) throw new Error(`${configSubject} 密码初始化失败：${set.code ?? 'unknown'}`)
+        fs.writeFileSync(file, password, { mode: 0o600 })
+        console.log(`[demo-seed] 配置主体 ${configSubject} 已创建；密码见 .data/demo/${fileName}`)
+      }
+    }
     const existing = await db.get('SELECT subject FROM business_password_credential WHERE subject = ?', [subject])
     if (!existing) {
       const password = `ro-${crypto.randomBytes(9).toString('base64url')}`

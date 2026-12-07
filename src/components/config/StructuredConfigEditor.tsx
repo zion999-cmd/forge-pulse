@@ -186,6 +186,18 @@ export function StructuredConfigEditor({ config, onChange, disabled = false }: P
 export function configDiff(before: PlantConfigShape | null, after: PlantConfigShape): string[] {
   if (before === null) return ['（无可比较基线）']
   const changes: string[] = []
+  // 实体集合本身的变化必须可见：只在新增/删除时提示，不能报"无字段变更"
+  const setDiff = (label: string, beforeIds: string[], afterIds: string[]): void => {
+    const added = afterIds.filter((id) => !beforeIds.includes(id))
+    const removed = beforeIds.filter((id) => !afterIds.includes(id))
+    if (added.length > 0) changes.push(`新增${label}：${added.join(', ')}`)
+    if (removed.length > 0) changes.push(`删除${label}：${removed.join(', ')}`)
+  }
+  setDiff('设备', (before.equipment ?? []).map((e) => e.equipmentId), (after.equipment ?? []).map((e) => e.equipmentId))
+  setDiff('端点', (before.endpoints ?? []).map((e) => e.endpointId), (after.endpoints ?? []).map((e) => e.endpointId))
+  setDiff('通道', (before.channels ?? []).map((e) => e.channelId), (after.channels ?? []).map((e) => e.channelId))
+  setDiff('点位', (before.points ?? []).map((e) => e.pointId), (after.points ?? []).map((e) => e.pointId))
+  setDiff('绑定', (before.bindings ?? []).map((e) => e.bindingId), (after.bindings ?? []).map((e) => e.bindingId))
   const compare = (label: string, left: Record<string, unknown> | undefined, right: Record<string, unknown> | undefined, keys: string[]): void => {
     if (!left || !right) return
     for (const key of keys) {

@@ -146,8 +146,10 @@ try {
     return `截图 ${shots.at(-1)}`
   })
 
-  await scenario('N4', '生产业务（数据准备 + 周期确认 + OEE）', async () => {
-    shots.push(await visit('/production', [/生产业务数据准备/, /周期确认/, /正式 OEE/], 'p012-w2-05-production.png'))
+  await scenario('N4', '生产业务（设备必须显式选择，未选择时不伪造任何设备结果）', async () => {
+    // 页面结构变更：生产业务必须先选设备（不再静默回退 press01），因此未认证/未选择时
+    // 断言"设备选择入口 + 明确指引"，而不是旧的固定面板标题。
+    shots.push(await visit('/production', [/当前设备|生产业务数据准备/, /请选择设备|请先.*选择设备/], 'p012-w2-05-production.png'))
     return `截图 ${shots.at(-1)}`
   })
 
