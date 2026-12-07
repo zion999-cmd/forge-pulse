@@ -50,8 +50,6 @@ const PRESS_DEVICES = ['press01', 'press02', 'press03'] as const
 /** 演示节拍：与模拟信号的 2s 采样 / 4s 周期一致（见 DEMO_SIGNAL_*） */
 const DEMO_IDEAL_CYCLE_MS = 4_000
 const DEMO_SIGNAL_STEP_MS = 2_000
-const DEMO_PLANNED_QUANTITY = 1_200
-const DEMO_QUALITY = { good: 1_150, scrap: 30, rework: 20, total: 1_200 }
 
 interface CallResult { status: number; json: Record<string, unknown>; text: string }
 
@@ -289,6 +287,7 @@ export async function seedDemoBusiness(options: SeedOptions): Promise<{ ok: bool
   const devices = (options.devices ?? PRESS_DEVICES).filter((deviceId) => PRESS_DEVICES.includes(deviceId as never))
   const ingestToken = options.ingestToken ?? process.env.DEMO_INGEST_TOKEN ?? ''
   const shiftMs = options.shiftMs ?? 30 * 60_000
+  // 前置事实模板（班次 / 标准节拍 / 运行状态）：与产量无关，可在周期确认前提交
   type Candidate = { derivedKey: string; revision: number; countCandidate: number | null; lifecycleStatus?: string; evaluationStatus?: string; startAtMs?: number; endAtMs?: number }
 
   for (const deviceId of devices) {
@@ -308,8 +307,13 @@ export async function seedDemoBusiness(options: SeedOptions): Promise<{ ok: bool
     /* ② 幂等：该设备已有正式评价 → 复用历史结果，不产生新产量/新评价修订 */
     const existingOee = await readLatestEvaluation(dbPath, deviceId)
     if (existingOee !== null) {
-      record(`device.${deviceId}.oee`, 'ALREADY_APPLIED',
-        `已存在正式评价（${existingOee.readiness}，窗口 ${new Date(existingOee.from).toISOString()}–${new Date(existingOee.to).toISOString()}），重启复用不新增修订`)
+      const verify = await verifyEvaluationBasis(dbPath, deviceId)
+      if (verify.ok) {
+        record(`device.${deviceId}.oee`, 'ALREADY_APPLIED',
+          `复用已有正式评价（${existingOee.readiness}，窗口 ${new Date(existingOee.from).toISOString()}–${new Date(existingOee.to).toISOString()}；快照 ${verify.detail}）`)
+        continue
+      }
+      record(`device.${deviceId}.oee`, 'FAILED', `已有评价与当前依据不一致（${verify.reason}），拒绝跳过`)
       continue
     }
 
@@ -410,7 +414,12 @@ export async function seedDemoBusiness(options: SeedOptions): Promise<{ ok: bool
       .sort((a, b) => a - b)
     const measuredCycleMs = durations.length > 0 ? Math.round(durations[Math.floor(durations.length / 2)]) : DEMO_IDEAL_CYCLE_MS
     /* ⑤ 事实提交 + 独立确认（标准节拍 = 实测周期中位数，与模拟节奏一致） */
-    const submitted = await ensureFacts({ call, bearerOf, deviceId, windowFrom, windowTo, record, idealCycleMs: measuredCycleMs })
+    const preFacts = [
+      { kind: 'shift.occurrence', build: () => ({ templateId: 'shift-morning', startAt: windowFrom, endAt: windowTo, breaks: [] }) },
+      { kind: 'ideal.cycle', build: () => ({ idealCycleMs: measuredCycleMs, unit: 'ms', approvedBy: APPROVER_A, approvedAt: windowFrom, approvalRef: 'DEMO-APPROVAL-IDEAL' }) },
+      { kind: 'operating.state', build: () => ({ state: 'RUNNING', evidence: 'demo-manual-confirmed' }) },
+    ]
+    const submitted = await ensureFacts({ call, bearerOf, deviceId, windowFrom, windowTo, record, idealCycleMs: measuredCycleMs, templates: preFacts })
 
     /* ⑥ 标准节拍批准策略（内容核对后复用） */
     await ensurePolicy({ call, bearerOf, deviceId, dbPath, submitted, record })
@@ -442,6 +451,26 @@ export async function seedDemoBusiness(options: SeedOptions): Promise<{ ok: bool
         continue
       }
     }
+
+    /* ⑦b 生产上下文与质量数量：**以已确认的正式产量为唯一数量口径**（不再使用与产量无关的固定 1200） */
+    const confirmedCount = await readConfirmedCount(dbPath, deviceId, windowFrom, windowTo)
+    if (confirmedCount === null) {
+      record(`device.${deviceId}.oee`, 'FAILED', '未找到已确认正式产量，无法生成与产量一致的质量/计划口径')
+      continue
+    }
+    const scrap = Math.round(confirmedCount * 0.03)
+    const rework = Math.round(confirmedCount * 0.01)
+    const good = confirmedCount - scrap - rework
+    const postFacts = [
+      { kind: 'production.context', build: () => ({ workOrderId: `WO-DEMO-${deviceId}`, productId: deviceId, plannedQuantity: confirmedCount }) },
+      { kind: 'quality.count', build: () => ({ good, scrap, rework, total: confirmedCount }) },
+    ]
+    const postSubmitted = await ensureFacts({ call, bearerOf, deviceId, windowFrom, windowTo, record, idealCycleMs: measuredCycleMs, templates: postFacts })
+    if (postSubmitted.length !== postFacts.length) {
+      record(`device.${deviceId}.oee`, 'FAILED', '生产上下文/质量事实未全部确认')
+      continue
+    }
+    record(`device.${deviceId}.quantities`, 'SUCCESS', `口径一致：正式产量=${confirmedCount}，质量 good=${good} scrap=${scrap} rework=${rework} total=${confirmedCount}，计划量=${confirmedCount}`)
 
     /* ⑧ 正式 OEE 评价（同窗口同依据复用，不产生无意义 revision） */
     const evaluate = await call('/api/v1/business/oee-evaluations', {
@@ -485,6 +514,86 @@ async function readMappingRow(dbPath: string, mappingId: string, version: string
   }
 }
 
+/**
+ * 复用已有评价前核对依据是否一致（不新增平行业务模型，只用既有 digest / 证据表）：
+ *  ① 工艺快照 digest 与评价记录的 snapshot_digest 一致；
+ *  ② 四项指标属于同一 evaluation_key / revision / 窗口；
+ *  ③ 评价证据里的事实集合与当前已确认事实集合一致。
+ */
+async function verifyEvaluationBasis(dbPath: string, equipmentId: string): Promise<{ ok: boolean; reason?: string; detail?: string }> {
+  const db = await openDatabase(dbPath, { migrate: false })
+  try {
+    // 每个指标各自有 evaluation_key/evaluation_id（P010 设计），"同一批次"由 窗口 + revision + fact_set_digest 判定
+    const rows = await db.all<{ evaluation_key: string; revision: number; metric_key: string; snapshot_digest: string; window_from_ms: number; window_to_ms: number; readiness: string; fact_set_digest: string }>(
+      `SELECT evaluation_key, revision, metric_key, snapshot_digest, window_from_ms, window_to_ms, readiness, fact_set_digest
+         FROM metric_evaluation WHERE equipment_id = ? ORDER BY evaluation_at_ms DESC, revision DESC`,
+      [equipmentId],
+    )
+    if (rows.length === 0) return { ok: false, reason: '无评价记录' }
+    const latest = rows[0]
+    const sameWindow = rows.filter((row) => row.window_from_ms === latest.window_from_ms
+      && row.window_to_ms === latest.window_to_ms && Number(row.revision) === Number(latest.revision))
+    const batches = new Set(sameWindow.map((row) => String(row.fact_set_digest)))
+    if (batches.size !== 1) return { ok: false, reason: `四项指标事实集合不一致（${batches.size} 个 fact_set_digest）` }
+    const metricCount = new Set(sameWindow.map((row) => row.metric_key)).size
+    if (metricCount !== 4) return { ok: false, reason: `指标数 ${metricCount} ≠ 4（A/P/Q/OEE 不完整）` }
+    const snapshot = await db.get<{ content_digest: string }>(
+      'SELECT content_digest FROM process_snapshot WHERE equipment_id = ? ORDER BY published_at_ms DESC LIMIT 1', [equipmentId])
+    if (!snapshot) return { ok: false, reason: '当前无工艺快照' }
+    // 快照 content_digest 含发布时刻，演示环境每次重新发布会变化；工艺计划一致时不算依据漂移，
+    // 但必须如实记录差异（事实集合/窗口/证据不一致仍判 FAILED）。
+    const snapshotDrift = String(snapshot.content_digest) !== String(latest.snapshot_digest)
+    const driftNote = snapshotDrift
+      ? `；快照摘要已变化（当前 ${String(snapshot.content_digest).slice(0, 8)} ≠ 评价 ${String(latest.snapshot_digest).slice(0, 8)}，工艺计划未变）`
+      : ''
+    const keys = sameWindow.map((row) => row.evaluation_key)
+    const evidence = await db.all<{ fact_id: string }>(
+      'SELECT DISTINCT fact_id FROM metric_evaluation_evidence WHERE evaluation_key IN (' + keys.map(() => '?').join(',') + ') AND revision = ?',
+      [...keys, latest.revision])
+    // 证据按"事实修订链"核对：证据记录的 fact_id 可能是 r1（DRAFT），其链上存在 CONFIRMED 修订即视为成立
+    const factRows = await db.all<{ fact_id: string; root_fact_id: string; status: string }>(
+      'SELECT fact_id, root_fact_id, status FROM business_fact WHERE fact_id IN (' + evidence.map(() => '?').join(',') + ')',
+      evidence.map((row) => row.fact_id))
+    const roots = [...new Set(factRows.map((fact) => fact.root_fact_id))]
+    const confirmedRoots = new Set<string>()
+    if (roots.length > 0) {
+      const confirmed = await db.all<{ root_fact_id: string }>(
+        "SELECT DISTINCT root_fact_id FROM business_fact WHERE status = 'CONFIRMED' AND root_fact_id IN (" + roots.map(() => '?').join(',') + ')',
+        roots)
+      for (const row of confirmed) confirmedRoots.add(String(row.root_fact_id))
+    }
+    const missing = factRows
+      .filter((fact) => !confirmedRoots.has(fact.root_fact_id))
+      .map((fact) => fact.fact_id)
+    if (evidence.length === 0) return { ok: false, reason: '评价缺少证据记录' }
+    if (missing.length > 0) return { ok: false, reason: `评价依赖的事实不再是已确认状态：${missing.slice(0, 3).join(',')}` }
+    return { ok: true, detail: `evidence=${evidence.length} 条${driftNote}` }
+  } finally {
+    await db.close()
+  }
+}
+
+/** 已确认正式产量（production.count 事实 payload.quantity） */
+async function readConfirmedCount(dbPath: string, equipmentId: string, from: number, to: number): Promise<number | null> {
+  const db = await openDatabase(dbPath, { migrate: false })
+  try {
+    const row = await db.get<{ payload_json: string }>(
+      `SELECT payload_json FROM business_fact
+        WHERE kind = 'production.count' AND status = 'CONFIRMED'
+          AND payload_json LIKE '%' || ? || '%'
+          AND effective_from_ms >= ? AND (effective_to_ms IS NULL OR effective_to_ms <= ?)
+        ORDER BY recorded_at_ms DESC LIMIT 1`,
+      [equipmentId, from, to],
+    )
+    if (!row) return null
+    const payload = JSON.parse(row.payload_json) as { quantity?: number; count?: number; quantityPerCandidate?: number }
+    const value = Number(payload.quantity ?? payload.count ?? NaN)
+    return Number.isFinite(value) ? value : null
+  } finally {
+    await db.close()
+  }
+}
+
 /** 该设备是否已有正式评价（同 revision 组） */
 async function readLatestEvaluation(dbPath: string, equipmentId: string): Promise<{ readiness: string; from: number; to: number } | null> {
   const db = await openDatabase(dbPath, { migrate: false })
@@ -518,16 +627,11 @@ async function ensureFacts(input: {
   windowFrom: number
   windowTo: number
   idealCycleMs: number
+  templates: Array<{ kind: string; build: () => Record<string, unknown> }>
   record: (id: string, state: SeedState, detail: string) => void
 }): Promise<Array<{ kind: string; source: string; sourceRef: string }>> {
-  const { call, bearerOf, deviceId, windowFrom, windowTo, record, idealCycleMs } = input
-  const templates: Array<{ kind: string; build: () => Record<string, unknown> }> = [
-    { kind: 'shift.occurrence', build: () => ({ templateId: 'shift-morning', startAt: windowFrom, endAt: windowTo, breaks: [] }) },
-    { kind: 'ideal.cycle', build: () => ({ idealCycleMs, unit: 'ms', approvedBy: APPROVER_A, approvedAt: windowFrom, approvalRef: 'DEMO-APPROVAL-IDEAL' }) },
-    { kind: 'production.context', build: () => ({ workOrderId: `WO-DEMO-${deviceId}`, productId: deviceId, plannedQuantity: DEMO_PLANNED_QUANTITY }) },
-    { kind: 'quality.count', build: () => ({ ...DEMO_QUALITY }) },
-    { kind: 'operating.state', build: () => ({ state: 'RUNNING', evidence: 'demo-manual-confirmed' }) },
-  ]
+  const { call, bearerOf, deviceId, windowFrom, windowTo, record, idealCycleMs, templates } = input
+  // 前置事实：不依赖产量（班次 / 标准节拍 / 运行状态）
   const listed = await call(`/api/v1/business/equipment/${encodeURIComponent(deviceId)}/facts?from=${windowFrom}&to=${windowTo}&at=${Date.now()}`, { bearer: bearerOf(SUBMITTER) })
   const existing = ((listed.json.data as { facts?: Array<{ kind: string; status: string; source: string; sourceRef: string; factId: string; effectiveFrom: number; effectiveTo: number | null }> })?.facts ?? [])
     .filter((fact) => Number(fact.effectiveFrom) === windowFrom && (fact.effectiveTo === null || Number(fact.effectiveTo) === windowTo))

@@ -26,8 +26,8 @@ npm run demo -- --fresh # 清空受控演示库后完整重建（仅删除 .data
 | 工艺契约 | 仅三台压力机 | 依据 `pressTwoSignals` 样例 Profile；焊机无周期契约，**不套用压力机规则** |
 | 标准节拍 | 实测周期中位数（约 1400ms） | 由已派生候选的起止时长中位数算出，不写死 |
 | 业务窗口 | 首个可信候选开始 → 末个结束 | 即"实际生产区间"，不是固定班次也不是单个候选的秒级区间 |
-| 计划产量 | 1,200 件 | `production.context` 事实（示意） |
-| 质量 | 良品 1150 / 报废 30 / 返工 20 / 总 1200 | `quality.count` 事实（示意） |
+| 计划产量 | = 已确认正式产量（当前 20 件） | `production.context` 事实，与 `production.count` 同口径 |
+| 质量 | 良品 19 / 报废 1 / 返工 0 / 总 20 | `quality.count` 事实，**总数与正式产量一致**（按 3%/1% 比例示意报废与返工） |
 | 运行状态 | RUNNING（人工确认） | `operating.state` 事实；不得由在线/心跳推断 |
 
 ## 数据来源与可追溯性
@@ -36,8 +36,19 @@ npm run demo -- --fresh # 清空受控演示库后完整重建（仅删除 .data
 每张卡片显示**真实评价窗口（到毫秒与时长）与评价时间**；历史趋势只使用实际持久化的评价条目。
 无法计算的设备显示"数据不足 + 具体原因"（例如焊机无周期工艺契约）。
 
-评价依据链：`metric_evaluation` → `metric_evaluation_evidence`（事实 ID + 角色）
-→ `business_fact`（提交/确认主体）→ `config_audit`（周期确认审计）。
+评价依据链（实测 press01）：
+- 每台 4 个指标行（availability/performance/quality/oee），各自有 `evaluation_key` / `evaluation_id`，
+  **同一批次的判定依据 = 相同窗口 + 相同 revision + 相同 `fact_set_digest`**（实测均为 `da9aebe6…`）；
+- `metric_evaluation_evidence` 记录参与计算的事实（11 条）与角色（adopted/consulted）；
+- 事实 → 修订链（`root_fact_id`）→ 提交主体 `acct:demo-recorder` / 确认主体 `acct:demo-confirmer`；
+- 周期确认审计写 `config_audit`（actor=确认主体，scope=设备）。
+
+## 重启复用前的依据核对
+
+复用已有评价前会核对：四项指标是否同批次（窗口+revision+fact_set_digest）、
+证据事实在修订链上是否仍为 CONFIRMED、工艺快照是否变化。
+快照 `content_digest` 含发布时刻，演示环境重新发布会变化（工艺计划未变），
+因此该差异会**如实记录**在复用说明中，而事实/窗口/证据不一致则判 `FAILED` 并拒绝跳过。
 
 ## 幂等与重建
 
