@@ -414,3 +414,28 @@ OEE = 1.000 × 0.1538 × 1.000 = 15.4%                        ✔ 与评价一�
 **口径说明（不是公式错误）**：15.4% 的 Performance 来自"评价窗口 91 秒 vs 仅确认 10 个周期所需 14 秒"——
 窗口内大部分时间没有已确认产量。这是**演示数据的窗口口径**问题（窗口取自已确认产量区间，但该区间远长于 10 个周期的实际加工时间）。
 若要体现更高 Performance，需要让确认的周期数与窗口时长相称（例如按实际生产时段收窄窗口），这属于演示数据编排，不改 OEE 算法。
+
+## 23. Gate A：配置回滚闭环（本轮，PASS）
+
+**此前 409 的真实原因**：`forgepulse_p012_chain_4` 里当时只有 **1 个 active 版本、没有可回滚的历史版本**，
+且我提交的并发基线/摘要与库内不一致 —— 属**编排（目标/基线）不合法**，不是产品缺陷；本轮先建立合法的第二版本再回滚。
+
+### 实测（API 8104 + Cookie 会话 + PG）
+
+| 步骤 | 结果 |
+| --- | --- |
+| 基于 active `…f44619f9` 建草稿 v2（`ep-press01.pollIntervalMs` 200 → 250） | **201** `…ac327aa1` |
+| approver2 独立审批 / 生效 | **200 / 200**，运行态 = v2 ✔ |
+| 反例①：过期并发基线 | **409 `CONFIG_RELEASE_STALE_BASE`** |
+| 反例②：错误内容摘要 | **409 `CONFIG_DIGEST_MISMATCH`** |
+| 正例：回滚到 v1（正确摘要 + 当前基线 v2） | **200**，生成新版本 `cv-plant-rollback-rb-28f9…`（`origin=rollback`），运行态切换到它 |
+
+PG 版本记录（历史全部保留）：
+
+```
+active   | cv-plant-rollback-rb-28f9… | origin=rollback | digest=…
+archived | cv-plant-draft-wb-ac327aa1… | origin=submit   | appr=acct:approver2
+archived | cv-plant-draft-wb-f44619f9… | origin=submit   | appr=acct:approver2
+```
+
+未授权主体（viewer）此前已验证 `POST /config/drafts` **403**；本轮回滚请求均由 `acct:approver2` 执行，未绕过 RBAC。
