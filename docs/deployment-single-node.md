@@ -86,8 +86,7 @@ API + Web（如现场调试、无 Docker 环境），使用仓库根目录的三
 | `FP_PLANT_CONFIG` | `server/config/plant.poc.json` | 运行配置包 |
 | `FP_INGEST_TOKEN` | `local-dev-token` | **仅本地**；正式环境用 `deploy/.env` 的随机令牌 |
 | `FP_COOKIE_AUTH` / `FP_COOKIE_SECURE` | `1` / `0` | 本机 http 用 0；生产必须 1（HTTPS） |
-| `DATABASE_URL` | 未设置→SQLite | 设置则连 PostgreSQL，并在启动前做一次 5s 超时连接自检 |
-| `P002_DB` | `.data/p002.sqlite` | 未设置 `DATABASE_URL` 时的 SQLite 文件 |
+| `DATABASE_URL` | **必填**（无默认） | 唯一数据库目标；`start.sh` 启动前用 `scripts/lib/db-probe.mjs` 做 5s 只读自检，失败按 28P01/3D000/ECONNREFUSED 分类提示并拒绝启动（exit 4） |
 
 运行期文件（均 gitignore）：`.run/api.pid`、`.run/ui.pid`、`.run/*.meta`、`.run/logs/{api,ui,ui-build}.log`。
 
@@ -101,13 +100,11 @@ API + Web（如现场调试、无 Docker 环境），使用仓库根目录的三
 5. **停止**：SIGTERM → 等待 `FP_STOP_TIMEOUT_MS` → SIGKILL，并复查端口是否真正释放；数据卷/数据库不受影响。
 6. **端口被占用时给出占用者**：打印 `pid / 工作目录 / 命令行`，并提示三种处理方式（停掉它、换端口、`--takeover`）。
    `--takeover` **只**接管命令行匹配 `vite` 或 `server/src/api/index.ts` 的进程（即本项目旧实例），其它占用者一律拒绝。
-7. **数据源可见性**：`start.sh` 启动时打印数据源类型与目标（仅库名，不含凭据）；未设置 `DATABASE_URL` 时明确输出
-   `SQLite 本地开发数据源 → <文件>（非 PostgreSQL 正式验收库）` 并给出 ⚠ 提示；`status.sh` 以**运行中 API 的记录**为准
-   （启动时的 `DATABASE_URL` 可能已不在当前 shell 环境），避免把本地 SQLite 误当成正式库。设置 `DATABASE_URL` 时启动前会做
-   一次 5 秒超时的连接自检，连不上直接失败。
-8. **配置来源（无演示分支）**：正式库启动只接受 ①库内生效配置版本 ②显式 `PLANT_CONFIG`；
-   两者都没有时**拒绝启动且不写入任何预设设备**（PG）。SQLite 本地开发库才允许内置起始配置，运行来源记为
-   `BUILTIN`/`UNSIGNED`。`FORGEPULSE_DEMO=1` 已移除，不再开启任何演示运行模式。
+7. **数据源可见性**：`start.sh` 启动时打印实际连接目标（只显示库名，不含凭据），并在启动前做一次 5 秒
+   只读自检；失败按 28P01（凭据）/3D000（库不存在）/ECONNREFUSED（未运行）分类提示并**拒绝启动**（exit 4）。
+   `status.sh` 以运行中 API 记录的 `dbTarget` 为准（启动时的 `DATABASE_URL` 可能已不在当前 shell 环境）。
+8. **配置来源（无演示分支）**：唯一支持 PostgreSQL。启动只接受 ①库内生效配置版本 ②显式 `PLANT_CONFIG`；
+   两者都没有时**拒绝启动且不写入任何预设设备**。SQLite 与内置起始配置已按 ADR 移除，`FORGEPULSE_DEMO=1` 早已删除。
 9. **运行时 API 地址注入**：`start.sh` 每次启动会 ①写 `dist/fp-runtime.json`；②在 `dist/index.html` 内联
    `window.__FP_API_BASE__`（同步生效，优先级高于构建期 `VITE_API_BASE`）；③给 `assets/*` 加 `?v=<启动时间戳>`
    版本参数。实测：即使 `dist` 是被 `:8190` 构建的旧包，页面请求仍落到实际启动的 `:8104`。

@@ -168,7 +168,7 @@ try {
     return '事务内写入 + 注入故障 → 回滚，无残留行'
   })
 
-  await scenario('PG7', 'SQL 方言差异：布尔/JSON/时间戳/唯一约束', async () => {
+  await scenario('PG7', 'PostgreSQL 语义：布尔/JSON/时间戳/唯一约束', async () => {
     const db = await openDatabase(url, { migrate: false })
     await db.run(`INSERT INTO config_audit (audit_id, at_ms, operation, target_kind, target_id, actor, result, detail)
                   VALUES ('pg-audit-1', ?, 'verify.pg', 'config', 'x', 'acct:pg', 'success', ?)`, [T, JSON.stringify({ nested: { ok: true } })])
@@ -185,27 +185,10 @@ try {
     eq(pgTrue?.b, true, 'PG 参数绑定 boolean(true) 往返')
     const pgFalse = await db.get<{ b: boolean }>('SELECT $1::boolean AS b', [false])
     eq(pgFalse?.b, false, 'PG 参数绑定 boolean(false) 往返')
-    // SQLite 对照：显式关闭 PG 模式，打开**真实临时 SQLite**，用参数绑定写入/读取布尔语义
-    const prev = process.env.FORGEPULSE_VERIFY_PG
-    process.env.FORGEPULSE_VERIFY_PG = '0'
-    let sqliteCtx
-    try {
-      sqliteCtx = await openVerifyDatabase({ sqliteName: 'pg7-bool.sqlite' })
-      eq(sqliteCtx.dialect, 'sqlite', 'PG7 对照必须是真实 SQLite 连接（方言校验）')
-      await sqliteCtx.db.run('CREATE TABLE IF NOT EXISTS pg7_bool_probe (id TEXT PRIMARY KEY, flag INTEGER NOT NULL)')
-      await sqliteCtx.db.run('INSERT INTO pg7_bool_probe (id, flag) VALUES (?, ?)', ['row-1', true])
-      const sqliteTrue = await sqliteCtx.db.get<{ flag: number }>('SELECT flag FROM pg7_bool_probe WHERE id = ?', ['row-1'])
-      eq(Number(sqliteTrue?.flag), 1, 'SQLite 参数布尔 true 落库为 1')
-      await sqliteCtx.db.run('UPDATE pg7_bool_probe SET flag = ? WHERE id = ?', [false, 'row-1'])
-      const sqliteFalse = await sqliteCtx.db.get<{ flag: number }>('SELECT flag FROM pg7_bool_probe WHERE id = ?', ['row-1'])
-      eq(Number(sqliteFalse?.flag), 0, 'SQLite 参数布尔 false 落库为 0')
-    } finally {
-      if (sqliteCtx) await sqliteCtx.cleanup()
-      if (prev === undefined) delete process.env.FORGEPULSE_VERIFY_PG
-      else process.env.FORGEPULSE_VERIFY_PG = prev
-    }
+    // ADR-postgresql-only：原「SQLite 对照」分支已移除（不再有 SQLite 业务运行路径，
+    // 因此不存在"两方言布尔/时间戳/JSON 语义一致性"这一断言对象）。PG 侧语义断言继续保留。
     await db.close()
-    return `时间戳/JSON 往返一致；boolean 列 ${boolCols.length} 个；PG true/false 参数往返与 SQLite(1/0) 语义一致`
+    return `时间戳/JSON 往返一致；boolean 列 ${boolCols.length} 个；PG true/false 参数绑定往返一致（SQLite 对照已按 ADR 移除）`
   })
 
   const failed = rows.filter((r) => !r.ok)

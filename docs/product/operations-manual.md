@@ -9,7 +9,7 @@
 窄屏（≤390px）下卡片自适应且无横向滚动。截图：`docs/screenshots/login-desktop.png`、`login-error.png`、`login-mobile.png`。
 
 > **先确认在看哪套数据**：`npm run status` 会打印 API 实际使用的数据源。
-> 显示 `SQLite 本地开发数据源` 时，页面里的设备/事实/OEE 来自本地文件库（`.data/*.sqlite`），**不是** PostgreSQL 正式验收数据；
+> 只有 PostgreSQL（ADR-postgresql-only）。登录页与启动输出都会显示实际连接的库；未配置 `DATABASE_URL` 时 API 拒绝启动。
 > 显示 `PostgreSQL <host>:<port>/<db>` 才是正式库。启动日志同样会打印并给出 ⚠ 提示。
 
 - 入口：浏览器访问部署地址 → 登录页。
@@ -133,13 +133,13 @@ npm run stop -- collector       # 只停某段
 判断"某主体是否存在"而不是猜：
 
 ```bash
-# SQLite
-node -e "const{DatabaseSync}=require('node:sqlite');console.log(new DatabaseSync('.data/p002.sqlite').prepare('select subject from business_principal').all())"
+# PostgreSQL（只读查询：主体与授权）
+docker exec -e PGPASSWORD=postgres postgres psql -U postgres -d forgepulse_dev -c "select subject, role, scope_id from business_role_grant order by 1,2,3 limit 20"
 # PostgreSQL
 docker exec postgres psql -U postgres -d forgepulse_p012_chain_4 -t -A -c "select subject from business_principal"
 ```
 
-要使用 PostgreSQL 库里的账号，就把运行数据源切到 PostgreSQL（不要试图在 SQLite 里"找回"它）：
+账号属于具体数据库：换库就等于换账号集合（不存在"在另一个库里找回"）。切换方式：
 
 ```bash
 printf 'DATABASE_URL=postgres://<user>:<pass>@<host>:5433/forgepulse_p012_chain_4\n' >> .env.local   # 已 gitignore
@@ -147,13 +147,13 @@ npm run stop && npm run start
 npm run status            # 确认 source 显示 PostgreSQL 才算切换成功
 ```
 
-## 8. 本地账号初始化（SQLite 本地开发库）
+## 8. 本地账号初始化（PostgreSQL）
 
-本地 SQLite 默认是**空库**：没有任何主体，因此任何账号登录都会返回 401。用正式认证服务初始化（幂等）：
+新建的开发库是**空库**：没有任何主体，因此任何账号登录都会返回 401。用正式认证服务初始化（幂等）：
 
 ```bash
 # 只读账号（最小权限：仅 reader，且仅 press01）
-P002_DB=.data/p002.sqlite \
+DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5433/forgepulse_dev \
 SEED_ADMIN_SUBJECT=acct:viewer \
 SEED_ADMIN_PASSWORD='<自己设定的强口令，≥12 位，勿提交>' \
 SEED_ADMIN_EQUIPMENT=press01 \
@@ -163,11 +163,12 @@ npx tsx deploy/scripts/seed-admin.ts
 
 - `SEED_ROLES` 缺省为 `approver,confirmer,recorder,reader`（管理账号）；创建只读账号请显式传 `reader`。
 - 口令由 IdentityRepository 加盐哈希存储，脚本不会输出或记录口令；**不要把口令写进代码或文档**。
-- 该命令同样支持 PostgreSQL：把 `P002_DB=...` 换成 `DATABASE_URL=postgres://...`。
+- `SEED_ROLES` 只接受已知角色（`approver,confirmer,recorder,reader`）；写错会**明确失败**并列出被拒的角色。
+- 首次准备开发库：`createdb -h 127.0.0.1 -p 5433 -U postgres forgepulse_dev`（或用容器内的 `psql -c "CREATE DATABASE …"`），随后 `npm run start --with-sim` 会自动建表迁移。
 - 登录时主体名要写**完整**（如 `acct:viewer`，不是 `viewer`）。
-- **账号跟着数据源走**：登录页顶部会显示当前数据源（如「数据库：SQLite 本地开发 …（本地开发库：只有该库中初始化过的账号可登录）」）。
-  本地 SQLite 与 PostgreSQL 的账号互不通用——用 PostgreSQL 里的账号登录 SQLite 栈会返回「账号或密码不正确」，
-  这不是密码错误，而是该主体不在当前库中。切换数据源：在 `.env.local` 写 `DATABASE_URL=postgres://…` 后 `npm run stop && npm run start:chain`。
+- **账号跟着数据库走**：登录页顶部显示实际连接的库（如「数据库：PostgreSQL 127.0.0.1:5433/forgepulse_dev」）。
+  不同 PostgreSQL 库的账号互不通用——用另一个库的账号登录会返回「账号或密码不正确」，这不是密码错误，而是该主体不在当前库中。
+  切换：改 `.env.local` 的 `DATABASE_URL` 后 `npm run stop && npm run start:chain`。
 
 ## 9. 常见错误与处理
 
@@ -177,7 +178,7 @@ npx tsx deploy/scripts/seed-admin.ts
 | 报错里的端口是旧端口 | 浏览器仍在运行上一次构建的旧页面（SPA 不会自动重载） | 强制刷新一次（⌘⇧R / Ctrl+F5）；`npm run start` 已把实际 API 地址内联注入 `index.html` 并给静态资源加版本参数 |
 | 页面提示"跨域被拦截（后端可达…）" | 页面 Origin 不在服务端白名单（常见：页面用 `localhost`，白名单只有 `127.0.0.1`） | 用与服务端 `FORGEPULSE_ALLOWED_ORIGINS` 一致的地址打开；`npm run start` 默认已同时放行两个环回别名 |
 | 登录后仍停在登录页 | 页面与 API 跨站点导致 `SameSite=Strict` 会话 Cookie 未被保存 | 前端会把环回别名对齐到页面 Host；如自定义了地址请保持同站 |
-| 登录返回 401 | 主体不存在或口令错误（本地 SQLite 默认无账号） | 见 §8 初始化账号；提示文案不会区分"账号不存在/口令错误"（防枚举） |
+| 登录返回 401 | 主体不存在或口令错误（新库默认无账号） | 见 §8 初始化账号；提示文案不会区分"账号不存在/口令错误"（防枚举） |
 | 401 会话失效 | Cookie 过期或服务重启 | 重新登录 |
 | 403 `CONFIG_SCOPE_INSUFFICIENT` | 无该设备配置写权限 | 换有权限的账号或让管理员授权 |
 | 403 `CYCLE_DUTY_SEPARATION` | 映射审批人不得同时确认产量 | 换另一 confirmer |

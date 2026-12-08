@@ -10,8 +10,9 @@
 
 | 场景 | 配置 | 说明 |
 | --- | --- | --- |
-| 本地开发 / 前端演示 | 不配置（默认） | SQLite，文件 `.data/p002.sqlite`，零依赖 |
-| 正式部署 / 验收 | `DATABASE_URL=postgres://…` | **必须显式配置**；连接失败直接抛错退出，**不会**静默回退 SQLite |
+| 本地开发 / 单机联调 | `DATABASE_URL=postgres://…/forgepulse_dev` | **必须显式配置**（ADR-postgresql-only）；推荐本机 Docker PostgreSQL 16 |
+| 正式部署 / 验收 | `DATABASE_URL=postgres://…` | **必须显式配置**；缺失/协议不符/连不上都直接退出，**不会**回退任何文件库 |
+| 不配置 | — | **拒绝启动**（exit 1），不创建 `.sqlite` 文件 |
 | 自动化验收 | `FORGEPULSE_PG_URL=postgres://…/forgepulse_test` | 会清空该库的 public schema 表（仅限测试库） |
 
 > 生产环境禁止把测试库地址用于 `verify:p005`（它会 `TRUNCATE`）。
@@ -65,7 +66,7 @@ FORGEPULSE_PG_URL=postgres://forgepulse:<password>@localhost:5433/forgepulse_tes
 FORGEPULSE_PG_DEV_URL=postgres://forgepulse:<password>@localhost:5433/forgepulse_dev
 ```
 
-`verify:p005` 会按 `FORGEPULSE_PG_URL` → `.env.pg` 的顺序读取；都没有则直接失败（不退回 SQLite）。
+`verify:p005` 会按 `FORGEPULSE_PG_URL` → `.env.pg` 的顺序读取；都没有则直接失败（不退回任何文件库）。
 
 ---
 
@@ -75,7 +76,7 @@ FORGEPULSE_PG_DEV_URL=postgres://forgepulse:<password>@localhost:5433/forgepulse
 
 - 全新库：登记 `001_baseline` 并建 35 张业务表；
 - 既有库（早期 P002–P005 建的库）：检测到业务表但无账本 → 登记为基线（`baseline=true`），**不重建、不删数据**；
-- 并发启动：PG 用 `pg_advisory_xact_lock` 串行化，SQLite 进程内串行 + `busy_timeout`。
+- 并发启动：`pg_advisory_lock`（会话级，迁移语句与锁同连接）串行化，跨进程同样有效。
 
 ```bash
 DATABASE_URL=postgres://forgepulse:<pw>@localhost:5433/forgepulse_dev npm run server
@@ -87,14 +88,8 @@ DATABASE_URL=postgres://forgepulse:<pw>@localhost:5433/forgepulse_dev npm run se
 DATABASE_URL=postgres://forgepulse:<pw>@localhost:5433/forgepulse_dev npm run server
 ```
 
-SQLite → PostgreSQL 的历史数据导入（保留 eventId / dedupeKey / 时间戳 / origin / ruleVersion）：
-
-```bash
-# 计划提供 npm run migrate:pg（P006 交付）；当前验收使用 verify:p005 的对照用例
-# 说明：P005 验证的是"同源事件集在两侧派生结果一致"，正式导入工具在 P006 随数据迁移一并交付
-```
-
-> 已有 SQLite 数据不要删除；P005 不破坏本地 SQLite 文件。
+> **SQLite 支持已移除**（ADR：PostgreSQL 单数据库架构决策）：不再提供 SQLite 业务运行模式，
+> 也不提供 SQLite→PostgreSQL 导入工具。历史 SQLite 文件仅作为旧版本遗留物保留，不再被读取。
 
 ---
 
@@ -102,7 +97,7 @@ SQLite → PostgreSQL 的历史数据导入（保留 eventId / dedupeKey / 时�
 
 - PostgreSQL：**必须**设置 `PLANT_CONFIG`，否则拒绝启动（退出码 1），避免把 POC 演示设备写进生产库；
 - 该库上不再支持演示数据模式（`FORGEPULSE_DEMO` 已移除）：必须提供已生效配置版本或显式 `PLANT_CONFIG`，否则拒绝启动；
-- SQLite（本地开发）无需配置。
+- **唯一支持 PostgreSQL**：没有 `DATABASE_URL` 就拒绝启动（不创建文件库、不用内置配置兜底）。
 
 ## 5. 启动服务
 
@@ -155,6 +150,6 @@ docker exec -i postgres pg_restore -U forgepulse -d forgepulse_dev --clean --if-
 ## 8. 与 P004 Schema 的关系
 
 - 目标 Schema 为 `server/db/schema.postgres.sql`（35 张表，含 P004 领域模型）；
-- SQLite 与 PG 的**表/列一致性**由 `verify:p004` 的 S1 用例断言（35 表 / 306 列）；
+- 迁移层验证：`npm run verify:p015.migrations`（空库全链、重复迁移幂等、015 旧结构升级、016 历史证据不伪造、验收库克隆 no-op）；
 - 兼容期 `signal_point` 保留旧通道列（`active_level`/`address` 等），业务写入已改走 `acquisition_channel`；
   退役计划见 `docs/handoffs/P005.md` §遗留项。

@@ -13,7 +13,7 @@
 ```bash
 npm ci
 npm run start            # API（默认 127.0.0.1:8104）+ Web（默认 127.0.0.1:5279）
-npm run status           # 进程 / 端口 / 健康 / 数据源（PostgreSQL 或 SQLite 本地开发库）
+npm run status           # 进程 / 端口 / 健康 / 实际连接的 PostgreSQL 库
 npm run stop
 ```
 
@@ -69,7 +69,7 @@ API 启动时只有三种配置来源，**没有** `FORGEPULSE_DEMO` 之类的�
 | --- | --- | --- |
 | 数据库生效版本 | `config_version`（kind=plant, status=active）存在且已生效 | 按既有启动恢复流程加载；到期计划/回滚机制不变 |
 | 显式配置包 | 设置 `PLANT_CONFIG=<正式配置包>` | 按正式配置包契约严格校验后加载（失败即退出） |
-| 内置起始配置 | 仅 **SQLite 本地开发库**且上面两者都不存在 | 加载内置起始配置，运行来源标记 `BUILTIN` / 审批 `UNSIGNED`，日志明确提示"不适用于正式库" |
+| 无生效配置 | 有 PG 连接但库内无生效版本、也未给 `PLANT_CONFIG` | **拒绝启动**（exit 1），不自动造配置、不回退内置库 |
 
 **PostgreSQL 上两者都不存在时拒绝启动**，且不会写入任何预设设备（`npm run verify:startup` 覆盖该场景）。
 
