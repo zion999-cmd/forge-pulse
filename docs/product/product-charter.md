@@ -71,7 +71,11 @@ Dashboard / 报表 / 全局 AI Copilot / 受控管理操作
 - 未完成或未验证：真实外部 Copilot 模型端到端；真实 PLC/工厂网络；完整管理控制台；管理端助手与经批准的受控管理/写操作；其他独立工业分析引擎。
 - **只有一个正式产品**。不得恢复独立 Demo 产品、旧 Dashboard 或迁移导航。历史 Git/Proposal 可追溯但不表示旧设计仍有效。
 
-## 7. 决策治理与交接
+## 7. 数据库架构决策（已批准）
+
+ForgePulse 服务端业务数据库统一为 **PostgreSQL**（开发、测试、正式环境同一数据库语义），不再维护 SQLite 业务运行、Schema 与迁移。使用独立 PG 数据库完成测试隔离。依据：`docs/decisions/ADR-postgresql-only.md`；实施任务：`docs/proposals/P015.md`。**决策已批准不等于代码已完成清理**；在 P015 验收前按现行代码实际行为报告。
+
+## 8. 决策治理与交接
 
 1. 新 Session：先读本总纲、`docs/status.md`、当前批准 Proposal 与 `AGENTS.md`；不足再查历史决策/交接和 Git。
 2. Proposal 必须说明如何服务本产品定位、依赖/不包含、权限与审计、数据依据、验收及与既有分析引擎关系。
@@ -79,7 +83,7 @@ Dashboard / 报表 / 全局 AI Copilot / 受控管理操作
 4. 已执行的局部修复不能悄悄改变总纲；重大架构/业务变更先记录原因与影响。
 5. 交付时同步更新受影响的产品总纲、决策与状态，不只更新测试记录；避免新 Session 以当前界面取代长期愿景。
 
-## 8. 关联现有文档
+## 9. 关联现有文档
 
 - `docs/product/ui-architecture.md`：历史 P012/W0 产品 UI 方案，含**已废弃**迁移与旧页面策略；与本总纲冲突时以最新批准决策和当前正式产品为准。
 - `docs/product/ai-copilot-local-poc.md`：**当前已实现的只读能力**，不是 Copilot 最终产品定位。
