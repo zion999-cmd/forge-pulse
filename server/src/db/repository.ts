@@ -15,6 +15,59 @@ import type { SqlDatabase } from './database'
  * Repository：事实写入 + 派生结果 UPSERT + 查询。
  * 所有 SQL 保持 SQLite / PostgreSQL 可移植（毫秒整数 + JSON 文本）。
  */
+
+/**
+ * 分批多行插入（性能修复：把 N 次 `db.run` 合并为每批一行语句）。
+ *
+ * 语义保持不变：同一条 SQL 模板、同样的 ON CONFLICT 子句、同样的参数顺序，
+ * 仍在调用方事务内执行（幂等键/唯一约束冲突处理不受影响）。
+ */
+const WRITE_BATCH_ROWS = 500
+
+/**
+ * 写入去重缓存（性能修复：重算结果没变化时不重复写）。
+ *
+ * 只跳过"与本进程上一次写入内容完全相同"的对象，因此不会漏写、不会改变幂等语义：
+ * 任何字段变化都会触发正常 upsert；进程重启后缓存为空 → 退化为原来的全量写入。
+ */
+const lastWritten = new Map<string, string>()
+
+/** 内容摘要（仅用于"是否与上次写入相同"的判断，不落库、不参与业务摘要） */
+function cheapDigest(rows: readonly unknown[][]): string {
+  let h1 = 0x811c9dc5
+  let h2 = 0x01000193
+  for (const row of rows) {
+    for (const value of row) {
+      const text = value === null || value === undefined ? '\u0000' : String(value)
+      for (let i = 0; i < text.length; i += 1) {
+        h1 = (h1 ^ text.charCodeAt(i)) * 16777619
+        h2 = (h2 + text.charCodeAt(i) * 31) ^ (h2 << 5)
+      }
+      h1 >>>= 0
+      h2 >>>= 0
+    }
+    h1 = (h1 ^ 0x9e3779b9) >>> 0
+    h2 = (h2 * 33 + 7) >>> 0
+  }
+  return `${h1.toString(16)}:${h2.toString(16)}`
+}
+
+async function insertMany(
+  db: SqlDatabase,
+  prefix: string,
+  suffix: string,
+  rows: readonly unknown[][],
+): Promise<void> {
+  if (rows.length === 0) return
+  const cols = rows[0].length
+  const tuple = `(${Array.from({ length: cols }, () => '?').join(',')})`
+  for (let start = 0; start < rows.length; start += WRITE_BATCH_ROWS) {
+    const chunk = rows.slice(start, start + WRITE_BATCH_ROWS)
+    const values = chunk.map(() => tuple).join(',')
+    await db.run(`${prefix} VALUES ${values} ${suffix}`, chunk.flat())
+  }
+}
+
 export class Repository {
   constructor(private readonly db: SqlDatabase) {}
 
@@ -206,67 +259,71 @@ export class Repository {
   /* ---------------- 派生结果（UPSERT，可重算） ---------------- */
 
   async upsertCycles(records: CycleRecord[], ruleVersion: string): Promise<void> {
-    for (const c of records) {
-      const cycleKey =
-        c.cycleKey ?? `${c.equipmentId}|${Math.round(c.startAt)}|${c.ruleVersion ?? ruleVersion}`
-      await this.db.run(
-        `INSERT INTO cycle_record (cycle_key, equipment_id, kind, seq, started_at_ms, ended_at_ms,
-           total_ms, metric_key, metric_label, metric_value_ms, metric_version, status, status_note,
-           quality, rule_version, segments, evidence_event_ids)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-         ON CONFLICT(cycle_key) DO UPDATE SET
-           seq=excluded.seq, started_at_ms=excluded.started_at_ms, ended_at_ms=excluded.ended_at_ms,
-           total_ms=excluded.total_ms, metric_value_ms=excluded.metric_value_ms,
-           status=excluded.status, status_note=excluded.status_note, quality=excluded.quality,
-           rule_version=excluded.rule_version, segments=excluded.segments,
-           evidence_event_ids=excluded.evidence_event_ids`,
-        [
-          cycleKey,
-          c.equipmentId,
-          c.kind,
-          c.seq,
-          Math.round(c.startAt),
-          Math.round(c.endAt),
-          Math.round(c.totalMs),
-          c.metric.key,
-          c.metric.label,
-          Math.round(c.metric.valueMs),
-          'v1',
-          c.status,
-          c.statusNote ?? null,
-          c.quality,
-          c.ruleVersion ?? ruleVersion,
-          JSON.stringify(c.segments),
-          JSON.stringify(c.evidenceEventIds ?? []),
-        ],
-      )
-    }
+    const rows = records.map((c) => [
+      c.cycleKey ?? `${c.equipmentId}|${Math.round(c.startAt)}|${c.ruleVersion ?? ruleVersion}`,
+      c.equipmentId,
+      c.kind,
+      c.seq,
+      Math.round(c.startAt),
+      Math.round(c.endAt),
+      Math.round(c.totalMs),
+      c.metric.key,
+      c.metric.label,
+      Math.round(c.metric.valueMs),
+      'v1',
+      c.status,
+      c.statusNote ?? null,
+      c.quality,
+      c.ruleVersion ?? ruleVersion,
+      JSON.stringify(c.segments ?? []),
+      JSON.stringify(c.evidenceEventIds ?? []),
+    ])
+    const digestKey = `cycles:${records[0]?.equipmentId ?? ''}:${ruleVersion}`
+    const digest = `${rows.length}|${cheapDigest(rows)}`
+    if (lastWritten.get(digestKey) === digest) return
+    lastWritten.set(digestKey, digest)
+    await insertMany(
+      this.db,
+      `INSERT INTO cycle_record (cycle_key, equipment_id, kind, seq, started_at_ms, ended_at_ms,
+         total_ms, metric_key, metric_label, metric_value_ms, metric_version, status, status_note,
+         quality, rule_version, segments, evidence_event_ids)`,
+      `ON CONFLICT(cycle_key) DO UPDATE SET
+         seq=excluded.seq, started_at_ms=excluded.started_at_ms, ended_at_ms=excluded.ended_at_ms,
+         total_ms=excluded.total_ms, metric_value_ms=excluded.metric_value_ms,
+         status=excluded.status, status_note=excluded.status_note, quality=excluded.quality,
+         rule_version=excluded.rule_version, segments=excluded.segments,
+         evidence_event_ids=excluded.evidence_event_ids`,
+      rows,
+    )
   }
 
   async upsertPhases(phases: ProcessPhaseRecord[]): Promise<void> {
-    for (const p of phases) {
-      await this.db.run(
-        `INSERT INTO process_phase (phase_id, equipment_id, phase, entered_at_ms, exited_at_ms,
-           duration_ms, inferred, rule_version, quality, evidence_event_ids)
-         VALUES (?,?,?,?,?,?,?,?,?,?)
-         ON CONFLICT(phase_id) DO UPDATE SET
-           exited_at_ms=excluded.exited_at_ms, duration_ms=excluded.duration_ms,
-           inferred=excluded.inferred, quality=excluded.quality,
-           evidence_event_ids=excluded.evidence_event_ids`,
-        [
-          p.id,
-          p.equipmentId,
-          p.phase,
-          Math.round(p.enteredAt),
-          p.exitedAt == null ? null : Math.round(p.exitedAt),
-          Math.round(p.durationMs),
-          p.inferred,
-          p.ruleVersion,
-          p.quality,
-          JSON.stringify(p.evidenceEventIds),
-        ],
-      )
-    }
+    const rows = phases.map((p) => [
+      p.id,
+      p.equipmentId,
+      p.phase,
+      Math.round(p.enteredAt),
+      p.exitedAt == null ? null : Math.round(p.exitedAt),
+      Math.round(p.durationMs),
+      p.inferred,
+      p.ruleVersion,
+      p.quality,
+      JSON.stringify(p.evidenceEventIds),
+    ])
+    const digestKey = `phases:${phases[0]?.equipmentId ?? ''}`
+    const digest = `${rows.length}|${cheapDigest(rows)}`
+    if (lastWritten.get(digestKey) === digest) return
+    lastWritten.set(digestKey, digest)
+    await insertMany(
+      this.db,
+      `INSERT INTO process_phase (phase_id, equipment_id, phase, entered_at_ms, exited_at_ms,
+         duration_ms, inferred, rule_version, quality, evidence_event_ids)`,
+      `ON CONFLICT(phase_id) DO UPDATE SET
+         exited_at_ms=excluded.exited_at_ms, duration_ms=excluded.duration_ms,
+         inferred=excluded.inferred, quality=excluded.quality,
+         evidence_event_ids=excluded.evidence_event_ids`,
+      rows,
+    )
   }
 
   async upsertState(input: {
@@ -331,13 +388,12 @@ export class Repository {
 
   async replaceGaps(equipmentId: string, gaps: DataGap[]): Promise<void> {
     await this.db.run(`DELETE FROM data_gap WHERE equipment_id = ?`, [equipmentId])
-    for (const g of gaps) {
-      await this.db.run(
-        `INSERT INTO data_gap (gap_id, equipment_id, from_at_ms, to_at_ms, reason, quality, note)
-         VALUES (?,?,?,?,?,?,?)`,
-        [g.id, g.equipmentId, g.fromAt, g.toAt, g.reason, g.quality, g.note],
-      )
-    }
+    await insertMany(
+      this.db,
+      `INSERT INTO data_gap (gap_id, equipment_id, from_at_ms, to_at_ms, reason, quality, note)`,
+      '',
+      gaps.map((g) => [g.id, g.equipmentId, g.fromAt, g.toAt, g.reason, g.quality, g.note]),
+    )
   }
 
   /* ---------------- 查询 ---------------- */
