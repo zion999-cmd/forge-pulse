@@ -6,19 +6,20 @@
  *    并在全流程前后对 public 做"表清单/列清单/行数"快照比对，证明零破坏；
  *  - 所有破坏性实验（约束负例、前向升级、并发迁移、失败回滚）都在**本次运行自建、结束即销毁**的
  *    隔离对象里完成：PG 用独立 schema `b1_iso_<rand>`（连接串 `options=-c search_path=...`），
- *    SQLite 用临时目录；
+ *    失败/成功都会清理（exit 钩子 + 末尾清理场景双保）；
  *  - 因此"历史数据保全"用的是**真实的 012 之前旧库 + 历史行 → 执行 012/013** 路径，
  *    不是"清空重建后的库"。
  *
  * 验证分组：
- *  A 结构/方言一致性（共享库只读）        B 约束负例（隔离 schema + SQLite）
- *  C 迁移行为（幂等/并发/回滚/历史保全）   D 全新库初始化（独立隔离 schema + SQLite，区别于升级）
+ *  A 结构一致性（共享库只读 + 独立隔离 schema）  B 约束负例（隔离 schema）
+ *  C 迁移行为（幂等/并发/回滚/历史保全）   D 全新库初始化（独立隔离 schema，区别于升级）
  *  E 隔离与清理审计
  *
  * 协议（P010 §12）：pipefail + 完整日志 + 真实退出码。
  */
 
 import { createHash } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
 import { writeFileSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import pg from 'pg'
@@ -204,24 +205,55 @@ const SUFFIX = Math.random().toString(36).slice(2, 8)
 const ISO_UPGRADE = `b1_iso_up_${SUFFIX}` // 前向升级 + 历史保全 + 并发迁移
 const ISO_FRESH = `b1_fresh_${SUFFIX}` // 全新库初始化（与升级区分）
 const ISO_ROLLBACK = `b1_rb_${SUFFIX}` // 部分失败回滚
+const ISO_STRUCT = `b1_struct_${SUFFIX}` // 结构核对专用（21 列 / 8 索引 / 与 schema 文件对应）
+const CREATED_SCHEMAS = [ISO_UPGRADE, ISO_FRESH, ISO_ROLLBACK, ISO_STRUCT]
 
 /**
  * 启动顺序（F02）：
  *   ① 只读探测 → ② 护栏判定 → ③（通过后）建隔离 schema / 打开库 / 迁移
  * 共享库连接显式 `migrate:false`，避免"校验之前自动迁移"。
  */
-const probedDatabase = await pgProbeDatabaseName()
-assertIsolatedTestDatabase(probedDatabase) // ← 任何写操作之前；非测试库在此终止
+const PROBED_DB = await pgProbeDatabaseName()
+assertIsolatedTestDatabase(PROBED_DB) // ← 任何写操作之前；非测试库在此终止
 
 const admin = await adminClient()
-for (const schema of [ISO_UPGRADE, ISO_FRESH, ISO_ROLLBACK]) {
+for (const schema of CREATED_SCHEMAS) {
   await createIsolatedSchema(admin, schema)
 }
+
+/**
+ * 失败也必须清理：任何抛出/异常退出都会走 exit 钩子，用**同步** psql 删除本运行创建的 schema。
+ * （成功路径仍由末尾的清理场景负责，并显式报告残留。）
+ */
+let exitCleanupRan = false
+const dropAllSync = (): void => {
+  if (exitCleanupRan) return
+  exitCleanupRan = true
+  try {
+    execFileSync(
+      'docker',
+      ['exec', '-e', `PGPASSWORD=${process.env.PGPASSWORD ?? 'postgres'}`, process.env.FORGEPULSE_PG_CONTAINER ?? 'postgres',
+       'psql', '-U', process.env.FORGEPULSE_PG_USER ?? 'postgres', '-d', PROBED_DB, '-v', 'ON_ERROR_STOP=1', '-c',
+       CREATED_SCHEMAS.map((s) => `DROP SCHEMA IF EXISTS ${s} CASCADE`).join('; ')],
+      { stdio: 'pipe' },
+    )
+    console.error(`[cleanup] 已清理隔离 schema：${CREATED_SCHEMAS.join(',')}`)
+  } catch (err) {
+    console.error(`[cleanup] 清理隔离 schema 失败（需人工确认）：${String(err)}`)
+  }
+}
+process.on('exit', dropAllSync)
+process.on('uncaughtException', (err) => { console.error('uncaughtException:', err); dropAllSync(); process.exit(1) })
+process.on('unhandledRejection', (err) => { console.error('unhandledRejection:', err); dropAllSync(); process.exit(1) })
 
 const shared = await openDatabase(PG_URL, { migrate: false }) // 共享库：不自动迁移
 await assertSafeTestDb(shared)
 /** 共享库的显式迁移（幂等；通过护栏后才执行） */
 await migrateDb(shared)
+
+/** 结构核对的**独立**隔离 schema 连接（不与共享库混用，避免"两次查询同一 public"） */
+const structDb = await openDatabase(pgUrlInSchema(ISO_STRUCT), { migrate: false })
+await migrateDb(structDb)
 
 
 const T = 1_700_000_000_000
@@ -258,7 +290,7 @@ const sharedBefore = await sharedSnapshot()
 /* ------------------------------------------------------------------ */
 
 /**
- * 把目标库降级到 **012 之前**的形态（仅用于**本次运行自建**的隔离 schema / 临时 SQLite）：
+ * 把目标 schema 降级到 **012 之前**的形态（仅用于**本次运行自建**的隔离 schema）：
  * 删除 012/013 引入的对象与版本行、移除 013 给 config_audit 加的列。
  * 迁移体本身不变——随后再次 `runMigrations()` 走的就是真实的前向升级路径。
  */
@@ -468,20 +500,22 @@ await scenario('A', 'B1-27', '迁移 014：计数映射与候选 claim 表齐备
   return `PostgreSQL：014 表齐备（${P010_W5B6_TABLE_LIST.join('/')}），历史 P010 表不受影响，claim 唯一约束由数据库强制执行`
 })
 
-await scenario('A', 'B1-2', 'business_fact 列集合/类型族与冻结设计一致（PG 与 SQLite 语义一致）', async () => {
+await scenario('A', 'B1-2', 'business_fact 列集合/类型族与冻结设计一致（共享库与隔离 schema 双查）', async () => {
   const FACT_COLUMNS = [
     'root_fact_id', 'revision', 'fact_id', 'kind', 'equipment_id', 'effective_from_ms', 'effective_to_ms', 'payload_json',
     'source', 'source_ref', 'recorded_at_ms', 'recorded_by', 'confirmed_at_ms', 'confirmed_by', 'status', 'replaces_fact_id',
     'reason', 'evidence_refs', 'idempotency_key', 'content_digest', 'applied_at_ms',
   ]
   const pgCols = await columnsOf(shared, 'business_fact', 'public')
-  const isoCols = await columnsOf(shared, 'business_fact')
+  // 隔离 schema 上必须是**独立连接**（structDb → schema=ISO_STRUCT），不是再查一遍 public
+  const isoCols = await columnsOf(structDb, 'business_fact')
   assert(pgCols.map((c) => c.name).join(',') === FACT_COLUMNS.join(','), `PG 列序/列名不符：${pgCols.map((c) => c.name).join(',')}`)
   // 隔离 schema（全新迁移）与共享库的列序必须一致 —— 同一份 schema 文件建出的结构
   assert(isoCols.map((c) => c.name).join(',') === FACT_COLUMNS.join(','), `隔离 schema 列序/列名不符：${isoCols.map((c) => c.name).join(',')}`)
   assert(pgCols.find((c) => c.name === 'effective_from_ms')?.type === 'bigint', 'PG 时间列应为 bigint')
   assert(pgCols.find((c) => c.name === 'payload_json')?.type === 'jsonb', 'PG payload 应为 jsonb')
-  return `21 列逐列同序同名；时间 BIGINT/INTEGER、payload JSONB/TEXT 差异已登记`
+  assert(isoCols.find((c) => c.name === 'payload_json')?.type === 'jsonb', '隔离 schema payload 应为 jsonb')
+  return `21 列逐列同序同名（共享 public 与隔离 ${ISO_STRUCT} 均通过）；时间 BIGINT、payload JSONB`
 })
 
 await scenario('A', 'B1-3', '唯一/普通索引齐备，且唯一性标志正确', async () => {
@@ -495,34 +529,26 @@ await scenario('A', 'B1-3', '唯一/普通索引齐备，且唯一性标志正�
     { table: 'metric_evaluation', name: 'idx_metric_evaluation_identity', unique: true, columns: ['evaluation_key', 'identity_digest'] },
     { table: 'metric_evaluation_evidence', name: 'idx_metric_evaluation_evidence_fact', unique: false, columns: ['fact_id', 'fact_revision'] },
   ]
-  for (const [dialect, db, schema] of [
-    ['postgres', shared, 'public'],
-    ['postgres-isolated', shared, 'public'],
+  for (const [label, db, schema] of [
+    ['shared(public)', shared, 'public'],
+    [`isolated(${ISO_STRUCT})`, structDb, undefined],
   ] as const) {
     for (const want of required) {
-      const indexes =
-        db.dialect === 'postgres'
-          ? (await db.all<{ indexname: string; indexdef: string }>(
-              `SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = ? AND tablename = ?`,
-              [schema, want.table],
-            )).map((r) => ({
-              name: r.indexname,
-              unique: /UNIQUE/i.test(r.indexdef),
-              columns: (r.indexdef.match(/\(([^)]*)\)/)?.[1] ?? '').split(',').map((c) => c.trim().replace(/"/g, '')).filter(Boolean),
-            }))
-          : await (async () => {
-              const list = await db.all<{ name: string; unique: number }>(`PRAGMA index_list(${want.table})`)
-              const out: { name: string; unique: boolean; columns: string[] }[] = []
-              for (const idx of list) {
-                const cols = await db.all<{ name: string }>(`PRAGMA index_info(${idx.name})`)
-                out.push({ name: idx.name, unique: Number(idx.unique) === 1, columns: cols.map((c) => c.name) })
-              }
-              return out
-            })()
+      // schema 省略时用当前连接的 current_schema()（隔离 schema 走这条）
+      const indexes = (
+        await db.all<{ indexname: string; indexdef: string }>(
+          `SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = ${schema ? '?' : 'current_schema()'} AND tablename = ?`,
+          schema ? [schema, want.table] : [want.table],
+        )
+      ).map((r) => ({
+        name: r.indexname,
+        unique: /UNIQUE/i.test(r.indexdef),
+        columns: (r.indexdef.match(/\(([^)]*)\)/)?.[1] ?? '').split(',').map((c) => c.trim().replace(/"/g, '')).filter(Boolean),
+      }))
       const found = indexes.find((i) => i.name === want.name)
-      assert(found, `${dialect}: ${want.table} 缺索引 ${want.name}`)
-      assert(found.unique === want.unique, `${dialect}: ${want.name} unique=${found.unique}，期望 ${want.unique}`)
-      assert(found.columns.join(',') === want.columns.join(','), `${dialect}: ${want.name} 列 ${found.columns.join(',')} ≠ ${want.columns.join(',')}`)
+      assert(found, `${label}: ${want.table} 缺索引 ${want.name}`)
+      assert(found.unique === want.unique, `${label}: ${want.name} unique=${found.unique}，期望 ${want.unique}`)
+      assert(found.columns.join(',') === want.columns.join(','), `${label}: ${want.name} 列 ${found.columns.join(',')} ≠ ${want.columns.join(',')}`)
     }
   }
   return `${required.length} 个索引在共享库与隔离 schema 上名称/唯一性/列序均一致`
@@ -548,15 +574,18 @@ await scenario('A', 'B1-4', '9 张表全列PostgreSQL一致（含 JSON/REAL 语�
     }
   }
   assert(diffs.length === 0, `共享库与隔离 schema 结构差异：${diffs.slice(0, 6).join('; ')}`)
+  // 三方对应：共享库 = 隔离 schema = schema.postgres.sql（列集合双向 + 列序）
   const schemaPg = parseSchemaTables(readFileSync(resolve(ROOT, 'server/db/schema.postgres.sql'), 'utf8'))
   for (const table of P010_W5A_TABLES) {
-    const fromFile = new Set(schemaPg.get(table) ?? [])
+    const fromFile = schemaPg.get(table) ?? []
     const actual = (await columnsOf(shared, table, 'public')).map((c) => c.name)
-    const missing = actual.filter((c) => !fromFile.has(c))
-    const extra = [...fromFile].filter((c) => !actual.includes(c))
+    const isolated = (await columnsOf(structDb, table)).map((c) => c.name)
+    assert(actual.join(',') === isolated.join(','), `${table}: 共享库与隔离 schema 列序不一致`)
+    const missing = actual.filter((c) => !fromFile.includes(c))
+    const extra = fromFile.filter((c) => !actual.includes(c))
     assert(missing.length === 0 && extra.length === 0, `schema 文件与库结构不一致：${table}（库多 ${missing.join(',') || '-'}；文件多 ${extra.join(',') || '-'}）`)
   }
-  return `${P010_W5A_TABLES.length} 张表列名/列序/类型族一致，且与 schema.postgres.sql 同源`
+  return `${P010_W5A_TABLES.length} 张表：共享库/隔离 schema 列序一致，且与 schema.postgres.sql 列集合一致`
 })
 
 await scenario('A', 'B1-5', 'config_audit 前向补列 scope_equipment_id（既有库 + 新库）', async () => {
@@ -586,7 +615,7 @@ await scenario('A', 'B1-6', 'D-09/D-11 与 F02/F03 的列落库到位', async ()
 })
 
 /* ================================================================== */
-/* B · 约束负例（**隔离 schema + SQLite**，不写共享 public）            */
+/* B · 约束负例（**隔离 schema**，不写共享 public）                      */
 /* ================================================================== */
 
 const iso = await openDatabase(pgUrlInSchema(ISO_UPGRADE), { migrate: false })
@@ -635,7 +664,7 @@ async function insertFact(over: Record<string, unknown> = {}): Promise<void> {
   await iso.run(insertFactSql(iso), FACT_COLUMNS.map((c) => row[c]))
 }
 
-/** 清空隔离 schema / SQLite 的 P010 表（二者均为测试独占对象） */
+/** 清空隔离 schema 的 P010 表（测试独占对象） */
 async function clearFixtures(db: SqlDatabase): Promise<void> {
   for (const table of [
     'metric_evaluation_evidence',
@@ -658,7 +687,7 @@ await scenario('B', 'B1-7', '主键 = expectedRevision CAS：同链同 revision 
     const sql = insertFactSql(db)
     const row = (over: Record<string, unknown>) => FACT_COLUMNS.map((c) => factRow(over)[c])
     if (db === iso) await insertFact({ root_fact_id: 'cas-1', fact_id: 'b1-cas-1', idempotency_key: 'b1-cas-1' })
-    else await mustAccept(() => db.run(sql, row({ root_fact_id: 'cas-1', fact_id: 'b1-cas-1', idempotency_key: 'b1-cas-1' })), 'SQLite 首个 r1')
+    else await mustAccept(() => db.run(sql, row({ root_fact_id: 'cas-1', fact_id: 'b1-cas-1', idempotency_key: 'b1-cas-1' })), '隔离 schema 首个 r1')
     await mustAccept(() => db.run(sql, row({ root_fact_id: 'cas-1', revision: 2, fact_id: 'b1-cas-2', replaces_fact_id: 'b1-cas-1', idempotency_key: 'b1-cas-2' })), `${db === iso ? 'isolated' : 'shared'} 首个 r2`)
     await assertReject(() => db.run(sql, row({ root_fact_id: 'cas-1', revision: 2, fact_id: 'b1-cas-2-late', replaces_fact_id: 'b1-cas-1', idempotency_key: 'b1-cas-2-late' })), `${db === iso ? 'isolated' : 'shared'} 并发同链 r2`)
   }
@@ -1110,9 +1139,11 @@ await scenario('E', 'B1-24', '共享库零破坏：public 表清单/列定义/�
 })
 
 await scenario('E', 'B1-25', '隔离对象清理：本运行自建 schema 全部销毁，公共 schema 未被写入', async () => {
-  for (const schema of [ISO_UPGRADE, ISO_FRESH, ISO_ROLLBACK]) {
+  // 先关闭结构核对连接，再删它所在的隔离 schema（否则 DROP ... CASCADE 后仍有连接占位）
+  await structDb.close()
+  for (const schema of CREATED_SCHEMAS) {
     const exists = await admin.query('SELECT 1 FROM information_schema.schemata WHERE schema_name = $1', [schema])
-    if (exists.rowCount !== 0) await admin.query(`DROP SCHEMA ${schema} CASCADE`)
+    if (exists.rowCount !== 0) await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`)
   }
   const remaining = (
     await admin.query("SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE 'b1\\_%' OR schema_name LIKE 'b1\\_iso%'")
@@ -1208,8 +1239,8 @@ await scenario('F', 'B1-27', '静态审计：所有 openDatabase 均 migrate:fal
   assert(implicit.length === 0, `存在隐式自动迁移的 openDatabase 调用：${implicit.map((l) => l.trim()).join(' / ')}`)
 
   // 顺序：首个只读探测 → 护栏 → 首个 CREATE SCHEMA / 迁移调用
-  const probeIdx = source.indexOf('const probedDatabase = await pgProbeDatabaseName()')
-  const guardIdx = source.indexOf('assertIsolatedTestDatabase(probedDatabase)')
+  const probeIdx = source.indexOf('const PROBED_DB = await pgProbeDatabaseName()')
+  const guardIdx = source.indexOf('assertIsolatedTestDatabase(PROBED_DB)')
   const firstSchemaIdx = source.indexOf('await createIsolatedSchema(admin, schema)')
   const firstMigrateIdx = source.indexOf('await migrateDb(shared)') // 共享库显式迁移
   assert(probeIdx >= 0, '未找到只读探测调用')
@@ -1250,8 +1281,7 @@ writeFileSync(
 | 类别 | 位置 | 说明 |
 | --- | --- | --- |
 | 共享测试库 \`forgepulse_test.public\` | A 组 + B1-16 + B1-20 + E 组 | **只读断言**与**幂等重跑**；B1-24 在全程前后比对 public 的表清单/列定义/行数摘要，证明零破坏；**无任何 DROP/TRUNCATE/无条件 DELETE** |
-| 隔离 PG schema | B 组（约束负例）、C 组（升级/并发/回滚） | 运行期 \`CREATE SCHEMA b1_*\` + 连接串 \`options=-c search_path=…\`，结束 \`DROP SCHEMA … CASCADE\`（B1-25 断言无残留） |
-| 临时 SQLite | 结构对照、约束负例、全新库 | \`mkdtemp\` 临时目录，结束整目录删除 |
+| 隔离 PG schema | A 组结构核对（b1_struct_*）、B 组约束负例、C 组升级/并发/回滚、D 组全新库 | 运行期 \`CREATE SCHEMA b1_*\` + 连接串 \`options=-c search_path=…\`，结束 \`DROP SCHEMA … CASCADE\`（B1-25 断言无残留；异常退出由 exit 钩子兜底清理） |
 | 入口安全护栏（F02） | 全脚本启动路径 | **顺序契约**：① 只读探测 \`SELECT current_database()\`（不建表/不建 schema/不迁移）→ ② 严格等于 \`forgepulse_test\` 才继续 → ③ 之后才 \`CREATE SCHEMA\` / \`runMigrations()\` / 测试写入 / 清理。所有 \`openDatabase()\` 显式 \`migrate:false\`，无隐式迁移；写入类动作经带计数器的受控辅助（B1-26 反例证明非测试库下 \`createSchema=0\`、\`migration=0\`） |
 | 前向升级前置态 | B1-19 / B1-17 / B1-18 | 在**隔离对象内**降到"012 之前"（删 012/013 表与版本行、移除 scope 列）后写入真实历史行，再执行 012/013；**不使用"清空重建后的共享库"证明历史保全** |
 
