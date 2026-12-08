@@ -92,6 +92,7 @@ done
 
 log_line "数据源：$(db_summary)"
 require_postgres || exit 3
+check_db || { log_line "数据库自检失败：API 不会启动（详见上方诊断）"; exit 4; }
 check_db
 
 # ---------- 启动 API ----------

@@ -47,6 +47,8 @@ config() {
     DATABASE_URL="$(grep -E '^DATABASE_URL=' .env.local 2>/dev/null | tail -1 | cut -d= -f2- || true)"
   fi
   DATABASE_URL="${DATABASE_URL:-}"
+  # 子进程（API / Collector / CLI / 自检）需要看到同一个连接目标
+  export DATABASE_URL
   # 本地联调链路（模拟从站 + Collector）默认端口与配置
   FP_SIM_CONFIG="${FP_SIM_CONFIG:-server/config/simulator.example.json}"
   FP_SIM_PORTS="${FP_SIM_PORTS:-15021,15022,15023,15024}"
@@ -194,23 +196,24 @@ db_warning() {
 }
 
 check_db() {
-  # 连接自检（唯一目标：PostgreSQL；5s 超时，失败即明确报错）
-  if [[ -n "${DATABASE_URL:-}" ]]; then
-    node --input-type=module -e '
-      const { default: pg } = await import("pg")
-      const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL, connectionTimeoutMillis: 5000, max: 1 })
-      try {
-        const r = await pool.query("select current_database() as db")
-        console.log(`db=ok name=${r.rows[0].db}`)
-      } catch (e) {
-        console.error(`db=fail code=${e.code || ""} ${e.message}`)
-        process.exit(3)
-      } finally {
-        await pool.end()
-      }
-    ' || { echo "[preflight] 无法连接 DATABASE_URL 指定的 PostgreSQL（检查地址/库名/口令与网络）" >&2; return 1; }
-  fi
-  return 0
+  # PostgreSQL 连接自检（5s 超时，只读）。失败按原因分类打印，绝不回退 SQLite。
+  [[ -z "${DATABASE_URL:-}" ]] && return 1
+  local out status code
+  status=0
+  out="$(node "${ROOT}/scripts/lib/db-probe.mjs" 2>&1)" || status=$?
+  if [[ $status -eq 0 && "$out" == OK\ * ]]; then echo "[preflight] 数据库：${out#OK }"; return 0; fi
+  code="${out#ERR }"; code="${code%% *}"
+  echo "[preflight] 无法连接 PostgreSQL（$(mask_dsn)）：" >&2
+  case "$code" in
+    28P01) echo "  凭据无效（28P01）：核对 DATABASE_URL 中的用户名/口令。" >&2 ;;
+    28000) echo "  认证被拒绝（28000）：核对 pg_hba.conf 与账号口令。" >&2 ;;
+    3D000) echo "  数据库不存在（3D000）：createdb -h <host> -p <port> -U <user> <db>，或改用已存在的隔离库。" >&2 ;;
+    ECONNREFUSED|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|NO_DSN)
+      echo "  ${code}：PostgreSQL 未运行或地址/端口不对。本机 Docker：docker start postgres（映射端口通常 5433）。" >&2 ;;
+    *) echo "  ${code}：${out#ERR }" >&2 ;;
+  esac
+  echo "  ForgePulse 只使用 PostgreSQL（docs/decisions/ADR-postgresql-only.md），不会退回 SQLite。" >&2
+  return 1
 }
 
 tail_log() { # $1=file $2=lines
