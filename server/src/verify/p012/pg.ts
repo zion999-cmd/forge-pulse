@@ -2,14 +2,14 @@
 /**
  * P012/W2-2 · PostgreSQL 基础核查 + 认证/会话回归（真实 PG 驱动执行）
  *
- * 运行：`FORGEPULSE_VERIFY_PG=1 npm run verify:p012.pg`
+ * 运行：`npm run verify:p012.pg`（需要 FORGEPULSE_VERIFY_PG_URL / FORGEPULSE_PG_URL，库名以 `_test` 结尾）
  * 隔离：测试库内独立 schema（`verify_<rand>`），结束 DROP；不触碰既有表。
  */
 import { openDatabase } from '../../db/database'
 import { runMigrations, listAppliedMigrations } from '../../db/migrations'
 import { IdentityRepository } from '../../business/identity'
 import { SessionService } from '../../auth/session'
-import { createVerifySchema, verifyPgEnabled } from '../support/verifyDb'
+import { createVerifySchema } from '../support/verifyDb'
 
 const rows: { id: string; ok: boolean; detail: string }[] = []
 const record = (id: string, ok: boolean, detail: string) => {
@@ -22,10 +22,6 @@ async function scenario(id: string, name: string, fn: () => Promise<string>) {
 function assert(cond: unknown, msg: string): asserts cond { if (!cond) throw new Error(msg) }
 const eq = <T,>(a: T, b: T, msg: string) => { if (a !== b) throw new Error(`${msg}：期望 ${String(b)}，实际 ${String(a)}`) }
 
-if (!verifyPgEnabled()) {
-  console.error('必须显式设置 FORGEPULSE_VERIFY_PG=1 才能运行 PostgreSQL 验证（避免误用 SQLite 结果冒充 PG）')
-  process.exit(2)
-}
 // 隔离 schema 与连接串统一由 verifyDb 管理（不再在脚本内维护 pg.Client 生命周期）
 const schemaHandle = await createVerifySchema()
 const dbName = /\/\/[^/]*\/([^?]+)/.exec(schemaHandle.label.replace('postgres:', ''))?.[1] ?? 'forgepulse_test'

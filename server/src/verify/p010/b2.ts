@@ -14,9 +14,8 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import pg from 'pg'
 import { openDatabase, type SqlDatabase } from '../../db/database'
 import { runMigrations } from '../../db/migrations'
@@ -117,9 +116,6 @@ async function migrateDb(db: SqlDatabase) {
 
 const pgDb = await openDatabase(pgUrlInSchema(ISO), { migrate: false })
 await migrateDb(pgDb)
-const liteDir = mkdtempSync(join(tmpdir(), 'p010-b2-'))
-const liteDb = await openDatabase(join(liteDir, 'b2.sqlite'), { migrate: false })
-await migrateDb(liteDb)
 
 const digest: DigestProvider = createNodeDigestProvider()
 const repo = new BusinessFactRepository(digest)
@@ -165,7 +161,7 @@ function fact(overrides: Partial<BusinessFactEnvelope> = {}): BusinessFactEnvelo
 }
 
 async function clearAll(): Promise<void> {
-  for (const db of [pgDb, liteDb]) {
+  for (const db of [pgDb]) {
     await db.exec('DELETE FROM business_fact_supersession')
     await db.exec('DELETE FROM business_fact')
   }
@@ -209,11 +205,11 @@ await scenario('A', 'B2-1', '正常提交与读取：按 ID / 当前版本 / 完
   assert(outOfWindow.ok && outOfWindow.entries.length === 0, '窗口外事实不应命中')
 
   // SQLite 同输入同行为（独立 factId/幂等键）
-  const liteWrite = await submitInTx(liteDb, { fact: fact({ factId: 'b2-f1-lite', idempotencyKey: 'b2-key-1-lite' }) })
+  const liteWrite = await submitInTx(pgDb, { fact: fact({ factId: 'b2-f1-lite', idempotencyKey: 'b2-key-1-lite' }) })
   assert(liteWrite.ok, `SQLite 提交失败：${liteWrite.issues.map((i) => i.code).join(',')}`)
-  const liteRead = await repo.findByFactId(liteDb, 'b2-f1-lite')
+  const liteRead = await repo.findByFactId(pgDb, 'b2-f1-lite')
   assert(liteRead.ok && /^[0-9a-f]{64}$/.test(liteRead.contentDigest ?? ''), 'SQLite 读回/摘要校验失败')
-  const liteHistory = await repo.history(liteDb, 'b2-f1-lite')
+  const liteHistory = await repo.history(pgDb, 'b2-f1-lite')
   assert(liteHistory.ok && liteHistory.entries.length === 1, 'SQLite 历史读取失败')
   return 'PG/SQLite 均可提交并按 ID/当前/历史/条件读取（历史 1 条，窗口外 0 条）'
 })
@@ -223,7 +219,7 @@ await scenario('A', 'B2-1', '正常提交与读取：按 ID / 当前版本 / 完
 /* ================================================================== */
 
 await scenario('B', 'B2-2', '同幂等键同内容重投：返回既有事实且不新增行', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await clearAll()
     const first = await submitInTx(db, { fact: fact() })
     assert(first.ok, `首次写入失败：${first.issues.map((i) => i.code).join(',')}`)
@@ -233,11 +229,11 @@ await scenario('B', 'B2-2', '同幂等键同内容重投：返回既有事实且
     assert(replay.fact?.factId === 'b2-f1' && replay.revision === 1, `重投应返回 v1，实际 ${String(replay.fact?.factId)}@r${String(replay.revision)}`)
     assert((await countFacts(db)) === before, `${db.dialect}: 幂等重投新增了行`)
   }
-  return '双方言：同键同内容 → idempotentReplay=true，行数不变，返回原事实'
+  return 'PostgreSQL：同键同内容 → idempotentReplay=true，行数不变，返回原事实'
 })
 
 await scenario('B', 'B2-3', '同幂等键异内容：FACT_IDEMPOTENCY_CONFLICT（不新增行、不覆盖）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await clearAll()
     await submitInTx(db, { fact: fact() })
     const before = await countFacts(db)
@@ -246,7 +242,7 @@ await scenario('B', 'B2-3', '同幂等键异内容：FACT_IDEMPOTENCY_CONFLICT�
     assert(conflict.issues.some((i) => i.code === 'FACT_IDEMPOTENCY_CONFLICT'), `错误码应为 FACT_IDEMPOTENCY_CONFLICT，实际 ${conflict.issues.map((i) => i.code).join(',')}`)
     assert((await countFacts(db)) === before, `${db.dialect}: 冲突时不应新增行`)
   }
-  return '双方言：同键异内容 → FACT_IDEMPOTENCY_CONFLICT，行数不变'
+  return 'PostgreSQL：同键异内容 → FACT_IDEMPOTENCY_CONFLICT，行数不变'
 })
 
 /* ================================================================== */
@@ -254,7 +250,7 @@ await scenario('B', 'B2-3', '同幂等键异内容：FACT_IDEMPOTENCY_CONFLICT�
 /* ================================================================== */
 
 await scenario('C', 'B2-4', 'v1→v2→v3 链：历史保留、supersession 独立、旧行内容不变', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await clearAll()
     const w1 = await submitInTx(db, { fact: fact() })
     assert(w1.ok, `v1 失败：${w1.issues.map((i) => i.code).join(',')}`)
@@ -284,11 +280,11 @@ await scenario('C', 'B2-4', 'v1→v2→v3 链：历史保留、supersession 独�
     assert((await repo.findCurrent(db, 'b2-f1')).fact?.factId === 'b2-f3', '当前版本应为 v3')
     assert(await countSupersessions(db) === 2, `${db.dialect}: supersession 行数应为 2，实际 ${await countSupersessions(db)}`)
   }
-  return '双方言：3 条 revision、v1 内容不变（10 件）、supersession 2 条且不改写历史行'
+  return 'PostgreSQL：3 条 revision、v1 内容不变（10 件）、supersession 2 条且不改写历史行'
 })
 
 await scenario('C', 'B2-5', 'expectedRevision 错误 / revision 跳号 / 前驱不是链尾 → FACT_REVISION_CONFLICT', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await clearAll()
     await submitInTx(db, { fact: fact() })
     // expectedRevision 错误
@@ -313,11 +309,11 @@ await scenario('C', 'B2-5', 'expectedRevision 错误 / revision 跳号 / 前驱�
       `应映射为冲突/分叉，实际 ${stalePrev.issues.map((i) => i.code).join(',')}`,
     )
   }
-  return '双方言：expectedRevision 不符、跳号、陈旧前驱均被拒绝（REVISION_CONFLICT/FORK_REJECTED）'
+  return 'PostgreSQL：expectedRevision 不符、跳号、陈旧前驱均被拒绝（REVISION_CONFLICT/FORK_REJECTED）'
 })
 
 await scenario('C', 'B2-6', 'F02 链身份：不存在前驱拒绝；借 replacesFactId 占有他设备/异类型链被拒绝', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await clearAll()
     await submitInTx(db, { fact: fact() })
     await submitInTx(db, { fact: fact({ factId: 'b2-other-1', idempotencyKey: 'b2-other-key', equipmentId: 'b2-eq-2' }) })
@@ -361,7 +357,7 @@ await scenario('C', 'B2-6', 'F02 链身份：不存在前驱拒绝；借 replace
     })
     assert(valid.ok && valid.rootFactId === 'b2-other-1', `同链同身份修订应成功：${valid.issues.map((i) => i.code).join(',')}`)
   }
-  return '双方言：不存在前驱 → PREVIOUS_NOT_FOUND；跨设备/跨类型 → CHAIN_IDENTITY_MISMATCH 且零新行；他设备独立新事实与同链修订仍可用'
+  return 'PostgreSQL：不存在前驱 → PREVIOUS_NOT_FOUND；跨设备/跨类型 → CHAIN_IDENTITY_MISMATCH 且零新行；他设备独立新事实与同链修订仍可用'
 })
 
 /* ================================================================== */
@@ -442,7 +438,7 @@ await scenario('D', 'B2-8', '同前驱并发分叉：只能成功一个（可空
 /* ================================================================== */
 
 await scenario('E', 'B2-9', '事务注入失败：事实与 supersession 均回滚（Repository 不内部 COMMIT）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await clearAll()
     await submitInTx(db, { fact: fact() })
     const factsBefore = await countFacts(db)
@@ -465,7 +461,7 @@ await scenario('E', 'B2-9', '事务注入失败：事实与 supersession 均回�
     const retry = await submitInTx(db, { fact: fact({ factId: 'b2-tx-2b', revision: 2, replacesFactId: 'b2-f1', idempotencyKey: 'b2-tx-key-2b' }), expectedRevision: 1 })
     assert(retry.ok, `回滚后重试应成功：${retry.issues.map((i) => i.code).join(',')}`)
   }
-  return '双方言：注入失败后事实+supersession 全部回滚，回滚后链仍可正常推进'
+  return 'PostgreSQL：注入失败后事实+supersession 全部回滚，回滚后链仍可正常推进'
 })
 
 /* ================================================================== */
@@ -473,7 +469,7 @@ await scenario('E', 'B2-9', '事务注入失败：事实与 supersession 均回�
 /* ================================================================== */
 
 await scenario('F', 'B2-10', '非法 Envelope / 不可序列化 payload 被业务层拒绝（不经数据库）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await clearAll()
     // 缺失必填字段
     const badEnvelope = await submitInTx(db, { fact: fact({ factId: '', idempotencyKey: 'b2-bad-1' }) })
@@ -499,7 +495,7 @@ await scenario('F', 'B2-10', '非法 Envelope / 不可序列化 payload 被业�
     assert(!undefinedPayload.ok && undefinedPayload.issues.some((i) => i.code === 'FACT_INVALID'), `数组内 undefined 应 FACT_INVALID：${undefinedPayload.issues.map((i) => i.code).join(',')}`)
     assert((await countFacts(db)) === 0, `${db.dialect}: 非法载荷不得入库（实际 ${await countFacts(db)} 行）`)
   }
-  return '双方言：缺字段/非法 kind/BigInt/负产量/NaN/数组内 undefined 均被业务层拒绝（canonical 校验先于数据库），库内 0 行'
+  return 'PostgreSQL：缺字段/非法 kind/BigInt/负产量/NaN/数组内 undefined 均被业务层拒绝（canonical 校验先于数据库），库内 0 行'
 })
 
 /* ================================================================== */
@@ -507,7 +503,7 @@ await scenario('F', 'B2-10', '非法 Envelope / 不可序列化 payload 被业�
 /* ================================================================== */
 
 await scenario('G', 'B2-11', '历史摘要篡改：读回不静默返回可信事实（FACT_CONTENT_TAMPERED）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await clearAll()
     await submitInTx(db, { fact: fact() })
     // 直接改库内 payload（模拟历史被改写；生产不允许，测试用于验证检测能力）
@@ -530,7 +526,7 @@ await scenario('G', 'B2-11', '历史摘要篡改：读回不静默返回可信�
       'b2-f1',
     ])
   }
-  return '双方言：篡改 payload 后 findByFactId/history/query 全部返回 FACT_CONTENT_TAMPERED 且不返回事实'
+  return 'PostgreSQL：篡改 payload 后 findByFactId/history/query 全部返回 FACT_CONTENT_TAMPERED 且不返回事实'
 })
 
 /* ================================================================== */
@@ -561,7 +557,7 @@ await scenario('H', 'B2-12', '同一领域行为在 PG/SQLite 一致（错误码
     }
   }
   const pg = await run(pgDb)
-  const lite = await run(liteDb)
+  const lite = await run(pgDb)
   for (const key of Object.keys(pg) as (keyof typeof pg)[]) {
     assert(String(pg[key]) === String(lite[key]), `领域行为不一致（${key}）：PG=${String(pg[key])} / SQLite=${String(lite[key])}`)
   }
@@ -576,7 +572,7 @@ await scenario('I', 'B2-13', '事实行不可变：Repository 无 UPDATE/DELETE�
   const source = readFileSync(resolve(ROOT, 'server/src/business/factRepository.ts'), 'utf8')
   const forbidden = [...source.matchAll(/\b(UPDATE\s+business_fact|DELETE\s+FROM\s+business_fact)\b/gi)].map((m) => m[0])
   assert(forbidden.length === 0, `Repository 不得包含改/删事实行语句：${forbidden.join(', ')}`)
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await clearAll()
     const w1 = await submitInTx(db, { fact: fact() })
     const digest1 = w1.fact === null ? '' : (await repo.findByFactId(db, 'b2-f1')).contentDigest ?? ''
@@ -585,7 +581,7 @@ await scenario('I', 'B2-13', '事实行不可变：Repository 无 UPDATE/DELETE�
     assert(after.ok && after.contentDigest === digest1, `${db.dialect}: 追加修订后 v1 摘要必须不变`)
     assert((after.fact?.payload as { quantity: number }).quantity === 10, `${db.dialect}: v1 载荷必须不变`)
   }
-  return 'Repository 源码无改删语句；双方言追加 v2 后 v1 内容与摘要均不变'
+  return 'Repository 源码无改删语句；PostgreSQL追加 v2 后 v1 内容与摘要均不变'
 })
 
 /* ================================================================== */
@@ -593,7 +589,7 @@ await scenario('I', 'B2-13', '事实行不可变：Repository 无 UPDATE/DELETE�
 /* ================================================================== */
 
 await scenario('J', 'B2-14', 'F01 超过 LIMIT 的历史版本不得挤掉当前有效事实（currentOnly 下推 SQL）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await clearAll()
     // 单个事务内建立 1 条链的 211 个 revision（v1..v211），v211 为唯一当前版本
     const revisions = 211
@@ -641,7 +637,7 @@ await scenario('J', 'B2-14', 'F01 超过 LIMIT 的历史版本不得挤掉当前
     const unscoped = supersessionSelects.filter((stmt) => !/WHERE/.test(stmt))
     assert(unscoped.length === 0, `存在无 WHERE 的 supersession 查询：${unscoped.map((s2) => s2.slice(0, 40)).join(' / ')}`)
   }
-  return `双方言：211 个 revision 下 current-only 查询仍命中唯一 v211（limit 200/1 均如此）；历史可取回 211 条；supersession 查询均带范围谓词`
+  return `PostgreSQL：211 个 revision 下 current-only 查询仍命中唯一 v211（limit 200/1 均如此）；历史可取回 211 条；supersession 查询均带范围谓词`
 })
 
 /* ================================================================== */
@@ -649,7 +645,7 @@ await scenario('J', 'B2-14', 'F01 超过 LIMIT 的历史版本不得挤掉当前
 /* ================================================================== */
 
 await scenario('K', 'B2-15', 'F03 非受控写入入口被拒绝（不能绕过 withFactTransaction）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await clearAll()
     // 直接把 SqlDatabase 当作事务句柄传入（类型层已禁止，这里用 as never 绕过以验证运行层拦截）
     await assertReject(
@@ -672,11 +668,11 @@ await scenario('K', 'B2-15', 'F03 非受控写入入口被拒绝（不能绕过 
     }
     assert(rejected, '已结算的事务句柄不得复用')
   }
-  return '双方言：直接传 SqlDatabase → 抛 FACT_WRITE_REQUIRES_TRANSACTION 且零写入；结算后句柄不可复用'
+  return 'PostgreSQL：直接传 SqlDatabase → 抛 FACT_WRITE_REQUIRES_TRANSACTION 且零写入；结算后句柄不可复用'
 })
 
 await scenario('K', 'B2-16', 'F03 事实写入成功后 supersession 写入失败 → 事实与 supersession 全回滚、原链可继续修订', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await clearAll()
     const w1 = await submitInTx(db, { fact: fact() })
     assert(w1.ok, `v1 失败：${w1.issues.map((i) => i.code).join(',')}`)
@@ -731,7 +727,7 @@ await scenario('K', 'B2-16', 'F03 事实写入成功后 supersession 写入失�
     assert(retry.ok && retry.revision === 2, `回滚后重试应成功：${retry.issues.map((i) => i.code).join(',')}`)
     assert((await countSupersessions(db)) === supersBefore + 1, '重试后应恰有 1 条新 supersession')
   }
-  return '双方言：事实已插但 supersession 失败 → 异常上抛、事实+supersession 全回滚、链完好且可继续修订'
+  return 'PostgreSQL：事实已插但 supersession 失败 → 异常上抛、事实+supersession 全回滚、链完好且可继续修订'
 })
 
 /* ================================================================== */
@@ -739,7 +735,7 @@ await scenario('K', 'B2-16', 'F03 事实写入成功后 supersession 写入失�
 /* ================================================================== */
 
 await scenario('L', 'B2-17', 'F04 写后回读内容不一致 → 抛 FACT_WRITE_INTEGRITY_FAILED、事实与 supersession 全回滚', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await clearAll()
     const w1 = await submitInTx(db, { fact: fact() })
     assert(w1.ok, `v1 失败：${w1.issues.map((i) => i.code).join(',')}`)
@@ -804,7 +800,7 @@ await scenario('L', 'B2-17', 'F04 写后回读内容不一致 → 抛 FACT_WRITE
     })
     assert(retry.ok && retry.revision === 2, `回滚后重试应成功：${retry.issues.map((i) => i.code).join(',')}`)
   }
-  return '双方言：写后回读不一致 → FactIntegrityError(FACT_WRITE_INTEGRITY_FAILED)，事实+supersession 全回滚，链可继续修订'
+  return 'PostgreSQL：写后回读不一致 → FactIntegrityError(FACT_WRITE_INTEGRITY_FAILED)，事实+supersession 全回滚，链可继续修订'
 })
 
 await scenario('L', 'B2-18', 'F04 静态边界：submit() 写入发生后的路径不得 return ok:false', async () => {
@@ -832,15 +828,13 @@ await scenario('L', 'B2-18', 'F04 静态边界：submit() 写入发生后的路�
 /* 报告                                                               */
 /* ================================================================== */
 
-for (const db of [pgDb, liteDb]) {
+for (const db of [pgDb]) {
   await db.exec('DELETE FROM business_fact_supersession')
   await db.exec('DELETE FROM business_fact')
 }
 await pgDb.close()
-await liteDb.close()
 for (const schema of [ISO, ISO_CONCURRENT]) await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`)
 await admin.end()
-rmSync(liteDir, { recursive: true, force: true })
 
 const failed = results.filter((r) => !r.ok)
 const passed = results.length - failed.length

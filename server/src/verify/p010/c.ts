@@ -6,9 +6,8 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import pg from 'pg'
 import { openDatabase, type SqlDatabase } from '../../db/database'
 import { runMigrations } from '../../db/migrations'
@@ -101,10 +100,6 @@ const pgUrlInSchema = (schema: string): string =>
 const pgDb = await openDatabase(pgUrlInSchema(ISO), { migrate: false })
 guard.migration += 1
 await runMigrations(pgDb)
-const liteDir = mkdtempSync(join(tmpdir(), 'p010-c-'))
-const liteDb = await openDatabase(join(liteDir, 'c.sqlite'), { migrate: false })
-guard.migration += 1
-await runMigrations(liteDb)
 
 const digest: DigestProvider = createNodeDigestProvider()
 const facts = new BusinessFactRepository(digest)
@@ -226,7 +221,7 @@ async function seedShiftFact(db: SqlDatabase, input: { factId: string; startAt?:
 }
 
 async function resetAll(): Promise<void> {
-  for (const db of [pgDb, liteDb]) {
+  for (const db of [pgDb]) {
     for (const table of [
       'metric_evaluation_evidence', 'metric_evaluation', 'business_cycle_candidate_claim', 'business_count_mapping',
       'business_policy', 'business_approval_policy', 'data_gap',
@@ -353,7 +348,7 @@ const evidenceRows = (db: SqlDatabase) => countRows(db, 'metric_evaluation_evide
 /* ================================================================== */
 
 await scenario('A', 'C-1', '完整输入 → A/P/Q/OEE 全 READY 并落库（1 评价 = 4 行 + 证据 + 审计）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const res = await svc.evaluate(db, request())
     assert(res.ok, `${db.dialect}: 评价应成功（${res.code}：${res.issues.map((i) => i.code).join(',')}）`)
@@ -396,7 +391,7 @@ await scenario('A', 'C-1', '完整输入 → A/P/Q/OEE 全 READY 并落库（1 �
 })
 
 await scenario('A', 'C-2', '输入不足 → INSUFFICIENT_DATA + 原因，且零落库零成功审计', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db, { omit: ['count', 'quality'] })
     const res = await svc.evaluate(db, request())
     assertEq(res.ok, false, `${db.dialect}: 缺输入必须拒绝落库`)
@@ -424,7 +419,7 @@ await scenario('A', 'C-2', '输入不足 → INSUFFICIENT_DATA + 原因，且零
 })
 
 await scenario('A', 'C-3', '冲突输入 → 保留冲突证据，不伪造数值', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db, {
       extraFacts: [
         // 与 c-ctx 互斥（同设备同窗口、内容不同）→ 上下文冲突
@@ -445,7 +440,7 @@ await scenario('A', 'C-3', '冲突输入 → 保留冲突证据，不伪造数�
 })
 
 await scenario('A', 'C-4', 'ESTIMATED 语义：正式路径无估算策略权威来源 → 请求估算被拒（不伪造 ESTIMATED）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     // 无状态 → availability 只能用估算补，但正式路径没有估算策略持久化来源
     await readyEnvironment(db, { omit: ['state'] })
     const noEstimation = await svc.evaluate(db, request())
@@ -475,7 +470,7 @@ await scenario('A', 'C-4', 'ESTIMATED 语义：正式路径无估算策略权威
 /* ================================================================== */
 
 await scenario('B', 'C-5', '只有已确认 production.count 计入；周期候选（count_candidate）不得计入', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db, { omit: ['count'] })
     // 写入 P009 派生候选（count_candidate=999）——它不是正式产量
     await db.run(
@@ -507,7 +502,7 @@ await scenario('B', 'C-5', '只有已确认 production.count 计入；周期候�
 /* ================================================================== */
 
 await scenario('C', 'C-6', '受检集合：consulted/adopted/excluded/conflict_evidence 分类完整可复算', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db, {
       extraFacts: [
         // DRAFT 事实（应 excluded）
@@ -564,7 +559,7 @@ await scenario('C', 'C-6', '受检集合：consulted/adopted/excluded/conflict_e
 })
 
 await scenario('C', 'C-7', '评价身份：gaps / evaluationAt / 受检集合 / 窗口 任一变化 → identity 变化（W5-24 / W5-32）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const base = await svc.evaluate(db, request())
     assert(base.ok, `${db.dialect}: 基准应成功`)
@@ -652,7 +647,7 @@ await scenario('C', 'C-7', '评价身份：gaps / evaluationAt / 受检集合 / 
 /* ================================================================== */
 
 await scenario('D', 'C-8', '同身份同结果 → 幂等（revision 不推进、不重复证据、不重复成功审计）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const first = await svc.evaluate(db, request())
     assert(first.ok, `${db.dialect}: 首次应成功`)
@@ -674,7 +669,7 @@ await scenario('D', 'C-8', '同身份同结果 → 幂等（revision 不推进�
 })
 
 await scenario('D', 'C-9', '同业务键不同身份 → 追加 revision，历史行不可覆盖', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const r1 = await svc.evaluate(db, request())
     assert(r1.ok, `${db.dialect}: r1 应成功`)
@@ -702,7 +697,7 @@ await scenario('D', 'C-9', '同业务键不同身份 → 追加 revision，历�
 })
 
 await scenario('D', 'C-10', '同身份不同结果 → METRIC_IDENTITY_RESULT_MISMATCH 拒绝（不覆盖、不新增）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const first = await svc.evaluate(db, request())
     assert(first.ok, `${db.dialect}: 首次应成功`)
@@ -722,7 +717,7 @@ await scenario('D', 'C-10', '同身份不同结果 → METRIC_IDENTITY_RESULT_MI
 
 await scenario('D', 'C-11', '审计失败 → 评价与证据全量回滚；并发同一身份只写一份', async () => {
   // ① 审计故障 → 全回滚
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const failingAudit = new BusinessAuditService({
       now: () => T,
@@ -764,7 +759,7 @@ await scenario('D', 'C-11', '审计失败 → 评价与证据全量回滚；并�
 /* ================================================================== */
 
 await scenario('E', 'C-12', '权限：未认证/越权拒绝；只读查询需 fact.read', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const noToken = await svc.evaluate(db, { ...request(), token: '' })
     assertEq(noToken.code, 'METRIC_AUTH_FAILED', `${db.dialect}: 缺 token 必须拒绝`)
@@ -898,7 +893,7 @@ await scenario('F', 'C-14', '边界：W4 公式未改；不读 P009 候选做产
   for (const forbidden of ['evaluateOee(', 'INSERT INTO metric_evaluation', 'buildEvaluatedFactSet(']) {
     assert(!apiSrc.includes(forbidden), `HTTP 层不得包含 ${forbidden}`)
   }
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     // legacy count_record 不影响正式评价
     await db.run(
@@ -918,7 +913,7 @@ await scenario('F', 'C-14', '边界：W4 公式未改；不读 P009 候选做产
 /* ================================================================== */
 
 await scenario('G', 'C-15', '伪造 APPROVED 策略：未批准/缺批准人/内容被改写/设备不适用一律拒绝', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     // ① DRAFT 策略（客户端声称 APPROVED 无效：只认持久化行）
     // ①-a 批准策略 DRAFT（覆盖 loadApprovalPolicy）
     await readyEnvironment(db)
@@ -1054,7 +1049,7 @@ await scenario('G', 'C-16', 'HTTP 层拒绝客户端声明策略内容/估算/�
 })
 
 await scenario('G', 'C-17', '审计与持久化只记录权威解析后的输入（不含客户端声明）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const res = await svc.evaluate(db, request({ policyRefs: { approval: approvalPolicyRef() } }))
     assert(res.ok, `${db.dialect}: 应成功（${res.code}）`)
@@ -1081,7 +1076,7 @@ await scenario('G', 'C-17', '审计与持久化只记录权威解析后的输入
 /* 报告                                                               */
 /* ================================================================== */
 
-for (const db of [pgDb, liteDb]) {
+for (const db of [pgDb]) {
   for (const table of [
     'metric_evaluation_evidence', 'metric_evaluation', 'business_cycle_candidate_claim', 'business_count_mapping',
     'business_fact_supersession', 'business_fact', 'business_role_grant', 'business_credential', 'business_principal',
@@ -1092,10 +1087,10 @@ for (const db of [pgDb, liteDb]) {
   }
 }
 await pgDb.close()
-await liteDb.close()
+
 await admin.query(`DROP SCHEMA IF EXISTS ${ISO} CASCADE`)
 await admin.end()
-rmSync(liteDir, { recursive: true, force: true })
+
 
 const failed = results.filter((r) => !r.ok)
 const passed = results.length - failed.length

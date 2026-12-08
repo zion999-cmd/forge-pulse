@@ -9,8 +9,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { runMigrations } from '../../db/migrations'
-import { openVerifyDatabase, verifyPgEnabled } from '../support/verifyDb'
+import { openVerifyDatabase } from '../support/verifyDb'
 import { createApiServer } from '../../api/server'
 import { IdentityRepository } from '../../business/identity'
 import { SessionService } from '../../auth/session'
@@ -31,14 +30,14 @@ const ROOT = resolve(import.meta.dirname, '../../../..')
 const ORIGIN = 'http://127.0.0.1:5199'
 const T = Date.now()
 const serverClock = { now: T }
-// 数据库入口：默认临时 SQLite；FORGEPULSE_VERIFY_PG=1 时使用真实 PostgreSQL 的隔离 schema
+// 数据库入口：真实 PostgreSQL 隔离 schema（SQLite 已按 ADR 移除）
 type VerifyDbHandleLike = Awaited<ReturnType<typeof openVerifyDatabase>>
 /** 供外层幂等清理访问（run 内创建，异常时仍可释放） */
 let dbHandleRef: VerifyDbHandleLike | null = null
 
 /** S24–S28 主验证流程（资源释放由外层 try/finally 保证） */
 async function run(): Promise<void> {
-const verifyDb = await openVerifyDatabase({ sqliteName: 's24.sqlite' })
+const verifyDb = await openVerifyDatabase()
   dbHandleRef = verifyDb
 
 const log = (...args: unknown[]) => console.log(...args)
@@ -54,7 +53,6 @@ process.env.FORGEPULSE_PROCESS_SHADOW_EQUIPMENT = 'press01'
 process.env.FORGEPULSE_ALLOW_TEST_SUBJECTS = '1'
 
 const db = verifyDb.db
-if (!verifyPgEnabled()) await runMigrations(db)
 const plantPocRaw = JSON.parse(readFileSync(resolve(ROOT, 'server/config/plant.poc.json'), 'utf8')) as Record<string, unknown>
 const plantPoc = plantPocRaw
 
