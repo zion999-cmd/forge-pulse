@@ -1,8 +1,10 @@
-# P015 Handoff — PostgreSQL 单数据库收敛（**已完成**，含 3 项已知覆盖缺口）
+# P015 Handoff — PostgreSQL 单数据库收敛（**CLOSED / PASS**）
 
 - 基线：`927ce33`（ADR + P015 已批准）→ **已完成**：运行时、迁移层、业务代码去 SQLite、文档、测试体系收敛。
 - 历史 SQLite 套件按"无法在 PG 运行 + 不变量已被覆盖 / 功能已废弃"退役，逐项依据见 §3.2。
-- 结论：**软件技术验收通过**（`p015.migrations` 14/14、`p015.config` 6/6、`p015.live` 3/3、`chain` 7/7 等）。
+- 结论：**软件技术验收通过并关闭**（`p015.migrations` 14/14、`p015.config` 6/6、`p015.live` 3/3、`chain` 7/7、
+  `startup` 6/6、`login.closure` 6/6、P010 组全绿、`p012.pg` 8/8、`p012.s24` 全链路）。
+  最终验收 SHA：**`8929581`**。
   现场 PLC 联调未进行（端点仅为声明值），属**现场验收**范围，与本次软件验收分开。
 - 权威决策：`docs/decisions/ADR-postgresql-only.md`
 
@@ -68,30 +70,30 @@ M3b 新库不被误判为基线、M4 016 历史行升级、M5 验收库克隆迁
 
 | 退役入口 | 原业务不变量 | 依据 / 现行覆盖 |
 | --- | --- | --- |
-| `p011.w2` / `w2r1` | 配置草稿→独立审批→激活、定时计划、CAS 并发、过期拒绝、回滚 | 主链路（草稿/审批/自审 403/激活/运行态/过期 401/回滚）由 `p012.s24` S24–S28 覆盖；**定时计划执行与 CAS 并发冲突无专项断言 → 记为已知覆盖缺口**（见 §5） |
+| `p011.w2` / `w2r1` | 配置草稿→独立审批→激活、定时计划、CAS 并发、过期拒绝、回滚 | 主链路（草稿/审批/自审 403/激活/运行态/过期 401/回滚）由 `p012.s24` S24–S28 覆盖；定时计划执行与 CAS 冲突由 `verify:p015.config`（C1/C1b/C2/C2b）覆盖 |
 | `p011.w0` | 采集链、配置来源一致性、种子幂等 vs 启动覆盖 | 采集权威（设备集/unitId 以 API 为准、文件被忽略）与通信中断/恢复由 `verify:chain` A1/A2/B1–B3 覆盖；"启动 upsert 覆盖已批准配置"属 W0 阶段的历史缺陷复现，产品已被"库内生效版本优先 + 无 PLANT_CONFIG 则拒绝启动"替代（`verify:startup` S1/S2） |
 | `p011.w3r1` | Live 离线横幅、Mock 模式演示控制、Demo 入口 | 离线/降级由 `p011.w3` W3-4 覆盖；Mock/Demo 运行模式已按单一运行路径删除（`46933a2`） |
 | `p012.w1/w2http/w2server/w2session` | 会话/HTTP 层细节（登录、限流、撤销、Cookie） | `verify:p012.pg` PG4（认证/会话/限流/撤销/禁用）+ `verify:login.closure`（Cookie 会话、401/403、只读账号） |
 | `p002`（`run.ts`）、`p003`、`p003-1`、`p004`、`p005`、`p005.1`、`p005.2`、`p005.3`、`p005.3.1`、`p007`、`p008`、`p009` | 早期 Schema 对照、采集去重、派生周期、缺口推导、工艺内核 Replay | 结构由 `p015.migrations` + `p010.db`（已退役，其 21 列/8 索引断言保留在 `p010.b2`/`p012.pg` PG3 与迁移套件）覆盖；采集/去重/周期/中断由 `verify:chain`；Replay 确定性由 `p010.c-replay` + `p012.s24`；`p009` 工艺内核的确定性重放与 `p010.c-replay` 同源断言重复 |
 | `p010.db` | 21 列列序、8 索引列序、约束负例、迁移幂等 | 列/索引/约束在 `p012.pg` PG3 与 `p015.migrations` M1/M2b/M2c/M3 中同强度断言；套件退役，未删除断言对象 |
 
-### 3.3 已知覆盖缺口（不隐藏）
+### 3.3 专项验证（均已通过）
 
-1. **配置定时发布**：`verify:p015.config` 已覆盖 CAS 冲突（`CONFIG_RELEASE_STALE_BASE`）、摘要不符
-   （`CONFIG_DIGEST_MISMATCH`）、失败零变更 —— **C2/C3/C4 PASS**；**C1（到期由 runner 执行）FAIL**：
-   `applyDuePlans` 报 `CONFIG_EFFECTIVE_OVERLAP`。待定性：fixture 的区间构造 vs `findIntervalConflicts()`
-   的现实语义。**未改冻结语义**。
-2. **Live Provider 的 SSE 去重与 `stop()` 资源释放**：`verify:chain` 覆盖通信中断/恢复与连接可用性，
-   但没有"重复帧不重复计数"与"停止后不再写入"的专项断言。**未补（待办）**。
-3. 现场 PLC（`192.168.10.x:502`）仍未联调，端点仅为声明值。
-4. ~~`verify:chain` 5/7~~ → 已修复：ingest 批量写入 + 移除不安全缓存后 **7/7**（须先停止开发者栈）：B1/B3 报四台设备 `online(stale)` 且 `commAge` ≈ 872–1339s，
-   同期 `signal_event`/`cycle_record` 仍在增长。需先判定是否为"本机同时存在两套 Collector/模拟栈"
-   造成的 `lastSuccessAt` 不更新，还是通信健康判定的真实缺陷——**未定性前不宣布采集链路通过**。
+1. **配置治理**：`verify:p015.config` **6/6** —— C1 定时计划到期由 `applyDuePlans(TIMER)` 自动执行
+   （到期前 `applied=0`、到期后 `applied=1` 且 active 切换、重复执行 `applied=0`）；C1b 旧版本归档且区间闭合、
+   发布审计存在、**真重叠仍被 `CONFIG_EFFECTIVE_OVERLAP` 拒绝**；C2 服务层 CAS 冲突 `CONFIG_RELEASE_STALE_BASE`；
+   **C2b 真实 HTTP 路由 → 409 + 同一错误码 + active 不变**；C3 摘要不符 `CONFIG_DIGEST_MISMATCH` 且不登记计划；
+   C4 失败零变更。
+   （早前 C1 报 `CONFIG_EFFECTIVE_OVERLAP` 的原因是**夹具错误**：计划的生效起点来自 `approve({effectiveFromMs})`，
+   省略时等于审批时刻，于是与 active 窗口真重叠；把起点传给 `approve` 后相邻接替正常，重叠仍被正确拒绝。产品语义未改。）
+2. **Live Provider 事件生命周期**：`verify:p015.live` **3/3** —— L1 重复 SSE 帧只处理一次（且 bootstrap 全量同步
+   按 `eventId` 合并不覆盖）；L2 `stop()` 后迟到 HTTP 响应与旧连接回调不改状态（事件数/status/revision 全不变）；
+   L3 连接异常终止后**自动重连**（未调用 `stop()`/`start()`）：旧 `eventId` 不重复、新事件正常追加、无并发重复连接。
+   过程中修复三处真实缺陷：bootstrap 覆盖已收事件、`stop()` 后异步仍写入、`notify()` 缺 `stopped` 兜底。
+3. **现场 PLC 未联调（保留事实）**：`192.168.10.11-13/.21:502` 目前只是配置中的**声明值**，从未与真实设备通信。
+   软件技术验收通过**不代表现场可用**；现场验收需在硬件具备时单独执行。
 
-
-
-`package.json` 中 `verify*` 入口共 **59** 个。按"是否还有 SQLite **运行**依赖"分类
-（仅注释/报告文本里出现 SQLite 不算）：
+`package.json` 的 `verify*` 入口按"是否还有 SQLite **运行**依赖"分类（仅注释/报告文本里出现 SQLite 不算）：
 
 ## 4. 文档（本轮已改）
 
