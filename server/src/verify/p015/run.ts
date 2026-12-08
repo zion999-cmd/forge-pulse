@@ -262,17 +262,27 @@ async function main() {
   const afterRollback = await countGaps()
   // 幂等重放 + 批内同键（同一批里重复 gap_id 不得触发 ON CONFLICT 二次影响错误）
   await batchDb.transaction(async (tx) => new Repository(tx).replaceGaps('press01', gaps))
-  const duplicated = [...gaps, ...gaps.slice(0, 50).map((g) => ({ ...g, toAt: g.toAt + 100 }))]
-  await batchDb.transaction(async (tx) => new Repository(tx).replaceGaps('press01', duplicated))
   const afterReplay = await countGaps()
-  const updated = await batchDb.get<{ to_at_ms: number }>(
-    "SELECT to_at_ms FROM data_gap WHERE gap_id = 'p015-batch-0'",
-  )
+  // 批内重复主键：逐行写入会因主键冲突报错；批量化后必须显式拒绝（不能静默收敛改变结果）
+  let batchDuplicateError = ''
+  try {
+    await batchDb.transaction(async (tx) =>
+      new Repository(tx).replaceGaps('press01', [...gaps, ...gaps.slice(0, 50).map((g) => ({ ...g, toAt: g.toAt + 100 }))]),
+    )
+  } catch (error) {
+    batchDuplicateError = String((error as Error).message)
+  }
+  const afterDuplicate = await countGaps()
   ok(
     'M6',
-    '真实批量接口：事务内失败整体回滚 / 重复调用幂等 / 批内同键收敛',
-    rollbackError && afterRollback === 0 && afterReplay === 1200 && Number(updated?.to_at_ms) === 101,
-    `注入错误=${rollbackError} 回滚后残留=${afterRollback} 幂等重放后=${afterReplay}（期望 1200） 批内同键末值 to_at_ms=${String(updated?.to_at_ms)}（期望 101）`,
+    '真实批量接口：事务内失败整体回滚 / 重复调用幂等 / 批内重复键显式拒绝',
+    rollbackError &&
+      afterRollback === 0 &&
+      afterReplay === 1200 &&
+      afterDuplicate === 1200 &&
+      /BATCH_DUPLICATE_KEY/.test(batchDuplicateError),
+    `注入错误=${rollbackError} 回滚后残留=${afterRollback} 幂等重放后=${afterReplay}（期望 1200） → ` +
+      `批内重复键被拒绝=${/BATCH_DUPLICATE_KEY/.test(batchDuplicateError)} 拒绝后行数=${afterDuplicate}（期望 1200，未被部分覆盖）`,
   )
 
   // ---------- M7 两个隔离库：相同设备标识经真实批量接口写入互不影响 ----------

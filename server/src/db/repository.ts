@@ -36,12 +36,24 @@ async function insertMany(
   if (rows.length === 0) return
   const cols = rows[0].length
   const tuple = `(${Array.from({ length: cols }, () => '?').join(',')})`
-  // 批内去重（保留最后一条，等价于逐行 upsert 的最终状态），避免同批同键冲突
-  const byKey = new Map<unknown, unknown[]>()
-  for (const row of rows) byKey.set(row[keyIndex], row)
-  const unique = byKey.size === rows.length ? rows : [...byKey.values()]
-  for (let start = 0; start < unique.length; start += WRITE_BATCH_ROWS) {
-    const chunk = unique.slice(start, start + WRITE_BATCH_ROWS)
+  // 批内重复主键：多行 `ON CONFLICT` 无法在同一语句里二次命中同一行，行为会与逐行写入不同。
+  // 派生引擎保证同批周期键/阶段键/gap 键唯一，因此这里把"同批重复键"当作**显式约束违反**拒绝，
+  // 而不是静默选一条（静默收敛可能改变历史结果，也让调用方无从察觉）。
+  const seen = new Set<unknown>()
+  const duplicates = new Set<unknown>()
+  for (const row of rows) {
+    const key = row[keyIndex]
+    if (seen.has(key)) duplicates.add(key)
+    seen.add(key)
+  }
+  if (duplicates.size > 0) {
+    throw new Error(
+      `BATCH_DUPLICATE_KEY: 同一批次内出现重复主键 ${[...duplicates].slice(0, 3).join(',')}` +
+        `${duplicates.size > 3 ? ` 等 ${duplicates.size} 个` : ''}（批量写入要求批内键唯一）`,
+    )
+  }
+  for (let start = 0; start < rows.length; start += WRITE_BATCH_ROWS) {
+    const chunk = rows.slice(start, start + WRITE_BATCH_ROWS)
     const values = chunk.map(() => tuple).join(',')
     await db.run(`${prefix} VALUES ${values} ${suffix}`, chunk.flat())
   }
