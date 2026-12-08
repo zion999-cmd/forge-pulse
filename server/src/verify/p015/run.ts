@@ -16,6 +16,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { openDatabase, type SqlDatabase } from '../../db/database'
+import { Repository } from '../../db/repository'
 import { runMigrations } from '../../db/migrations'
 import { silenceVerifyLogs } from '../support/quiet'
 
@@ -225,7 +226,7 @@ async function main() {
     `row=${row} approvedAllowed=${approvedAllowed} statusBefore=${status}`,
   )
 
-  // ---------- M6 批量写入的失败回滚（跨 500 行分批边界） ----------
+  // ---------- M6 批量写入：真实 Repository 接口的事务回滚 / 幂等 / 批内同键 ----------
   const batchDb = await openDatabase(dsn(legacy), { migrate: false })
   const seedEquipment = async (db: SqlDatabase) =>
     db.run(
@@ -235,35 +236,46 @@ async function main() {
        ON CONFLICT DO NOTHING`,
     )
   await seedEquipment(batchDb)
-  const batchRows = 1200 // > WRITE_BATCH_ROWS(500) → 至少跨 3 批
-  const insertGaps = async (tx: SqlDatabase, prefix: string) => {
-    for (let i = 0; i < batchRows; i += 1) {
-      await tx.run(
-        'INSERT INTO data_gap (gap_id, equipment_id, from_at_ms, to_at_ms, reason, quality, note) VALUES (?,?,?,?,?,?,?)',
-        [`${prefix}-${i}`, 'press01', 1, 2, 'comm-loss', 'UNKNOWN', ''],
-      )
-    }
-  }
-  let rolledBack = false
+  const gaps = Array.from({ length: 1200 }, (_, i) => ({
+    id: `p015-batch-${i}`,
+    equipmentId: 'press01',
+    fromAt: i,
+    toAt: i + 1,
+    reason: 'comm-loss' as const,
+    quality: 'uncertain' as const,
+    note: '',
+  }))
+  const countGaps = async () =>
+    Number(
+      (await batchDb.get<{ c: number }>("SELECT COUNT(*)::int AS c FROM data_gap WHERE gap_id LIKE 'p015-batch-%'"))?.c ??
+        0,
+    )
+  let rollbackError = false
   try {
     await batchDb.transaction(async (tx) => {
-      await insertGaps(tx, 'p015-batch')
-      throw new Error('INJECTED_BATCH_FAILURE')
+      await new Repository(tx).replaceGaps('press01', gaps) // 真实批量接口：DELETE + 1200 行分批插入
+      throw new Error('INJECTED_BATCH_FAILURE_AFTER_BATCHES')
     })
   } catch (error) {
-    rolledBack = /INJECTED_BATCH_FAILURE/.test(String(error instanceof Error ? error.message : error))
+    rollbackError = /INJECTED_BATCH_FAILURE_AFTER_BATCHES/.test(String((error as Error).message))
   }
-  const batchLeftover = await batchDb.get<{ c: number }>(
-    "SELECT COUNT(*)::int AS c FROM data_gap WHERE gap_id LIKE 'p015-batch-%'",
+  const afterRollback = await countGaps()
+  // 幂等重放 + 批内同键（同一批里重复 gap_id 不得触发 ON CONFLICT 二次影响错误）
+  await batchDb.transaction(async (tx) => new Repository(tx).replaceGaps('press01', gaps))
+  const duplicated = [...gaps, ...gaps.slice(0, 50).map((g) => ({ ...g, toAt: g.toAt + 100 }))]
+  await batchDb.transaction(async (tx) => new Repository(tx).replaceGaps('press01', duplicated))
+  const afterReplay = await countGaps()
+  const updated = await batchDb.get<{ to_at_ms: number }>(
+    "SELECT to_at_ms FROM data_gap WHERE gap_id = 'p015-batch-0'",
   )
   ok(
     'M6',
-    '分批写入在事务内失败 → 整体回滚（无半提交）',
-    rolledBack && Number(batchLeftover?.c ?? 0) === 0,
-    `注入错误被捕获=${rolledBack} 残留行=${String(batchLeftover?.c)}（写入 ${batchRows} 行，跨 ${Math.ceil(batchRows / 500)} 批）`,
+    '真实批量接口：事务内失败整体回滚 / 重复调用幂等 / 批内同键收敛',
+    rollbackError && afterRollback === 0 && afterReplay === 1200 && Number(updated?.to_at_ms) === 101,
+    `注入错误=${rollbackError} 回滚后残留=${afterRollback} 幂等重放后=${afterReplay}（期望 1200） 批内同键末值 to_at_ms=${String(updated?.to_at_ms)}（期望 101）`,
   )
 
-  // ---------- M7 两个隔离库中相同设备标识互不影响 ----------
+  // ---------- M7 两个隔离库：相同设备标识经真实批量接口写入互不影响 ----------
   const isoA = newDb('isoa')
   const isoB = newDb('isob')
   const dbA = await openDatabase(dsn(isoA), { migrate: false })
@@ -272,26 +284,80 @@ async function main() {
   await runMigrations(dbB)
   await seedEquipment(dbA)
   await seedEquipment(dbB)
-  await dbA.run(
-    'INSERT INTO data_gap (gap_id, equipment_id, from_at_ms, to_at_ms, reason, quality, note) VALUES (?,?,?,?,?,?,?)',
-    ['iso-a-1', 'press01', 1, 2, 'comm-loss', 'UNKNOWN', ''],
-  )
-  await dbB.run(
-    'INSERT INTO data_gap (gap_id, equipment_id, from_at_ms, to_at_ms, reason, quality, note) VALUES (?,?,?,?,?,?,?)',
-    ['iso-b-1', 'press01', 1, 2, 'comm-loss', 'UNKNOWN', ''],
-  )
+  const oneGap = (id: string) => [
+    { id, equipmentId: 'press01', fromAt: 1, toAt: 2, reason: 'comm-loss' as const, quality: 'uncertain' as const, note: '' },
+  ]
+  await dbA.transaction(async (tx) => new Repository(tx).replaceGaps('press01', oneGap('iso-a-1')))
+  await dbB.transaction(async (tx) => new Repository(tx).replaceGaps('press01', oneGap('iso-b-1')))
   const countA = await dbA.get<{ c: number }>('SELECT COUNT(*)::int AS c FROM data_gap')
   const countB = await dbB.get<{ c: number }>('SELECT COUNT(*)::int AS c FROM data_gap')
   const crossA = await dbA.get<{ c: number }>("SELECT COUNT(*)::int AS c FROM data_gap WHERE gap_id = 'iso-b-1'")
   ok(
     'M7',
-    '两个隔离库中相同 equipment_id 的数据互不可见',
+    '两个隔离库中相同 equipment_id 经批量接口写入互不可见',
     Number(countA?.c) === 1 && Number(countB?.c) === 1 && Number(crossA?.c) === 0,
     `A=${String(countA?.c)} 行，B=${String(countB?.c)} 行，A 中看到 B 的行=${String(crossA?.c)}`,
   )
   await batchDb.close()
   await dbA.close()
   await dbB.close()
+
+  // ---------- M8 business_fact 21 列列序 + 8 个业务索引（名称/唯一性/列序） ----------
+  const FACT_COLUMNS = [
+    'root_fact_id', 'revision', 'fact_id', 'kind', 'equipment_id', 'effective_from_ms', 'effective_to_ms',
+    'payload_json', 'source', 'source_ref', 'recorded_at_ms', 'recorded_by', 'confirmed_at_ms', 'confirmed_by',
+    'status', 'replaces_fact_id', 'reason', 'evidence_refs', 'idempotency_key', 'content_digest', 'applied_at_ms',
+  ]
+  const structDb = await openDatabase(dsn(fresh), { migrate: false })
+  const actualCols = (
+    await structDb.all<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns
+        WHERE table_schema = current_schema() AND table_name = 'business_fact' ORDER BY ordinal_position`,
+    )
+  ).map((r) => r.column_name)
+  ok(
+    'M8',
+    'business_fact 21 列列名与列序与冻结设计一致',
+    actualCols.join(',') === FACT_COLUMNS.join(','),
+    `实际 ${actualCols.length} 列：${actualCols.join(',') === FACT_COLUMNS.join(',') ? '逐列同序同名' : actualCols.join(',')}`,
+  )
+
+  const requiredIndexes: { table: string; name: string; unique: boolean; columns: string[] }[] = [
+    { table: 'business_fact', name: 'idx_business_fact_id', unique: true, columns: ['fact_id'] },
+    { table: 'business_fact', name: 'idx_business_fact_idem', unique: true, columns: ['idempotency_key'] },
+    { table: 'business_fact', name: 'idx_business_fact_replace', unique: true, columns: ['replaces_fact_id'] },
+    { table: 'business_fact', name: 'idx_business_fact_scope_time', unique: false, columns: ['equipment_id', 'kind', 'effective_from_ms', 'effective_to_ms'] },
+    { table: 'business_credential', name: 'idx_business_credential_digest', unique: true, columns: ['token_digest'] },
+    { table: 'metric_evaluation', name: 'idx_metric_evaluation_id', unique: true, columns: ['evaluation_id'] },
+    { table: 'metric_evaluation', name: 'idx_metric_evaluation_identity', unique: true, columns: ['evaluation_key', 'identity_digest'] },
+    { table: 'metric_evaluation_evidence', name: 'idx_metric_evaluation_evidence_fact', unique: false, columns: ['fact_id', 'fact_revision'] },
+  ]
+  const indexProblems: string[] = []
+  for (const want of requiredIndexes) {
+    const found = await structDb.get<{ indexdef: string }>(
+      'SELECT indexdef FROM pg_indexes WHERE schemaname = current_schema() AND tablename = ? AND indexname = ?',
+      [want.table, want.name],
+    )
+    if (!found) {
+      indexProblems.push(`${want.name} 缺失`)
+      continue
+    }
+    const def = String(found.indexdef)
+    const unique = /UNIQUE/i.test(def)
+    const columns = (def.match(/\(([^)]*)\)/)?.[1] ?? '')
+      .split(',')
+      .map((c) => c.trim().replace(/"/g, ''))
+      .filter(Boolean)
+    if (unique !== want.unique) indexProblems.push(`${want.name} unique=${unique}≠${want.unique}`)
+    if (columns.join(',') !== want.columns.join(',')) indexProblems.push(`${want.name} 列 ${columns.join(',')}≠${want.columns.join(',')}`)
+  }
+  await structDb.close()
+  ok(
+    'M9',
+    '8 个业务索引的名称/唯一性/列序与冻结设计一致',
+    indexProblems.length === 0,
+    indexProblems.length === 0 ? `${requiredIndexes.length} 个索引全部匹配` : indexProblems.join('；'),
+  )
 
   // ---------- M5 既有验收库克隆：迁移 no-op，指纹不变 ----------
   const clone = newDb('clone')

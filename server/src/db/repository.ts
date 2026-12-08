@@ -29,12 +29,19 @@ async function insertMany(
   prefix: string,
   suffix: string,
   rows: readonly unknown[][],
+  /** 主键列下标：同一批内重复键必须按"后者覆盖前者"收敛，否则 PostgreSQL 会报
+   *  `ON CONFLICT DO UPDATE command cannot affect row a second time`（逐行写入时不存在该问题）。 */
+  keyIndex = 0,
 ): Promise<void> {
   if (rows.length === 0) return
   const cols = rows[0].length
   const tuple = `(${Array.from({ length: cols }, () => '?').join(',')})`
-  for (let start = 0; start < rows.length; start += WRITE_BATCH_ROWS) {
-    const chunk = rows.slice(start, start + WRITE_BATCH_ROWS)
+  // 批内去重（保留最后一条，等价于逐行 upsert 的最终状态），避免同批同键冲突
+  const byKey = new Map<unknown, unknown[]>()
+  for (const row of rows) byKey.set(row[keyIndex], row)
+  const unique = byKey.size === rows.length ? rows : [...byKey.values()]
+  for (let start = 0; start < unique.length; start += WRITE_BATCH_ROWS) {
+    const chunk = unique.slice(start, start + WRITE_BATCH_ROWS)
     const values = chunk.map(() => tuple).join(',')
     await db.run(`${prefix} VALUES ${values} ${suffix}`, chunk.flat())
   }
