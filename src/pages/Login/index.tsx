@@ -7,6 +7,7 @@
 import { useState, type FormEvent } from 'react'
 import { Navigate, useLocation, useNavigate } from 'react-router-dom'
 import { useSession } from '../../auth/SessionContext'
+import { dbLabel, useRuntimeInfo } from '../../app/runtimeInfo'
 
 interface LoginState {
   busy: boolean
@@ -20,6 +21,7 @@ export function LoginPage() {
   const [subject, setSubject] = useState('')
   const [password, setPassword] = useState('')
   const [state, setState] = useState<LoginState>({ busy: false, error: null })
+  const runtime = useRuntimeInfo()
 
   const target = (location.state as { from?: string } | null)?.from ?? '/overview'
   if (session.status === 'authenticated') return <Navigate to={target} replace />
@@ -49,6 +51,11 @@ export function LoginPage() {
         </div>
         <h1>平台登录</h1>
         <p className="muted">使用平台账号进入七工作区。凭据仅提交到后端，不以任何形式保存在浏览器存储中。</p>
+        {/* 账号存在**数据库里**：本地 SQLite 与 PostgreSQL 的账号互不通用，这里如实标出当前数据源 */}
+        <p className="muted" data-testid="login-data-source" style={{ marginTop: -6 }}>
+          {dbLabel(runtime)}
+          {runtime.dbKind === 'SQLite' ? '（本地开发库：只有该库中初始化过的账号可登录）' : '（正式库：使用该库中的账号）'}
+        </p>
         <label>
           平台账号
           <input

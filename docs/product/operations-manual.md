@@ -167,6 +167,9 @@ npx tsx deploy/scripts/seed-admin.ts
 - 口令由 IdentityRepository 加盐哈希存储，脚本不会输出或记录口令；**不要把口令写进代码或文档**。
 - 该命令同样支持 PostgreSQL：把 `P002_DB=...` 换成 `DATABASE_URL=postgres://...`。
 - 登录时主体名要写**完整**（如 `acct:viewer`，不是 `viewer`）。
+- **账号跟着数据源走**：登录页顶部会显示当前数据源（如「数据库：SQLite 本地开发 …（本地开发库：只有该库中初始化过的账号可登录）」）。
+  本地 SQLite 与 PostgreSQL 的账号互不通用——用 PostgreSQL 里的账号登录 SQLite 栈会返回「账号或密码不正确」，
+  这不是密码错误，而是该主体不在当前库中。切换数据源：在 `.env.local` 写 `DATABASE_URL=postgres://…` 后 `npm run stop && npm run start:chain`。
 
 ## 9. 常见错误与处理
 
