@@ -53,7 +53,8 @@
     "verify:p013.dock": "node scripts/verify-copilot-dock.mjs",
     "start:chain": "./scripts/start.sh --with-sim",
     "verify:p015.migrations": "tsx server/src/verify/p015/run.ts",
-    "verify:p015.config": "tsx server/src/verify/p015/configRelease.ts"
+    "verify:p015.config": "tsx server/src/verify/p015/configRelease.ts",
+    "verify:p015.live": "tsx server/src/verify/p015/liveProvider.ts"
   },
   "dependencies": {
     "echarts": "^6.1.0",

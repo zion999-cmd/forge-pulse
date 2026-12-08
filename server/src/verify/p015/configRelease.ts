@@ -119,10 +119,13 @@ try {
     assert(activateNow.ok, `立即激活失败：${String(activateNow.code)}`)
 
     const v2 = await saveDraft('p015-c1-plan', 250)
-    const approve2 = await release.approve(db, { token: approver2, at: T, configVersionId: v2.id, expectedContentDigest: v2.digest, effectiveToMs: null })
+    const approve2 = await release.approve(db, {
+      token: approver2, at: T, configVersionId: v2.id, expectedContentDigest: v2.digest,
+      effectiveFromMs: future, effectiveToMs: null,
+    })
     assert(approve2.ok, `计划审批失败：${String(approve2.code)}`)
     const plan = await release.activate(db, {
-      token: approver2, at: T, configVersionId: v2.id, expectedContentDigest: v2.digest, expectedActiveConfigVersionId: v1.id, effectiveFromMs: future + 1,
+      token: approver2, at: T, configVersionId: v2.id, expectedContentDigest: v2.digest, expectedActiveConfigVersionId: v1.id, effectiveFromMs: future,
     })
     assert(plan.ok, `计划登记失败：${String(plan.code)}`)
     const activeBefore = await release.activeVersion(db)
@@ -146,6 +149,34 @@ try {
     )
   } catch (error) {
     check('C1', false, String(error).slice(0, 240))
+  }
+
+  // ---------- C1b 真正重叠仍被拒绝 + 旧版本归档/审计 ----------
+  try {
+    const archived = await db.get<{ status: string; effective_to_ms: number | null }>(
+      'SELECT status, effective_to_ms FROM config_version WHERE status = ? ORDER BY effective_from_ms ASC LIMIT 1',
+      ['archived'],
+    )
+    const active = await release.activeVersion(db)
+    const audit = await db.get<{ c: number }>(
+      "SELECT COUNT(*)::int AS c FROM config_audit WHERE operation LIKE 'config.%'",
+    )
+    // 与当前 active 真正重叠的新版本必须被拒绝（不能静默叠加）
+    const v5 = await saveDraft('p015-c1b', 280)
+    await release.approve(db, { token: approver2, at: T, configVersionId: v5.id, expectedContentDigest: v5.digest, effectiveFromMs: T + 1_000, effectiveToMs: null })
+    const overlapping = await release.activate(db, {
+      token: approver2, at: T, configVersionId: v5.id, expectedContentDigest: v5.digest,
+      expectedActiveConfigVersionId: active?.configVersionId ?? null, effectiveFromMs: T + 1_000,
+    })
+    check(
+      'C1b',
+      archived?.status === 'archived' && archived.effective_to_ms !== null && Number(audit?.c ?? 0) >= 1 &&
+        overlapping.ok === false && String(overlapping.code).includes('OVERLAP'),
+      `旧版本已归档且区间闭合（to=${String(archived?.effective_to_ms)}）；发布审计=${String(audit?.c)} 条；` +
+        `真正重叠被拒绝=${String(overlapping.code)}`,
+    )
+  } catch (error) {
+    check('C1b', false, String(error).slice(0, 240))
   }
 
   // ---------- C2 CAS 基线变化 → 冲突（不激活） ----------
