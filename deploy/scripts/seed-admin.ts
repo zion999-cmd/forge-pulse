@@ -48,10 +48,19 @@ for (const equipmentId of equipmentIds) {
   for (const role of roles) {
     const existing = await identity.listGrants(db, subject, at)
     if (existing.some((g) => g.role === role && g.scope_id === equipmentId)) continue
-    await identity.grantRole(db, {
+    const granted = await identity.grantRole(db, {
       grantId: `seed-${subject}-${role}-${equipmentId}`, subject, role,
       scopeKind: 'EQUIPMENT', scopeId: equipmentId, grantedBy: 'deploy:seed', grantedAt: at,
     })
+    // 不能静默丢授权：未知角色/作用域时 grantRole 返回 ok=false，必须让初始化失败
+    if (!granted.ok) {
+      console.error(
+        `授权失败：${subject} role=${role} scope=${equipmentId} → ` +
+          granted.issues.map((i) => `${i.code}(${i.path}: ${i.message})`).join('; '),
+      )
+      await db.close()
+      process.exit(1)
+    }
   }
 }
 const setResult = await sessions.setPassword(db, { subject, password, at, revokeSessions: true })
