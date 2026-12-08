@@ -53,15 +53,37 @@ const equipmentList = [
 /** 每次请求 SSE 时，用一段**预设帧序列**构造完整响应体 */
 let streamScripts: { eventId: string; ts: number }[][] = []
 let streamCalls = 0
+interface OpenStream {
+  body: ReadableStream<Uint8Array>
+  /** 模拟连接异常终止（不发 stop()，让 Provider 走自动重连） */
+  terminate: () => void
+  terminated: boolean
+}
+const openStreams: OpenStream[] = []
 const sseBody = (frames: { eventId: string; ts: number }[]): ReadableStream<Uint8Array> => {
   const encoder = new TextEncoder()
   const payload = frames.map((f) => `data: ${JSON.stringify(dto(f.eventId, f.ts))}\n\n`).join('')
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(encoder.encode(payload))
-      // 不关闭：模拟长连接
+  let controllerRef: ReadableStreamDefaultController<Uint8Array> | null = null
+  const handle: OpenStream = {
+    body: new ReadableStream<Uint8Array>({
+      start(controller) {
+        controllerRef = controller
+        controller.enqueue(encoder.encode(payload))
+      },
+    }),
+    terminate: () => {
+      if (handle.terminated) return
+      handle.terminated = true
+      try {
+        controllerRef?.error(new Error('SSE 连接异常终止（模拟）'))
+      } catch {
+        /* 已关闭 */
+      }
     },
-  })
+    terminated: false,
+  }
+  openStreams.push(handle)
+  return handle.body
 }
 
 /** L2：事件列表响应可被门闩挂起（在飞的请求），用于验证 stop() 后迟到响应不写入 */
@@ -112,24 +134,30 @@ try {
     `重复帧 3 次 → ev-1=${afterDup.filter((id) => id === 'ev-1').length} 次；ev-2=${afterDup.filter((id) => id === 'ev-2').length} 次；缓冲共 ${afterDup.length} 条`,
   )
 
-  // ---------- L3：断线重连（新流重放历史 + 新事件）----------
-  // 下一条 SSE 连接（重连/重启后）会重放历史并追加 ev-3；streamCalls 不重置，脚本按第 N 次调用取
+  // ---------- L3：连接异常终止 → Provider 自动重连（不调用 stop()/start()）----------
   streamScripts = [
     [],
     [{ eventId: 'ev-1', ts: 1_000 }, { eventId: 'ev-2', ts: 2_000 }, { eventId: 'ev-3', ts: 3_000 }],
   ]
-  provider.stop()
-  const beforeRestart = ids().length
-  provider.start()
-  await waitFor(() => ids().includes('ev-3'), '重连后 ev-3 进入缓冲')
+  const streamsBefore = openStreams.length
+  const idsBefore = ids().length
+  const liveStream = openStreams[openStreams.length - 1]
+  liveStream.terminate() // 只终止连接，不碰 provider 生命周期
+  await waitFor(() => openStreams.length === streamsBefore + 1, '自动重连建立新连接', 12_000)
+  await waitFor(() => ids().includes('ev-3'), '重连后新事件进入缓冲', 8_000)
+  // 稍等一拍确认没有第三条并发连接（重连只建一条）
+  await tick(120)
   const afterReconnect = ids()
   check(
     'L3',
-    beforeRestart >= 2 &&
+    idsBefore >= 2 &&
+      openStreams.length === streamsBefore + 1 &&
       afterReconnect.filter((id) => id === 'ev-1').length === 1 &&
       afterReconnect.filter((id) => id === 'ev-2').length === 1 &&
       afterReconnect.filter((id) => id === 'ev-3').length === 1,
-    `重连前 ${beforeRestart} 条；重连后 ev-1=${afterReconnect.filter((id) => id === 'ev-1').length}、ev-2=${afterReconnect.filter((id) => id === 'ev-2').length}、ev-3=${afterReconnect.filter((id) => id === 'ev-3').length}（共 ${afterReconnect.length} 条）`,
+    `重连前 ${idsBefore} 条/连接 ${streamsBefore} 条 → 重连后 ev-1=${afterReconnect.filter((id) => id === 'ev-1').length}、` +
+      `ev-2=${afterReconnect.filter((id) => id === 'ev-2').length}、ev-3=${afterReconnect.filter((id) => id === 'ev-3').length}，` +
+      `活动连接数=${openStreams.length}（期望 ${streamsBefore + 1}，无并发重复连接）`,
   )
 
   // ---------- L2：stop() 后迟到的 HTTP 响应与旧回调不得改状态 ----------

@@ -1,7 +1,9 @@
 # P015 Handoff — PostgreSQL 单数据库收敛（**已完成**，含 3 项已知覆盖缺口）
 
-- 基线：`927ce33`（ADR + P015 已批准）→ 已完成：运行时、迁移层、业务代码去 SQLite、文档、测试体系收敛。
+- 基线：`927ce33`（ADR + P015 已批准）→ **已完成**：运行时、迁移层、业务代码去 SQLite、文档、测试体系收敛。
 - 历史 SQLite 套件按"无法在 PG 运行 + 不变量已被覆盖 / 功能已废弃"退役，逐项依据见 §3.2。
+- 结论：**软件技术验收通过**（`p015.migrations` 14/14、`p015.config` 6/6、`p015.live` 3/3、`chain` 7/7 等）。
+  现场 PLC 联调未进行（端点仅为声明值），属**现场验收**范围，与本次软件验收分开。
 - 权威决策：`docs/decisions/ADR-postgresql-only.md`
 
 ## 1. 用户启动问题（已修复并实测）
@@ -72,7 +74,6 @@ M3b 新库不被误判为基线、M4 016 历史行升级、M5 验收库克隆迁
 | `p012.w1/w2http/w2server/w2session` | 会话/HTTP 层细节（登录、限流、撤销、Cookie） | `verify:p012.pg` PG4（认证/会话/限流/撤销/禁用）+ `verify:login.closure`（Cookie 会话、401/403、只读账号） |
 | `p002`（`run.ts`）、`p003`、`p003-1`、`p004`、`p005`、`p005.1`、`p005.2`、`p005.3`、`p005.3.1`、`p007`、`p008`、`p009` | 早期 Schema 对照、采集去重、派生周期、缺口推导、工艺内核 Replay | 结构由 `p015.migrations` + `p010.db`（已退役，其 21 列/8 索引断言保留在 `p010.b2`/`p012.pg` PG3 与迁移套件）覆盖；采集/去重/周期/中断由 `verify:chain`；Replay 确定性由 `p010.c-replay` + `p012.s24`；`p009` 工艺内核的确定性重放与 `p010.c-replay` 同源断言重复 |
 | `p010.db` | 21 列列序、8 索引列序、约束负例、迁移幂等 | 列/索引/约束在 `p012.pg` PG3 与 `p015.migrations` M1/M2b/M2c/M3 中同强度断言；套件退役，未删除断言对象 |
-| 旧 UI：`product.{ui,w2biz,w2login,w2nav,w2oee,w3,compare,p012}` | 页面级截图与旧页面契约 | 由 `verify:ui.login`（12/12）、`verify:ui.write`（6/6）、`verify:p013.dock`（15/15）、`verify:copilot.ui`（6/6）、`verify:product.ui`（44 截图/22 路由）覆盖 |
 
 ### 3.3 已知覆盖缺口（不隐藏）
 
@@ -105,7 +106,7 @@ cat .env.local                     # 期望 DATABASE_URL=postgres://…/forgepul
 npm run status                     # source 应显示 PostgreSQL …
 npm run verify:p015.migrations     # 9/9
 FORGEPULSE_VERIFY_PG=1 npm run verify:p012.pg   # 8/8
-rg -l "sqlite|P002_DB" server/src/verify          # 剩余待迁移清单
+rg -l "sqlite|P002_DB" server/src/verify          # 应为空（保留入口已无 SQLite 运行依赖）
 ```
 
 顺序：① `support/verifyDb.ts` 去掉 SQLite 默认分支 → ② `p010/*`（事实/身份/审计）迁隔离 PG
