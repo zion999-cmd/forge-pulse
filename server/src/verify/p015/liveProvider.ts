@@ -16,6 +16,15 @@ const check = (id: string, ok: boolean, detail: string) => {
   console.log(`${ok ? 'PASS' : 'FAIL'} | ${id} | ${detail}`.slice(0, 320))
 }
 const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms))
+/** 可控条件等待（不使用固定 sleep 作为判据） */
+async function waitFor(predicate: () => boolean, label: string, timeoutMs = 5_000): Promise<void> {
+  const started = Date.now()
+  while (Date.now() - started < timeoutMs) {
+    if (predicate()) return
+    await tick(10)
+  }
+  throw new Error(`等待超时：${label}`)
+}
 
 const dto = (eventId: string, ts: number) => ({
   eventId,
@@ -121,8 +130,8 @@ const eventIds = (): string[] => provider.getSnapshot().events.map((e: { id: str
 
 try {
   provider.start()
-  await tick(60)
-  // bootstrap 会重建通道：使用**最新**的流（旧的已被 provider 关闭）
+  // 明确条件：bootstrap 已装配设备 + SSE 通道已建立
+  await waitFor(() => provider.getSnapshot().equipment.length > 0 && streams.length > 0, 'bootstrap 完成 + SSE 建流')
   const stream1 = streams[streams.length - 1]
   if (!stream1) throw new Error('未建立 SSE 流')
 
@@ -131,7 +140,13 @@ try {
   stream1.frame(dto('ev-1', 1_000))
   stream1.frame(dto('ev-1', 1_000))
   stream1.frame(dto('ev-2', 2_000))
-  await tick(60)
+  try {
+    await waitFor(() => eventIds().includes('ev-2'), 'ev-1/ev-2 进入缓冲', 2_000)
+  } catch {
+    console.log('[diag] state=', JSON.stringify(provider.getState()), 'streams=', streams.length,
+      'events=', eventIds().length, 'sseConnected=', provider.sseConnected)
+    throw new Error('ev 未进入缓冲')
+  }
   const afterDup = eventIds()
   check(
     'L1',
@@ -141,13 +156,15 @@ try {
 
   // L3：断线重连（关闭流 + 触发错误）→ 重放历史 ev-1/ev-2 + 新 ev-3 只追加一次
   stream1.close()
-  await tick(120)
+  if (streams.length < 2) {
+    await waitFor(() => streams.length >= 2, '断线重连建立新流', 8_000)
+  }
   const stream2 = streams[streams.length - 1]
   if (stream2 && stream2 !== stream1) {
     stream2.frame(dto('ev-1', 1_000)) // 重放历史
     stream2.frame(dto('ev-2', 2_000))
     stream2.frame(dto('ev-3', 3_000)) // 新事件
-    await tick(80)
+    await waitFor(() => eventIds().includes('ev-3'), '重连后新事件进入缓冲')
     const afterReconnect = eventIds()
     check(
       'L3',
@@ -162,6 +179,7 @@ try {
 
   // L2：stop() 后新帧不再处理、状态不再更新
   const beforeStop = eventIds().length
+  if (beforeStop === 0) throw new Error('stop 前缓冲为空：L2 不能建立在空数据上')
   const revisionBefore = provider.getSnapshot().revision
   provider.stop()
   const streamLast = streams[streams.length - 1]

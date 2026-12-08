@@ -374,9 +374,21 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
       this.points.set(dto.equipmentId, dto.points.map((point) => toPointConfig(point)))
     }
     const events = await getEvents({ limit: 1_000 })
-    if (events.ok && events.data) this.events = events.data.map(toEvent).sort((a, b) => (a.observedAt ?? a.ts) - (b.observedAt ?? b.ts))
+    if (events.ok && events.data) {
+      // 与 bootstrap 并发的 SSE 事件已经进缓冲：按 eventId 合并去重，**不得覆盖**
+      if (this.stopped) return
+      const merged = new Map<string, EquipmentEvent>()
+      for (const event of this.events) merged.set(event.id, event)
+      for (const dto of events.data) {
+        const event = toEvent(dto)
+        if (!merged.has(event.id)) merged.set(event.id, event)
+      }
+      this.events = [...merged.values()].sort((a, b) => (a.observedAt ?? a.ts) - (b.observedAt ?? b.ts)).slice(-EVENT_BUFFER_LIMIT)
+    }
+    if (this.stopped) return
     await this.refreshStates()
     await this.refreshCycles()
+    if (this.stopped) return
     this.markSuccess()
     this.notify()
   }
@@ -469,6 +481,7 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
     this.stream = openEventStream({
       ...(this.lastEventId === null ? {} : { since: this.lastEventId }),
       onEvent: (dto) => {
+        if (this.stopped) return // stop() 之后旧连接的回调一律丢弃
         const event = toEvent(dto)
         // 断线重连可能重放事件：按 eventId 去重（不重复、不伪造）
         if (knownIds.has(event.id)) return
@@ -478,6 +491,7 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
         this.notify()
       },
       onOpen: () => {
+        if (this.stopped) return
         this.sseConnected = true
         this.streamAttempts = 0
         this.markSuccess()
@@ -486,6 +500,7 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
         this.notify()
       },
       onError: (message) => {
+        if (this.stopped) return
         this.sseConnected = false
         this.lastError = message
         this.status = this.lastSuccessAt === null ? 'offline' : 'degraded'
@@ -511,6 +526,7 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
   /** 断线恢复后补齐事件（只追加未知 eventId；缺口不填造数据） */
   private async resyncEvents(knownIds: Set<string>): Promise<void> {
     const result = await getEvents({ limit: 1_000 })
+    if (this.stopped) return // stop() 之后迟到的响应不得写入
     if (!result.ok || result.data === null) return
     const merged = [...this.events]
     for (const dto of result.data) {
