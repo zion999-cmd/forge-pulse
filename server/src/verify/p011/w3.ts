@@ -12,11 +12,12 @@
  *  W3-8  配置发布状态：运行版本/摘要/区间/待执行计划/失败诊断/Collector RELOAD_REQUIRED 分别展示
  *  W3-9  周期/阶段与正式 API 一致（页面读取同一后端派生结果）
  *
- * 隔离：随机端口；临时 SQLite；不改动生产数据。
+ * 隔离：随机端口；隔离 PG schema；不改动生产数据。
  */
 
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
+import { createVerifySchema } from '../support/verifyDb'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -106,8 +107,11 @@ await scenario('A', 'W3-5', '来源/验证/readiness 语义分离：模拟数据
 /* B · 真链路（模拟从站 → Collector → Ingest → API）                   */
 /* ================================================================== */
 
-const tmpDir = mkdtempSync(join(tmpdir(), 'p011-w3-'))
-const dbPath = join(tmpDir, 'w3.sqlite')
+// 隔离 PG schema（唯一方言）；API 子进程通过 DATABASE_URL 连到这里
+const tmpDir = mkdtempSync(join(tmpdir(), 'p011-w3-')) // 模拟器/Collector 的临时配置文件（非数据库）
+// 隔离 PG schema（verifyDb 统一解析连接配置、校验 _test 库名、负责清理）
+const schemaHandle = await createVerifySchema()
+const dbPath = schemaHandle.url
 const simPorts = [18431, 18432, 18433, 18434]
 const children: ReturnType<typeof spawn>[] = []
 let apiUp = false
@@ -119,10 +123,9 @@ async function startChain(): Promise<void> {
       ...process.env,
       PORT: String(API_PORT),
       INGEST_TOKEN: 'w3-token',
-      P002_DB: dbPath,
+      DATABASE_URL: dbPath,
       PLANT_CONFIG: 'server/config/plant.poc.json',
       FORGEPULSE_ALLOW_TEST_SUBJECTS: '1',
-      DATABASE_URL: undefined as unknown as string,
       FORGEPULSE_DEMO: undefined as unknown as string,
     } as NodeJS.ProcessEnv,
   })
@@ -292,18 +295,18 @@ try {
     // 依 B3 夹具：用 test:* 主体（需 allow test subjects）
     const env = { FORGEPULSE_ALLOW_TEST_SUBJECTS: '1' }
     void env
-    // 通过 API 创建主体/凭据需要 DB 访问；使用已验证的 W2 夹具方式：直接用 sqlite 写入
+    // 通过 API 创建主体/凭据需要 DB 访问：直接写隔离 PG schema
     const { openDatabase } = await import('../../db/database')
     const { IdentityRepository } = await import('../../business/identity')
     const { BusinessFactRepository, createNodeDigestProvider } = await import('../../business/factRepository')
     const db = await openDatabase(dbPath, { migrate: false })
     const identity = new IdentityRepository({ facts: new BusinessFactRepository(createNodeDigestProvider()) })
     const T = Date.now()
-    await db.run("INSERT OR IGNORE INTO factory (factory_id, code, name, status, timezone, metadata, created_at_ms, updated_at_ms) VALUES ('w3-fac','W3','W3','active','UTC','{}',?,?)", [T, T])
-    await db.run("INSERT OR IGNORE INTO workshop (workshop_id, factory_id, code, name, status, created_at_ms, updated_at_ms) VALUES ('w3-ws','w3-fac','W3','W3','active',?,?)", [T, T])
-    await db.run("INSERT OR IGNORE INTO production_line (line_id, workshop_id, code, name, status, created_at_ms, updated_at_ms) VALUES ('w3-line','w3-ws','W3-L','W3-L','active',?,?)", [T, T])
+    await db.run("INSERT INTO factory (factory_id, code, name, status, timezone, metadata, created_at_ms, updated_at_ms) VALUES ('w3-fac','W3','W3','active','UTC','{}',?,?) ON CONFLICT DO NOTHING", [T, T])
+    await db.run("INSERT INTO workshop (workshop_id, factory_id, code, name, status, created_at_ms, updated_at_ms) VALUES ('w3-ws','w3-fac','W3','W3','active',?,?) ON CONFLICT DO NOTHING", [T, T])
+    await db.run("INSERT INTO production_line (line_id, workshop_id, code, name, status, created_at_ms, updated_at_ms) VALUES ('w3-line','w3-ws','W3-L','W3-L','active',?,?) ON CONFLICT DO NOTHING", [T, T])
     for (const equipmentId of ['press01', 'press02', 'press03', 'welder01']) {
-      await db.run('INSERT OR IGNORE INTO equipment_assignment (assignment_id, equipment_id, line_id, effective_from_ms, effective_to_ms, note) VALUES (?,?,?,?,?,?)', [`w3-asg-${equipmentId}`, equipmentId, 'w3-line', 0, null, 'W3'])
+      await db.run('INSERT INTO equipment_assignment (assignment_id, equipment_id, line_id, effective_from_ms, effective_to_ms, note) VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING', [`w3-asg-${equipmentId}`, equipmentId, 'w3-line', 0, null, 'W3'])
     }
     const tokens: Record<string, string> = {}
     for (const [subject, role] of [['test:w3-recorder', 'recorder'], ['test:w3-confirmer', 'confirmer'], ['test:w3-reader', 'reader']] as const) {
@@ -459,6 +462,7 @@ try {
 /* 报告                                                               */
 /* ================================================================== */
 
+await schemaHandle.drop()
 const failedRows = results.filter((row) => !row.ok)
 const passed = results.length - failedRows.length
 const reportRows = results

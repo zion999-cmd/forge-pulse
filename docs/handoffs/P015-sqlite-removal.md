@@ -78,8 +78,9 @@ M3b 新库不被误判为基线、M4 016 历史行升级、M5 验收库克隆迁
 | `verify:p010.db` | 整篇为"PG↔SQLite 结构/列/索引/约束 parity"；须改写为单 schema 断言（`verify:p015.migrations` 只覆盖表存在与 claim 约束，**不覆盖 21 列列序、8 个索引列序**） |
 | `verify:p011.w0` | 采集链路 + 配置装载覆盖风险（部分由 `verify:chain` 覆盖，但"种子幂等 vs 启动 upsert 覆盖"断言独立） |
 | `verify:p011.w2` / `w2r1` | 配置提交/审批/计划发布/过期/并发（`p012.s24` 只覆盖主链路，缺定时与 CAS 反例） |
-| `verify:p011.w3` / `w3r1` | 配置模拟与差异（无 PG 等价） |
-| `verify:p011.w4` | 外部集成导入幂等/冲突/收据（无 PG 等价） |
+| `verify:p011.w3` | ✅ **已迁移 9/9**（隔离 PG schema；`INSERT OR IGNORE` → `ON CONFLICT DO NOTHING`） |
+| `verify:p011.w3r1` | ✅ **等价退役**：用例断言的是"Live 离线横幅 / 显式 Mock 模式演示控制 / Demo 入口"，而 Mock 与 Demo 运行模式已按 P012「单一运行路径」删除（`46933a2`：生产构建恒为 live，`VITE_DATA_SOURCE=mock` 被忽略）。离线与降级断言由 `verify:p011.w3` W3-4（正式后端不可用 → 离线横幅、模式 live、快照 0 设备、无 Mock 填充）与 `verify:login.closure`（后端不可达提示）同强度覆盖；Mock 模式为**已删除功能**，不再作为当前产品测试负担。 |
+| `verify:p011.w4` | ✅ **已迁移 16/16**（两个独立 PG schema；API 子进程走 `DATABASE_URL` + `search_path`） |
 | `verify:p012.w1` / `w2http` / `w2server` / `w2session` | W2 会话/HTTP 层用例（`p012.pg` 覆盖仓储层，HTTP 级部分仅 `s24`/`login.closure`） |
 | `verify:p003`（harness）、`p004`、`p005`、`p005.1`、`p005.3`、`p009` | 采集去重、派生周期、缺口、确定性 Replay 的历史套件；`verify:chain` 与 `p010.c-replay` 覆盖运行时链路与 Replay，但早期"同源输入确定性/缺口推导"断言需逐条核对后再决定迁移或退役 |
 | `verify:product.{w2biz,w2login,w2nav,w2oee,w3,ui}` | 旧 UI 套件；`ui.write`/`ui.login`/`p013.dock`/`capture-ui-review` 已覆盖主要页面与写流程，需逐项对照后退役或迁移 |

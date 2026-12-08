@@ -20,9 +20,8 @@
 
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import pg from 'pg'
 
 import { openDatabase, type SqlDatabase } from '../../db/database'
@@ -100,9 +99,11 @@ const pgUrlInSchema = (schema: string): string =>
   `${PG_URL}${PG_URL.includes('?') ? '&' : '?'}options=${encodeURIComponent(`-c search_path=${schema}`)}`
 const pgDb = await openDatabase(pgUrlInSchema(ISO), { migrate: false })
 await runMigrations(pgDb)
-const liteDir = mkdtempSync(join(tmpdir(), 'p011-w4-'))
-const liteDb = await openDatabase(join(liteDir, 'w4.sqlite'), { migrate: false })
-await runMigrations(liteDb)
+/** 第二个**独立 PG schema**（原 SQLite 对照库；用于"不同环境同样行为"类断言） */
+const ISO2 = `w4_iso2_${SUFFIX}`
+await admin.query(`CREATE SCHEMA ${ISO2}`)
+const iso2Db = await openDatabase(`${PG_URL}${PG_URL.includes('?') ? '&' : '?'}options=${encodeURIComponent(`-c search_path=${ISO2}`)}`, { migrate: false })
+await runMigrations(iso2Db)
 
 const identity = new IdentityRepository({ facts: new BusinessFactRepository(createNodeDigestProvider()) })
 const factEntry = new BusinessFactEntryService({ identity })
@@ -213,19 +214,19 @@ async function waitFor(fn: () => Promise<boolean> | boolean, timeoutMs: number, 
 }
 
 async function startApi(): Promise<void> {
-  apiDbPath = join(liteDir, `w4-api-${Date.now()}.sqlite`)
+  apiDbPath = `w4_api_${SUFFIX}_${Date.now()}`
+  await admin.query(`CREATE SCHEMA ${apiDbPath}`)
   apiChild = spawn(process.execPath, ['--import', 'tsx', 'server/src/api/index.ts'], {
     cwd: ROOT,
     env: {
       ...process.env,
       PORT: String(API_PORT),
       INGEST_TOKEN: 'w4-token',
-      P002_DB: apiDbPath,
+      DATABASE_URL: `${PG_URL}${PG_URL.includes('?') ? '&' : '?'}options=${encodeURIComponent(`-c search_path=${apiDbPath}`)}`,
       PLANT_CONFIG: 'server/config/plant.poc.json',
       FORGEPULSE_ALLOW_TEST_SUBJECTS: '1',
       // 来源 → 主体映射（部署配置，fail-closed）
       FORGEPULSE_INTEGRATION_SUBJECTS: `mes=${SUBJECTS.mes},qms=${SUBJECTS.qms},erpnext=${SUBJECTS.erpnext}`,
-      DATABASE_URL: undefined as unknown as string,
     } as NodeJS.ProcessEnv,
   })
   let output = ''
@@ -330,7 +331,7 @@ await scenario('A', 'W4-1', 'Adapter 契约 v1：版本化来源映射、单位/
 
 await scenario('A', 'W4-2', 'MES 经真实 HTTP 导入 → DRAFT（不直接 CONFIRMED，不产生正式产量）', async () => {
   const details: string[] = []
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb, iso2Db] as const) {
     await resetDb(db)
     await seedIdentity(db)
     const mock = await startMockExternal({ source: 'mes', port: 0 })
@@ -375,7 +376,7 @@ await scenario('A', 'W4-2', 'MES 经真实 HTTP 导入 → DRAFT（不直接 CON
 
 await scenario('A', 'W4-3', 'QMS 导入 + 单位/时间错误拒绝（零事实落库）', async () => {
   const details: string[] = []
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb, iso2Db] as const) {
     await resetDb(db)
     await seedIdentity(db)
     const mock = await startMockExternal({ source: 'qms', port: 0 })
@@ -411,7 +412,7 @@ await scenario('A', 'W4-3', 'QMS 导入 + 单位/时间错误拒绝（零事实�
 
 await scenario('A', 'W4-4', 'ERPNext 适配（同一契约、不同字段映射与 ISO 时间）', async () => {
   const details: string[] = []
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb, iso2Db] as const) {
     await resetDb(db)
     await seedIdentity(db)
     const mock = await startMockExternal({ source: 'erpnext', port: 0 })
@@ -441,7 +442,7 @@ await scenario('A', 'W4-4', 'ERPNext 适配（同一契约、不同字段映射�
 
 await scenario('B', 'W4-5', '重复推送幂等：同身份同内容只产生一个有效事实版本（服务层 + 真实 HTTP + 并发）', async () => {
   const details: string[] = []
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb, iso2Db] as const) {
     await resetDb(db)
     await seedIdentity(db)
     const mock = await startMockExternal({ source: 'mes', port: 0 })
@@ -476,7 +477,7 @@ await scenario('B', 'W4-5', '重复推送幂等：同身份同内容只产生一
 
 await scenario('B', 'W4-6', '同键异内容 → 冲突（附既有事实证据，不覆盖；真实 HTTP 返回 409）', async () => {
   const details: string[] = []
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb, iso2Db] as const) {
     await resetDb(db)
     await seedIdentity(db)
     const mock = await startMockExternal({ source: 'qms', port: 0 })
@@ -511,7 +512,7 @@ await scenario('B', 'W4-6', '同键异内容 → 冲突（附既有事实证据�
 
 await scenario('B', 'W4-7', '来源未授权 / 设备越权 / 未映射来源 → 拒绝且零事实', async () => {
   const details: string[] = []
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb, iso2Db] as const) {
     await resetDb(db)
     await seedIdentity(db)
     const mock = await startMockExternal({ source: 'mes', port: 0 })
@@ -583,7 +584,7 @@ async function seedTwoDeviceFacts(db: SqlDatabase, now: number): Promise<{ press
 
 await scenario('R01', 'W4-14', '对账对象级授权：受限主体只看到有权设备的条目（含空清单与伪造声明）', async () => {
   const details: string[] = []
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb, iso2Db] as const) {
     await resetDb(db)
     await seedIdentity(db)
     const seeded = await seedTwoDeviceFacts(db, T)
@@ -642,7 +643,7 @@ await scenario('R01', 'W4-14', '对账对象级授权：受限主体只看到有
 
 await scenario('R01', 'W4-15', '摘要口径一致：同内容=一致、异内容=差异、缺字段=不可比较、非法摘要=输入错误', async () => {
   const details: string[] = []
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb, iso2Db] as const) {
     await resetDb(db)
     await seedIdentity(db)
     const mock = await startMockExternal({ source: 'qms', port: 0 })
@@ -750,7 +751,7 @@ await scenario('R01', 'W4-16', '真实 HTTP 对账：401/403/200 与响应体无
   const mock = await startMockExternal({ source: 'mes', port: 0 })
   try {
     await startApi()
-    apiDb = await openDatabase(apiDbPath, { migrate: false })
+    apiDb = await openDatabase(`${PG_URL}${PG_URL.includes('?') ? '&' : '?'}options=${encodeURIComponent(`-c search_path=${apiDbPath}`)}`, { migrate: false })
     await resetDb(apiDb)
     await seedIdentity(apiDb)
     const seeded = await seedTwoDeviceFacts(apiDb, Date.now())
@@ -803,7 +804,7 @@ await scenario('R01', 'W4-16', '真实 HTTP 对账：401/403/200 与响应体无
 
 await scenario('C', 'W4-8', '独立确认后才进入正式业务评价（确认前 OEE 不落库）', async () => {
   const details: string[] = []
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb, iso2Db] as const) {
     await resetDb(db)
     await seedIdentity(db)
     const mock = await startMockExternal({ source: 'qms', port: 0 })
@@ -873,7 +874,7 @@ await scenario('C', 'W4-9', '外部超时 / HTTP 失败 / 网络失败 → 可�
   assert(!down.ok && down.errorCode === 'EXTERNAL_NETWORK_ERROR', '网络失败必须分类为 EXTERNAL_NETWORK_ERROR')
   outcomes.push('NETWORK')
   // 恢复后安全重投（同一批记录，幂等）
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb, iso2Db] as const) {
     await resetDb(db)
     await seedIdentity(db)
     const healthy = await startMockExternal({ source: 'mes', port: 0 })
@@ -897,7 +898,7 @@ await scenario('C', 'W4-9', '外部超时 / HTTP 失败 / 网络失败 → 可�
 
 await scenario('C', 'W4-10', '对账报告：缺失/待确认/已确认/内部多余/内容不一致/无法匹配', async () => {
   const details: string[] = []
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb, iso2Db] as const) {
     await resetDb(db)
     await seedIdentity(db)
     const mock = await startMockExternal({ source: 'qms', port: 0 })
@@ -967,7 +968,7 @@ await scenario('C', 'W4-10', '对账报告：缺失/待确认/已确认/内部�
 
 await scenario('C', 'W4-11', '外部更正走修订链：历史保留，已确认记录不被自动覆盖', async () => {
   const details: string[] = []
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb, iso2Db] as const) {
     await resetDb(db)
     await seedIdentity(db)
     const mock = await startMockExternal({ source: 'qms', port: 0 })
@@ -1004,7 +1005,7 @@ await scenario('C', 'W4-11', '外部更正走修订链：历史保留，已确�
 
 await scenario('D', 'W4-12', '事务与审计契约：成功审计与事实同事务；审计注入失败整体回滚', async () => {
   const details: string[] = []
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb, iso2Db] as const) {
     await resetDb(db)
     await seedIdentity(db)
     const mock = await startMockExternal({ source: 'mes', port: 0 })
@@ -1038,7 +1039,7 @@ await scenario('D', 'W4-13', '真实 HTTP 集成入口：health / events / recon
   const mock = await startMockExternal({ source: 'mes', port: 0 })
   try {
     await startApi()
-    apiDb = await openDatabase(apiDbPath, { migrate: false })
+    apiDb = await openDatabase(`${PG_URL}${PG_URL.includes('?') ? '&' : '?'}options=${encodeURIComponent(`-c search_path=${apiDbPath}`)}`, { migrate: false })
     // 在 API 的库中建身份（与服务共享库文件）
     await resetDb(apiDb)
     await seedIdentity(apiDb)
@@ -1106,10 +1107,13 @@ await scenario('D', 'W4-13', '真实 HTTP 集成入口：health / events / recon
 /* ================================================================== */
 
 await pgDb.close()
-await liteDb.close()
-await admin.query(`DROP SCHEMA IF EXISTS ${ISO} CASCADE`)
+await iso2Db.close()
+// 清理：本运行自建的两个隔离 schema（含 API 子进程用的 schema）
+const apiSchemas = apiDbPath ? [apiDbPath] : []
+for (const schema of [ISO, ISO2, ...apiSchemas]) {
+  await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`)
+}
 await admin.end()
-rmSync(liteDir, { recursive: true, force: true })
 
 const failedRows = results.filter((row) => !row.ok)
 const passed = results.length - failedRows.length

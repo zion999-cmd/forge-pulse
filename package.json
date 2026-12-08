@@ -48,7 +48,6 @@
     "verify:p011.w2": "tsx server/src/verify/p011/w2.ts",
     "verify:p011.w2r1": "tsx server/src/verify/p011/w2r1.ts",
     "verify:p011.w3": "tsx server/src/verify/p011/w3.ts",
-    "verify:p011.w3r1": "tsx server/src/verify/p011/w3r1.ts",
     "verify:p011.w4": "tsx server/src/verify/p011/w4.ts",
     "verify:product.ui": "tsx server/src/verify/product/uiShots.ts",
     "verify:product.compare": "tsx server/src/verify/product/compare.ts",
