@@ -217,8 +217,22 @@ const PROBED_DB = await pgProbeDatabaseName()
 assertIsolatedTestDatabase(PROBED_DB) // ← 任何写操作之前；非测试库在此终止
 
 const admin = await adminClient()
-for (const schema of CREATED_SCHEMAS) {
-  await createIsolatedSchema(admin, schema)
+const createdSchemas: string[] = []
+try {
+  for (const schema of CREATED_SCHEMAS) {
+    await createIsolatedSchema(admin, schema)
+    createdSchemas.push(schema) // 只记录**实际创建成功**的对象
+  }
+} catch (err) {
+  const problems: string[] = []
+  for (const schema of createdSchemas.reverse()) {
+    try { await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`) } catch (e) { problems.push(`${schema}: ${String(e)}`) }
+  }
+  try { await admin.end() } catch (e) { problems.push(`关闭管理连接失败：${String(e)}`) }
+  throw new Error(
+    `隔离 schema 创建失败（原始错误：${String(err)}）${problems.length ? `；清理未完成：${problems.join('；')}` : '；已清理已创建对象'}`,
+    { cause: err },
+  )
 }
 
 /**
@@ -226,18 +240,17 @@ for (const schema of CREATED_SCHEMAS) {
  * （成功路径仍由末尾的清理场景负责，并显式报告残留。）
  */
 let exitCleanupRan = false
+/** 异常/非正常退出时清理（同步子进程，连接配置与测试目标一致：P010_PG_URL=PG_URL） */
 const dropAllSync = (): void => {
   if (exitCleanupRan) return
   exitCleanupRan = true
+  if (createdSchemas.length === 0) return
   try {
-    execFileSync(
-      'docker',
-      ['exec', '-e', `PGPASSWORD=${process.env.PGPASSWORD ?? 'postgres'}`, process.env.FORGEPULSE_PG_CONTAINER ?? 'postgres',
-       'psql', '-U', process.env.FORGEPULSE_PG_USER ?? 'postgres', '-d', PROBED_DB, '-v', 'ON_ERROR_STOP=1', '-c',
-       CREATED_SCHEMAS.map((s) => `DROP SCHEMA IF EXISTS ${s} CASCADE`).join('; ')],
-      { stdio: 'pipe' },
-    )
-    console.error(`[cleanup] 已清理隔离 schema：${CREATED_SCHEMAS.join(',')}`)
+    execFileSync(process.execPath, [resolve(ROOT, 'scripts/lib/drop-schemas.mjs'), ...createdSchemas], {
+      stdio: 'pipe',
+      env: { ...process.env, P010_PG_URL: PG_URL },
+    })
+    console.error(`[cleanup] 已清理隔离 schema：${createdSchemas.join(',')}`)
   } catch (err) {
     console.error(`[cleanup] 清理隔离 schema 失败（需人工确认）：${String(err)}`)
   }
@@ -558,7 +571,7 @@ await scenario('A', 'B1-4', '9 张表全列PostgreSQL一致（含 JSON/REAL 语�
   const diffs: string[] = []
   for (const table of P010_W5A_TABLES) {
     const pgCols = await columnsOf(shared, table, 'public')
-    const isoCols = await columnsOf(shared, table)
+    const isoCols = await columnsOf(structDb, table)
     if (pgCols.length !== isoCols.length) {
       diffs.push(`${table}: 列数 ${pgCols.length}/${isoCols.length}`)
       continue
@@ -588,10 +601,40 @@ await scenario('A', 'B1-4', '9 张表全列PostgreSQL一致（含 JSON/REAL 语�
   return `${P010_W5A_TABLES.length} 张表：共享库/隔离 schema 列序一致，且与 schema.postgres.sql 列集合一致`
 })
 
+await scenario('A', 'B1-4b', '反例：隔离 schema 与共享库结构不一致时，结构断言必须真的失败', async () => {
+  // 在**本次运行自建**的临时 schema 上制造差异，确认比较规则不是恒真断言
+  const probe = `b1_probe_${SUFFIX}`
+  await createIsolatedSchema(admin, probe)
+  createdSchemas.push(probe)
+  const probeDb = await openDatabase(pgUrlInSchema(probe), { migrate: false })
+  try {
+    await migrateDb(probeDb)
+    const before = (await columnsOf(probeDb, 'business_fact')).map((c) => c.name)
+    const sharedCols = (await columnsOf(shared, 'business_fact', 'public')).map((c) => c.name)
+    assert(before.join(',') === sharedCols.join(','), '前置：新迁移 schema 应与共享库同构')
+    // 制造差异：多加一列
+    await probeDb.exec('ALTER TABLE business_fact ADD COLUMN b1_probe_extra TEXT')
+    const after = (await columnsOf(probeDb, 'business_fact')).map((c) => c.name)
+    assert(after.join(',') !== sharedCols.join(','), '加了列之后列序/列集合断言必须失败（否则断言无效）')
+    // 缺列方向同样必须被发现
+    await probeDb.exec('ALTER TABLE business_fact DROP COLUMN b1_probe_extra')
+    await probeDb.exec('ALTER TABLE business_fact DROP COLUMN evidence_refs')
+    const missing = (await columnsOf(probeDb, 'business_fact')).map((c) => c.name)
+    const dropped = sharedCols.filter((c) => !missing.includes(c))
+    assert(dropped.join(',') === 'evidence_refs', `缺列必须被检出（实际 ${dropped.join(',') || '未发现'}）`)
+    return `差异检测有效：多列 → 列集合断言失败；缺列(${dropped.join(',')}) → 被检出（反例仅在 ${probe} 内构造）`
+  } finally {
+    await probeDb.close()
+    await admin.query(`DROP SCHEMA IF EXISTS ${probe} CASCADE`)
+    const idx = createdSchemas.indexOf(probe)
+    if (idx >= 0) createdSchemas.splice(idx, 1)
+  }
+})
+
 await scenario('A', 'B1-5', 'config_audit 前向补列 scope_equipment_id（既有库 + 新库）', async () => {
   for (const [name, cols] of [
     ['postgres-shared', await columnsOf(shared, 'config_audit', 'public')],
-    ['postgres-isolated', await columnsOf(shared, 'config_audit')],
+    [`postgres-isolated(${ISO_STRUCT})`, await columnsOf(structDb, 'config_audit')],
   ] as const) {
     assert(cols.some((c) => c.name === 'scope_equipment_id'), `${name}: config_audit 缺 scope_equipment_id`)
     for (const required of ['audit_id', 'at_ms', 'operation', 'target_kind', 'target_id', 'actor', 'result', 'detail', 'request_id', 'trace_id']) {
@@ -1141,7 +1184,7 @@ await scenario('E', 'B1-24', '共享库零破坏：public 表清单/列定义/�
 await scenario('E', 'B1-25', '隔离对象清理：本运行自建 schema 全部销毁，公共 schema 未被写入', async () => {
   // 先关闭结构核对连接，再删它所在的隔离 schema（否则 DROP ... CASCADE 后仍有连接占位）
   await structDb.close()
-  for (const schema of CREATED_SCHEMAS) {
+  for (const schema of createdSchemas) {
     const exists = await admin.query('SELECT 1 FROM information_schema.schemata WHERE schema_name = $1', [schema])
     if (exists.rowCount !== 0) await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`)
   }
