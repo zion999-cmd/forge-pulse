@@ -888,7 +888,7 @@ await scenario('B', 'B1-14', '凭据与角色：token_bits>=128、枚举、外�
   return 'token_bits/角色/scope 枚举与外键在PostgreSQL生效'
 })
 
-await scenario('B', 'B1-15', 'JSON 行为差异登记：PG 强制合法 JSON，SQLite 不强制（B2 必须应用层校验）', async () => {
+await scenario('B', 'B1-15', 'JSON 行为：JSONB 强制合法 JSON（共享库与隔离 schema 同），写入入口仍需应用层校验', async () => {
   for (const db of [iso]) await clearFixtures(db)
   await assertReject(
     () => iso.run(insertFactSql(iso), FACT_COLUMNS.map((c) => factRow({ root_fact_id: 'b1-json-bad', fact_id: 'b1-json-bad-f', idempotency_key: 'b1-json-bad', payload_json: '{not json' })[c])),
@@ -909,10 +909,10 @@ await scenario('B', 'B1-15', 'JSON 行为差异登记：PG 强制合法 JSON，S
 })
 
 /* ================================================================== */
-/* C · 迁移行为（隔离 schema / 临时 SQLite）                            */
+/* C · 迁移行为（隔离 schema）                                          */
 /* ================================================================== */
 
-await scenario('C', 'B1-16', '重复迁移幂等：共享库与 SQLite 均 applied=0、版本数稳定', async () => {
+await scenario('C', 'B1-16', '重复迁移幂等：共享库与隔离 schema 均 applied=0、版本数稳定', async () => {
   const before = await listAppliedMigrations(shared)
   const again = await migrateDb(shared)
   assert(again.applied.length === 0, `重复迁移仍应用：${again.applied.join(',')}`)
@@ -1059,7 +1059,7 @@ await scenario('C', 'B1-20', '护栏：仅在 forgepulse_test 上执行；非测
 })
 
 /* ================================================================== */
-/* D · 全新库初始化（与"升级"区分，独立隔离 schema + 临时 SQLite）       */
+/* D · 全新库初始化（与"升级"区分，独立隔离 schema）                     */
 /* ================================================================== */
 
 await scenario('D', 'B1-21', '全新库初始化：空 schema 从 001 跑到 013（不依赖任何既有表）', async () => {
@@ -1122,7 +1122,7 @@ await scenario('E', 'B1-23', '静态审计：无针对固定共享对象的 DROP
     const target = /DELETE\s+FROM\s+([^\s;]+)/i.exec(stmt)?.[1] ?? ''
     const literal = /^[A-Za-z_][A-Za-z0-9_]*$/.test(target)
     if (literal) return !/WHERE/i.test(stmt) // 字面表名：必须限定行
-    return false // 模板表名（§）：仅用于隔离 schema / 临时 SQLite 的整表清空
+    return false // 模板表名（§）：仅用于隔离 schema 的整表清空
   })
   assert(badDeletes.length === 0, `发现无 WHERE 的字面表 DELETE：${badDeletes.join(' / ')}`)
   // 模板表名清空只能出现在 clearFixtures()（隔离对象），不能出现在共享库路径
@@ -1274,7 +1274,7 @@ writeFileSync(
 - 命令：\`npm run verify:p010.db\`
 - 结果：**${passed}/${results.length} 通过，${failed.length} 失败**
 - 范围：迁移 \`012_business_fact_ledger\` / \`013_business_identity_and_metric_evaluation\`
-- 数据库：PG \`${REQUIRED_DB}\`（共享 **只读断言 + 幂等重跑**）+ 本运行自建隔离 schema \`${ISO_UPGRADE}\` / \`${ISO_FRESH}\` / \`${ISO_ROLLBACK}\`（结束销毁）+ 临时 SQLite；**未触碰生产库**
+- 数据库：PG \`${REQUIRED_DB}\`（共享 **只读断言 + 幂等重跑**）+ 本运行自建隔离 schema \`${ISO_UPGRADE}\` / \`${ISO_FRESH}\` / \`${ISO_ROLLBACK}\` / \`${ISO_STRUCT}\`（结束销毁，异常亦清理）；**未触碰生产库**
 
 ## 测试隔离机制（复审 F01）
 
@@ -1294,7 +1294,7 @@ writeFileSync(
 2. 并发迁移结果无法区分"真并发"与"清空重建"，**不能**作为历史数据保全证据；
 3. 清理范围不可控（CASCADE 会连带删除外键依赖对象）。
 
-现改为：**共享库零破坏 + 隔离 schema 内的真实前置态**（表见上）。\`preparePre012()\` 仅在本次运行自建的隔离 schema / 临时 SQLite 上执行。
+现改为：**共享库零破坏 + 隔离 schema 内的真实前置态**（表见上）。\`preparePre012()\` 仅在本次运行自建的隔离 schema 上执行。
 
 | 组 | 编号 | 内容 | 结果 | 说明 |
 | --- | --- | --- | --- | --- |

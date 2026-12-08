@@ -1,10 +1,10 @@
 # P010 W5-B1 验证记录（数据库迁移与结构验证）
 
-- 执行时间：2026-12-08T05:45:08.896Z
+- 执行时间：2026-12-08T05:45:50.162Z
 - 命令：`npm run verify:p010.db`
 - 结果：**28/28 通过，0 失败**
 - 范围：迁移 `012_business_fact_ledger` / `013_business_identity_and_metric_evaluation`
-- 数据库：PG `forgepulse_test`（共享 **只读断言 + 幂等重跑**）+ 本运行自建隔离 schema `b1_iso_up_ax0uz4` / `b1_fresh_ax0uz4` / `b1_rb_ax0uz4`（结束销毁）+ 临时 SQLite；**未触碰生产库**
+- 数据库：PG `forgepulse_test`（共享 **只读断言 + 幂等重跑**）+ 本运行自建隔离 schema `b1_iso_up_qzhfap` / `b1_fresh_qzhfap` / `b1_rb_qzhfap` / `b1_struct_qzhfap`（结束销毁，异常亦清理）；**未触碰生产库**
 
 ## 测试隔离机制（复审 F01）
 
@@ -24,13 +24,13 @@
 2. 并发迁移结果无法区分"真并发"与"清空重建"，**不能**作为历史数据保全证据；
 3. 清理范围不可控（CASCADE 会连带删除外键依赖对象）。
 
-现改为：**共享库零破坏 + 隔离 schema 内的真实前置态**（表见上）。`preparePre012()` 仅在本次运行自建的隔离 schema / 临时 SQLite 上执行。
+现改为：**共享库零破坏 + 隔离 schema 内的真实前置态**（表见上）。`preparePre012()` 仅在本次运行自建的隔离 schema 上执行。
 
 | 组 | 编号 | 内容 | 结果 | 说明 |
 | --- | --- | --- | --- | --- |
 | A | B1-1 | 迁移 012/013 已应用，9 张 P010 表齐备（共享库只读核对） | PASS | 共享库版本 19 个；P010 表 9 张齐备（本项只读，无写操作） |
 | A | B1-27 | 迁移 014：计数映射与候选 claim 表齐备（仅前向新增，历史表不受影响） | PASS | PostgreSQL：014 表齐备（business_count_mapping/business_cycle_candidate_claim），历史 P010 表不受影响，claim 唯一约束由数据库强制执行 |
-| A | B1-2 | business_fact 列集合/类型族与冻结设计一致（共享库与隔离 schema 双查） | PASS | 21 列逐列同序同名（共享 public 与隔离 b1_struct_ax0uz4 均通过）；时间 BIGINT、payload JSONB |
+| A | B1-2 | business_fact 列集合/类型族与冻结设计一致（共享库与隔离 schema 双查） | PASS | 21 列逐列同序同名（共享 public 与隔离 b1_struct_qzhfap 均通过）；时间 BIGINT、payload JSONB |
 | A | B1-3 | 唯一/普通索引齐备，且唯一性标志正确 | PASS | 8 个索引在共享库与隔离 schema 上名称/唯一性/列序均一致 |
 | A | B1-4 | 9 张表全列PostgreSQL一致（含 JSON/REAL 语义族）+ schema 文件同源 | PASS | 9 张表：共享库/隔离 schema 列序一致，且与 schema.postgres.sql 列集合一致 |
 | A | B1-5 | config_audit 前向补列 scope_equipment_id（既有库 + 新库） | PASS | PostgreSQL config_audit = 既有 10 列 + scope_equipment_id；既有审计行 0 条（只读） |
@@ -43,9 +43,9 @@
 | B | B1-12 | 策略表：APPROVED 完整性 + policy@version 唯一 + DRAFT 允许 | PASS | PostgreSQL APPROVED 完整性/主键唯一/枚举生效；DRAFT 与新版本允许 |
 | B | B1-13 | 评价表：枚举 + identity 唯一（D-09）；同 identity 幂等、新 identity 允许 | PASS | 4 类枚举负例被拒；同 identity 幂等拒绝、新 identity（新 revision）允许 |
 | B | B1-14 | 凭据与角色：token_bits>=128、枚举、外键引用主体 | PASS | token_bits/角色/scope 枚举与外键在PostgreSQL生效 |
-| B | B1-15 | JSON 行为差异登记：PG 强制合法 JSON，SQLite 不强制（B2 必须应用层校验） | PASS | PG JSONB 拒非法 JSON 且往返一致（共享库与隔离 schema 同）→ 写入入口仍需应用层严格校验 |
-| C | B1-16 | 重复迁移幂等：共享库与 SQLite 均 applied=0、版本数稳定 | PASS | 共享库与隔离 schema 重复迁移 applied=0，版本数稳定 19（对本库无破坏性操作） |
-| C | B1-17 | PG 双连接并发迁移（隔离 schema，不删除共享库任何对象） | PASS | 隔离 schema 并发：合计应用 0+4=4 个版本（012/013/014/015），最终 19 个版本无重复（230ms，advisory lock 串行化） |
+| B | B1-15 | JSON 行为：JSONB 强制合法 JSON（共享库与隔离 schema 同），写入入口仍需应用层校验 | PASS | PG JSONB 拒非法 JSON 且往返一致（共享库与隔离 schema 同）→ 写入入口仍需应用层严格校验 |
+| C | B1-16 | 重复迁移幂等：共享库与隔离 schema 均 applied=0、版本数稳定 | PASS | 共享库与隔离 schema 重复迁移 applied=0，版本数稳定 19（对本库无破坏性操作） |
+| C | B1-17 | PG 双连接并发迁移（隔离 schema，不删除共享库任何对象） | PASS | 隔离 schema 并发：合计应用 4+0=4 个版本（012/013/014/015），最终 19 个版本无重复（262ms，advisory lock 串行化） |
 | C | B1-18 | 部分失败整事务回滚（隔离 schema：DDL+数据回滚、版本不推进） | PASS | 隔离 schema：DDL 与数据整体回滚、schema_migrations 未推进、无残留表 |
 | C | B1-19 | 真实前向升级：预置 P004/P009/审计历史 → 执行 012/013 → 历史行不变 | PASS | 13 张历史表（P004/P009/审计）行摘要逐一不变；config_audit 仅 +scope 列（旧行 NULL）；P009 摘要保持 |
 | C | B1-20 | 护栏：仅在 forgepulse_test 上执行；非测试库被拒 | PASS | 当前库 forgepulse_test；forgepulse_prod 会被护栏拒绝 |
