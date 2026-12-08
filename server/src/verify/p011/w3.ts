@@ -17,6 +17,7 @@
 
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { createVerifySchema } from '../support/verifyDb'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -459,10 +460,48 @@ try {
 }
 
 /* ================================================================== */
+/* 资源清理边界（正常路径 + 异常/中断路径）                              */
+/* ================================================================== */
+
+let cleaned = false
+async function cleanupResources(): Promise<void> {
+  if (cleaned) return
+  cleaned = true
+  const problems: string[] = []
+  for (const child of children) {
+    try { child.kill('SIGTERM') } catch { /* 已退出 */ }
+  }
+  await new Promise((r) => setTimeout(r, 500))
+  try { rmSync(tmpDir, { recursive: true, force: true }) } catch (e) { problems.push(`临时目录：${String(e)}`) }
+  try { const h = (globalThis as { __w3Schema?: { drop: () => Promise<void> } }).__w3Schema; if (h) await h.drop() } catch (e) { problems.push(`schema：${String(e)}`) }
+  if (problems.length > 0) throw new Error(`清理未完成：${problems.join('；')}`)
+}
+
+// 异常/未捕获错误也必须清理（同步兜底：子进程 + schema 删除脚本）
+let exitCleanupRan = false
+process.on('exit', () => {
+  if (exitCleanupRan) return
+  exitCleanupRan = true
+  for (const child of children) {
+    try { child.kill('SIGKILL') } catch { /* ignore */ }
+  }
+  try { rmSync(tmpDir, { recursive: true, force: true }) } catch { /* ignore */ }
+  try {
+    execFileSync(process.execPath, [resolve('scripts/lib/drop-schemas.mjs'), schemaHandle.schema], {
+      stdio: 'pipe',
+      env: { ...process.env, P010_PG_URL: schemaHandle.url },
+    })
+    console.error(`[cleanup] 已清理隔离 schema：${schemaHandle.schema}`)
+  } catch (err) {
+    console.error(`[cleanup] 隔离 schema 清理失败（需人工确认）：${String(err)}`)
+  }
+})
+
+/* ================================================================== */
 /* 报告                                                               */
 /* ================================================================== */
 
-await schemaHandle.drop()
+await cleanupResources()
 const failedRows = results.filter((row) => !row.ok)
 const passed = results.length - failedRows.length
 const reportRows = results

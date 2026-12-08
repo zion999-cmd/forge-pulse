@@ -20,6 +20,7 @@
 
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import pg from 'pg'
@@ -95,6 +96,20 @@ const ISO = `p011w4_iso_${SUFFIX}`
 const admin = new pg.Client({ connectionString: PG_URL })
 await admin.connect()
 await admin.query(`CREATE SCHEMA ${ISO}`)
+let exited = false
+process.on('exit', () => {
+  if (exited || createdSchemas.length === 0) return
+  exited = true
+  try {
+    execFileSync(process.execPath, [resolve(ROOT, 'scripts/lib/drop-schemas.mjs'), ...createdSchemas], {
+      stdio: 'pipe',
+      env: { ...process.env, P010_PG_URL: PG_URL },
+    })
+    console.error(`[cleanup] 已清理隔离 schema：${createdSchemas.join(',')}`)
+  } catch (err) {
+    console.error(`[cleanup] 清理失败（需人工确认）：${String(err)}`)
+  }
+})
 const pgUrlInSchema = (schema: string): string =>
   `${PG_URL}${PG_URL.includes('?') ? '&' : '?'}options=${encodeURIComponent(`-c search_path=${schema}`)}`
 const pgDb = await openDatabase(pgUrlInSchema(ISO), { migrate: false })
@@ -186,6 +201,9 @@ async function seedIdentity(db: SqlDatabase): Promise<void> {
 
 let apiChild: ReturnType<typeof spawn> | null = null
 let apiDbPath = ''
+/** 本次运行创建的**全部**隔离 schema（含每次 API 启动用的），结束统一 DROP */
+const createdSchemas: string[] = [ISO, ISO2]
+let apiSchemas: string[] = []
 
 async function freePort(port: number): Promise<boolean> {
   return new Promise((resolvePromise) => {
@@ -214,8 +232,10 @@ async function waitFor(fn: () => Promise<boolean> | boolean, timeoutMs: number, 
 }
 
 async function startApi(): Promise<void> {
-  apiDbPath = `w4_api_${SUFFIX}_${Date.now()}`
+  apiDbPath = `w4_api_${SUFFIX}_${Date.now()}_${apiSchemas.length}`
   await admin.query(`CREATE SCHEMA ${apiDbPath}`)
+  apiSchemas.push(apiDbPath)
+  createdSchemas.push(apiDbPath)
   apiChild = spawn(process.execPath, ['--import', 'tsx', 'server/src/api/index.ts'], {
     cwd: ROOT,
     env: {
@@ -1109,8 +1129,8 @@ await scenario('D', 'W4-13', '真实 HTTP 集成入口：health / events / recon
 await pgDb.close()
 await iso2Db.close()
 // 清理：本运行自建的两个隔离 schema（含 API 子进程用的 schema）
-const apiSchemas = apiDbPath ? [apiDbPath] : []
-for (const schema of [ISO, ISO2, ...apiSchemas]) {
+// 只删除本运行实际创建并登记过的 schema（不扫描、不触碰他人对象）
+for (const schema of createdSchemas.reverse()) {
   await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`)
 }
 await admin.end()
