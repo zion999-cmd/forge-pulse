@@ -9,7 +9,7 @@ import { openDatabase } from '../../db/database'
 import { runMigrations, listAppliedMigrations } from '../../db/migrations'
 import { IdentityRepository } from '../../business/identity'
 import { SessionService } from '../../auth/session'
-import { createVerifySchema, openVerifyDatabase, verifyPgEnabled } from '../support/verifyDb'
+import { createVerifySchema, verifyPgEnabled } from '../support/verifyDb'
 
 const rows: { id: string; ok: boolean; detail: string }[] = []
 const record = (id: string, ok: boolean, detail: string) => {
