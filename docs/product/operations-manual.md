@@ -105,10 +105,14 @@
 ## 7.15 本地完整采集链路与"在线"口径
 
 ```bash
-npm run start -- --with-sim     # 模拟从站 + Collector + API + UI
+npm run start:chain             # 模拟从站 + Collector + API + UI（推荐）
+npm run start -- --with-sim     # 等价写法（注意 npm 的 `--` 分隔符）
 npm run status                  # 四段状态（api/ui/sim/collector）
 npm run stop -- collector       # 只停某段
 ```
+
+- 只执行 `npm run start` 时**不会**启动模拟从站与 Collector（正式环境安全默认），`npm run status` 会显示
+  `sim 未运行 / collector 未运行`；需要本地联调数据时用上面的 `start:chain`。
 
 - **Collector 配置权威性**：`--with-sim` 生成的 Collector 配置以 **API 当前有效设备配置**（`GET /api/v1/equipment`）为准，
   模拟器只提供 host/port；设备集合或 Unit ID 与模拟器不一致时启动直接失败（不会静默用默认值）。

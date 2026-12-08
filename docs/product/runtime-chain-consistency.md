@@ -82,7 +82,8 @@ C2 隔离克隆库已清理
 ## 4. 启动 / 停止 / 状态检查
 
 ```bash
-npm run start -- --with-sim      # 模拟从站 + Collector + API + UI（本地联调；正式环境不要加此参数）
+npm run start:chain              # 模拟从站 + Collector + API + UI（推荐；等价于下面的写法）
+npm run start -- --with-sim      # 同上（npm 需 `--` 分隔；`npm run start --with-sim` 也已兼容）
 npm run status                   # api / ui / sim / collector 四行状态 + 数据源
 npm run stop                     # 全停（collector → sim → api → ui）
 npm run stop -- sim              # 只停某组件（api|ui|sim|collector）

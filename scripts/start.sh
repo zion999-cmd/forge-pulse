@@ -9,6 +9,8 @@
 #   ./scripts/start.sh --force         # 已在运行时先停止再启动
 #   ./scripts/start.sh --takeover      # 端口被本项目的旧进程（vite / API）占用时接管它
 #   ./scripts/start.sh --with-sim      # 本地联调：额外启动 Modbus 模拟从站 + Collector（正式环境不要用）
+#   npm run start -- --with-sim        # 同上（npm 需要 `--` 分隔；也兼容 `npm run start --with-sim`）
+#   npm run start:chain               # 等价快捷方式
 #
 # 正式/容器化部署请用 deploy/scripts/up.sh（docker compose + Nginx + PostgreSQL）。
 set -euo pipefail
@@ -22,6 +24,9 @@ DO_BUILD=0
 FORCE=0
 TAKEOVER=0
 WITH_SIM=0
+# npm 会把 `--with-sim` 当作 npm 配置（不进 argv），只能通过 npm_config_with_sim 看到：
+# 这样 `npm run start --with-sim` 与 `npm run start -- --with-sim` 都能生效。
+if [[ "${npm_config_with_sim:-}" == "true" ]]; then WITH_SIM=1; fi
 for arg in "$@"; do
   case "$arg" in
     api|ui) TARGETS+=("$arg") ;;

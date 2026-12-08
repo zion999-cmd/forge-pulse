@@ -32,10 +32,14 @@ npx tsx deploy/scripts/seed-admin.ts
 **本地完整采集链路（模拟从站 + Collector + API + UI）**：
 
 ```bash
-npm run start -- --with-sim   # 一次启动四段；Collector 投递地址按实际 API 端口注入（不再固定 8090）
+npm run start:chain           # 一次启动四段（推荐）
+npm run start -- --with-sim   # 等价写法（npm 需要 `--` 分隔；`npm run start --with-sim` 亦已兼容）
 npm run status                # api / ui / sim / collector 状态 + 数据源
 npm run stop                  # 全停（也可 `npm run stop -- sim`）
 ```
+
+> 只跑 `npm run start`（不带 `--with-sim`）时**只启动 API 与 UI**：模拟从站与 Collector 不会自动启动，
+> `npm run status` 会显示它们"未运行"——这是正式环境的安全默认，不是故障。
 
 Collector 配置由 `scripts/gen-collector-local.mjs` **从正式配置包派生**（设备/unitId/点位/寄存器一致，仅 host/port
 指向模拟从站），避免联调参数与正式配置各写一套。正式环境不加 `--with-sim`，模拟器不会自动启动。
