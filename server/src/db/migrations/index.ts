@@ -11,8 +11,9 @@ import { inc, METRIC } from '../../observability/metrics'
  *  - `schema_migrations(version PK, name, applied_at_ms, checksum)` 记录已应用版本；
  *  - 迁移按 version 升序执行，**每个迁移一个事务**；
  *  - 迁移内部全部使用 `IF NOT EXISTS`，因此重复执行安全；
- *  - PG 用**会话级** `pg_advisory_lock`（由 PostgresDatabase.withMigrationLock 在
- *    单条专用连接上获取/释放），迁移语句与锁同连接；SQLite 用进程内串行 + busy_timeout；
+ *  - 用**会话级** `pg_advisory_lock`（由 PostgresDatabase.withMigrationLock 在
+ *    单条专用连接上获取/释放），迁移语句与锁同连接；
+ *  - 唯一方言是 PostgreSQL（ADR：PostgreSQL 单数据库架构决策），不存在 SQLite 分支；
  *  - **不删除/重建业务事实表**；`baseline` 只补齐缺失对象。
  *
  * 基线识别：已有业务表但没有迁移记录（P004/P005 早期创建的库）→ 记录 `001_baseline`
@@ -21,11 +22,11 @@ import { inc, METRIC } from '../../observability/metrics'
 
 
 /**
- * P009：从已发布 schema 文件里提取指定表的 DDL（保证 SQLite/PG 与 schema 文件同源，
+ * P009：从已发布 schema 文件里提取指定表的 DDL（保证迁移与 schema 文件同源，
  * 避免迁移里再写一份易漂移的手写 SQL）。
  */
-function schemaDdlFor(dialect: 'sqlite' | 'postgres', names: readonly string[]): string[] {
-  const file = resolve(import.meta.dirname, `../../../db/schema.${dialect}.sql`)
+function schemaDdlFor(names: readonly string[]): string[] {
+  const file = resolve(import.meta.dirname, '../../../db/schema.postgres.sql')
   const sql = readFileSync(file, 'utf8')
   const statements = sql
     .split(/;\s*(?:\n|$)/)
@@ -96,64 +97,33 @@ const P009_TABLES = [
  * 使"多候选一次确认"（N 条 claim 共享同一 `production.count.fact_id`）无法落库。
  *
  * 修复策略（幂等、只前向、不改写 014 迁移体）：
- *  - PostgreSQL：`ALTER TABLE ... DROP CONSTRAINT IF EXISTS business_cycle_candidate_claim_fact`
- *    （列与数据保持），再建 `fact_id` 普通索引；
- *  - SQLite：无法 DROP 表内约束 → 新建同构表 → 复制数据 → 删除旧表 → 重命名（同一事务内），
- *    并在重建前**检测**旧约束是否仍在（已修复则跳过，避免无谓重建）。
+ *  - 删除**所有**只覆盖 `fact_id` 的 UNIQUE 约束（不假定约束名——历史库由旧 schema 建表，
+ *    名称/自动命名都可能不同；按列而不是按名字匹配，避免漏删导致重复迁移后仍然写不进去）；
+ *  - 再建 `fact_id` 普通索引（查询需要）；
+ *  - 已修复的库：无约束可删，只补索引，重复执行安全。
  */
 async function repairCandidateClaimFactUniqueness(db: SqlDatabase): Promise<void> {
-  if (db.dialect === 'postgres') {
-    const constraint = await db.get<{ constraint_name: string }>(
-      `SELECT constraint_name FROM information_schema.table_constraints
-        WHERE table_schema = current_schema() AND table_name = 'business_cycle_candidate_claim'
-          AND constraint_type = 'UNIQUE'
-          AND constraint_name = 'business_cycle_candidate_claim_fact'`,
-    )
-    if (constraint) {
-      await db.exec('ALTER TABLE business_cycle_candidate_claim DROP CONSTRAINT business_cycle_candidate_claim_fact')
-    }
-    await db.exec(
-      'CREATE INDEX IF NOT EXISTS idx_business_cycle_candidate_claim_fact ON business_cycle_candidate_claim (fact_id)',
-    )
-    return
+  const constraints = await db.all<{ constraint_name: string; column_count: number }>(
+    `SELECT c.conname AS constraint_name,
+            (SELECT COUNT(*) FROM unnest(c.conkey) AS k(attnum))::int AS column_count
+       FROM pg_constraint c
+      WHERE c.conrelid = 'business_cycle_candidate_claim'::regclass
+        AND c.contype = 'u'
+        AND c.conkey IS NOT NULL
+        AND (SELECT array_agg(a.attname ORDER BY a.attname) FROM unnest(c.conkey) AS k(attnum)
+               JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum) = ARRAY['fact_id']::name[]`,
+  )
+  for (const constraint of constraints) {
+    // 名称来自目录且已加引号，仅用于 DDL 标识符；不是用户输入
+    await db.exec(`ALTER TABLE business_cycle_candidate_claim DROP CONSTRAINT "${constraint.constraint_name}"`)
   }
-
-  // SQLite：检测表定义里是否仍带有旧唯一约束
-  const row = await db.get<{ sql: string }>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'business_cycle_candidate_claim'")
-  const legacy = row !== undefined && /business_cycle_candidate_claim_fact/i.test(row.sql ?? '')
-  if (!legacy) {
-    await db.exec(
-      'CREATE INDEX IF NOT EXISTS idx_business_cycle_candidate_claim_fact ON business_cycle_candidate_claim (fact_id)',
-    )
-    return
-  }
-  await db.exec(`
-    CREATE TABLE IF NOT EXISTS business_cycle_candidate_claim_fixed (
-      equipment_id           TEXT   NOT NULL,
-      candidate_instance_id  TEXT   NOT NULL,
-      fact_id                TEXT   NOT NULL,
-      derived_key            TEXT   NOT NULL,
-      derived_revision       INTEGER NOT NULL,
-      content_digest         TEXT   NOT NULL,
-      claimed_at_ms          INTEGER NOT NULL,
-      CONSTRAINT business_cycle_candidate_claim_identity UNIQUE (equipment_id, candidate_instance_id),
-      CONSTRAINT business_cycle_candidate_claim_revision CHECK (derived_revision >= 1)
-    )
-  `)
-  await db.exec(`
-    INSERT OR IGNORE INTO business_cycle_candidate_claim_fixed
-      (equipment_id, candidate_instance_id, fact_id, derived_key, derived_revision, content_digest, claimed_at_ms)
-    SELECT equipment_id, candidate_instance_id, fact_id, derived_key, derived_revision, content_digest, claimed_at_ms
-      FROM business_cycle_candidate_claim
-  `)
-  await db.exec('DROP TABLE business_cycle_candidate_claim')
-  await db.exec('ALTER TABLE business_cycle_candidate_claim_fixed RENAME TO business_cycle_candidate_claim')
-  await db.exec('CREATE INDEX IF NOT EXISTS idx_business_cycle_candidate_claim_derived ON business_cycle_candidate_claim (derived_key)')
-  await db.exec('CREATE INDEX IF NOT EXISTS idx_business_cycle_candidate_claim_fact ON business_cycle_candidate_claim (fact_id)')
+  await db.exec(
+    'CREATE INDEX IF NOT EXISTS idx_business_cycle_candidate_claim_fact ON business_cycle_candidate_claim (fact_id)',
+  )
 }
 
 async function createTableIfMissing(db: SqlDatabase, table: string): Promise<void> {
-  const statements = schemaDdlFor(db.dialect, [table])
+  const statements = schemaDdlFor([table])
   for (const statement of statements) {
     await db.exec(`${statement};`)
   }
@@ -174,58 +144,31 @@ export interface MigrationResult {
 
 // 迁移互斥锁 ID 由 PostgresDatabase.withMigrationLock 使用（会话级 advisory lock）
 
-/**
- * SQLite 为单写库：同一进程内并发调用 runMigrations 时，
- * 用模块级串行队列避免 "database is locked"（跨进程仍由 busy_timeout 兜底）。
- * PG 不使用该队列——由数据库会话锁串行化，跨进程同样有效。
- */
-let sqliteMigrationChain: Promise<unknown> = Promise.resolve()
-function withSqliteMigrationLock<T>(fn: () => Promise<T>): Promise<T> {
-  const run = sqliteMigrationChain.then(fn, fn)
-  sqliteMigrationChain = run.catch(() => undefined)
-  return run
-}
-
 async function hasTable(db: SqlDatabase, table: string): Promise<boolean> {
-  if (db.dialect === 'postgres') {
-    const row = await db.get<{ c: number }>(
-      // schema-scoped（默认 search_path=public 时与旧行为一致）：隔离验证可用独立 schema，
-      // 避免"public 有表"被误判为本 schema 的既有业务表（baseline 误识别）。
-      'SELECT COUNT(*)::int AS c FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?',
-      [table],
-    )
-    return Number(row?.c ?? 0) > 0
-  }
   const row = await db.get<{ c: number }>(
-    "SELECT COUNT(*) AS c FROM sqlite_master WHERE type='table' AND name = ?",
+    // schema-scoped（默认 search_path=public 时与旧行为一致）：隔离验证可用独立 schema，
+    // 避免"public 有表"被误判为本 schema 的既有业务表（baseline 误识别）。
+    'SELECT COUNT(*)::int AS c FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ?',
     [table],
   )
   return Number(row?.c ?? 0) > 0
 }
 
 async function tableCount(db: SqlDatabase): Promise<number> {
-  if (db.dialect === 'postgres') {
-    const row = await db.get<{ c: number }>(
-      'SELECT COUNT(*)::int AS c FROM information_schema.tables WHERE table_schema = current_schema()',
-    )
-    return Number(row?.c ?? 0)
-  }
   const row = await db.get<{ c: number }>(
-    "SELECT COUNT(*) AS c FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+    'SELECT COUNT(*)::int AS c FROM information_schema.tables WHERE table_schema = current_schema()',
   )
   return Number(row?.c ?? 0)
 }
 
 async function ensureRegistry(db: SqlDatabase): Promise<void> {
-  const bool = db.dialect === 'postgres' ? 'BOOLEAN' : 'INTEGER'
-  const big = db.dialect === 'postgres' ? 'BIGINT' : 'INTEGER'
   await db.exec(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       version       TEXT PRIMARY KEY,
       name          TEXT NOT NULL,
       checksum      TEXT NOT NULL DEFAULT '',
-      applied_at_ms ${big} NOT NULL,
-      baseline      ${bool} NOT NULL DEFAULT ${db.dialect === 'postgres' ? 'FALSE' : '0'}
+      applied_at_ms BIGINT NOT NULL,
+      baseline      BOOLEAN NOT NULL DEFAULT FALSE
     )
   `)
 }
@@ -235,10 +178,9 @@ async function appliedVersions(db: SqlDatabase): Promise<Set<string>> {
   return new Set(rows.map((r) => r.version))
 }
 
-/** 读取当前 schema 的定义（用于 baseline 的幂等补建） */
-function schemaSqlFor(dialect: 'sqlite' | 'postgres'): string {
-  const file = dialect === 'postgres' ? 'schema.postgres.sql' : 'schema.sqlite.sql'
-  return readFileSync(resolve(import.meta.dirname, '../../../db', file), 'utf8')
+/** 读取 schema 定义（用于 001_baseline 的幂等建表） */
+function schemaSqlFor(): string {
+  return readFileSync(resolve(import.meta.dirname, '../../../db/schema.postgres.sql'), 'utf8')
 }
 
 /**
@@ -278,7 +220,7 @@ export async function runMigrations(
         version: '001_baseline',
         name: '基础 Schema（35 张表，幂等）',
         up: async (d) => {
-          const sql = options.schemaSql ?? schemaSqlFor(d.dialect)
+          const sql = options.schemaSql ?? schemaSqlFor()
           await d.exec(sql)
         },
       },
@@ -322,12 +264,11 @@ export async function runMigrations(
         version: '017_config_release_schedule',
         name: 'P011 W2-R01：未来发布计划的前向列（登记时刻/执行尝试/失败诊断/被替代关系）——仅补列',
         up: async (d) => {
-          const big = d.dialect === 'postgres' ? 'BIGINT' : 'INTEGER'
           for (const [column, ddl] of [
-            ['scheduled_at_ms', big],
+            ['scheduled_at_ms', 'BIGINT'],
             ['apply_attempts', 'INTEGER NOT NULL DEFAULT 0'],
             ['apply_failure_code', 'TEXT'],
-            ['apply_failure_at_ms', big],
+            ['apply_failure_at_ms', 'BIGINT'],
             ['apply_failure_detail', 'TEXT'],
             ['superseded_by_config_version_id', 'TEXT'],
           ] as const) {
@@ -342,8 +283,8 @@ export async function runMigrations(
           for (const table of ['config_version_scope']) {
             await createTableIfMissing(d, table)
           }
-          const big = d.dialect === 'postgres' ? 'BIGINT' : 'INTEGER'
-          const verified = d.dialect === 'postgres' ? 'BOOLEAN' : 'INTEGER'
+          const big = 'BIGINT'
+          const verified = 'BOOLEAN'
           for (const [column, ddl] of [
             ['submitted_by', 'TEXT'],
             ['approved_by', 'TEXT'],
@@ -401,7 +342,6 @@ export async function runMigrations(
         version: '010_process_shadow_job_bigint_times',
         name: 'P009 前向修复：process_shadow_job 时间列 INTEGER → BIGINT（避免 epoch ms 溢出）',
         up: async (d) => {
-          if (d.dialect !== 'postgres') return
           for (const column of ['from_ms', 'to_ms']) {
             await d.exec(`ALTER TABLE process_shadow_job ALTER COLUMN ${column} TYPE BIGINT`)
           }
@@ -417,7 +357,7 @@ export async function runMigrations(
             await createTableIfMissing(d, table)
           }
           await addColumnIfMissing(d, 'process_replay_manifest_v2', 'request_digest', 'TEXT')
-          for (const statement of schemaDdlFor(d.dialect, ['process_shadow_job'])) {
+          for (const statement of schemaDdlFor(['process_shadow_job'])) {
             await d.exec(`${statement};`)
           }
         },
@@ -426,7 +366,7 @@ export async function runMigrations(
         version: '008_process_derived_revision',
         name: 'P009 F03：派生结果追加式修订表（前向回填既有行，不改写历史）',
         up: async (d) => {
-          for (const statement of schemaDdlFor(d.dialect, ['process_derived_revision'])) {
+          for (const statement of schemaDdlFor(['process_derived_revision'])) {
             await d.exec(`${statement};`)
           }
           const existing = await d.get<{ c: number }>('SELECT COUNT(*) AS c FROM process_derived_revision')
@@ -480,7 +420,7 @@ export async function runMigrations(
         version: '003_replay_audit',
         name: 'P005.3：Replay Manifest 与配置审计表（幂等）',
         up: async (d) => {
-          await d.exec(replayAuditDdl(d.dialect))
+          await d.exec(replayAuditDdl())
         },
       },
     ]
@@ -518,21 +458,16 @@ export async function runMigrations(
    * - PG：由 PostgresDatabase.withMigrationLock 检出单连接并持有会话级 advisory lock，
    *   迁移的账本读取、DDL 与账本写入全部走该连接（每个迁移在该连接上独立事务）；
    *   因此 `max=1` 的连接池也不会自等待。
-   * - SQLite：单写库 + 进程内串行队列（跨进程由 busy_timeout 兜底）。
    */
   const lockable = db as unknown as {
     withMigrationLock?: <T>(fn: (tx: SqlDatabase) => Promise<T>) => Promise<T>
   }
-  if (db.dialect === 'postgres') {
-    if (typeof lockable.withMigrationLock !== 'function') {
-      throw new Error('PostgreSQL 迁移需要 withMigrationLock 支持，当前执行器缺少该能力')
-    }
-    await lockable.withMigrationLock(async (exec) => {
-      await applyAll(exec)
-    })
-  } else {
-    await withSqliteMigrationLock(() => applyAll(db))
+  if (typeof lockable.withMigrationLock !== 'function') {
+    throw new Error('PostgreSQL 迁移需要 withMigrationLock 支持，当前执行器缺少该能力')
   }
+  await lockable.withMigrationLock(async (exec) => {
+    await applyAll(exec)
+  })
 
   if (applied.length > 0) {
     log().info('migration.applied', '迁移已应用', {
@@ -546,15 +481,15 @@ export async function runMigrations(
 }
 
 /**
- * P005.3 表结构（两方言同一套语义）：
+ * P005.3 表结构（PostgreSQL）：
  *  - replay_manifest：每次 Replay 的输入快照、版本、状态与报告（不可变输入引用）
  *  - config_audit：配置/规则关键操作的审计记录（与业务事实分离，但持久化）
  */
-function replayAuditDdl(dialect: 'sqlite' | 'postgres'): string {
-  const big = dialect === 'postgres' ? 'BIGINT' : 'INTEGER'
-  const text = dialect === 'postgres' ? 'JSONB' : 'TEXT'
-  const defaultJson = dialect === 'postgres' ? "'{}'::jsonb" : "'{}'"
-  const defaultArray = dialect === 'postgres' ? "'[]'::jsonb" : "'[]'"
+function replayAuditDdl(): string {
+  const big = 'BIGINT'
+  const text = 'JSONB'
+  const defaultJson = "'{}'::jsonb"
+  const defaultArray = "'[]'::jsonb"
 
   return `
     CREATE TABLE IF NOT EXISTS replay_manifest (
@@ -612,75 +547,26 @@ function replayAuditDdl(dialect: 'sqlite' | 'postgres'): string {
   `
 }
 
-/** 幂等补列（SQLite 无 IF NOT EXISTS 语法；PG 用 ADD COLUMN IF NOT EXISTS） */
+/** 幂等补列（`ADD COLUMN IF NOT EXISTS` 是 PostgreSQL 原生语法） */
 async function addColumnIfMissing(db: SqlDatabase, table: string, column: string, ddl: string): Promise<void> {
-  if (db.dialect === 'postgres') {
-    await db.exec(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${column} ${ddl}`)
-    return
-  }
-  const cols = await db.all<{ name: string }>(`PRAGMA table_info(${table})`)
-  if (cols.some((c) => c.name === column)) return
-  await db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`)
+  await db.exec(`ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS ${column} ${ddl}`)
 }
 
 /**
  * P011 W2（016）：`config_version` 需要新增状态 `approved`。
- * SQLite 不支持修改 CHECK 约束 → **原位重建**（复制全部行 + 重建索引）；
- * 无任何表以 FK 引用 `config_version`（已核查），因此重建不会破坏引用。
+ * PostgreSQL 直接替换 CHECK 约束（行数据不动）。
  */
 async function ensureConfigVersionStatusDomain(db: SqlDatabase): Promise<void> {
-  if (db.dialect === 'postgres') {
-    // PG：直接替换 CHECK（约束名由 schema 自动生成）
-    const exists = await db.get<{ c: number }>(
-      `SELECT COUNT(*) AS c FROM information_schema.table_constraints
-        WHERE table_name = 'config_version' AND constraint_name = 'config_version_status_check'`,
-    )
-    if (Number(exists?.c ?? 0) > 0) {
-      await db.exec('ALTER TABLE config_version DROP CONSTRAINT config_version_status_check')
-    }
-    await db.exec(
-      "ALTER TABLE config_version ADD CONSTRAINT config_version_status_check CHECK (status IN ('draft','approved','active','archived','rejected'))",
-    )
-    return
-  }
-  const ddl = await db.get<{ sql: string }>(
-    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'config_version'",
+  const exists = await db.get<{ c: number }>(
+    `SELECT COUNT(*)::int AS c FROM information_schema.table_constraints
+      WHERE table_name = 'config_version' AND constraint_name = 'config_version_status_check'`,
   )
-  if (ddl?.sql && ddl.sql.includes("'approved'")) return
-  const columns = [
-    'config_version_id', 'kind', 'version', 'status', 'payload', 'issues', 'created_at_ms', 'activated_at_ms', 'note',
-    'submitted_by', 'approved_by', 'approved_at_ms', 'approved_digest', 'content_digest', 'effective_from_ms',
-    'effective_to_ms', 'data_source_mode', 'field_verified', 'activated_by', 'origin', 'source_config_version_id',
-    'process_profile_json',
-  ]
-  await db.exec('ALTER TABLE config_version RENAME TO config_version_legacy_016')
-  await db.exec(`CREATE TABLE config_version (
-    config_version_id TEXT PRIMARY KEY,
-    kind              TEXT NOT NULL,
-    version           TEXT NOT NULL,
-    status            TEXT NOT NULL CHECK (status IN ('draft','approved','active','archived','rejected')),
-    payload           TEXT NOT NULL,
-    issues            TEXT NOT NULL DEFAULT '[]',
-    created_at_ms     INTEGER NOT NULL,
-    activated_at_ms   INTEGER,
-    note              TEXT NOT NULL DEFAULT '',
-    submitted_by                 TEXT,
-    approved_by                  TEXT,
-    approved_at_ms               INTEGER,
-    approved_digest              TEXT,
-    content_digest               TEXT,
-    effective_from_ms            INTEGER,
-    effective_to_ms              INTEGER,
-    data_source_mode             TEXT,
-    field_verified               INTEGER,
-    activated_by                 TEXT,
-    origin                       TEXT NOT NULL DEFAULT 'submit',
-    source_config_version_id     TEXT,
-    process_profile_json         TEXT
-  )`)
-  await db.exec(`INSERT INTO config_version (${columns.join(',')}) SELECT ${columns.join(',')} FROM config_version_legacy_016`)
-  await db.exec('DROP TABLE config_version_legacy_016')
-  await db.exec('CREATE INDEX IF NOT EXISTS idx_config_version_kind ON config_version (kind, status, created_at_ms DESC)')
+  if (Number(exists?.c ?? 0) > 0) {
+    await db.exec('ALTER TABLE config_version DROP CONSTRAINT config_version_status_check')
+  }
+  await db.exec(
+    "ALTER TABLE config_version ADD CONSTRAINT config_version_status_check CHECK (status IN ('draft','approved','active','archived','rejected'))",
+  )
 }
 
 /**
@@ -745,6 +631,6 @@ export async function listAppliedMigrations(db: SqlDatabase): Promise<{ version:
     version: String(r.version),
     name: String(r.name),
     appliedAt: Number(r.applied_at_ms),
-    baseline: r.baseline === true || Number(r.baseline) === 1,
+    baseline: r.baseline === true,
   }))
 }
