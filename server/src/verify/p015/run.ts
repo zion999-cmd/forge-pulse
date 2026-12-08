@@ -36,18 +36,22 @@ function ok(id: string, title: string, pass: boolean, detail: string) {
 
 // 本机没有 psql 客户端时用容器内的（同一实例，端口 5433 映射到容器 5432）
 const PG_CONTAINER = process.env.FORGEPULSE_PG_CONTAINER ?? 'postgres'
+// 连接参数可配置（不把本机环境写死为产品约束）
+const PG_HOST = process.env.FORGEPULSE_PG_HOST ?? '127.0.0.1'
+const PG_PORT = process.env.FORGEPULSE_PG_PORT ?? '5433'
+const PG_USER = process.env.FORGEPULSE_PG_USER ?? 'postgres'
 
 function psql(sql: string, db = 'postgres'): string {
   return execFileSync(
     'docker',
     ['exec', '-e', `PGPASSWORD=${process.env.PGPASSWORD ?? 'postgres'}`, PG_CONTAINER,
-     'psql', '-U', 'postgres', '-d', db, '-t', '-A', '-v', 'ON_ERROR_STOP=1', '-c', sql],
+     'psql', '-U', PG_USER, '-d', db, '-t', '-A', '-v', 'ON_ERROR_STOP=1', '-c', sql],
     { encoding: 'utf8' },
   ).trim()
 }
 
 function dsn(db: string): string {
-  return `postgres://postgres:${process.env.PGPASSWORD ?? 'postgres'}@127.0.0.1:5433/${db}`
+  return `postgres://${PG_USER}:${process.env.PGPASSWORD ?? 'postgres'}@${PG_HOST}:${PG_PORT}/${db}`
 }
 
 function newDb(label: string): string {
@@ -142,8 +146,8 @@ async function main() {
   const legacyDb = await openDatabase(dsn(legacy), { migrate: false })
   // 先建全量结构（模拟历史库：早期版本建表，随后停在某些历史版本上）
   const pre = await runMigrations(legacyDb)
-  // 全量跑完后，人为恢复旧 014 结构：加回 UNIQUE(fact_id)，并删除 015 记录
-  psql('ALTER TABLE business_cycle_candidate_claim DROP CONSTRAINT IF EXISTS business_cycle_candidate_claim_identity', legacy)
+  // 构造**真实**旧 014 结构：候选身份唯一（identity）保留，另加 UNIQUE(fact_id)（这正是 014 的问题），
+  // 然后删除 015 记录 → 迁移必须"只删 fact_id 唯一、保留候选身份唯一"。
   psql('ALTER TABLE business_cycle_candidate_claim ADD CONSTRAINT business_cycle_candidate_claim_fact UNIQUE (fact_id)', legacy)
   psql("DELETE FROM schema_migrations WHERE version = '015_business_candidate_claim_multi_candidate'", legacy)
   const upgrade = await runMigrations(legacyDb)
@@ -173,6 +177,23 @@ async function main() {
       !legacyConstraints.split(',').some((n) => /candidate_claim_fact$/.test(n.trim())) &&
       sharedFactInsert,
     `applied015=${upgrade.applied.includes('015_business_candidate_claim_multi_candidate')} constraints=${legacyConstraints || '(none)'} 同 fact_id 两行=${sharedFactInsert}`,
+  )
+  // 重复 (equipment_id, candidate_instance_id) 必须被数据库拒绝（015 不得丢掉候选身份唯一约束）
+  let duplicateRejected = false
+  try {
+    psql(
+      `INSERT INTO business_cycle_candidate_claim (equipment_id, candidate_instance_id, fact_id, derived_key, derived_revision, content_digest, claimed_at_ms)
+       VALUES ('press01','cand-a','p015-fact-2','dk',1,'d',1)`,
+      legacy,
+    )
+  } catch (error) {
+    duplicateRejected = /business_cycle_candidate_claim_identity|duplicate key/i.test(String(error))
+  }
+  ok(
+    'M3c',
+    '升级后重复候选身份被拒绝，候选身份唯一约束仍在',
+    duplicateRejected && /business_cycle_candidate_claim_identity/.test(legacyConstraints),
+    `重复插入被拒绝=${duplicateRejected} 约束=${legacyConstraints || '(none)'}`,
   )
   ok('M3b', '历史库首轮迁移无基线误判', pre.baselineDetected === false, `baseline=${pre.baselineDetected} applied=${pre.applied.length}`)
 
@@ -207,9 +228,9 @@ async function main() {
   // ---------- M5 既有验收库克隆：迁移 no-op，指纹不变 ----------
   const clone = newDb('clone')
   const dump = execFileSync('docker', ['exec', '-e', `PGPASSWORD=${process.env.PGPASSWORD ?? 'postgres'}`, PG_CONTAINER,
-    'pg_dump', '-U', 'postgres', '-Fc', SOURCE_DB])
+    'pg_dump', '-U', PG_USER, '-Fc', SOURCE_DB])
   execFileSync('docker', ['exec', '-i', '-e', `PGPASSWORD=${process.env.PGPASSWORD ?? 'postgres'}`, PG_CONTAINER,
-    'pg_restore', '-U', 'postgres', '-d', clone, '--no-owner'], { input: dump })
+    'pg_restore', '-U', PG_USER, '-d', clone, '--no-owner'], { input: dump })
   const cloneBefore = await fingerprint(clone)
   const cloneDb = await openDatabase(dsn(clone), { migrate: false })
   const cloneRun = await runMigrations(cloneDb)

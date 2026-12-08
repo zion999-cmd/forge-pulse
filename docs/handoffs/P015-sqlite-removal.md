@@ -49,10 +49,13 @@ M3b 新库不被误判为基线、M4 016 历史行升级、M5 验收库克隆迁
 
 | 套件 | SQLite 引用 | 处理建议 |
 | --- | --- | --- |
-| `verify:p012.pg`（`p012/pg.ts`） | 0（PG 模式） | ✅ 已在本轮修好：PG7 的"SQLite 对照"分支按 ADR 删除，`FORGEPULSE_VERIFY_PG=1` → **8/8 PASS** |
-| `p012/s24.ts` | 3 | 需迁 PG（当前直接失败：SQLite 目标被拒绝） |
-| `p003/harness`、`p004`、`p005`、`p005-1`、`p005-3`、`p009` | 1–11 | 采集/派生/Replay 早期套件，核心断言需在隔离 PG 重建 |
-| `p010/{b2..b7,c,cReplay,db,w6,w7}` | 1–7 | 事实/身份/审计/Gateway；`p010/db.ts` 还比对 `schema.sqlite.sql`（文件已删，需改为单 schema 结构断言） |
+| `support/verifyDb.ts` | 0 | ✅ **已改为 PostgreSQL-only**（显式配置、`_test` 断言、真实身份核对、清理失败显式报错、不读 `DATABASE_URL`） |
+| `verify:p012.pg` | 0 | ✅ PG7 的"SQLite 对照"按 ADR 删除 → **8/8** |
+| `p012/s24.ts` | 0 | ✅ 改为 PG 隔离 schema，S24–S28 全链路 PASS（配置草稿→审批→激活→回滚 / 灌入 / 影子候选 / 计数映射 / Cookie 周期确认 / OEE / Replay） |
+| `p010/b2.ts`（事实账本） | 0 | ✅ 只保留 PG 变体 → **18/18**（提交/幂等/CAS/分叉/完整性/回滚） |
+| `p010/c.ts`（OEE+Replay） | 0 | ✅ 只保留 PG 变体 → **17/17**（含 HTTP 只接受策略引用、审计只记权威输入） |
+| `p003/harness`、`p004`、`p005`、`p005-1`、`p005-3`、`p009` | 1–11 | **待迁移**：采集/派生/Replay 早期套件，核心断言需在隔离 PG 重建 |
+| `p010/{b3,b4,b5,b6,b7,cReplay,db,w6,w7}` | 1–7 | **待迁移**（b2/c 已完成）；`p010/db.ts` 还比对 `schema.sqlite.sql`（文件已删，需改为单 schema 结构断言） |
 | `p011/{w0,w2,w2r1,w3,w3r1,w4}` | 2–13 | 配置发布/集成；同样依赖双 schema 对照 |
 | `product/{w2biz,w2login,w2nav,w2oee,w3,uiShots}` | 2–3 | UI 套件用本地 SQLite 栈起 API，需改为隔离 PG 栈 |
 | `run.ts`、`support/verifyDb.ts` | 4–6 | 公共入口：`verifyDb` 保留 PG 模式，SQLite 默认分支应删除 |
@@ -60,6 +63,14 @@ M3b 新库不被误判为基线、M4 016 历史行升级、M5 验收库克隆迁
 已有 PG 证据（本轮实跑）：`verify:p015.migrations` 9/9、`verify:p012.pg` 8/8、
 `verify:startup` 6/6、`verify:chain` 7/7、`verify:login.closure` 6/6、`verify:p013.dock` 15/15、
 `verify:p013.deviceCard` 5/5 —— 覆盖启动路径、采集链、Cookie/RBAC、Copilot Gateway、OEE 面板只读调用。
+
+### 迁移层新增检查（10/10）
+
+`verify:p015.migrations` 现有 10 项，其中本轮新增：
+- **M3c**：升级后**重复 `(equipment_id, candidate_instance_id)` 必须被拒绝**，且候选身份唯一约束仍在。
+  首次实现暴露了我自己的错误夹具（为了造旧结构把 identity 约束删了）——那不符合真实历史；
+  已改为"保留 identity + 追加 `UNIQUE(fact_id)`"，现在迁移只删 fact_id 唯一、身份唯一保留，重复插入被库拒绝。
+- 连接参数可配置：`FORGEPULSE_PG_CONTAINER` / `FORGEPULSE_PG_HOST` / `FORGEPULSE_PG_PORT` / `FORGEPULSE_PG_USER`（不再写死本机）。
 
 ## 4. 文档（本轮已改）
 
