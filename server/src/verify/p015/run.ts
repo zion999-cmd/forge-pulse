@@ -225,6 +225,74 @@ async function main() {
     `row=${row} approvedAllowed=${approvedAllowed} statusBefore=${status}`,
   )
 
+  // ---------- M6 批量写入的失败回滚（跨 500 行分批边界） ----------
+  const batchDb = await openDatabase(dsn(legacy), { migrate: false })
+  const seedEquipment = async (db: SqlDatabase) =>
+    db.run(
+      `INSERT INTO equipment (equipment_id, kind, code, name, line, rule_version, modbus_host, modbus_port,
+         modbus_unit_id, poll_interval_ms, created_at_ms, updated_at_ms)
+       VALUES ('press01','press','P015','P015 设备','L1','v1','127.0.0.1',502,1,1000,1,1)
+       ON CONFLICT DO NOTHING`,
+    )
+  await seedEquipment(batchDb)
+  const batchRows = 1200 // > WRITE_BATCH_ROWS(500) → 至少跨 3 批
+  const insertGaps = async (tx: SqlDatabase, prefix: string) => {
+    for (let i = 0; i < batchRows; i += 1) {
+      await tx.run(
+        'INSERT INTO data_gap (gap_id, equipment_id, from_at_ms, to_at_ms, reason, quality, note) VALUES (?,?,?,?,?,?,?)',
+        [`${prefix}-${i}`, 'press01', 1, 2, 'comm-loss', 'UNKNOWN', ''],
+      )
+    }
+  }
+  let rolledBack = false
+  try {
+    await batchDb.transaction(async (tx) => {
+      await insertGaps(tx, 'p015-batch')
+      throw new Error('INJECTED_BATCH_FAILURE')
+    })
+  } catch (error) {
+    rolledBack = /INJECTED_BATCH_FAILURE/.test(String(error instanceof Error ? error.message : error))
+  }
+  const batchLeftover = await batchDb.get<{ c: number }>(
+    "SELECT COUNT(*)::int AS c FROM data_gap WHERE gap_id LIKE 'p015-batch-%'",
+  )
+  ok(
+    'M6',
+    '分批写入在事务内失败 → 整体回滚（无半提交）',
+    rolledBack && Number(batchLeftover?.c ?? 0) === 0,
+    `注入错误被捕获=${rolledBack} 残留行=${String(batchLeftover?.c)}（写入 ${batchRows} 行，跨 ${Math.ceil(batchRows / 500)} 批）`,
+  )
+
+  // ---------- M7 两个隔离库中相同设备标识互不影响 ----------
+  const isoA = newDb('isoa')
+  const isoB = newDb('isob')
+  const dbA = await openDatabase(dsn(isoA), { migrate: false })
+  const dbB = await openDatabase(dsn(isoB), { migrate: false })
+  await runMigrations(dbA)
+  await runMigrations(dbB)
+  await seedEquipment(dbA)
+  await seedEquipment(dbB)
+  await dbA.run(
+    'INSERT INTO data_gap (gap_id, equipment_id, from_at_ms, to_at_ms, reason, quality, note) VALUES (?,?,?,?,?,?,?)',
+    ['iso-a-1', 'press01', 1, 2, 'comm-loss', 'UNKNOWN', ''],
+  )
+  await dbB.run(
+    'INSERT INTO data_gap (gap_id, equipment_id, from_at_ms, to_at_ms, reason, quality, note) VALUES (?,?,?,?,?,?,?)',
+    ['iso-b-1', 'press01', 1, 2, 'comm-loss', 'UNKNOWN', ''],
+  )
+  const countA = await dbA.get<{ c: number }>('SELECT COUNT(*)::int AS c FROM data_gap')
+  const countB = await dbB.get<{ c: number }>('SELECT COUNT(*)::int AS c FROM data_gap')
+  const crossA = await dbA.get<{ c: number }>("SELECT COUNT(*)::int AS c FROM data_gap WHERE gap_id = 'iso-b-1'")
+  ok(
+    'M7',
+    '两个隔离库中相同 equipment_id 的数据互不可见',
+    Number(countA?.c) === 1 && Number(countB?.c) === 1 && Number(crossA?.c) === 0,
+    `A=${String(countA?.c)} 行，B=${String(countB?.c)} 行，A 中看到 B 的行=${String(crossA?.c)}`,
+  )
+  await batchDb.close()
+  await dbA.close()
+  await dbB.close()
+
   // ---------- M5 既有验收库克隆：迁移 no-op，指纹不变 ----------
   const clone = newDb('clone')
   const dump = execFileSync('docker', ['exec', '-e', `PGPASSWORD=${process.env.PGPASSWORD ?? 'postgres'}`, PG_CONTAINER,

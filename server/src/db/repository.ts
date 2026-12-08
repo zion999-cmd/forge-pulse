@@ -24,34 +24,6 @@ import type { SqlDatabase } from './database'
  */
 const WRITE_BATCH_ROWS = 500
 
-/**
- * 写入去重缓存（性能修复：重算结果没变化时不重复写）。
- *
- * 只跳过"与本进程上一次写入内容完全相同"的对象，因此不会漏写、不会改变幂等语义：
- * 任何字段变化都会触发正常 upsert；进程重启后缓存为空 → 退化为原来的全量写入。
- */
-const lastWritten = new Map<string, string>()
-
-/** 内容摘要（仅用于"是否与上次写入相同"的判断，不落库、不参与业务摘要） */
-function cheapDigest(rows: readonly unknown[][]): string {
-  let h1 = 0x811c9dc5
-  let h2 = 0x01000193
-  for (const row of rows) {
-    for (const value of row) {
-      const text = value === null || value === undefined ? '\u0000' : String(value)
-      for (let i = 0; i < text.length; i += 1) {
-        h1 = (h1 ^ text.charCodeAt(i)) * 16777619
-        h2 = (h2 + text.charCodeAt(i) * 31) ^ (h2 << 5)
-      }
-      h1 >>>= 0
-      h2 >>>= 0
-    }
-    h1 = (h1 ^ 0x9e3779b9) >>> 0
-    h2 = (h2 * 33 + 7) >>> 0
-  }
-  return `${h1.toString(16)}:${h2.toString(16)}`
-}
-
 async function insertMany(
   db: SqlDatabase,
   prefix: string,
@@ -278,10 +250,6 @@ export class Repository {
       JSON.stringify(c.segments ?? []),
       JSON.stringify(c.evidenceEventIds ?? []),
     ])
-    const digestKey = `cycles:${records[0]?.equipmentId ?? ''}:${ruleVersion}`
-    const digest = `${rows.length}|${cheapDigest(rows)}`
-    if (lastWritten.get(digestKey) === digest) return
-    lastWritten.set(digestKey, digest)
     await insertMany(
       this.db,
       `INSERT INTO cycle_record (cycle_key, equipment_id, kind, seq, started_at_ms, ended_at_ms,
@@ -310,10 +278,6 @@ export class Repository {
       p.quality,
       JSON.stringify(p.evidenceEventIds),
     ])
-    const digestKey = `phases:${phases[0]?.equipmentId ?? ''}`
-    const digest = `${rows.length}|${cheapDigest(rows)}`
-    if (lastWritten.get(digestKey) === digest) return
-    lastWritten.set(digestKey, digest)
     await insertMany(
       this.db,
       `INSERT INTO process_phase (phase_id, equipment_id, phase, entered_at_ms, exited_at_ms,
