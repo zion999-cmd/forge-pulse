@@ -76,8 +76,10 @@ M3b 新库不被误判为基线、M4 016 历史行升级、M5 验收库克隆迁
 
 ### 3.3 已知覆盖缺口（不隐藏）
 
-1. **配置定时计划执行与 CAS 并发冲突**：`p012.s24` 覆盖审批/激活/回滚主链路，但"到达 scheduled_at 后由
-   plan runner 自动生效"与"基线摘要过期的 CAS 409"缺少 PG 专项断言（原 `p011.w2` 有）。**未补（待办）**。
+1. **配置定时发布**：`verify:p015.config` 已覆盖 CAS 冲突（`CONFIG_RELEASE_STALE_BASE`）、摘要不符
+   （`CONFIG_DIGEST_MISMATCH`）、失败零变更 —— **C2/C3/C4 PASS**；**C1（到期由 runner 执行）FAIL**：
+   `applyDuePlans` 报 `CONFIG_EFFECTIVE_OVERLAP`。待定性：fixture 的区间构造 vs `findIntervalConflicts()`
+   的现实语义。**未改冻结语义**。
 2. **Live Provider 的 SSE 去重与 `stop()` 资源释放**：`verify:chain` 覆盖通信中断/恢复与连接可用性，
    但没有"重复帧不重复计数"与"停止后不再写入"的专项断言。**未补（待办）**。
 3. 现场 PLC（`192.168.10.x:502`）仍未联调，端点仅为声明值。
