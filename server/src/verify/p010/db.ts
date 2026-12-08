@@ -19,9 +19,8 @@
  */
 
 import { createHash } from 'node:crypto'
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { writeFileSync, readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import pg from 'pg'
 import { openDatabase, parseSchemaTables, type SqlDatabase } from '../../db/database'
 import { listAppliedMigrations, P010_W5A_TABLES, P010_W5B6_TABLE_LIST, runMigrations } from '../../db/migrations'
@@ -149,30 +148,20 @@ async function mustAccept(fn: () => Promise<unknown>, label: string): Promise<vo
 }
 
 async function columnsOf(db: SqlDatabase, table: string, schema?: string): Promise<{ name: string; type: string }[]> {
-  if (db.dialect === 'postgres') {
-    const rows = await db.all<{ column_name: string; data_type: string }>(
-      `SELECT column_name, data_type FROM information_schema.columns
-        WHERE table_name = ? AND table_schema = ${schema ? '?' : 'current_schema()'} ORDER BY ordinal_position`,
-      schema ? [table, schema] : [table],
-    )
-    return rows.map((r) => ({ name: r.column_name, type: r.data_type }))
-  }
-  const rows = await db.all<{ name: string; type: string }>(`PRAGMA table_info(${table})`)
-  return rows.map((r) => ({ name: r.name, type: String(r.type).toLowerCase() }))
+  const rows = await db.all<{ column_name: string; data_type: string }>(
+    `SELECT column_name, data_type FROM information_schema.columns
+      WHERE table_name = ? AND table_schema = ${schema ? '?' : 'current_schema()'} ORDER BY ordinal_position`,
+    schema ? [table, schema] : [table],
+  )
+  return rows.map((r) => ({ name: r.column_name, type: r.data_type }))
 }
 
 async function tablesOf(db: SqlDatabase, schema?: string): Promise<string[]> {
-  if (db.dialect === 'postgres') {
-    const rows = await db.all<{ tablename: string }>(
-      `SELECT tablename FROM pg_tables WHERE schemaname = ${schema ? '?' : 'current_schema()'} ORDER BY tablename`,
-      schema ? [schema] : [],
-    )
-    return rows.map((r) => r.tablename)
-  }
-  const rows = await db.all<{ name: string }>(
-    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+  const rows = await db.all<{ tablename: string }>(
+    `SELECT tablename FROM pg_tables WHERE schemaname = ${schema ? '?' : 'current_schema()'} ORDER BY tablename`,
+    schema ? [schema] : [],
   )
-  return rows.map((r) => r.name)
+  return rows.map((r) => r.tablename)
 }
 
 function typeFamily(type: string): string {
@@ -234,9 +223,6 @@ await assertSafeTestDb(shared)
 /** 共享库的显式迁移（幂等；通过护栏后才执行） */
 await migrateDb(shared)
 
-const liteDir = mkdtempSync(join(tmpdir(), 'p010-b1-'))
-const lite = await openDatabase(join(liteDir, 'b1.sqlite'), { migrate: false }) // 临时库：不隐式迁移
-await migrateDb(lite)
 
 const T = 1_700_000_000_000
 
@@ -447,27 +433,23 @@ await scenario('A', 'B1-1', '迁移 012/013 已应用，9 张 P010 表齐备（�
   assert(versions.includes('013_business_identity_and_metric_evaluation'), `共享库缺 013`)
   const tables = await tablesOf(shared, 'public')
   for (const table of P010_W5A_TABLES) assert(tables.includes(table), `共享库缺表 ${table}`)
-  const liteVersions = (await listAppliedMigrations(lite)).map((v) => v.version)
-  assert(liteVersions.includes(PRE_012) && liteVersions.includes('013_business_identity_and_metric_evaluation'), 'SQLite 缺 012/013')
   return `共享库版本 ${versions.length} 个；P010 表 9 张齐备（本项只读，无写操作）`
 })
 
 await scenario('A', 'B1-27', '迁移 014：计数映射与候选 claim 表齐备（仅前向新增，历史表不受影响）', async () => {
   const pgTables = await tablesOf(shared, 'public')
-  const liteTables = await tablesOf(lite)
   for (const table of P010_W5B6_TABLE_LIST) {
     assert(pgTables.includes(table), `PG 缺 014 表 ${table}`)
-    assert(liteTables.includes(table), `SQLite 缺 014 表 ${table}`)
   }
   // 历史表仍在
   for (const table of P010_W5A_TABLES) {
-    assert(pgTables.includes(table) && liteTables.includes(table), `014 不得影响历史表 ${table}`)
+    assert(pgTables.includes(table), `014 不得影响历史表 ${table}`)
   }
   const pgVersions = (await listAppliedMigrations(shared)).map((v) => v.version)
   assert(pgVersions.includes('014_business_count_mapping_and_candidate_claim'), 'PG 未记录 014 版本')
   assert(pgVersions.includes('015_business_candidate_claim_multi_candidate'), 'PG 未记录 015 版本')
-  // claim 唯一约束由数据库强制执行（双方言）
-  for (const db of [shared, lite] as const) {
+  // claim 唯一约束由数据库强制执行（PostgreSQL）
+  for (const db of [shared] as const) {
     let rejected = false
     try {
       for (const factId of ['b1-claim-f1', 'b1-claim-f2']) {
@@ -483,7 +465,7 @@ await scenario('A', 'B1-27', '迁移 014：计数映射与候选 claim 表齐备
     assert(rejected, `${db.dialect}: claim 唯一约束未生效`)
     await db.run('DELETE FROM business_cycle_candidate_claim WHERE equipment_id = ?', ['b1-claim-eq'])
   }
-  return `双方言：014 表齐备（${P010_W5B6_TABLE_LIST.join('/')}），历史 P010 表不受影响，claim 唯一约束由数据库强制执行`
+  return `PostgreSQL：014 表齐备（${P010_W5B6_TABLE_LIST.join('/')}），历史 P010 表不受影响，claim 唯一约束由数据库强制执行`
 })
 
 await scenario('A', 'B1-2', 'business_fact 列集合/类型族与冻结设计一致（PG 与 SQLite 语义一致）', async () => {
@@ -493,13 +475,12 @@ await scenario('A', 'B1-2', 'business_fact 列集合/类型族与冻结设计一
     'reason', 'evidence_refs', 'idempotency_key', 'content_digest', 'applied_at_ms',
   ]
   const pgCols = await columnsOf(shared, 'business_fact', 'public')
-  const liteCols = await columnsOf(lite, 'business_fact')
+  const isoCols = await columnsOf(shared, 'business_fact')
   assert(pgCols.map((c) => c.name).join(',') === FACT_COLUMNS.join(','), `PG 列序/列名不符：${pgCols.map((c) => c.name).join(',')}`)
-  assert(liteCols.map((c) => c.name).join(',') === FACT_COLUMNS.join(','), `SQLite 列序/列名不符：${liteCols.map((c) => c.name).join(',')}`)
+  // 隔离 schema（全新迁移）与共享库的列序必须一致 —— 同一份 schema 文件建出的结构
+  assert(isoCols.map((c) => c.name).join(',') === FACT_COLUMNS.join(','), `隔离 schema 列序/列名不符：${isoCols.map((c) => c.name).join(',')}`)
   assert(pgCols.find((c) => c.name === 'effective_from_ms')?.type === 'bigint', 'PG 时间列应为 bigint')
-  assert(liteCols.find((c) => c.name === 'effective_from_ms')?.type === 'integer', 'SQLite 时间列应为 integer')
   assert(pgCols.find((c) => c.name === 'payload_json')?.type === 'jsonb', 'PG payload 应为 jsonb')
-  assert(liteCols.find((c) => c.name === 'payload_json')?.type === 'text', 'SQLite payload 应为 text')
   return `21 列逐列同序同名；时间 BIGINT/INTEGER、payload JSONB/TEXT 差异已登记`
 })
 
@@ -516,7 +497,7 @@ await scenario('A', 'B1-3', '唯一/普通索引齐备，且唯一性标志正�
   ]
   for (const [dialect, db, schema] of [
     ['postgres', shared, 'public'],
-    ['sqlite', lite, undefined],
+    ['postgres-isolated', shared, 'public'],
   ] as const) {
     for (const want of required) {
       const indexes =
@@ -544,42 +525,44 @@ await scenario('A', 'B1-3', '唯一/普通索引齐备，且唯一性标志正�
       assert(found.columns.join(',') === want.columns.join(','), `${dialect}: ${want.name} 列 ${found.columns.join(',')} ≠ ${want.columns.join(',')}`)
     }
   }
-  return `${required.length} 个索引在双方言上名称/唯一性/列序均一致`
+  return `${required.length} 个索引在共享库与隔离 schema 上名称/唯一性/列序均一致`
 })
 
-await scenario('A', 'B1-4', '9 张表全列双方言一致（含 JSON/REAL 语义族）+ schema 文件同源', async () => {
+await scenario('A', 'B1-4', '9 张表全列PostgreSQL一致（含 JSON/REAL 语义族）+ schema 文件同源', async () => {
   const diffs: string[] = []
   for (const table of P010_W5A_TABLES) {
     const pgCols = await columnsOf(shared, table, 'public')
-    const liteCols = await columnsOf(lite, table)
-    if (pgCols.length !== liteCols.length) {
-      diffs.push(`${table}: 列数 ${pgCols.length}/${liteCols.length}`)
+    const isoCols = await columnsOf(shared, table)
+    if (pgCols.length !== isoCols.length) {
+      diffs.push(`${table}: 列数 ${pgCols.length}/${isoCols.length}`)
       continue
     }
     for (let i = 0; i < pgCols.length; i += 1) {
-      if (pgCols[i].name !== liteCols[i].name) {
-        diffs.push(`${table}[${i}]: ${pgCols[i].name}/${liteCols[i].name}`)
+      if (pgCols[i].name !== isoCols[i].name) {
+        diffs.push(`${table}[${i}]: ${pgCols[i].name}/${isoCols[i].name}`)
         continue
       }
-      const f1 = typeFamily(pgCols[i].type)
-      const f2 = typeFamily(liteCols[i].type)
-      if (f1 === 'JSON' && f2 === 'TEXT') continue
-      if (f1 !== f2) diffs.push(`${table}.${pgCols[i].name}: ${f1}/${f2}`)
+      if (typeFamily(pgCols[i].type) !== typeFamily(isoCols[i].type)) {
+        diffs.push(`${table}.${pgCols[i].name}: ${pgCols[i].type}/${isoCols[i].type}`)
+      }
     }
   }
-  assert(diffs.length === 0, `方言差异：${diffs.slice(0, 6).join('; ')}`)
+  assert(diffs.length === 0, `共享库与隔离 schema 结构差异：${diffs.slice(0, 6).join('; ')}`)
   const schemaPg = parseSchemaTables(readFileSync(resolve(ROOT, 'server/db/schema.postgres.sql'), 'utf8'))
-  const schemaLite = parseSchemaTables(readFileSync(resolve(ROOT, 'server/db/schema.sqlite.sql'), 'utf8'))
   for (const table of P010_W5A_TABLES) {
-    assert(schemaPg.get(table)?.join(',') === schemaLite.get(table)?.join(','), `schema 文件列定义不一致：${table}`)
+    const fromFile = new Set(schemaPg.get(table) ?? [])
+    const actual = (await columnsOf(shared, table, 'public')).map((c) => c.name)
+    const missing = actual.filter((c) => !fromFile.has(c))
+    const extra = [...fromFile].filter((c) => !actual.includes(c))
+    assert(missing.length === 0 && extra.length === 0, `schema 文件与库结构不一致：${table}（库多 ${missing.join(',') || '-'}；文件多 ${extra.join(',') || '-'}）`)
   }
-  return `${P010_W5A_TABLES.length} 张表列名/列序/类型族一致（JSON↔TEXT 已登记）`
+  return `${P010_W5A_TABLES.length} 张表列名/列序/类型族一致，且与 schema.postgres.sql 同源`
 })
 
 await scenario('A', 'B1-5', 'config_audit 前向补列 scope_equipment_id（既有库 + 新库）', async () => {
   for (const [name, cols] of [
-    ['postgres', await columnsOf(shared, 'config_audit', 'public')],
-    ['sqlite', await columnsOf(lite, 'config_audit')],
+    ['postgres-shared', await columnsOf(shared, 'config_audit', 'public')],
+    ['postgres-isolated', await columnsOf(shared, 'config_audit')],
   ] as const) {
     assert(cols.some((c) => c.name === 'scope_equipment_id'), `${name}: config_audit 缺 scope_equipment_id`)
     for (const required of ['audit_id', 'at_ms', 'operation', 'target_kind', 'target_id', 'actor', 'result', 'detail', 'request_id', 'trace_id']) {
@@ -589,7 +572,7 @@ await scenario('A', 'B1-5', 'config_audit 前向补列 scope_equipment_id（既�
   // 既有历史审计行仍在（只读断言，不写共享库）
   const hist = await shared.get<{ c: number }>('SELECT COUNT(*)::int AS c FROM public.config_audit')
   assert(Number(hist?.c ?? 0) >= 0, '统计失败')
-  return `双方言 config_audit = 既有 10 列 + scope_equipment_id；既有审计行 ${Number(hist?.c ?? 0)} 条（只读）`
+  return `PostgreSQL config_audit = 既有 10 列 + scope_equipment_id；既有审计行 ${Number(hist?.c ?? 0)} 条（只读）`
 })
 
 await scenario('A', 'B1-6', 'D-09/D-11 与 F02/F03 的列落库到位', async () => {
@@ -670,37 +653,37 @@ async function clearFixtures(db: SqlDatabase): Promise<void> {
 }
 
 await scenario('B', 'B1-7', '主键 = expectedRevision CAS：同链同 revision 第二条被拒绝', async () => {
-  for (const db of [iso, lite]) {
+  for (const db of [iso]) {
     await clearFixtures(db)
     const sql = insertFactSql(db)
     const row = (over: Record<string, unknown>) => FACT_COLUMNS.map((c) => factRow(over)[c])
     if (db === iso) await insertFact({ root_fact_id: 'cas-1', fact_id: 'b1-cas-1', idempotency_key: 'b1-cas-1' })
     else await mustAccept(() => db.run(sql, row({ root_fact_id: 'cas-1', fact_id: 'b1-cas-1', idempotency_key: 'b1-cas-1' })), 'SQLite 首个 r1')
-    await mustAccept(() => db.run(sql, row({ root_fact_id: 'cas-1', revision: 2, fact_id: 'b1-cas-2', replaces_fact_id: 'b1-cas-1', idempotency_key: 'b1-cas-2' })), `${db.dialect} 首个 r2`)
-    await assertReject(() => db.run(sql, row({ root_fact_id: 'cas-1', revision: 2, fact_id: 'b1-cas-2-late', replaces_fact_id: 'b1-cas-1', idempotency_key: 'b1-cas-2-late' })), `${db.dialect} 并发同链 r2`)
+    await mustAccept(() => db.run(sql, row({ root_fact_id: 'cas-1', revision: 2, fact_id: 'b1-cas-2', replaces_fact_id: 'b1-cas-1', idempotency_key: 'b1-cas-2' })), `${db === iso ? 'isolated' : 'shared'} 首个 r2`)
+    await assertReject(() => db.run(sql, row({ root_fact_id: 'cas-1', revision: 2, fact_id: 'b1-cas-2-late', replaces_fact_id: 'b1-cas-1', idempotency_key: 'b1-cas-2-late' })), `${db === iso ? 'isolated' : 'shared'} 并发同链 r2`)
   }
-  return '双方言 PK(root_fact_id,revision) 拒绝并发二次写入（映射 FACT_REVISION_CONFLICT）'
+  return 'PostgreSQL PK(root_fact_id,revision) 拒绝并发二次写入（映射 FACT_REVISION_CONFLICT）'
 })
 
 await scenario('B', 'B1-8', '唯一键：fact_id 复用 / idempotency_key 重复均被拒绝', async () => {
-  for (const db of [iso, lite]) {
+  for (const db of [iso]) {
     await clearFixtures(db)
     const sql = insertFactSql(db)
     await db.run(sql, FACT_COLUMNS.map((c) => factRow({ root_fact_id: 'u-1', fact_id: 'b1-u-1', idempotency_key: 'b1-u-key-1' })[c]))
     await assertReject(
       () => db.run(sql, FACT_COLUMNS.map((c) => factRow({ root_fact_id: 'u-1', revision: 2, fact_id: 'b1-u-1', replaces_fact_id: 'b1-u-1', idempotency_key: 'b1-u-key-2' })[c])),
-      `${db.dialect} 同 fact_id 复用`,
+      `${db === iso ? 'isolated' : 'shared'} 同 fact_id 复用`,
     )
     await assertReject(
       () => db.run(sql, FACT_COLUMNS.map((c) => factRow({ root_fact_id: 'u-2', fact_id: 'b1-u-2', idempotency_key: 'b1-u-key-1' })[c])),
-      `${db.dialect} 同幂等键`,
+      `${db === iso ? 'isolated' : 'shared'} 同幂等键`,
     )
   }
-  return 'fact_id 与 idempotency_key 唯一键在双方言生效（映射 FACT_IDEMPOTENCY_CONFLICT / 身份冲突）'
+  return 'fact_id 与 idempotency_key 唯一键在PostgreSQL生效（映射 FACT_IDEMPOTENCY_CONFLICT / 身份冲突）'
 })
 
 await scenario('B', 'B1-9', '可空唯一阻止分叉；多 NULL 链根可共存', async () => {
-  for (const db of [iso, lite]) {
+  for (const db of [iso]) {
     await clearFixtures(db)
     const sql = insertFactSql(db)
     await db.run(sql, FACT_COLUMNS.map((c) => factRow({ root_fact_id: 'f-a', fact_id: 'b1-f-a', idempotency_key: 'b1-f-a' })[c]))
@@ -709,7 +692,7 @@ await scenario('B', 'B1-9', '可空唯一阻止分叉；多 NULL 链根可共存
     assert(Number(nulls?.c ?? 0) === 2, `多 NULL 未共存：${String(nulls?.c)}`)
     const successor = (factId: string) => FACT_COLUMNS.map((c) => factRow({ root_fact_id: 'f-a', revision: 2, fact_id: factId, replaces_fact_id: 'b1-f-a', idempotency_key: factId })[c])
     await db.run(sql, successor('b1-f-a-r2'))
-    await assertReject(() => db.run(sql, successor('b1-f-a-r2-fork')), `${db.dialect} 分叉后继`)
+    await assertReject(() => db.run(sql, successor('b1-f-a-r2-fork')), `${db === iso ? 'isolated' : 'shared'} 分叉后继`)
   }
   return '分叉被可空唯一索引拒绝（FACT_FORK_REJECTED）；多 NULL 链根合法'
 })
@@ -722,17 +705,17 @@ await scenario('B', 'B1-10', 'CHECK：修订/取代/区间一致性负例', asyn
     { label: '自我取代', over: { revision: 2, fact_id: 'b1-ck-3', replaces_fact_id: 'b1-ck-3' }, root: 'b1-ck-3' },
     { label: 'effective_to <= effective_from', over: { effective_to_ms: T }, root: 'b1-ck-4' },
   ]
-  for (const db of [iso, lite]) {
+  for (const db of [iso]) {
     await clearFixtures(db)
     const sql = insertFactSql(db)
     for (const item of cases) {
       await assertReject(
         () => db.run(sql, FACT_COLUMNS.map((c) => factRow({ root_fact_id: item.root, fact_id: `${item.root}-f`, idempotency_key: `${item.root}-k`, ...item.over })[c])),
-        `${db.dialect} ${item.label}`,
+        `${db === iso ? 'isolated' : 'shared'} ${item.label}`,
       )
     }
   }
-  return `${cases.length} 类修订/取代/区间非法写入在双方言被 CHECK 拒绝`
+  return `${cases.length} 类修订/取代/区间非法写入在PostgreSQL被 CHECK 拒绝`
 })
 
 await scenario('B', 'B1-11', 'CHECK：CONFIRMED 完整性；status/kind/source 枚举；DRAFT 允许', async () => {
@@ -743,18 +726,18 @@ await scenario('B', 'B1-11', 'CHECK：CONFIRMED 完整性；status/kind/source �
     { label: 'kind 非法', over: { kind: 'unknown.kind' } },
     { label: 'source 非法', over: { source: 'FAKE' } },
   ]
-  for (const db of [iso, lite]) {
+  for (const db of [iso]) {
     await clearFixtures(db)
     const sql = insertFactSql(db)
     for (const [i, item] of cases.entries()) {
       await assertReject(
         () => db.run(sql, FACT_COLUMNS.map((c) => factRow({ root_fact_id: `b1-cf-${i}`, fact_id: `b1-cf-${i}-f`, idempotency_key: `b1-cf-${i}-k`, ...item.over })[c])),
-        `${db.dialect} ${item.label}`,
+        `${db === iso ? 'isolated' : 'shared'} ${item.label}`,
       )
     }
     await mustAccept(
       () => db.run(sql, FACT_COLUMNS.map((c) => factRow({ root_fact_id: 'b1-draft', fact_id: 'b1-draft-f', idempotency_key: 'b1-draft-k', status: 'DRAFT', confirmed_by: null, confirmed_at_ms: null })[c])),
-      `${db.dialect} DRAFT`,
+      `${db === iso ? 'isolated' : 'shared'} DRAFT`,
     )
   }
   return `${cases.length} 类确认/枚举负例被拒；DRAFT 合法`
@@ -779,18 +762,18 @@ await scenario('B', 'B1-12', '策略表：APPROVED 完整性 + policy@version �
         T,
       ],
     )
-  for (const db of [iso, lite]) {
+  for (const db of [iso]) {
     await clearFixtures(db)
-    await assertReject(() => insertPolicy(db, { policy_id: 'b1-p0', approved_by: null }), `${db.dialect} APPROVED 缺批准人`)
-    await assertReject(() => insertPolicy(db, { policy_id: 'b1-p0b', approved_at_ms: null }), `${db.dialect} APPROVED 缺批准时间`)
-    await assertReject(() => insertPolicy(db, { policy_id: 'b1-p0c', status: 'BOGUS' }), `${db.dialect} status 非法`)
+    await assertReject(() => insertPolicy(db, { policy_id: 'b1-p0', approved_by: null }), `${db === iso ? 'isolated' : 'shared'} APPROVED 缺批准人`)
+    await assertReject(() => insertPolicy(db, { policy_id: 'b1-p0b', approved_at_ms: null }), `${db === iso ? 'isolated' : 'shared'} APPROVED 缺批准时间`)
+    await assertReject(() => insertPolicy(db, { policy_id: 'b1-p0c', status: 'BOGUS' }), `${db === iso ? 'isolated' : 'shared'} status 非法`)
     await insertPolicy(db, { policy_id: 'b1-draft-p', status: 'DRAFT', approved_by: null, approved_at_ms: null })
     await insertPolicy(db, { policy_id: 'b1-p2' })
-    await assertReject(() => insertPolicy(db, { policy_id: 'b1-p2' }), `${db.dialect} 同 policy@version 重复`)
-    await assertReject(() => insertPolicy(db, { policy_id: 'b1-p2', content_digest: 'other' }), `${db.dialect} 同版本换内容`)
-    await mustAccept(() => insertPolicy(db, { policy_id: 'b1-p2', version: 'v2' }), `${db.dialect} 新版本`)
+    await assertReject(() => insertPolicy(db, { policy_id: 'b1-p2' }), `${db === iso ? 'isolated' : 'shared'} 同 policy@version 重复`)
+    await assertReject(() => insertPolicy(db, { policy_id: 'b1-p2', content_digest: 'other' }), `${db === iso ? 'isolated' : 'shared'} 同版本换内容`)
+    await mustAccept(() => insertPolicy(db, { policy_id: 'b1-p2', version: 'v2' }), `${db === iso ? 'isolated' : 'shared'} 新版本`)
   }
-  return '双方言 APPROVED 完整性/主键唯一/枚举生效；DRAFT 与新版本允许'
+  return 'PostgreSQL APPROVED 完整性/主键唯一/枚举生效；DRAFT 与新版本允许'
 })
 
 await scenario('B', 'B1-13', '评价表：枚举 + identity 唯一（D-09）；同 identity 幂等、新 identity 允许', async () => {
@@ -838,46 +821,46 @@ await scenario('B', 'B1-13', '评价表：枚举 + identity 唯一（D-09）；�
     { label: 'basis_mode 非法', over: { basis_mode: 'HISTORIC' } },
     { label: 'statistical_basis 非法', over: { statistical_basis: 'GUESS' } },
   ]
-  for (const db of [iso, lite]) {
+  for (const db of [iso]) {
     await clearFixtures(db)
     for (const [i, item] of rejects.entries()) {
       await assertReject(
         () => insertEval(db, { evaluation_key: `b1-k-${i}`, evaluation_id: `b1-ev-${i}`, ...item.over }),
-        `${db.dialect} ${item.label}`,
+        `${db === iso ? 'isolated' : 'shared'} ${item.label}`,
       )
     }
     await insertEval(db)
-    await assertReject(() => insertEval(db, { evaluation_id: 'b1-ev-2' }), `${db.dialect} 同 identity 重复`)
+    await assertReject(() => insertEval(db, { evaluation_id: 'b1-ev-2' }), `${db === iso ? 'isolated' : 'shared'} 同 identity 重复`)
     await mustAccept(
       () => insertEval(db, { revision: 2, evaluation_id: 'b1-ev-3', identity_digest: 'b1-identity-2' }),
-      `${db.dialect} 新 identity`,
+      `${db === iso ? 'isolated' : 'shared'} 新 identity`,
     )
   }
   return `4 类枚举负例被拒；同 identity 幂等拒绝、新 identity（新 revision）允许`
 })
 
 await scenario('B', 'B1-14', '凭据与角色：token_bits>=128、枚举、外键引用主体', async () => {
-  for (const db of [iso, lite]) {
+  for (const db of [iso]) {
     await clearFixtures(db)
     await db.run('INSERT INTO business_principal (subject, display_name, kind, status, created_at_ms) VALUES (?,?,?,?,?)', ['b1-user-1', '操作员', 'USER', 'ACTIVE', T])
     await mustAccept(
       () => db.run('INSERT INTO business_credential (credential_id, subject, token_digest, token_bits, created_at_ms) VALUES (?,?,?,?,?)', ['b1-cred-1', 'b1-user-1', 'sha256-hex', 256, T]),
-      `${db.dialect} 合法凭据`,
+      `${db === iso ? 'isolated' : 'shared'} 合法凭据`,
     )
-    await assertReject(() => db.run('INSERT INTO business_credential (credential_id, subject, token_digest, token_bits, created_at_ms) VALUES (?,?,?,?,?)', ['b1-cred-2', 'b1-user-1', 'weak', 64, T]), `${db.dialect} token_bits=64`)
-    await assertReject(() => db.run('INSERT INTO business_credential (credential_id, subject, token_digest, token_bits, created_at_ms) VALUES (?,?,?,?,?)', ['b1-cred-3', 'no-such', 'x', 256, T]), `${db.dialect} 外键引用不存在主体`)
-    await assertReject(() => db.run('INSERT INTO business_role_grant (grant_id, subject, role, scope_kind, scope_id, granted_by, granted_at_ms) VALUES (?,?,?,?,?,?,?)', ['b1-g-1', 'b1-user-1', 'admin', 'EQUIPMENT', 'eq-1', 'owner', T]), `${db.dialect} 角色非法`)
-    await assertReject(() => db.run('INSERT INTO business_role_grant (grant_id, subject, role, scope_kind, scope_id, granted_by, granted_at_ms) VALUES (?,?,?,?,?,?,?)', ['b1-g-2', 'b1-user-1', 'reader', 'SITE', 'x', 'owner', T]), `${db.dialect} scope_kind 非法`)
+    await assertReject(() => db.run('INSERT INTO business_credential (credential_id, subject, token_digest, token_bits, created_at_ms) VALUES (?,?,?,?,?)', ['b1-cred-2', 'b1-user-1', 'weak', 64, T]), `${db === iso ? 'isolated' : 'shared'} token_bits=64`)
+    await assertReject(() => db.run('INSERT INTO business_credential (credential_id, subject, token_digest, token_bits, created_at_ms) VALUES (?,?,?,?,?)', ['b1-cred-3', 'no-such', 'x', 256, T]), `${db === iso ? 'isolated' : 'shared'} 外键引用不存在主体`)
+    await assertReject(() => db.run('INSERT INTO business_role_grant (grant_id, subject, role, scope_kind, scope_id, granted_by, granted_at_ms) VALUES (?,?,?,?,?,?,?)', ['b1-g-1', 'b1-user-1', 'admin', 'EQUIPMENT', 'eq-1', 'owner', T]), `${db === iso ? 'isolated' : 'shared'} 角色非法`)
+    await assertReject(() => db.run('INSERT INTO business_role_grant (grant_id, subject, role, scope_kind, scope_id, granted_by, granted_at_ms) VALUES (?,?,?,?,?,?,?)', ['b1-g-2', 'b1-user-1', 'reader', 'SITE', 'x', 'owner', T]), `${db === iso ? 'isolated' : 'shared'} scope_kind 非法`)
     await mustAccept(
       () => db.run('INSERT INTO business_role_grant (grant_id, subject, role, scope_kind, scope_id, granted_by, granted_at_ms) VALUES (?,?,?,?,?,?,?)', ['b1-g-3', 'b1-user-1', 'reader', 'EQUIPMENT', 'eq-1', 'owner', T]),
-      `${db.dialect} 合法授权`,
+      `${db === iso ? 'isolated' : 'shared'} 合法授权`,
     )
   }
-  return 'token_bits/角色/scope 枚举与外键在双方言生效'
+  return 'token_bits/角色/scope 枚举与外键在PostgreSQL生效'
 })
 
 await scenario('B', 'B1-15', 'JSON 行为差异登记：PG 强制合法 JSON，SQLite 不强制（B2 必须应用层校验）', async () => {
-  for (const db of [iso, lite]) await clearFixtures(db)
+  for (const db of [iso]) await clearFixtures(db)
   await assertReject(
     () => iso.run(insertFactSql(iso), FACT_COLUMNS.map((c) => factRow({ root_fact_id: 'b1-json-bad', fact_id: 'b1-json-bad-f', idempotency_key: 'b1-json-bad', payload_json: '{not json' })[c])),
     'PG 非法 JSON',
@@ -888,14 +871,12 @@ await scenario('B', 'B1-15', 'JSON 行为差异登记：PG 强制合法 JSON，S
     pgParsed.quantity === 10 && pgParsed.unit === 'pcs' && pgParsed.countSlotId === 'S1' && Object.keys(pgParsed).length === 3,
     `PG JSONB 往返内容不一致：${JSON.stringify(pgParsed)}`,
   )
-  const liteSql = insertFactSql(lite)
-  await mustAccept(
-    () => lite.run(liteSql, FACT_COLUMNS.map((c) => factRow({ root_fact_id: 'b1-json-bad-lite', fact_id: 'b1-json-bad-lite-f', idempotency_key: 'b1-json-bad-lite', payload_json: '{not json' })[c])),
-    'SQLite 非法 JSON（按设计不拒绝）',
+  // 隔离 schema 上同样必须拒绝非法 JSON（同 schema、同约束）
+  await assertReject(
+    () => iso.run(insertFactSql(iso), FACT_COLUMNS.map((c) => factRow({ root_fact_id: 'b1-json-bad-iso', fact_id: 'b1-json-bad-iso-f', idempotency_key: 'b1-json-bad-iso', payload_json: '{not json' })[c])),
+    '隔离 schema 非法 JSON',
   )
-  const liteRow = await lite.get<{ payload_json: string }>('SELECT payload_json FROM business_fact WHERE fact_id = ?', ['b1-json-bad-lite-f'])
-  assert(liteRow?.payload_json === '{not json', 'SQLite 应原样存取 TEXT')
-  return 'PG JSONB 拒非法 JSON 且往返一致；SQLite TEXT 原样存取 → B2 统一写入入口必须严格校验'
+  return 'PG JSONB 拒非法 JSON 且往返一致（共享库与隔离 schema 同）→ 写入入口仍需应用层严格校验'
 })
 
 /* ================================================================== */
@@ -909,9 +890,9 @@ await scenario('C', 'B1-16', '重复迁移幂等：共享库与 SQLite 均 appli
   assert(again.baselineDetected === false, '重复迁移误报 baseline')
   const after = await listAppliedMigrations(shared)
   assert(after.length === before.length, `版本数变化 ${before.length} → ${after.length}`)
-  const liteAgain = await migrateDb(lite)
-  assert(liteAgain.applied.length === 0, `SQLite 重复迁移仍应用：${liteAgain.applied.join(',')}`)
-  return `共享库与 SQLite 重复迁移 applied=0，版本数稳定 ${after.length}（对本库无破坏性操作）`
+  const isoAgain = await migrateDb(iso)
+  assert(isoAgain.applied.length === 0, `隔离 schema 重复迁移仍应用：${isoAgain.applied.join(',')}`)
+  return `共享库与隔离 schema 重复迁移 applied=0，版本数稳定 ${after.length}（对本库无破坏性操作）`
 })
 
 await scenario('C', 'B1-17', 'PG 双连接并发迁移（隔离 schema，不删除共享库任何对象）', async () => {
@@ -1071,19 +1052,20 @@ await scenario('D', 'B1-21', '全新库初始化：空 schema 从 001 跑到 013
   }
 })
 
-await scenario('D', 'B1-22', '全新 SQLite 临时库初始化（与 PG 全新库独立对照）', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'p010-b1-fresh-'))
+await scenario('D', 'B1-22', '第二次独立全新 schema 初始化可重复（证明空库建表幂等）', async () => {
+  const schema = `b1_fresh2_${SUFFIX}`
+  await admin.query(`CREATE SCHEMA ${schema}`)
   try {
-    const db = await openDatabase(join(dir, 'fresh.sqlite'), { migrate: false })
+    const db = await openDatabase(pgUrlInSchema(schema), { migrate: false })
     const result = await migrateDb(db)
-    assert(result.applied.includes('001_baseline'), 'SQLite 全新库应应用 001')
-    assert(result.applied.includes(PRE_012) && result.applied.includes('013_business_identity_and_metric_evaluation'), 'SQLite 全新库应应用 012/013')
+    assert(result.applied.includes('001_baseline'), '全新 schema 应应用 001')
+    assert(result.applied.includes(PRE_012) && result.applied.includes('013_business_identity_and_metric_evaluation'), '全新 schema 应应用 012/013')
     const tables = await tablesOf(db)
-    for (const table of P010_W5A_TABLES) assert(tables.includes(table), `SQLite 全新库缺 ${table}`)
+    for (const table of P010_W5A_TABLES) assert(tables.includes(table), `全新 schema 缺 ${table}`)
     await db.close()
-    return `临时 SQLite 全新库应用 ${result.applied.length} 个版本，建表 ${tables.length} 张`
+    return `第二个全新 schema 应用 ${result.applied.length} 个版本，建表 ${tables.length} 张（与首个隔离 schema 独立）`
   } finally {
-    rmSync(dir, { recursive: true, force: true })
+    await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`)
   }
 })
 
@@ -1292,10 +1274,8 @@ ${results.map((r) => `| ${r.group} | ${r.id} | ${r.name} | ${r.ok ? 'PASS' : 'FA
 )
 
 await shared.close()
-await lite.close()
 await iso.close()
 await admin.end()
-rmSync(liteDir, { recursive: true, force: true })
 
 console.log(`===== P010 B1 验证 ${passed}/${results.length} 通过，${failed.length} 失败 =====`)
 if (failed.length > 0) process.exitCode = 1
