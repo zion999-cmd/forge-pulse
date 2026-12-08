@@ -314,6 +314,8 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
   /* ---------------- 内部 ---------------- */
 
   private notify(): void {
+    // stop() 之后任何异步路径都不得再通知订阅者（单点兜底）
+    if (this.stopped) return
     this.revision += 1
     for (const listener of this.listeners) {
       try {
@@ -331,6 +333,7 @@ export class LiveEquipmentProvider implements EquipmentDataProvider {
   }
 
   private markFailure(message: string, network: boolean): void {
+    if (this.stopped) return
     this.status = network ? 'offline' : 'degraded'
     this.lastError = message
     this.notify()

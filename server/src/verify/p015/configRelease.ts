@@ -15,6 +15,11 @@ import { IdentityRepository } from '../../business/identity'
 import { ConfigReleaseService } from '../../config/release'
 import { ConfigWorkbenchService } from '../../config/workbench'
 import { ConfigRuntimeController, type RuntimeHost } from '../../config/runtime'
+import { createApiServer } from '../../api/server'
+import { Repository } from '../../db/repository'
+import { IngestionService } from '../../ingest/service'
+import { EventHub } from '../../api/hub'
+import { SessionService } from '../../auth/session'
 import { silenceVerifyLogs } from '../support/quiet'
 
 silenceVerifyLogs()
@@ -196,6 +201,48 @@ try {
     )
   } catch (error) {
     check('C2', false, String(error).slice(0, 240))
+  }
+
+  // ---------- C2b 真实 HTTP：CAS 基线冲突必须是 409 + CONFIG_RELEASE_STALE_BASE ----------
+  try {
+    const sessions = new SessionService({ identity })
+    const api = createApiServer({
+      repo: new Repository(db) as never,
+      service: new IngestionService(new Repository(db), [] as never) as never,
+      configs: [] as never,
+      hub: new EventHub() as never,
+      ingest: { token: 'p015-ingest' },
+      port: 0,
+      host: '127.0.0.1',
+      db,
+      business: {
+        db, identity, configRuntime: runtime, configRelease: release,
+        auth: { db, identity, sessions, config: { cookieAuthEnabled: true, allowedOrigins: ['http://127.0.0.1:9'], secureCookie: false, cookiePath: '/', ttlSeconds: 3600 }, now: () => T },
+      } as never,
+    } as never)
+    const port = await api.listen()
+    const base = `http://127.0.0.1:${port}`
+    try {
+      const v6 = await saveDraft('p015-c2b', 330)
+      await release.approve(db, { token: approver2, at: T, configVersionId: v6.id, expectedContentDigest: v6.digest, effectiveToMs: null })
+      const activeNow = await release.activeVersion(db)
+      const res = await fetch(`${base}/api/v1/config/versions/${encodeURIComponent(v6.id)}/activate`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${approver2}` },
+        body: JSON.stringify({ expectedContentDigest: v6.digest, expectedActiveConfigVersionId: 'cv-http-stale-base' }),
+      })
+      const text = await res.text()
+      const activeAfter = await release.activeVersion(db)
+      check(
+        'C2b',
+        res.status === 409 && /CONFIG_RELEASE_STALE_BASE/.test(text) && activeAfter?.configVersionId === activeNow?.configVersionId,
+        `HTTP ${res.status}（期望 409）；响应含 CONFIG_RELEASE_STALE_BASE=${/CONFIG_RELEASE_STALE_BASE/.test(text)}；active 未变=${activeAfter?.configVersionId === activeNow?.configVersionId}`,
+      )
+    } finally {
+      await api.close()
+    }
+  } catch (error) {
+    check('C2b', false, String(error).slice(0, 240))
   }
 
   // ---------- C3 内容摘要不符 → 拒绝且不激活 ----------
