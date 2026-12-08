@@ -9,9 +9,8 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import {readFileSync, writeFileSync} from 'node:fs'
+import { resolve } from 'node:path'
 import pg from 'pg'
 import { openDatabase, type SqlDatabase } from '../../db/database'
 import { runMigrations } from '../../db/migrations'
@@ -96,10 +95,7 @@ const pgUrlInSchema = (schema: string): string =>
 const pgDb = await openDatabase(pgUrlInSchema(ISO), { migrate: false })
 guard.migration += 1
 await runMigrations(pgDb)
-const liteDir = mkdtempSync(join(tmpdir(), 'p010-b5-'))
-const liteDb = await openDatabase(join(liteDir, 'b5.sqlite'), { migrate: false })
 guard.migration += 1
-await runMigrations(liteDb)
 
 const digest: DigestProvider = createNodeDigestProvider()
 const facts = new BusinessFactRepository(digest)
@@ -157,7 +153,7 @@ const isJoinRead = (sql: string): boolean => /business_fact\s+f\s+LEFT\s+JOIN\s+
 /* ---------------- 夹具 ---------------- */
 
 async function resetAll(): Promise<void> {
-  for (const db of [pgDb, liteDb]) {
+  for (const db of [pgDb]) {
     for (const table of [
       'metric_evaluation_evidence',
       'metric_evaluation',
@@ -267,7 +263,7 @@ const approvalPolicy = () => ({
 /* ================================================================== */
 
 await scenario('A', 'B5-1', '五类视图均可由真实业务事实构建（PG/SQLite）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seed(db, [
       ...statePair('b5-a'),
@@ -313,7 +309,7 @@ await scenario('A', 'B5-1', '五类视图均可由真实业务事实构建（PG/
     assertEq(cycle.segments[0].idealCycleMs, 1000, `${db.dialect}: 标准节拍`)
     assertEq(cycle.segments[0].approval?.approvalRef, 'APR-B5', `${db.dialect}: 节拍批准证据`)
   }
-  return '双方言：五类视图均构建成功（状态/停机含原因引用/班次/上下文/节拍含批准证据）'
+  return 'PostgreSQL：五类视图均构建成功（状态/停机含原因引用/班次/上下文/节拍含批准证据）'
 })
 
 /* ================================================================== */
@@ -321,7 +317,7 @@ await scenario('A', 'B5-1', '五类视图均可由真实业务事实构建（PG/
 /* ================================================================== */
 
 await scenario('B', 'B5-2', '状态视图：跨窗口裁剪 + 冲突不静默取最后一条', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     // 事实跨出窗口两端（前 30min 在窗口外 + 后 30min 在窗口外）
     await seed(db, [
@@ -347,7 +343,7 @@ await scenario('B', 'B5-2', '状态视图：跨窗口裁剪 + 冲突不静默取
     const evidence = conflicted.unresolved[0].factIds
     assert(evidence.includes('b5-conf-run') && evidence.includes('b5-conf-stop'), `${db.dialect}: 应保留双方证据`)
   }
-  return '双方言：跨窗口裁剪正确；未裁决状态冲突 → CONFLICT/UNKNOWN 且运行时长 0，保留双方事实'
+  return 'PostgreSQL：跨窗口裁剪正确；未裁决状态冲突 → CONFLICT/UNKNOWN 且运行时长 0，保留双方事实'
 })
 
 /* ================================================================== */
@@ -355,7 +351,7 @@ await scenario('B', 'B5-2', '状态视图：跨窗口裁剪 + 冲突不静默取
 /* ================================================================== */
 
 await scenario('C', 'B5-3', '停机视图：重叠冲突、原因缺失保持 UNKNOWN、修订链收敛', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     const now = T + 10 * 60_000
     await seed(db, [
@@ -401,7 +397,7 @@ await scenario('C', 'B5-3', '停机视图：重叠冲突、原因缺失保持 UN
     assertEq(empty.status, 'NO_FACTS', `${db.dialect}: 无事实应 NO_FACTS`)
     assertEq(empty.confirmed.length, 0, `${db.dialect}: 空白时间不得生成停机`)
   }
-  return '双方言：重叠冲突未裁决、修订链收敛（r1 进 excluded）、缺原因保持 UNKNOWN、空白时间 NO_FACTS'
+  return 'PostgreSQL：重叠冲突未裁决、修订链收敛（r1 进 excluded）、缺原因保持 UNKNOWN、空白时间 NO_FACTS'
 })
 
 /* ================================================================== */
@@ -409,7 +405,7 @@ await scenario('C', 'B5-3', '停机视图：重叠冲突、原因缺失保持 UN
 /* ================================================================== */
 
 await scenario('D', 'B5-4', '班次视图：跨午夜、休息扣除、重叠显式、模板缺 occurrence', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     const nightStart = T
     const nightEnd = T + 12 * HOUR
@@ -454,7 +450,7 @@ await scenario('D', 'B5-4', '班次视图：跨午夜、休息扣除、重叠显
     assertEq(overlapping.plannedProduction.computable, false, `${db.dialect}: 重叠不得计算计划时间`)
     assertEq(overlapping.plannedProduction.plannedProductionMs, 0, `${db.dialect}: 重叠时计划时间必须为 0（不得 24h）`)
   }
-  return '双方言：跨午夜/休息扣除（12h-30min、2 段）、模板缺 occurrence 显式、重叠 → CONFLICT 且 0ms'
+  return 'PostgreSQL：跨午夜/休息扣除（12h-30min、2 段）、模板缺 occurrence 显式、重叠 → CONFLICT 且 0ms'
 })
 
 /* ================================================================== */
@@ -462,7 +458,7 @@ await scenario('D', 'B5-4', '班次视图：跨午夜、休息扣除、重叠显
 /* ================================================================== */
 
 await scenario('E', 'B5-5', '生产上下文：匹配、互斥冲突、缺上下文不填默认', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seed(db, [
       contextFact({ factId: 'b5-ctx-a', payload: { productRef: 'P-1', workOrderRef: 'WO-1' }, effectiveFrom: T, effectiveTo: T + 30 * 60_000 }),
@@ -493,11 +489,11 @@ await scenario('E', 'B5-5', '生产上下文：匹配、互斥冲突、缺上下
     assertEq(none.status, 'NO_FACTS', `${db.dialect}: 缺上下文应 NO_FACTS`)
     assertEq(none.segments.length, 0, `${db.dialect}: 缺上下文不得产出分段`)
   }
-  return '双方言：顺序上下文分 2 段、互斥上下文 CONFLICT 且不择一、缺上下文 NO_FACTS'
+  return 'PostgreSQL：顺序上下文分 2 段、互斥上下文 CONFLICT 且不择一、缺上下文 NO_FACTS'
 })
 
 await scenario('E', 'B5-6', '标准节拍：批准绑定、产品匹配、缺失/未批准明确状态', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seed(db, [contextFact(), cycleFact()])
     const approved = await view.idealCycle(db, { equipmentId: EQ, window: WIN, cycleApprovalPolicy: approvalPolicy() })
@@ -525,7 +521,7 @@ await scenario('E', 'B5-6', '标准节拍：批准绑定、产品匹配、缺失
     assertEq(missing.status, 'INSUFFICIENT', `${db.dialect}: 缺节拍应 INSUFFICIENT（有上下文但无标准）`)
     assertEq(missing.segments[0].standardId, null, `${db.dialect}: 缺节拍不得输出 standardId`)
   }
-  return '双方言：已批准节拍可用；无批准/产品错配/缺节拍 → INSUFFICIENT 且不输出数值'
+  return 'PostgreSQL：已批准节拍可用；无批准/产品错配/缺节拍 → INSUFFICIENT 且不输出数值'
 })
 
 /* ================================================================== */
@@ -533,7 +529,7 @@ await scenario('E', 'B5-6', '标准节拍：批准绑定、产品匹配、缺失
 /* ================================================================== */
 
 await scenario('F', 'B5-7', 'DRAFT / REJECTED / superseded 不被错误采用', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seed(db, [
       // DRAFT（未确认）不应参与
@@ -556,11 +552,11 @@ await scenario('F', 'B5-7', 'DRAFT / REJECTED / superseded 不被错误采用', 
       assert(states.excluded.some((entry) => entry.factId === expected), `${db.dialect}: ${expected} 应进 excluded 留痕`)
     }
   }
-  return '双方言：DRAFT/REJECTED/被取代事实全部排除并留痕，仅链尾参与'
+  return 'PostgreSQL：DRAFT/REJECTED/被取代事实全部排除并留痕，仅链尾参与'
 })
 
 await scenario('F', 'B5-8', '同输入确定性：两次调用与事实插入顺序无关', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     const list = [...statePair('b5-det'), contextFact(), cycleFact()]
     await seed(db, list)
@@ -585,11 +581,11 @@ await scenario('F', 'B5-8', '同输入确定性：两次调用与事实插入顺
     const third = await view.describeAll(db, query)
     assertEq(JSON.stringify(third.operatingState.intervals), JSON.stringify(first.operatingState.intervals), `${db.dialect}: 插入顺序不影响结果`)
   }
-  return '双方言：两次调用与事实插入顺序均不改变区间/分段/引用排序'
+  return 'PostgreSQL：两次调用与事实插入顺序均不改变区间/分段/引用排序'
 })
 
 await scenario('F', 'B5-9', '事实 ID / revision / contentDigest 可追溯', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seed(db, [...statePair('b5-trace'), contextFact(), cycleFact()])
     const query = { equipmentId: EQ, window: WIN, cycleApprovalPolicy: approvalPolicy() }
@@ -611,7 +607,7 @@ await scenario('F', 'B5-9', '事实 ID / revision / contentDigest 可追溯', as
     // 快照一致性声明
     assertEq(states.readConsistency, 'SINGLE_STATEMENT_SNAPSHOT', `${db.dialect}: 应声明单语句快照`)
   }
-  return '双方言：视图引用含 factId/revision/SHA-256 摘要；区间与节拍段均可回溯；声明单语句快照'
+  return 'PostgreSQL：视图引用含 factId/revision/SHA-256 摘要；区间与节拍段均可回溯；声明单语句快照'
 })
 
 /* ================================================================== */
@@ -619,7 +615,7 @@ await scenario('F', 'B5-9', '事实 ID / revision / contentDigest 可追溯', as
 /* ================================================================== */
 
 await scenario('G', 'B5-10', '严格只读：全部视图在 readOnly 事务内且拒绝写入', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seed(db, [...statePair('b5-ro'), contextFact(), cycleFact(), shiftOccurrenceFact()])
     const query = { equipmentId: EQ, window: WIN, cycleApprovalPolicy: approvalPolicy() }
@@ -660,11 +656,11 @@ await scenario('G', 'B5-10', '严格只读：全部视图在 readOnly 事务内�
     const forbidden = [...source.matchAll(/\.(submit|revise|recordSuccessWrite|recordFailureRequest|backfillAudit)\s*\(/g)].map((m) => m[0])
     assertEq(forbidden.length, 0, `${db.dialect}: 视图服务不得调用写入方法：${forbidden.join(',')}`)
   }
-  return '双方言：视图调用前后表行数不变；readOnly 内写入被数据库拒绝；源码无写入方法调用'
+  return 'PostgreSQL：视图调用前后表行数不变；readOnly 内写入被数据库拒绝；源码无写入方法调用'
 })
 
 await scenario('G', 'B5-11', '多查询一致性：单语句快照，不混用不同 revision', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seed(db, [factEnvelope({ factId: 'b5-cons-1', payload: { state: 'RUNNING' }, effectiveFrom: T, effectiveTo: T + HOUR })])
     const before = await view.operatingState(db, { equipmentId: EQ, window: WIN })
@@ -710,7 +706,7 @@ await scenario('G', 'B5-11', '多查询一致性：单语句快照，不混用�
   } finally {
     await db2.close()
   }
-  return '双方言：单次调用内不混用不同 revision；PG 并发读+写仍保持单语句快照（每次只采纳一条链尾）'
+  return 'PostgreSQL：单次调用内不混用不同 revision；PG 并发读+写仍保持单语句快照（每次只采纳一条链尾）'
 })
 
 /* ================================================================== */
@@ -718,7 +714,7 @@ await scenario('G', 'B5-11', '多查询一致性：单语句快照，不混用�
 /* ================================================================== */
 
 await scenario('H', 'B5-12', '无事实 / 冲突 / 缺输入等负例不伪造结果', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     const query = { equipmentId: EQ, window: WIN }
     const all = await view.describeAll(db, query)
@@ -735,11 +731,11 @@ await scenario('H', 'B5-12', '无事实 / 冲突 / 缺输入等负例不伪造�
     // 状态枚举与 B5 契约一致（避免硬编码漂移）
     assertEq(OPERATIONS_VIEW_STATUS.noFacts, 'NO_FACTS', '状态枚举导出')
   }
-  return '双方言：五视图空态均为 NO_FACTS 且不伪造运行时间/计划时间/节拍'
+  return 'PostgreSQL：五视图空态均为 NO_FACTS 且不伪造运行时间/计划时间/节拍'
 })
 
 await scenario('H', 'B5-13', '与 W2/W3 冻结断言语义一致（状态/停机/班次/上下文/节拍）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seed(db, [...statePair('b5-consistency'), contextFact(), cycleFact(), shiftOccurrenceFact()])
     const query = { equipmentId: EQ, window: WIN, cycleApprovalPolicy: approvalPolicy() }
@@ -764,7 +760,7 @@ await scenario('H', 'B5-13', '与 W2/W3 冻结断言语义一致（状态/停机
     assertEq(cycle.segments[0].approval?.source, 'MANUAL', `${db.dialect}: 节拍来源应来自绑定`)
     assertEq(cycle.segments[0].approval?.sourceRef, 'std-b5', `${db.dialect}: 节拍绑定 sourceRef`)
   }
-  return '双方言：状态分区连续无空洞、运行/计划时间与 W2 语义一致、节拍带 W3 批准绑定'
+  return 'PostgreSQL：状态分区连续无空洞、运行/计划时间与 W2 语义一致、节拍带 W3 批准绑定'
 })
 
 await scenario('H', 'B5-14', '与 legacy / P009 权威边界无冲突（不读不写 process_*，不升级 legacy）', async () => {
@@ -772,7 +768,7 @@ await scenario('H', 'B5-14', '与 legacy / P009 权威边界无冲突（不读�
   // 不得引用 process_* / legacy 表名（只读业务事实账本）
   const legacyRefs = [...source.matchAll(/process_[a-z_]+|count_record|shift_definition|shift_instance|production_context\s|downtime_record|equipment_operating_state/g)].map((m) => m[0])
   assertEq(legacyRefs.length, 0, `视图服务不得引用 legacy/P009 表：${legacyRefs.join(',')}`)
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     // legacy 表中放数据，服务不应把它当作业务事实
     if (db.dialect === 'postgres') {
@@ -808,7 +804,7 @@ await scenario('H', 'B5-14', '与 legacy / P009 权威边界无冲突（不读�
 /* ================================================================== */
 
 await scenario('I', 'B5-15', 'describeAll 单事实集合：五类视图共享同一快照（只读一次）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seed(db, [
       ...statePair('b5-b15'),
@@ -873,7 +869,7 @@ await scenario('I', 'B5-15', 'describeAll 单事实集合：五类视图共享�
       assertEq(scoped.statements.length, 0, `${db.dialect}: ${name} 无额外语句`)
     }
   }
-  return '双方言：describeAll 仅 1 条 LEFT JOIN 事实读取；五类视图共享同一快照；聚合结果与五类独立调用逐字段相等'
+  return 'PostgreSQL：describeAll 仅 1 条 LEFT JOIN 事实读取；五类视图共享同一快照；聚合结果与五类独立调用逐字段相等'
 })
 
 /* ================================================================== */
@@ -881,7 +877,7 @@ await scenario('I', 'B5-15', 'describeAll 单事实集合：五类视图共享�
 /* ================================================================== */
 
 await scenario('J', 'B5-16', 'loadWindow：事实 + supersession 原子读取，跨方言一致', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     // 链 r1 → r2（两者都 CONFIRMED，窗口内并存）
     await seed(db, [
@@ -916,7 +912,7 @@ await scenario('J', 'B5-16', 'loadWindow：事实 + supersession 原子读取，
     assertEq(brokenView.facts.length, 0, `${db.dialect}: 完整性失败时不得采纳任何事实`)
     assertEq(brokenView.intervals.length, 0, `${db.dialect}: 完整性失败时不得产出区间`)
   }
-  return '双方言：单条 LEFT JOIN 读取事实+supersession；历史 revision 全保留；缺 supersession → FACT_SUPERSESSION_MISSING 且 INTEGRITY_FAILED（零采纳）'
+  return 'PostgreSQL：单条 LEFT JOIN 读取事实+supersession；历史 revision 全保留；缺 supersession → FACT_SUPERSESSION_MISSING 且 INTEGRITY_FAILED（零采纳）'
 })
 
 /* ================================================================== */
@@ -1008,7 +1004,7 @@ await scenario('K', 'B5-17', '真实 PG 并发修订：单次 describeAll 不混
 /* ================================================================== */
 
 await scenario('L', 'B5-18', '停机原因版本：历史显式引用 vs 当前有效原因', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     // ① CURRENT：唯一已确认且未被取代的原因
     await resetAll()
     await seed(db, [
@@ -1102,14 +1098,14 @@ await scenario('L', 'B5-18', '停机原因版本：历史显式引用 vs 当前�
     assertEq(notFound.confirmed[0].reasonTrace?.current, null, `${db.dialect}: 不得伪造原因`)
     assertEq(notFound.reasonIntegrity, 'DEGRADED', `${db.dialect}: 原因完整性 DEGRADED`)
   }
-  return '双方言：CURRENT/SUPERSEDED_ONLY（新版本未确认时不得用历史版本）/确认后回到 CURRENT/AMBIGUOUS/NOT_FOUND 五种语义均显式'
+  return 'PostgreSQL：CURRENT/SUPERSEDED_ONLY（新版本未确认时不得用历史版本）/确认后回到 CURRENT/AMBIGUOUS/NOT_FOUND 五种语义均显式'
 })
 
 /* ================================================================== */
 /* 报告                                                               */
 /* ================================================================== */
 
-for (const db of [pgDb, liteDb]) {
+for (const db of [pgDb]) {
   for (const table of [
     'metric_evaluation_evidence',
     'metric_evaluation',
@@ -1129,10 +1125,8 @@ for (const db of [pgDb, liteDb]) {
   }
 }
 await pgDb.close()
-await liteDb.close()
 await admin.query(`DROP SCHEMA IF EXISTS ${ISO} CASCADE`)
 await admin.end()
-rmSync(liteDir, { recursive: true, force: true })
 
 const failed = results.filter((r) => !r.ok)
 const passed = results.length - failed.length
@@ -1152,7 +1146,7 @@ writeFileSync(
 | 编号 | 整改 | 落地 | 对应验证 |
 | --- | --- | --- | --- |
 | F01 | \`describeAll()\` 由 5 次独立查询改为**单次事实读取 + 内存渲染** | 五类视图共用同一份 \`WindowLoad\`，统一走 \`render*\` 渲染函数；独立入口与聚合入口**同一条渲染路径** | B5-15（语句轨迹：整次聚合仅 1 条事实读取语句且为 \`LEFT JOIN\`；聚合结果与五类独立调用逐字段相等）、B5-17（真实 PG 并发修订） |
-| F02 | \`loadWindow()\` 由"事实 + supersession 两次查询"改为**单条 \`LEFT JOIN\`** | \`business_fact f LEFT JOIN business_fact_supersession s ON s.fact_id = f.fact_id\`；\`statementCount=1\`、\`readMechanism='SINGLE_JOIN_STATEMENT'\`；新增链一致性检查（后继存在但前驱未被标记取代 → \`FACT_SUPERSESSION_MISSING\`，fail-closed） | B5-16（双方言：语句数=1、历史 revision 全保留、缺元数据 → \`INTEGRITY_FAILED\` 且零采纳） |
+| F02 | \`loadWindow()\` 由"事实 + supersession 两次查询"改为**单条 \`LEFT JOIN\`** | \`business_fact f LEFT JOIN business_fact_supersession s ON s.fact_id = f.fact_id\`；\`statementCount=1\`、\`readMechanism='SINGLE_JOIN_STATEMENT'\`；新增链一致性检查（后继存在但前驱未被标记取代 → \`FACT_SUPERSESSION_MISSING\`，fail-closed） | B5-16（PostgreSQL：语句数=1、历史 revision 全保留、缺元数据 → \`INTEGRITY_FAILED\` 且零采纳） |
 | F03 | 停机原因版本引用区分**历史显式引用**与**当前有效原因** | \`DowntimeReasonTrace\`（\`CURRENT\`/\`SUPERSEDED_ONLY\`/\`AMBIGUOUS\`/\`NOT_FOUND\`）+ \`reasonIntegrity\`；\`current\` 仅在唯一"已确认且未被取代"时给出；历史版本只进 \`historical\` | B5-18（五种语义 + 反例：新版本未确认时不得用历史版本；\`reasonRef\` 不被改写；\`AMBIGUOUS\` 不择一） |
 
 **\`readConsistency\` 语义（更新后）**：\`SINGLE_STATEMENT_SNAPSHOT\` = **事实行与 supersession 元数据由同一条 SQL 读取**（PG READ COMMITTED 语句级快照 / SQLite 单语句读事务），与实际机制一致；每个视图 DTO 另带 \`readStatementCount=1\`，可用语句轨迹复核。

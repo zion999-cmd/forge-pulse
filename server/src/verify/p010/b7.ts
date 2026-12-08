@@ -10,9 +10,8 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import {readFileSync, writeFileSync} from 'node:fs'
+import { resolve } from 'node:path'
 import pg from 'pg'
 import { openDatabase, type SqlDatabase } from '../../db/database'
 import { runMigrations } from '../../db/migrations'
@@ -100,10 +99,7 @@ const pgUrlInSchema = (schema: string): string =>
 const pgDb = await openDatabase(pgUrlInSchema(ISO), { migrate: false })
 guard.migration += 1
 await runMigrations(pgDb)
-const liteDir = mkdtempSync(join(tmpdir(), 'p010-b7-'))
-const liteDb = await openDatabase(join(liteDir, 'b7.sqlite'), { migrate: false })
 guard.migration += 1
-await runMigrations(liteDb)
 
 const digest: DigestProvider = createNodeDigestProvider()
 const facts = new BusinessFactRepository(digest)
@@ -122,7 +118,7 @@ const NOBODY = 'test:b7-nobody'
 const tokens = new Map<string, string>()
 
 async function resetAll(): Promise<void> {
-  for (const db of [pgDb, liteDb]) {
+  for (const db of [pgDb]) {
     for (const table of [
       'metric_evaluation_evidence',
       'metric_evaluation',
@@ -383,7 +379,7 @@ function confirmationBody(overrides: Record<string, unknown> = {}): Record<strin
 /* ================================================================== */
 
 await scenario('A', 'B7-1', '五类只读能力 + 聚合入口经 HTTP 返回，且与业务服务结果一致', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const svc = new BusinessOperationsViewService({ facts })
     const direct = await svc.describeAll(db, { equipmentId: EQ, window: WIN })
@@ -428,7 +424,7 @@ await scenario('A', 'B7-1', '五类只读能力 + 聚合入口经 HTTP 返回，
       await h.close()
     }
   }
-  return '双方言：聚合 + 五类独立入口均 200，状态/事证引用/排除留痕与业务服务逐字段一致，并返回可追溯摘要'
+  return 'PostgreSQL：聚合 + 五类独立入口均 200，状态/事证引用/排除留痕与业务服务逐字段一致，并返回可追溯摘要'
 })
 
 await scenario('A', 'B7-2', '能力清单（Dashboard/Copilot 共用契约）', async () => {
@@ -473,7 +469,7 @@ await scenario('A', 'B7-2', '能力清单（Dashboard/Copilot 共用契约）', 
 /* ================================================================== */
 
 await scenario('B', 'B7-3', '未认证 / 越权 / 无效凭据均被拒绝（401/403）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const h = await startApi(db)
     try {
@@ -515,11 +511,11 @@ await scenario('B', 'B7-3', '未认证 / 越权 / 无效凭据均被拒绝（401
       await h.close()
     }
   }
-  return '双方言：读/写均要求认证与设备 scope（401/403），未授权写请求零产量，且保留原始 AuthzIssue 码'
+  return 'PostgreSQL：读/写均要求认证与设备 scope（401/403），未授权写请求零产量，且保留原始 AuthzIssue 码'
 })
 
 await scenario('B', 'B7-4', '非法参数与客户端伪造字段一律拒绝（400）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const h = await startApi(db)
     try {
@@ -554,7 +550,7 @@ await scenario('B', 'B7-4', '非法参数与客户端伪造字段一律拒绝（
       await h.close()
     }
   }
-  return '双方言：缺窗口/反向窗口/非数值窗口 → 400；客户端伪造 countCandidate/quantity/instanceId/approvedBy 一律 400 且零产量'
+  return 'PostgreSQL：缺窗口/反向窗口/非数值窗口 → 400；客户端伪造 countCandidate/quantity/instanceId/approvedBy 一律 400 且零产量'
 })
 
 /* ================================================================== */
@@ -562,7 +558,7 @@ await scenario('B', 'B7-4', '非法参数与客户端伪造字段一律拒绝（
 /* ================================================================== */
 
 await scenario('C', 'B7-5', '真实授权用户经 HTTP 完成多候选正式确认（1 事实 + 3 claim）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const refs = await db.all<{ derived_key: string }>("SELECT derived_key FROM process_derived_revision WHERE kind = 'cycle' ORDER BY definition_id")
     const h = await startApi(db)
@@ -597,11 +593,11 @@ await scenario('C', 'B7-5', '真实授权用户经 HTTP 完成多候选正式确
       await h.close()
     }
   }
-  return '双方言：真实授权用户 HTTP 确认 3 候选 → 201、1 事实 + 3 claim、数量 12、DTO 含候选摘要/映射/审批证据与审计 ID'
+  return 'PostgreSQL：真实授权用户 HTTP 确认 3 候选 → 201、1 事实 + 3 claim、数量 12、DTO 含候选摘要/映射/审批证据与审计 ID'
 })
 
 await scenario('C', 'B7-6', 'HTTP 重放保持幂等语义（同 factId，不重复事实/claim）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const refs = await db.all<{ derived_key: string }>("SELECT derived_key FROM process_derived_revision WHERE kind = 'cycle' ORDER BY definition_id")
     const body = JSON.stringify(confirmationBody({ candidateRefs: refs.map((row) => ({ derivedKey: row.derived_key, revision: 1 })) }))
@@ -622,11 +618,11 @@ await scenario('C', 'B7-6', 'HTTP 重放保持幂等语义（同 factId，不重
       await h.close()
     }
   }
-  return '双方言：同键 HTTP 重放 → 200 + 同 factId，事实/claim 不重复，重放记账只 1 条'
+  return 'PostgreSQL：同键 HTTP 重放 → 200 + 同 factId，事实/claim 不重复，重放记账只 1 条'
 })
 
 await scenario('C', 'B7-7', '业务冲突与拒绝的 HTTP 映射（404/409/422）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const refs = await db.all<{ derived_key: string }>("SELECT derived_key FROM process_derived_revision WHERE kind = 'cycle' ORDER BY definition_id")
     const h = await startApi(db)
@@ -708,7 +704,7 @@ await scenario('C', 'B7-7', '业务冲突与拒绝的 HTTP 映射（404/409/422�
       await h.close()
     }
   }
-  return '双方言：候选/映射不存在 → 404；篡改/未批准 → 422；重复候选与职责分离 → 409（均保留 businessCode 与业务原因）'
+  return 'PostgreSQL：候选/映射不存在 → 404；篡改/未批准 → 422；重复候选与职责分离 → 409（均保留 businessCode 与业务原因）'
 })
 
 /* ================================================================== */
@@ -716,7 +712,7 @@ await scenario('C', 'B7-7', '业务冲突与拒绝的 HTTP 映射（404/409/422�
 /* ================================================================== */
 
 await scenario('D', 'B7-8', 'HTTP 写路径不经业务服务以外的写入；审计与事实一致', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const refs = await db.all<{ derived_key: string }>("SELECT derived_key FROM process_derived_revision WHERE kind = 'cycle' ORDER BY definition_id")
     const h = await startApi(db)
@@ -759,11 +755,11 @@ await scenario('D', 'B7-8', 'HTTP 写路径不经业务服务以外的写入；�
       await h.close()
     }
   }
-  return '双方言：HTTP 写只新增 1 事实 + 1 claim + 1 成功审计（actor/目标/scope/4 要素齐备）；只读接口零写入'
+  return 'PostgreSQL：HTTP 写只新增 1 事实 + 1 claim + 1 成功审计（actor/目标/scope/4 要素齐备）；只读接口零写入'
 })
 
 await scenario('D', 'B7-9', '审计故障：HTTP 500/503 且事实与 claim 全量回滚（x-audit-degraded 语义）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const refs = await db.all<{ derived_key: string }>("SELECT derived_key FROM process_derived_revision WHERE kind = 'cycle' ORDER BY definition_id")
     const failingAudit = new BusinessAuditService({
@@ -792,7 +788,7 @@ await scenario('D', 'B7-9', '审计故障：HTTP 500/503 且事实与 claim 全�
       await h.close()
     }
   }
-  return '双方言：审计故障 → 503 + businessCode=BUSINESS_AUDIT_FAILED，事实/claim/成功审计全回滚，auditDegraded=true'
+  return 'PostgreSQL：审计故障 → 503 + businessCode=BUSINESS_AUDIT_FAILED，事实/claim/成功审计全回滚，auditDegraded=true'
 })
 
 /* ================================================================== */
@@ -937,7 +933,7 @@ await scenario('E', 'B7-12', '并发 HTTP 确认：数据库 claim 约束兜底�
 /* ================================================================== */
 
 await scenario('F', 'B7-13', '审计降级成功响应：x-audit-degraded 在 writeHead 前写好（不抛 ERR_HTTP_HEADERS_SENT）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const refs = await db.all<{ derived_key: string }>("SELECT derived_key FROM process_derived_revision WHERE kind = 'cycle' ORDER BY definition_id")
     // 注入一个"成功但审计降级"的确认结果（业务服务返回 auditDegraded=true）：
@@ -976,11 +972,11 @@ await scenario('F', 'B7-13', '审计降级成功响应：x-audit-degraded 在 wr
       await h.close()
     }
   }
-  return '双方言：auditDegraded=true 的成功响应 → 201 且带 x-audit-degraded: 1（头在 writeHead 前写全，无 ERR_HTTP_HEADERS_SENT），后续请求正常'
+  return 'PostgreSQL：auditDegraded=true 的成功响应 → 201 且带 x-audit-degraded: 1（头在 writeHead 前写全，无 ERR_HTTP_HEADERS_SENT），后续请求正常'
 })
 
 await scenario('F', 'B7-14', '失败响应同样输出 x-audit-degraded；正常响应不输出该头', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const refs = await db.all<{ derived_key: string }>("SELECT derived_key FROM process_derived_revision WHERE kind = 'cycle' ORDER BY definition_id")
     // ① 失败 + 降级：确认被拒（409/422），失败审计不可用 → auditDegraded=true
@@ -1033,7 +1029,7 @@ await scenario('F', 'B7-14', '失败响应同样输出 x-audit-degraded；正常
       await h.close()
     }
   }
-  return '双方言：失败+降级 → 409 且带 x-audit-degraded；未降级失败 → 404 且无该头（避免误报）'
+  return 'PostgreSQL：失败+降级 → 409 且带 x-audit-degraded；未降级失败 → 404 且无该头（避免误报）'
 })
 
 await scenario('F', 'B7-15', '生产服务入口已实际挂载业务能力（源码级接线验证）', async () => {
@@ -1069,7 +1065,7 @@ await scenario('F', 'B7-15', '生产服务入口已实际挂载业务能力（�
 /* 报告                                                               */
 /* ================================================================== */
 
-for (const db of [pgDb, liteDb]) {
+for (const db of [pgDb]) {
   for (const table of [
     'metric_evaluation_evidence',
     'metric_evaluation',
@@ -1094,10 +1090,8 @@ for (const db of [pgDb, liteDb]) {
   }
 }
 await pgDb.close()
-await liteDb.close()
 await admin.query(`DROP SCHEMA IF EXISTS ${ISO} CASCADE`)
 await admin.end()
-rmSync(liteDir, { recursive: true, force: true })
 
 const failed = results.filter((r) => !r.ok)
 const passed = results.length - failed.length

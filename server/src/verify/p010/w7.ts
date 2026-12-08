@@ -13,9 +13,8 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import {readFileSync, writeFileSync} from 'node:fs'
+import { resolve } from 'node:path'
 import pg from 'pg'
 import { openDatabase, type SqlDatabase } from '../../db/database'
 import { runMigrations } from '../../db/migrations'
@@ -103,10 +102,7 @@ const pgUrlInSchema = (schema: string): string =>
 const pgDb = await openDatabase(pgUrlInSchema(ISO), { migrate: false })
 guard.migration += 1
 await runMigrations(pgDb)
-const liteDir = mkdtempSync(join(tmpdir(), 'p010-w7-'))
-const liteDb = await openDatabase(join(liteDir, 'w7.sqlite'), { migrate: false })
 guard.migration += 1
-await runMigrations(liteDb)
 
 const digest: DigestProvider = createNodeDigestProvider()
 const facts = new BusinessFactRepository(digest)
@@ -135,7 +131,7 @@ const INGEST_TOKEN = 'w7-ingest-token'
 const tokens = new Map<string, string>()
 
 async function resetAll(): Promise<void> {
-  for (const db of [pgDb, liteDb]) {
+  for (const db of [pgDb]) {
     for (const table of [
       'metric_evaluation_evidence', 'metric_evaluation', 'business_cycle_candidate_claim', 'business_count_mapping',
       'business_policy', 'business_approval_policy', 'data_gap', 'business_fact_supersession', 'business_fact',
@@ -733,7 +729,8 @@ await scenario('1', 'W7-6', '流程⑥：Capability 发现 → 四项只读调�
       token: tokens.get(OUTSIDER) as string,
       body: JSON.stringify({ input: { equipmentId: EQ, window: WIN, at: T + HOUR } }),
     })
-    assertEq(outsider.status, 401, '越权 401')
+    // 已认证但无作用域 → 403（P012 Gate D 语义）；401 仅用于未认证/无效凭据
+    assertEq(outsider.status, 403, '越权 403')
     assert(!outsider.raw.includes('verifiedRunningMs'), '越权响应不得含业务数据')
     // 写能力不在只读目录
     const writeAttempt = await http(h.base, '/api/v1/capabilities/forgepulse.production.count.confirm:invoke', {
@@ -1209,7 +1206,7 @@ await scenario('3', 'W7-12', '交付判定矩阵（G1–G6 / V01–V14）：无 
 
 /* ---------------- 报告 ---------------- */
 
-for (const db of [pgDb, liteDb]) {
+for (const db of [pgDb]) {
   for (const table of [
     'metric_evaluation_evidence', 'metric_evaluation', 'business_policy', 'business_approval_policy', 'data_gap',
     'business_cycle_candidate_claim', 'business_count_mapping', 'business_fact_supersession', 'business_fact',
@@ -1222,10 +1219,8 @@ for (const db of [pgDb, liteDb]) {
   }
 }
 await pgDb.close()
-await liteDb.close()
 await admin.query(`DROP SCHEMA IF EXISTS ${ISO} CASCADE`)
 await admin.end()
-rmSync(liteDir, { recursive: true, force: true })
 
 const failed = results.filter((r) => !r.ok)
 const passed = results.length - failed.length

@@ -95,25 +95,6 @@ function toSnapshot(row: SnapshotRow): ProcessExecutionSnapshot {
 export const SNAPSHOT_COLUMNS =
   'snapshot_id, equipment_id, profile_version_id, profile_json, plan_json, bindings_json, capabilities_json, plan_digest, policy_json, policy_digest, policy_version, engine_version, ordering_version, effective_from_ms, effective_to_ms, approved_by, published_at_ms, content_digest'
 
-/**
- * F01：SQLite 为单写库，进程内按设备串行化发布事务（PG 使用事务级 advisory lock）。
- * 目的：让"检查区间 → 插入"在**数据库层面**串行，而不是仅依赖 SELECT 后 INSERT。
- */
-const sqlitePublishChains = new Map<string, Promise<unknown>>()
-async function withSqliteDeviceLock<T>(equipmentId: string, fn: () => Promise<T>): Promise<T> {
-  const previous = sqlitePublishChains.get(equipmentId) ?? Promise.resolve()
-  const run = previous.then(fn, fn)
-  sqlitePublishChains.set(
-    equipmentId,
-    run.catch(() => undefined),
-  )
-  try {
-    return await run
-  } finally {
-    if (sqlitePublishChains.get(equipmentId) === run) sqlitePublishChains.delete(equipmentId)
-  }
-}
-
 export class SnapshotStore {
   constructor(private readonly db: SqlDatabase) {}
 
@@ -218,8 +199,9 @@ export class SnapshotStore {
     }
 
     try {
-      if (this.db.dialect === 'postgres') await publishTx()
-      else await withSqliteDeviceLock(input.equipmentId, publishTx)
+      // F01：唯一方言 PostgreSQL —— 由事务级 advisory lock 在**数据库层面**串行
+      // （"检查区间 → 插入"不依赖 SELECT 后 INSERT 的进程内互斥）
+      await publishTx()
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
       const code = message.includes(PROCESS_ERRORS.SNAPSHOT_OVERLAP)

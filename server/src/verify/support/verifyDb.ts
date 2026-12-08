@@ -129,7 +129,19 @@ export async function openVerifyDatabase(options: { migrate?: boolean } = {}): P
     )
   }
   const db = dbHandle as SqlDatabase
-  const identity = await describeDatabase(db)
+  // 身份核对失败 → 关闭连接并释放 schema，且保留原始错误（不覆盖）
+  let identity: { database: string; user: string; schema: string }
+  try {
+    identity = await describeDatabase(db)
+  } catch (err) {
+    const problems: string[] = []
+    try { await db.close() } catch (e) { problems.push(`关闭连接失败：${String(e)}`) }
+    try { await schemaHandle.drop() } catch (e) { problems.push(String(e)) }
+    throw new Error(
+      `验证库身份核对失败（原始错误：${String(err)}）${problems.length > 0 ? `；清理未完成：${problems.join('；')}` : '；已清理'}`,
+      { cause: err },
+    )
+  }
   return {
     db,
     dialect: 'postgres',

@@ -22,9 +22,6 @@ import {
   BusinessFactRepository,
   createNodeDigestProvider,
 } from './factRepository'
-import { realpathSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { resolve } from 'node:path'
 import type { SqlDatabase } from '../db/database'
 
 /* ------------------------------------------------------------------ */
@@ -245,39 +242,22 @@ function databaseIdentitySnapshotOf(identity: unknown): Readonly<DatabaseIdentit
  */
 export interface DatabaseIdentity {
   readonly [DB_IDENTITY_BRAND]: true
-  dialect: 'postgres' | 'sqlite'
-  /** PG：`current_database()`；SQLite：`PRAGMA database_list` 的 file 路径 */
+  dialect: 'postgres'
+  /** `current_database()`（唯一方言：PostgreSQL） */
   name: string
-  /** 是否属于"开发/测试目标"（PG：库名严格 forgepulse_test；SQLite：位于系统临时目录） */
+  /** 是否属于"开发/测试目标"（库名严格 forgepulse_test） */
   isTestTarget: boolean
 }
 
 /**
  * 从**当前实际连接**只读查询数据库身份（不建表/不建 schema/不迁移）。
- *  - PG：`SELECT current_database()`（只读）；
- *  - SQLite：`PRAGMA database_list`（只读），并判定文件是否在系统临时目录内
- *    （临时库 = 明确的一次性开发/测试许可边界；其余路径视为未知环境 → 非测试目标）。
+ * 唯一方言 PostgreSQL：`SELECT current_database()`；只有库名严格等于 `forgepulse_test`
+ * 才被视为开发/测试目标（ADR-postgresql-only：不存在"临时文件库"这一许可边界）。
  */
 export async function describeDatabaseIdentity(db: SqlDatabase): Promise<DatabaseIdentity> {
-  if (db.dialect === 'postgres') {
-    const row = await db.get<{ database: string }>('SELECT current_database() AS database')
-    const name = String(row?.database ?? '')
-    return issueDatabaseIdentity({ dialect: 'postgres', name, isTestTarget: name === 'forgepulse_test' })
-  }
-  const rows = await db.all<{ name: string; file: string }>('PRAGMA database_list')
-  const main = rows.find((row) => row.name === 'main')
-  const file = String(main?.file ?? '')
-  // 解析符号链接后比较（macOS 的 /var → /private/var 会导致裸 resolve 误判）
-  const canonical = (target: string): string => {
-    try {
-      return realpathSync(target)
-    } catch {
-      return resolve(target)
-    }
-  }
-  const tmpRoot = canonical(tmpdir())
-  const inTemp = file.length > 0 && canonical(file).startsWith(tmpRoot)
-  return issueDatabaseIdentity({ dialect: 'sqlite', name: file || ':memory:', isTestTarget: inTemp })
+  const row = await db.get<{ database: string }>('SELECT current_database() AS database')
+  const name = String(row?.database ?? '')
+  return issueDatabaseIdentity({ dialect: 'postgres', name, isTestTarget: name === 'forgepulse_test' })
 }
 
 /** 受控运行配置（来自进程环境，**不来自请求**） */

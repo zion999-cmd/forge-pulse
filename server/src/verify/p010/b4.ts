@@ -7,9 +7,8 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import {readFileSync, writeFileSync} from 'node:fs'
+import { resolve } from 'node:path'
 import pg from 'pg'
 import { openDatabase, type SqlDatabase } from '../../db/database'
 import { runMigrations } from '../../db/migrations'
@@ -105,10 +104,7 @@ const pgUrlInSchema = (schema: string): string =>
 const pgDb = await openDatabase(pgUrlInSchema(ISO), { migrate: false })
 guard.migration += 1
 await runMigrations(pgDb)
-const liteDir = mkdtempSync(join(tmpdir(), 'p010-b4-'))
-const liteDb = await openDatabase(join(liteDir, 'b4.sqlite'), { migrate: false })
 guard.migration += 1
-await runMigrations(liteDb)
 
 const digest: DigestProvider = createNodeDigestProvider()
 const facts = new BusinessFactRepository(digest)
@@ -127,7 +123,7 @@ const A = 'b4-eq-a1'
 /* ---------------- 夹具 ---------------- */
 
 async function resetAll(): Promise<void> {
-  for (const db of [pgDb, liteDb]) {
+  for (const db of [pgDb]) {
     for (const table of [
       'metric_evaluation_evidence',
       'metric_evaluation',
@@ -279,7 +275,7 @@ async function auditRow(
 /* ================================================================== */
 
 await scenario('A', 'B4-1', '成功事实写入与成功审计同事务提交（PG/SQLite）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const recorder = await seedPrincipal(db, 'b4-recorder')
@@ -304,11 +300,11 @@ await scenario('A', 'B4-1', '成功事实写入与成功审计同事务提交（
     assertEq(row?.scope_equipment_id, A, `${db.dialect}: scope_equipment_id 应记录目标设备`)
     assertEq((row?.detail as { auditKind?: string })?.auditKind, 'SUCCESS_WRITE', `${db.dialect}: 审计分类标记`)
   }
-  return '双方言：事实 + 成功审计同一事务落库；actor/scope/operation/auditKind 正确'
+  return 'PostgreSQL：事实 + 成功审计同一事务落库；actor/scope/operation/auditKind 正确'
 })
 
 await scenario('A', 'B4-2', '审计 INSERT 失败 → 事实、supersession、审计全部回滚（fail-closed）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const recorder = await seedPrincipal(db, 'b4-recorder')
@@ -369,11 +365,11 @@ await scenario('A', 'B4-2', '审计 INSERT 失败 → 事实、supersession、�
     })
     assert(retry.ok, '回滚后重试审计应成功')
   }
-  return '双方言：审计 INSERT 失败 → BUSINESS_AUDIT_FAILED，事实/supersession/审计全回滚，原链可继续'
+  return 'PostgreSQL：审计 INSERT 失败 → BUSINESS_AUDIT_FAILED，事实/supersession/审计全回滚，原链可继续'
 })
 
 await scenario('A', 'B4-3', '审计 actor 必须来自 B3 认证（伪造 actor / 事务外调用均拒绝）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const recorder = await seedPrincipal(db, 'b4-recorder')
@@ -407,7 +403,7 @@ await scenario('A', 'B4-3', '审计 actor 必须来自 B3 认证（伪造 actor 
     assert(errOutside.message.length > 0, '事务外调用必须抛错')
     assertEq(await countAudit(db), 0, `${db.dialect}: 被拒的审计不得落库`)
   }
-  return '双方言：伪造/篡改 actor 与事务外调用均被拒绝，零审计行'
+  return 'PostgreSQL：伪造/篡改 actor 与事务外调用均被拒绝，零审计行'
 })
 
 /* ================================================================== */
@@ -415,7 +411,7 @@ await scenario('A', 'B4-3', '审计 actor 必须来自 B3 认证（伪造 actor 
 /* ================================================================== */
 
 await scenario('B', 'B4-4', '失败请求独立审计成功，原业务错误保持不变', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     // 主体只有 reader 权限 → submit 被拒（403 语义）
@@ -444,11 +440,11 @@ await scenario('B', 'B4-4', '失败请求独立审计成功，原业务错误保
     assertEq(decision.issues[0].code, 'AUTH_FORBIDDEN', '原业务错误保持')
     assertEq(await countFacts(db), 0, `${db.dialect}: 失败请求不得产生事实`)
   }
-  return '双方言：失败审计独立落库（result=failure + 原错误码）；业务错误与事实状态不变'
+  return 'PostgreSQL：失败审计独立落库（result=failure + 原错误码）；业务错误与事实状态不变'
 })
 
 await scenario('B', 'B4-5', '失败审计自身失败 → 保留原 401/403/409 语义 + auditDegraded=true（含指标）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const reader = await seedPrincipal(db, 'b4-reader', [{ role: 'reader' }])
@@ -503,7 +499,7 @@ await scenario('B', 'B4-5', '失败审计自身失败 → 保留原 401/403/409 
     const after = auditFailedTotal()
     assert(after > before, `${db.dialect}: forgepulse_business_audit_failed_total 应递增（${before} → ${after}）`)
   }
-  return '双方言：审计失败 → auditDegraded=true、原错误码保留、零误写；指标递增'
+  return 'PostgreSQL：审计失败 → auditDegraded=true、原错误码保留、零误写；指标递增'
 })
 
 /* ================================================================== */
@@ -511,7 +507,7 @@ await scenario('B', 'B4-5', '失败审计自身失败 → 保留原 401/403/409 
 /* ================================================================== */
 
 await scenario('C', 'B4-6', '幂等重放：不重复产生业务事实，审计标注 replayOf 而非新增', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const recorder = await seedPrincipal(db, 'b4-recorder')
@@ -546,11 +542,11 @@ await scenario('C', 'B4-6', '幂等重放：不重复产生业务事实，审计
     assertEq((row?.detail as { replayOf?: string })?.replayOf, 'b4-f1', '审计应标注 replayOf')
     assertEq(row?.operation, 'business.fact.submit.idempotent_replay', '重放审计 operation 应可区分')
   }
-  return '双方言：幂等重放零新增事实；审计以 replayOf + 独立 operation 标注语义'
+  return 'PostgreSQL：幂等重放零新增事实；审计以 replayOf + 独立 operation 标注语义'
 })
 
 await scenario('C', 'B4-7', 'CAS 冲突：不产生虚假成功审计（失败审计记录冲突）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const recorder = await seedPrincipal(db, 'b4-recorder')
@@ -594,7 +590,7 @@ await scenario('C', 'B4-7', 'CAS 冲突：不产生虚假成功审计（失败�
     assertEq(await countAudit(db), successBefore + 1, `${db.dialect}: 仅新增 1 条失败审计`)
     assertEq(await countFacts(db), 1, `${db.dialect}: 冲突不得新增事实`)
   }
-  return '双方言：CAS 冲突 → failure 审计 + 零虚假成功审计 + 零事实新增'
+  return 'PostgreSQL：CAS 冲突 → failure 审计 + 零虚假成功审计 + 零事实新增'
 })
 
 /* ================================================================== */
@@ -602,7 +598,7 @@ await scenario('C', 'B4-7', 'CAS 冲突：不产生虚假成功审计（失败�
 /* ================================================================== */
 
 await scenario('D', 'B4-8', 'R-C1：只读事务内禁止审计写；计算后独立审计失败不改变结果', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const recorder = await seedPrincipal(db, 'b4-recorder')
@@ -670,11 +666,11 @@ await scenario('D', 'B4-8', 'R-C1：只读事务内禁止审计写；计算后�
     assert(ok.ok, '正常重放审计应写入')
     assertEq(await countAudit(db), auditBefore + 1, `${db.dialect}: 重放审计应落库`)
   }
-  return '双方言：只读事务内审计写被数据库拒绝；计算后独立审计失败不改变结果；正常路径可写入'
+  return 'PostgreSQL：只读事务内审计写被数据库拒绝；计算后独立审计失败不改变结果；正常路径可写入'
 })
 
 await scenario('D', 'B4-9', 'R-C2：新评价 revision 与成功审计同事务（失败则整体回滚）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const confirmer = await seedPrincipal(db, 'b4-confirmer', [{ role: 'confirmer' }])
@@ -747,7 +743,7 @@ await scenario('D', 'B4-9', 'R-C2：新评价 revision 与成功审计同事务�
     assertEq(await evalCount(db), 1, `${db.dialect}: 新 revision 必须回滚`)
     assertEq(await countAudit(db), 1, `${db.dialect}: 审计不得残留`)
   }
-  return '双方言：R-C2 新 revision + 审计同事务；审计失败 → 两者同时回滚'
+  return 'PostgreSQL：R-C2 新 revision + 审计同事务；审计失败 → 两者同时回滚'
 })
 
 /* ================================================================== */
@@ -771,7 +767,7 @@ await scenario('E', 'B4-10', 'Token/摘要/连接串不进入审计 detail（脱
   assertEq(sanitized.token, '[redacted]', 'token 键应整体替换')
   assertEq((sanitized.nested as { note: string }).note, 'ok', '非敏感字段保留')
 
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const recorder = await seedPrincipal(db, 'b4-recorder')
@@ -805,7 +801,7 @@ await scenario('E', 'B4-11', '审计只追加：不提供 UPDATE/DELETE 接口�
   const source = readFileSync(resolve(ROOT, 'server/src/business/audit.ts'), 'utf8')
   const forbidden = [...source.matchAll(/\b(UPDATE\s+config_audit|DELETE\s+FROM\s+config_audit)\b/gi)].map((m) => m[0])
   assertEq(forbidden.length, 0, `审计服务不得包含改/删历史审计语句：${forbidden.join(', ')}`)
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const recorder = await seedPrincipal(db, 'b4-recorder')
@@ -830,7 +826,7 @@ await scenario('E', 'B4-11', '审计只追加：不提供 UPDATE/DELETE 接口�
 /* ================================================================== */
 
 await scenario('F', 'B4-12', '对账发现审计缺口（不补造业务数据），证据可复核', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const recorder = await seedPrincipal(db, 'b4-recorder')
@@ -857,11 +853,11 @@ await scenario('F', 'B4-12', '对账发现审计缺口（不补造业务数据�
     assertEq(await countFacts(db), 2, `${db.dialect}: 对账不得增删业务数据`)
     assertEq(await countAudit(db), 1, `${db.dialect}: 对账不得写审计`)
   }
-  return '双方言：检出 1 条缺失审计 + 可复核证据；对账零写入（不补造业务数据）'
+  return 'PostgreSQL：检出 1 条缺失审计 + 可复核证据；对账零写入（不补造业务数据）'
 })
 
 await scenario('F', 'B4-13', '审计补记：受控证据登记核验（伪造/篡改/错配/时间/授权）+ 业务操作唯一性', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const recorder = await seedPrincipal(db, 'b4-recorder')
@@ -1034,7 +1030,7 @@ await scenario('F', 'B4-13', '审计补记：受控证据登记核验（伪造/�
     assertEq(reconciled.gaps.filter((gap) => gap.issue === 'MISSING_AUDIT').length, 0, `${db.dialect}: 补记后不应再有缺失审计`)
     assertEq(await countFacts(db), 1, `${db.dialect}: 补记全程不得改动业务事实`)
   }
-  return '双方言：无证据源/未登记/被篡改/目标·版本·操作错配/时间非法/越权/伪造 → NEEDS_MANUAL 零写入；可核验 → BACKFILLED；不同证据同一操作 → ALREADY_BACKFILLED'
+  return 'PostgreSQL：无证据源/未登记/被篡改/目标·版本·操作错配/时间非法/越权/伪造 → NEEDS_MANUAL 零写入；可核验 → BACKFILLED；不同证据同一操作 → ALREADY_BACKFILLED'
 })
 
 /* ================================================================== */
@@ -1042,7 +1038,7 @@ await scenario('F', 'B4-13', '审计补记：受控证据登记核验（伪造/�
 /* ================================================================== */
 
 await scenario('G', 'B4-14', '对账按版本精确匹配：版本错配/幂等重放/失败记录均不计为成功', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const recorder = await seedPrincipal(db, 'b4-recorder')
@@ -1090,11 +1086,11 @@ await scenario('G', 'B4-14', '对账按版本精确匹配：版本错配/幂等�
     )
     assertEq(Number(v2Success?.c ?? 0), 1, `${db.dialect}: 仅 1 条（错版本）非重放成功审计`)
   }
-  return '双方言：按 targetKind+targetId+revision 精确匹配；版本错配 → VERSION_MISMATCH；重放/失败审计不计入成功 → v2 判缺失'
+  return 'PostgreSQL：按 targetKind+targetId+revision 精确匹配；版本错配 → VERSION_MISMATCH；重放/失败审计不计入成功 → v2 判缺失'
 })
 
 await scenario('G', 'B4-15', '对账分页截断：hasMore/complete 显式，禁止宣称完整', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const recorder = await seedPrincipal(db, 'b4-recorder')
@@ -1123,11 +1119,11 @@ await scenario('G', 'B4-15', '对账分页截断：hasMore/complete 显式，禁
     assertEq(await countAudit(db), 2, `${db.dialect}: 对账不得写审计`)
     assertEq(await countFacts(db), 5, `${db.dialect}: 对账不得增删业务数据`)
   }
-  return '双方言：limit 截断 → complete=false/hasMore=true/ok=false（不宣称完整）；完整扫描检出 3 条缺失；对账零写入'
+  return 'PostgreSQL：limit 截断 → complete=false/hasMore=true/ok=false（不宣称完整）；完整扫描检出 3 条缺失；对账零写入'
 })
 
 await scenario('G', 'B4-16', '孤儿审计：只检出"应存在业务目标"类别的成功写入审计', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const recorder = await seedPrincipal(db, 'b4-recorder')
@@ -1151,7 +1147,7 @@ await scenario('G', 'B4-16', '孤儿审计：只检出"应存在业务目标"类
     // 对账本身零写入
     assertEq(await countFacts(db), 0, `${db.dialect}: 对账不得创建业务数据`)
   }
-  return '双方言：仅成功写入审计计入孤儿检测（失败/重放不计）；证据含 auditIds；零写入'
+  return 'PostgreSQL：仅成功写入审计计入孤儿检测（失败/重放不计）；证据含 auditIds；零写入'
 })
 
 /* ================================================================== */
@@ -1204,7 +1200,7 @@ await scenario('H', 'B4-18', '审计失败 WARN 字段脱敏：operation/targetI
   assertEq(redactAuditText('a'.repeat(64)), '[redacted]', '64 位摘要必须脱敏')
   assertEq(redactAuditText('business.fact.submit'), 'business.fact.submit', '普通 operation 保留')
   // 落库态复核：失败审计的 detail 不含秘密
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const recorder = await seedPrincipal(db, 'b4-recorder')
@@ -1279,7 +1275,7 @@ await scenario('I', 'B4-19', 'R02-2 并发补记（PG 双连接）：同一业�
 })
 
 await scenario('I', 'B4-20', 'R02-3 窗口外真实目标 + 窗口内补记：不得误报 VERSION_MISMATCH', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const approver = await seedPrincipal(db, 'b4-approver', [{ role: 'approver' }])
@@ -1344,11 +1340,11 @@ await scenario('I', 'B4-20', 'R02-3 窗口外真实目标 + 窗口内补记：�
     await audit.reconcile(db, { window: { from: T - 1000, to: T + 10_000_000 } })
     assertEq(await countAudit(db), auditBefore, `${db.dialect}: 对账不得写审计`)
   }
-  return '双方言：历史业务 + 补记在全局核对下不误报错配；coverage 可解释（window/scanned/conclusive）；对账只读'
+  return 'PostgreSQL：历史业务 + 补记在全局核对下不误报错配；coverage 可解释（window/scanned/conclusive）；对账只读'
 })
 
 await scenario('I', 'B4-21', 'R02-3 截断状态：缺口带 provisional，不得当作确定结论', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const recorder = await seedPrincipal(db, 'b4-recorder')
@@ -1372,11 +1368,11 @@ await scenario('I', 'B4-21', 'R02-3 截断状态：缺口带 provisional，不�
     assert(full.gaps.every((gap) => gap.provisional === false), `${db.dialect}: 完整扫描的缺口应为确定结论`)
     assertEq(full.gaps.filter((gap) => gap.issue === 'MISSING_AUDIT').length, 3, `${db.dialect}: 应检出 3 条确定缺失`)
   }
-  return '双方言：截断 → conclusive=false 且缺口 provisional=true；完整扫描 → provisional=false 的确定缺失'
+  return 'PostgreSQL：截断 → conclusive=false 且缺口 provisional=true；完整扫描 → provisional=false 的确定缺失'
 })
 
 await scenario('I', 'B4-22', 'R02-4 操作版本契约：submit 仅 r1、revise 仅 r>1、confirm 需前驱 DRAFT', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const approver = await seedPrincipal(db, 'b4-approver', [{ role: 'approver' }])
@@ -1468,7 +1464,7 @@ await scenario('I', 'B4-22', 'R02-4 操作版本契约：submit 仅 r1、revise 
     const row = await auditRow(db, reviseOk.auditId as string)
     assertEq(row?.actor, 'b4-recorder', '历史主体来自 recorded_by')
   }
-  return '双方言：r>1 用 submit / DRAFT 链尾用 confirm 均拒绝；r>1 + revise 允许（操作与版本由 DB 真值校验）'
+  return 'PostgreSQL：r>1 用 submit / DRAFT 链尾用 confirm 均拒绝；r>1 + revise 允许（操作与版本由 DB 真值校验）'
 })
 
 /* ================================================================== */
@@ -1476,7 +1472,7 @@ await scenario('I', 'B4-22', 'R02-4 操作版本契约：submit 仅 r1、revise 
 /* ================================================================== */
 
 await scenario('J', 'B4-23', 'R03-1 历史操作人归属：submit/revise→录入人，confirm/reject→确认人（禁止兜底）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const approver = await seedPrincipal(db, 'b4-approver', [{ role: 'approver' }])
@@ -1621,11 +1617,11 @@ await scenario('J', 'B4-23', 'R03-1 历史操作人归属：submit/revise→录�
     const rows = await db.all<{ audit_id: string }>("SELECT audit_id FROM config_audit WHERE target_id = 'b4-r03-rej4'")
     assertEq(rows.length, 0, `${db.dialect}: 拒绝的补记不得写库`)
   }
-  return '双方言：submit/revise→recorded_by、confirm/reject→confirmed_by；缺 confirmed_by 的 reject → NEEDS_MANUAL（禁止兜底）'
+  return 'PostgreSQL：submit/revise→recorded_by、confirm/reject→confirmed_by；缺 confirmed_by 的 reject → NEEDS_MANUAL（禁止兜底）'
 })
 
 await scenario('J', 'B4-24', 'R03-2 与实时成功审计去重：已存在正常审计 → ALREADY_RECORDED；并发补记不产生重复成功审计', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const approver = await seedPrincipal(db, 'b4-approver', [{ role: 'approver' }])
@@ -1717,7 +1713,7 @@ await scenario('J', 'B4-24', 'R03-2 与实时成功审计去重：已存在正�
       await db2.close()
     }
   }
-  return '双方言：已有实时成功审计 → ALREADY_RECORDED 零写入；并发补记恰 1 行（另一 ALREADY_BACKFILLED）'
+  return 'PostgreSQL：已有实时成功审计 → ALREADY_RECORDED 零写入；并发补记恰 1 行（另一 ALREADY_BACKFILLED）'
 })
 
 await scenario('J', 'B4-25', 'R03-3 证据信任边界：无核验器/伪造核验器/未登记证据均不得成功补记', async () => {
@@ -1792,16 +1788,14 @@ await scenario('J', 'B4-25', 'R03-3 证据信任边界：无核验器/伪造核�
 /* 报告                                                               */
 /* ================================================================== */
 
-for (const db of [pgDb, liteDb]) {
+for (const db of [pgDb]) {
   for (const table of ['metric_evaluation_evidence', 'metric_evaluation', 'business_fact_supersession', 'business_fact', 'business_role_grant', 'business_credential', 'business_principal', 'config_audit', 'equipment_assignment', 'equipment', 'production_line', 'workshop', 'factory']) {
     await db.exec(`DELETE FROM ${table}`)
   }
 }
 await pgDb.close()
-await liteDb.close()
 await admin.query(`DROP SCHEMA IF EXISTS ${ISO} CASCADE`)
 await admin.end()
-rmSync(liteDir, { recursive: true, force: true })
 
 const failed = results.filter((r) => !r.ok)
 const passed = results.length - failed.length

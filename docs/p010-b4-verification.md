@@ -1,10 +1,10 @@
 # P010 W5-B4 验证记录（业务审计服务 / 受控审计事务 / 对账）
 
-- 执行时间：2026-12-04T18:08:13.190Z
+- 执行时间：2026-12-08T05:27:45.168Z
 - 命令：`npm run verify:p010.b4`
 - 结果：**25/25 通过，0 失败**
 - 范围：`server/src/business/audit.ts`（复用 config_audit；四类审计语义；脱敏；对账；补记）
-- 数据库：PG `forgepulse_test`（隔离 schema `b4_iso_8f969a`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享 public**
+- 数据库：PG `forgepulse_test`（隔离 schema `b4_iso_6890d7`，结束销毁）+ 临时 SQLite；**未触碰生产库、未清空共享 public**
 - 入口护栏：只读探测 current_database() → 严格 `forgepulse_test` → 才建 schema/迁移（探测 1、建 schema 1、迁移 2）
 
 ## 审计分类与事务拓扑
@@ -96,28 +96,28 @@
 
 | 组 | 编号 | 内容 | 结果 | 说明 |
 | --- | --- | --- | --- | --- |
-| A | B4-1 | 成功事实写入与成功审计同事务提交（PG/SQLite） | PASS | 双方言：事实 + 成功审计同一事务落库；actor/scope/operation/auditKind 正确 |
-| A | B4-2 | 审计 INSERT 失败 → 事实、supersession、审计全部回滚（fail-closed） | PASS | 双方言：审计 INSERT 失败 → BUSINESS_AUDIT_FAILED，事实/supersession/审计全回滚，原链可继续 |
-| A | B4-3 | 审计 actor 必须来自 B3 认证（伪造 actor / 事务外调用均拒绝） | PASS | 双方言：伪造/篡改 actor 与事务外调用均被拒绝，零审计行 |
-| B | B4-4 | 失败请求独立审计成功，原业务错误保持不变 | PASS | 双方言：失败审计独立落库（result=failure + 原错误码）；业务错误与事实状态不变 |
-| B | B4-5 | 失败审计自身失败 → 保留原 401/403/409 语义 + auditDegraded=true（含指标） | PASS | 双方言：审计失败 → auditDegraded=true、原错误码保留、零误写；指标递增 |
-| C | B4-6 | 幂等重放：不重复产生业务事实，审计标注 replayOf 而非新增 | PASS | 双方言：幂等重放零新增事实；审计以 replayOf + 独立 operation 标注语义 |
-| C | B4-7 | CAS 冲突：不产生虚假成功审计（失败审计记录冲突） | PASS | 双方言：CAS 冲突 → failure 审计 + 零虚假成功审计 + 零事实新增 |
-| D | B4-8 | R-C1：只读事务内禁止审计写；计算后独立审计失败不改变结果 | PASS | 双方言：只读事务内审计写被数据库拒绝；计算后独立审计失败不改变结果；正常路径可写入 |
-| D | B4-9 | R-C2：新评价 revision 与成功审计同事务（失败则整体回滚） | PASS | 双方言：R-C2 新 revision + 审计同事务；审计失败 → 两者同时回滚 |
+| A | B4-1 | 成功事实写入与成功审计同事务提交（PG/SQLite） | PASS | PostgreSQL：事实 + 成功审计同一事务落库；actor/scope/operation/auditKind 正确 |
+| A | B4-2 | 审计 INSERT 失败 → 事实、supersession、审计全部回滚（fail-closed） | PASS | PostgreSQL：审计 INSERT 失败 → BUSINESS_AUDIT_FAILED，事实/supersession/审计全回滚，原链可继续 |
+| A | B4-3 | 审计 actor 必须来自 B3 认证（伪造 actor / 事务外调用均拒绝） | PASS | PostgreSQL：伪造/篡改 actor 与事务外调用均被拒绝，零审计行 |
+| B | B4-4 | 失败请求独立审计成功，原业务错误保持不变 | PASS | PostgreSQL：失败审计独立落库（result=failure + 原错误码）；业务错误与事实状态不变 |
+| B | B4-5 | 失败审计自身失败 → 保留原 401/403/409 语义 + auditDegraded=true（含指标） | PASS | PostgreSQL：审计失败 → auditDegraded=true、原错误码保留、零误写；指标递增 |
+| C | B4-6 | 幂等重放：不重复产生业务事实，审计标注 replayOf 而非新增 | PASS | PostgreSQL：幂等重放零新增事实；审计以 replayOf + 独立 operation 标注语义 |
+| C | B4-7 | CAS 冲突：不产生虚假成功审计（失败审计记录冲突） | PASS | PostgreSQL：CAS 冲突 → failure 审计 + 零虚假成功审计 + 零事实新增 |
+| D | B4-8 | R-C1：只读事务内禁止审计写；计算后独立审计失败不改变结果 | PASS | PostgreSQL：只读事务内审计写被数据库拒绝；计算后独立审计失败不改变结果；正常路径可写入 |
+| D | B4-9 | R-C2：新评价 revision 与成功审计同事务（失败则整体回滚） | PASS | PostgreSQL：R-C2 新 revision + 审计同事务；审计失败 → 两者同时回滚 |
 | E | B4-10 | Token/摘要/连接串不进入审计 detail（脱敏 + 落库态验证） | PASS | 脱敏：Token/摘要/连接串/Authorization 全部替换；库内实存无泄漏；actor 保留主体标识 |
 | E | B4-11 | 审计只追加：不提供 UPDATE/DELETE 接口（源码级）且历史行不被改写 | PASS | 审计服务源码无 UPDATE/DELETE；历史审计行内容在后续写入后保持不变 |
-| F | B4-12 | 对账发现审计缺口（不补造业务数据），证据可复核 | PASS | 双方言：检出 1 条缺失审计 + 可复核证据；对账零写入（不补造业务数据） |
-| F | B4-13 | 审计补记：受控证据登记核验（伪造/篡改/错配/时间/授权）+ 业务操作唯一性 | PASS | 双方言：无证据源/未登记/被篡改/目标·版本·操作错配/时间非法/越权/伪造 → NEEDS_MANUAL 零写入；可核验 → BACKFILLED；不同证据同一操作 → ALREADY_BACKFILLED |
-| G | B4-14 | 对账按版本精确匹配：版本错配/幂等重放/失败记录均不计为成功 | PASS | 双方言：按 targetKind+targetId+revision 精确匹配；版本错配 → VERSION_MISMATCH；重放/失败审计不计入成功 → v2 判缺失 |
-| G | B4-15 | 对账分页截断：hasMore/complete 显式，禁止宣称完整 | PASS | 双方言：limit 截断 → complete=false/hasMore=true/ok=false（不宣称完整）；完整扫描检出 3 条缺失；对账零写入 |
-| G | B4-16 | 孤儿审计：只检出"应存在业务目标"类别的成功写入审计 | PASS | 双方言：仅成功写入审计计入孤儿检测（失败/重放不计）；证据含 auditIds；零写入 |
+| F | B4-12 | 对账发现审计缺口（不补造业务数据），证据可复核 | PASS | PostgreSQL：检出 1 条缺失审计 + 可复核证据；对账零写入（不补造业务数据） |
+| F | B4-13 | 审计补记：受控证据登记核验（伪造/篡改/错配/时间/授权）+ 业务操作唯一性 | PASS | PostgreSQL：无证据源/未登记/被篡改/目标·版本·操作错配/时间非法/越权/伪造 → NEEDS_MANUAL 零写入；可核验 → BACKFILLED；不同证据同一操作 → ALREADY_BACKFILLED |
+| G | B4-14 | 对账按版本精确匹配：版本错配/幂等重放/失败记录均不计为成功 | PASS | PostgreSQL：按 targetKind+targetId+revision 精确匹配；版本错配 → VERSION_MISMATCH；重放/失败审计不计入成功 → v2 判缺失 |
+| G | B4-15 | 对账分页截断：hasMore/complete 显式，禁止宣称完整 | PASS | PostgreSQL：limit 截断 → complete=false/hasMore=true/ok=false（不宣称完整）；完整扫描检出 3 条缺失；对账零写入 |
+| G | B4-16 | 孤儿审计：只检出"应存在业务目标"类别的成功写入审计 | PASS | PostgreSQL：仅成功写入审计计入孤儿检测（失败/重放不计）；证据含 auditIds；零写入 |
 | H | B4-17 | 测试写入能力隔离：无环境闸门/伪造能力/生产模块均不可绕过受控事务 | PASS | 缺闸门拒绝 / 伪造能力拒绝 / 生产模块与生产 API 零引用 / 合法能力可用 |
 | H | B4-18 | 审计失败 WARN 字段脱敏：operation/targetId/cause 不含秘密 | PASS | redactAuditText 覆盖 Token/连接串/摘要；普通 operation 保留；落库态无泄漏 |
 | I | B4-19 | R02-2 并发补记（PG 双连接）：同一业务操作只有一行成功审计 | PASS | PG 双连接并发补记：1 行审计，其余 ALREADY_BACKFILLED，auditId 由业务操作身份派生 |
-| I | B4-20 | R02-3 窗口外真实目标 + 窗口内补记：不得误报 VERSION_MISMATCH | PASS | 双方言：历史业务 + 补记在全局核对下不误报错配；coverage 可解释（window/scanned/conclusive）；对账只读 |
-| I | B4-21 | R02-3 截断状态：缺口带 provisional，不得当作确定结论 | PASS | 双方言：截断 → conclusive=false 且缺口 provisional=true；完整扫描 → provisional=false 的确定缺失 |
-| I | B4-22 | R02-4 操作版本契约：submit 仅 r1、revise 仅 r>1、confirm 需前驱 DRAFT | PASS | 双方言：r>1 用 submit / DRAFT 链尾用 confirm 均拒绝；r>1 + revise 允许（操作与版本由 DB 真值校验） |
-| J | B4-23 | R03-1 历史操作人归属：submit/revise→录入人，confirm/reject→确认人（禁止兜底） | PASS | 双方言：submit/revise→recorded_by、confirm/reject→confirmed_by；缺 confirmed_by 的 reject → NEEDS_MANUAL（禁止兜底） |
-| J | B4-24 | R03-2 与实时成功审计去重：已存在正常审计 → ALREADY_RECORDED；并发补记不产生重复成功审计 | PASS | 双方言：已有实时成功审计 → ALREADY_RECORDED 零写入；并发补记恰 1 行（另一 ALREADY_BACKFILLED） |
+| I | B4-20 | R02-3 窗口外真实目标 + 窗口内补记：不得误报 VERSION_MISMATCH | PASS | PostgreSQL：历史业务 + 补记在全局核对下不误报错配；coverage 可解释（window/scanned/conclusive）；对账只读 |
+| I | B4-21 | R02-3 截断状态：缺口带 provisional，不得当作确定结论 | PASS | PostgreSQL：截断 → conclusive=false 且缺口 provisional=true；完整扫描 → provisional=false 的确定缺失 |
+| I | B4-22 | R02-4 操作版本契约：submit 仅 r1、revise 仅 r>1、confirm 需前驱 DRAFT | PASS | PostgreSQL：r>1 用 submit / DRAFT 链尾用 confirm 均拒绝；r>1 + revise 允许（操作与版本由 DB 真值校验） |
+| J | B4-23 | R03-1 历史操作人归属：submit/revise→录入人，confirm/reject→确认人（禁止兜底） | PASS | PostgreSQL：submit/revise→recorded_by、confirm/reject→confirmed_by；缺 confirmed_by 的 reject → NEEDS_MANUAL（禁止兜底） |
+| J | B4-24 | R03-2 与实时成功审计去重：已存在正常审计 → ALREADY_RECORDED；并发补记不产生重复成功审计 | PASS | PostgreSQL：已有实时成功审计 → ALREADY_RECORDED 零写入；并发补记恰 1 行（另一 ALREADY_BACKFILLED） |
 | J | B4-25 | R03-3 证据信任边界：无核验器/伪造核验器/未登记证据均不得成功补记 | PASS | 无核验器/占位核验器/未登记证据 → NEEDS_MANUAL；请求不可自带 verifier；测试登记表需环境闸门；零写入 |

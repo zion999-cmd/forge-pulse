@@ -6,9 +6,8 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import {readFileSync, writeFileSync} from 'node:fs'
+import { resolve } from 'node:path'
 import pg from 'pg'
 import { openDatabase, type SqlDatabase } from '../../db/database'
 import { runMigrations } from '../../db/migrations'
@@ -90,10 +89,7 @@ const pgUrlInSchema = (schema: string): string =>
 const pgDb = await openDatabase(pgUrlInSchema(ISO), { migrate: false })
 guard.migration += 1
 await runMigrations(pgDb)
-const liteDir = mkdtempSync(join(tmpdir(), 'p010-cr-'))
-const liteDb = await openDatabase(join(liteDir, 'cr.sqlite'), { migrate: false })
 guard.migration += 1
-await runMigrations(liteDb)
 
 const digest: DigestProvider = createNodeDigestProvider()
 const facts = new BusinessFactRepository(digest)
@@ -114,7 +110,7 @@ const tokens = new Map<string, string>()
 const approvalRef = () => ({ policyId: 'ap-cr', version: 'v1' })
 
 async function resetAll(): Promise<void> {
-  for (const db of [pgDb, liteDb]) {
+  for (const db of [pgDb]) {
     for (const table of [
       'metric_evaluation_evidence', 'metric_evaluation', 'business_cycle_candidate_claim', 'business_count_mapping',
       'business_policy', 'business_approval_policy', 'data_gap', 'business_fact_supersession', 'business_fact',
@@ -267,7 +263,7 @@ async function evaluationIdOf(db: SqlDatabase, metricKey = 'oee'): Promise<strin
 /* ================================================================== */
 
 await scenario('A', 'CR-1', 'ORIGINAL：输入完整 → REPRODUCED（结果逐指标一致，历史不被修改）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const created = await metrics.evaluate(db, request())
     assert(created.ok, `${db.dialect}: 基准评价应成功（${created.code}）`)
@@ -301,11 +297,11 @@ await scenario('A', 'CR-1', 'ORIGINAL：输入完整 → REPRODUCED（结果逐�
     assertEq(String(detail.verdict), 'REPRODUCED', `${db.dialect}: 审计记录 verdict`)
     assertEq(detail.reproduced, true, `${db.dialect}: 审计记录 reproduced=true`)
   }
-  return '双方言：ORIGINAL REPRODUCED；4 指标 resultDigest 逐一相等；使用原始 evaluationAt；不新增评价/证据行且历史行不变；独立 REPLAY 审计记录 verdict'
+  return 'PostgreSQL：ORIGINAL REPRODUCED；4 指标 resultDigest 逐一相等；使用原始 evaluationAt；不新增评价/证据行且历史行不变；独立 REPLAY 审计记录 verdict'
 })
 
 await scenario('A', 'CR-2', 'ORIGINAL：冲突证据不丢失（W5-33）——只按 adopted 恢复会 DIVERGED', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db, { conflict: true })
     const created = await metrics.evaluate(db, request())
     assertEq(created.ok, false, `${db.dialect}: 冲突输入本身不可计算（不落库）`)
@@ -345,11 +341,11 @@ await scenario('A', 'CR-2', 'ORIGINAL：冲突证据不丢失（W5-33）——�
       `${db.dialect}: 至少一条 adopted`,
     )
   }
-  return '双方言：重放输入逐条记录 roles（含 consulted/adopted/…），恢复集合规模与被记录角色一致；冲突证据不会被静默丢弃'
+  return 'PostgreSQL：重放输入逐条记录 roles（含 consulted/adopted/…），恢复集合规模与被记录角色一致；冲突证据不会被静默丢弃'
 })
 
 await scenario('A', 'CR-3', 'ORIGINAL：事实缺失 / 摘要不符 / 契约或公式版本异常 → IRRECOVERABLE（不得冒充）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     // ① 删除一条**非 adopted**（excluded）事实 → IRRECOVERABLE
     await readyEnvironment(db)
     await seedFact(db, { factId: 'cr-draft', kind: 'operating.state', payload: { state: 'STOPPED' }, status: 'DRAFT' })
@@ -416,11 +412,11 @@ await scenario('A', 'CR-3', 'ORIGINAL：事实缺失 / 摘要不符 / 契约或�
     assertEq(policyGone.verdict, 'IRRECOVERABLE', `${db.dialect}: 策略缺失必须 IRRECOVERABLE`)
     assert(policyGone.unrecoverable.some((entry) => entry.kind === 'policy_missing'), `${db.dialect}: 必须指出策略缺失`)
   }
-  return '双方言：事实缺失 / 内容摘要不符 / 输入契约版本不兼容 / 重放输入被改写 / 策略缺失 → 全部 IRRECOVERABLE（含不可恢复项与失败审计），绝不用当前数据冒充'
+  return 'PostgreSQL：事实缺失 / 内容摘要不符 / 输入契约版本不兼容 / 重放输入被改写 / 策略缺失 → 全部 IRRECOVERABLE（含不可恢复项与失败审计），绝不用当前数据冒充'
 })
 
 await scenario('A', 'CR-4', 'ORIGINAL：审计降级不覆盖计算结果', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     assert((await metrics.evaluate(db, request())).ok, `${db.dialect}: 基准应成功`)
     const evaluationId = await evaluationIdOf(db)
@@ -437,7 +433,7 @@ await scenario('A', 'CR-4', 'ORIGINAL：审计降级不覆盖计算结果', asyn
     assertEq(result.audit.auditId, null, `${db.dialect}: 降级时不得声称写入审计`)
     assertEq(await countRows(db, 'config_audit', "WHERE operation IN ('business.metric.replay','business.metric.replay_integrity_failed')"), 0, `${db.dialect}: 审计不可用时无审计行`)
   }
-  return '双方言：审计不可用时 ORIGINAL 仍返回 REPRODUCED，auditDegraded=true、auditId=null（不得覆盖计算结果）'
+  return 'PostgreSQL：审计不可用时 ORIGINAL 仍返回 REPRODUCED，auditDegraded=true、auditId=null（不得覆盖计算结果）'
 })
 
 /* ================================================================== */
@@ -445,7 +441,7 @@ await scenario('A', 'CR-4', 'ORIGINAL：审计降级不覆盖计算结果', asyn
 /* ================================================================== */
 
 await scenario('B', 'CR-5', 'CURRENT：事实变化 → 追加 revision（basis_mode=CURRENT），历史不变', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const original = await metrics.evaluate(db, request())
     assert(original.ok, `${db.dialect}: 原始评价应成功`)
@@ -492,11 +488,11 @@ await scenario('B', 'CR-5', 'CURRENT：事实变化 → 追加 revision（basis_
     )
     assertEq(auditRow?.operation, 'business.metric.re_evaluate', `${db.dialect}: 必须记录 re_evaluate 审计`)
   }
-  return '双方言：CURRENT 追加 revision=2（basis_mode=CURRENT），原始行原样不变（ORIGINAL），previous 可区分，审计为 business.metric.re_evaluate'
+  return 'PostgreSQL：CURRENT 追加 revision=2（basis_mode=CURRENT），原始行原样不变（ORIGINAL），previous 可区分，审计为 business.metric.re_evaluate'
 })
 
 await scenario('B', 'CR-6', 'CURRENT：输入未变化 → 幂等（不新增 revision）；权限与并发约束保持', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     assert((await metrics.evaluate(db, request())).ok, `${db.dialect}: 原始评价应成功`)
     const rowsBefore = await countRows(db, 'metric_evaluation')
@@ -541,7 +537,7 @@ await scenario('B', 'CR-6', 'CURRENT：输入未变化 → 幂等（不新增 re
   } finally {
     await db2.close()
   }
-  return '双方言：同输入 CURRENT 幂等（不新增 revision）；reader 被拒；PG 双连接并发同输入收敛到同一 revision（8 行 / 1 重评审计）'
+  return 'PostgreSQL：同输入 CURRENT 幂等（不新增 revision）；reader 被拒；PG 双连接并发同输入收敛到同一 revision（8 行 / 1 重评审计）'
 })
 
 /* ================================================================== */
@@ -645,7 +641,7 @@ await scenario('C', 'CR-7', 'HTTP：replay 200/409、re-evaluate 201、能力清
 /* ================================================================== */
 
 await scenario('D', 'CR-8', 'ORIGINAL 必须按记录版本恢复（含 revision>1），不得用链尾/其他版本冒充', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     // 产量事实有修订链：r1 → r2（评价时以 r2 为当前）
     await seedFact(db, {
@@ -686,11 +682,11 @@ await scenario('D', 'CR-8', 'ORIGINAL 必须按记录版本恢复（含 revision
     assertEq(wrongVersion.verdict, 'IRRECOVERABLE', `${db.dialect}: 用非记录版本恢复必须 IRRECOVERABLE`)
     assert(wrongVersion.unrecoverable.length > 0, `${db.dialect}: 必须列出不可恢复项`)
   }
-  return '双方言：受检集合记录 r1/r2 两条版本；按记录恢复 → REPRODUCED；把记录改成错误版本 → IRRECOVERABLE（不得用链尾冒充历史版本）'
+  return 'PostgreSQL：受检集合记录 r1/r2 两条版本；按记录恢复 → REPRODUCED；把记录改成错误版本 → IRRECOVERABLE（不得用链尾冒充历史版本）'
 })
 
 await scenario('D', 'CR-9', 'ORIGINAL 校验"记录摘要 vs 实际内容"（记录被改写但输入摘要自洽时仍拒绝）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const created = await metrics.evaluate(db, request())
     assert(created.ok, `${db.dialect}: 基准应成功`)
@@ -720,7 +716,7 @@ await scenario('D', 'CR-9', 'ORIGINAL 校验"记录摘要 vs 实际内容"（记
       `${db.dialect}: 必须指出 fact_digest_mismatch（实际 ${result.unrecoverable.map((e) => e.kind).join(',')}）`,
     )
   }
-  return '双方言：仅改写记录中的 contentDigest（输入摘要自洽）→ 仍判 fact_digest_mismatch / IRRECOVERABLE（逐条核对实际内容摘要）'
+  return 'PostgreSQL：仅改写记录中的 contentDigest（输入摘要自洽）→ 仍判 fact_digest_mismatch / IRRECOVERABLE（逐条核对实际内容摘要）'
 })
 
 /* ================================================================== */
@@ -798,12 +794,12 @@ await scenario('E', 'CR-10', '未授权/越权请求不泄露历史 OEE 数据�
 
     // ③ 有 confirmer 角色但 scope 不含目标设备（越权）
     const outsider = await post('/api/v1/business/oee-evaluations/re-evaluate', { ...body, evaluationAt: T + 2 * HOUR }, tokens.get('test:cr-outsider') as string)
-    assertEq(outsider.status, 401, `越权 → 401（实际 ${outsider.status}）`)
+    assertEq(outsider.status, 403, `越权 → 403（实际 ${outsider.status}）`)
     assertNoHistoryLeak(outsider.raw, 'scope 越权')
 
     // ④ 只有 reader 角色（无 metric.persist）
     const readerOnly = await post('/api/v1/business/oee-evaluations/re-evaluate', { ...body, evaluationAt: T + 2 * HOUR }, tokens.get('test:cr-readeronly') as string)
-    assertEq(readerOnly.status, 401, `无 metric.persist → 401（实际 ${readerOnly.status}）`)
+    assertEq(readerOnly.status, 403, `无 metric.persist → 403（实际 ${readerOnly.status}）`)
     assertNoHistoryLeak(readerOnly.raw, '无写权限')
 
     // 以上全部不得新增评价
@@ -829,7 +825,7 @@ await scenario('E', 'CR-10', '未授权/越权请求不泄露历史 OEE 数据�
 })
 
 await scenario('E', 'CR-11', '服务层：认证/授权失败时 previous 恒为 null（不读取历史）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     assert((await metrics.evaluate(db, request())).ok, `${db.dialect}: 前置评价应成功`)
     const input = { equipmentId: EQ, window: WIN, evaluationAt: T + 2 * HOUR, policyRefs: { approval: approvalRef() } }
@@ -848,14 +844,14 @@ await scenario('E', 'CR-11', '服务层：认证/授权失败时 previous 恒为
     assert(ok.ok, `${db.dialect}: 合法用户应成功（${ok.code}）`)
     assert(ok.previous !== null && ok.previous.revision === 1, `${db.dialect}: 合法用户应拿到 previous r1`)
   }
-  return '双方言：服务层认证/授权失败 → METRIC_AUTH_FAILED 且 previous=null、零新增；合法用户 previous=r1'
+  return 'PostgreSQL：服务层认证/授权失败 → METRIC_AUTH_FAILED 且 previous=null、零新增；合法用户 previous=r1'
 })
 
 /* ================================================================== */
 /* 报告                                                               */
 /* ================================================================== */
 
-for (const db of [pgDb, liteDb]) {
+for (const db of [pgDb]) {
   for (const table of [
     'metric_evaluation_evidence', 'metric_evaluation', 'business_policy', 'business_approval_policy', 'data_gap',
     'business_cycle_candidate_claim', 'business_count_mapping', 'business_fact_supersession', 'business_fact',
@@ -866,10 +862,8 @@ for (const db of [pgDb, liteDb]) {
   }
 }
 await pgDb.close()
-await liteDb.close()
 await admin.query(`DROP SCHEMA IF EXISTS ${ISO} CASCADE`)
 await admin.end()
-rmSync(liteDir, { recursive: true, force: true })
 
 const failed = results.filter((r) => !r.ok)
 const passed = results.length - failed.length

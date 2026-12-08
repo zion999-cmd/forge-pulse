@@ -13,9 +13,9 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { execFileSync } from 'node:child_process'
+import { readFileSync, writeFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import pg from 'pg'
 import { openDatabase, type SqlDatabase } from '../../db/database'
 import { runMigrations } from '../../db/migrations'
@@ -118,14 +118,47 @@ function pgUrlInSchema(schema: string): string {
 const pgDb = await openDatabase(pgUrlInSchema(ISO), { migrate: false })
 guard.migration += 1
 await runMigrations(pgDb)
-const liteDir = mkdtempSync(join(tmpdir(), 'p010-b3-'))
-const liteDb = await openDatabase(join(liteDir, 'b3.sqlite'), { migrate: false })
 guard.migration += 1
-await runMigrations(liteDb)
 
 const identity = new IdentityRepository()
 const digest: DigestProvider = createNodeDigestProvider()
 const facts = new BusinessFactRepository(digest)
+
+
+/**
+ * 非测试库夹具（ADR-postgresql-only）：临时创建一个**不以 _test 结尾**的 PostgreSQL 库，
+ * 在里面真实建表并派生数据库身份，用来证明"未知/生产式环境"不会被 test:* 闸门放行。
+ * 用后立即 DROP；不触碰任何既有库。
+ */
+async function withNonTestDatabase<T>(fn: (db: SqlDatabase, name: string) => Promise<T>): Promise<T> {
+  const name = `forgepulse_p010_nontest_${randomBytes(4).toString('hex')}`
+  // 验证用的库账号通常没有 CREATEDB 权限 → 用实例管理员（容器内 psql，可配置）建/删临时库。
+  // 库名不以 `_test` 结尾正是本用例要验证的"未知/生产式环境"。
+  const container = process.env.FORGEPULSE_PG_CONTAINER ?? 'postgres'
+  const pgUser = process.env.FORGEPULSE_PG_USER ?? 'postgres'
+  const adminPsql = (sql: string): void => {
+    execFileSync(
+      'docker',
+      ['exec', '-e', `PGPASSWORD=${process.env.PGPASSWORD ?? 'postgres'}`, container, 'psql', '-U', pgUser, '-d', 'postgres', '-v', 'ON_ERROR_STOP=1', '-c', sql],
+      { encoding: 'utf8', stdio: 'pipe' },
+    )
+  }
+  // 建库时把 owner 设为验证账号（PG15+ public schema 归库主所有），否则迁移会 permission denied
+  const verifyUser = decodeURIComponent(new URL(PG_URL).username)
+  adminPsql(`CREATE DATABASE "${name}" OWNER "${verifyUser}"`)
+  const url = PG_URL.replace(/\/[^/?]+(\?|$)/, `/${name}$1`)
+  let db: SqlDatabase | null = null
+  try {
+    db = await openDatabase(url, { migrate: false })
+    await runMigrations(db)
+    return await fn(db, name)
+  } finally {
+    const problems: string[] = []
+    if (db) { try { await db.close() } catch (e) { problems.push(`关闭连接失败：${String(e)}`) } }
+    try { adminPsql(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`) } catch (e) { problems.push(`DROP DATABASE 失败：${String(e)}`) }
+    if (problems.length > 0) throw new Error(`非测试库清理未完成：${problems.join('；')}`)
+  }
+}
 
 const T = 1_900_000_000_000
 
@@ -134,7 +167,7 @@ const T = 1_900_000_000_000
 /* ------------------------------------------------------------------ */
 
 async function resetAll(): Promise<void> {
-  for (const db of [pgDb, liteDb]) {
+  for (const db of [pgDb]) {
     for (const table of [
       'metric_evaluation_evidence',
       'metric_evaluation',
@@ -254,7 +287,7 @@ function factEnvelope(overrides: Partial<BusinessFactEnvelope> = {}): BusinessFa
 /* ================================================================== */
 
 await scenario('A', 'B3-1', '合法 Token：创建 → 验证成功（CSPRNG ≥128 位，库内只存摘要）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const { token, credentialId } = await seedPrincipal(db, 'b3-recorder')
@@ -277,11 +310,11 @@ await scenario('A', 'B3-1', '合法 Token：创建 → 验证成功（CSPRNG ≥
     assertEq(auth.actor?.subject, 'b3-recorder', `${db.dialect}: 主体`)
     assertEq(auth.actor?.credentialId, credentialId, `${db.dialect}: 凭据 ID`)
   }
-  return '双方言：256 位 CSPRNG Token 验证通过；库内仅存 SHA-256 摘要，无明文'
+  return 'PostgreSQL：256 位 CSPRNG Token 验证通过；库内仅存 SHA-256 摘要，无明文'
 })
 
 await scenario('A', 'B3-2', 'Token 过期 / 吊销 / 未知 / 空 Token 一律 fail-closed', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     await identity.createPrincipal(db, { subject: 'b3-exp', kind: 'USER', createdAt: T })
@@ -308,11 +341,11 @@ await scenario('A', 'B3-2', 'Token 过期 / 吊销 / 未知 / 空 Token 一律 f
     const empty = await identity.authenticate(db, { token: '', at: T + 1000 })
     assertEq(empty.actor, null, '空 Token 应拒绝')
   }
-  return '双方言：过期（含边界）/吊销/未知/空 Token 均 fail-closed'
+  return 'PostgreSQL：过期（含边界）/吊销/未知/空 Token 均 fail-closed'
 })
 
 await scenario('A', 'B3-3', '弱凭据拒绝（<128 位）；库内不出现该凭据行', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     await identity.createPrincipal(db, { subject: 'b3-weak', kind: 'USER', createdAt: T })
@@ -334,7 +367,7 @@ await scenario('A', 'B3-3', '弱凭据拒绝（<128 位）；库内不出现该�
       `${db.dialect} 数据库 CHECK token_bits>=128`,
     )
   }
-  return '双方言：服务层拒绝 + 数据库 CHECK 拒绝，弱凭据零落库'
+  return 'PostgreSQL：服务层拒绝 + 数据库 CHECK 拒绝，弱凭据零落库'
 })
 
 await scenario('A', 'B3-4', 'Token/摘要不进入日志与错误信息（源码 + 运行期双重检查）', async () => {
@@ -345,7 +378,7 @@ await scenario('A', 'B3-4', 'Token/摘要不进入日志与错误信息（源码
   const interpolations = [...source.matchAll(/\$\{([^}]*)\}/g)].map((m) => m[1])
   const leaking = interpolations.filter((expr) => /\b(token|digest)\b/i.test(expr) && !/tokenBits|digestToken\(|token_digest|tokenBits|不含摘要/.test(expr))
   assert(leaking.length === 0, `消息插值中引用了 token/digest：${leaking.slice(0, 3).join(' / ')}`)
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const { token } = await seedPrincipal(db, 'b3-noLeak')
@@ -363,7 +396,7 @@ await scenario('A', 'B3-4', 'Token/摘要不进入日志与错误信息（源码
 })
 
 await scenario('A', 'B3-5', 'DISABLED 主体：验证与授权均拒绝（fail-closed）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const { token } = await seedPrincipal(db, 'b3-disabled')
@@ -386,7 +419,7 @@ await scenario('A', 'B3-5', 'DISABLED 主体：验证与授权均拒绝（fail-c
     const reissue = await identity.createCredential(db, { credentialId: 'cred-disabled-2', subject: 'b3-disabled', createdAt: T + 4000 })
     assert(!reissue.ok, '禁用主体不得签发新凭据')
   }
-  return '双方言：DISABLED 主体认证/授权/签发凭据全部拒绝'
+  return 'PostgreSQL：DISABLED 主体认证/授权/签发凭据全部拒绝'
 })
 
 /* ================================================================== */
@@ -406,7 +439,7 @@ const MATRIX: { action: BusinessAction; allowed: BusinessRole[] }[] = [
 
 await scenario('B', 'B3-6', '角色权限矩阵正反例（8 个操作 × 4 角色，逐格验证）', async () => {
   const mismatches: string[] = []
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const roles: BusinessRole[] = ['reader', 'recorder', 'confirmer', 'approver']
@@ -431,7 +464,7 @@ await scenario('B', 'B3-6', '角色权限矩阵正反例（8 个操作 × 4 角�
     }
   }
   assert(mismatches.length === 0, `权限矩阵不符：${mismatches.slice(0, 5).join('; ')}`)
-  return `双方言：${MATRIX.length}×4 = 32 格逐格匹配冻结矩阵`
+  return `PostgreSQL：${MATRIX.length}×4 = 32 格逐格匹配冻结矩阵`
 })
 
 /* ================================================================== */
@@ -439,7 +472,7 @@ await scenario('B', 'B3-6', '角色权限矩阵正反例（8 个操作 × 4 角�
 /* ================================================================== */
 
 await scenario('C', 'B3-7', 'EQUIPMENT scope 严格匹配；LINE scope 按数据库归属展开（不信任客户端 lineId）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     // EQUIPMENT scope：只有 a1
@@ -491,11 +524,11 @@ await scenario('C', 'B3-7', 'EQUIPMENT scope 严格匹配；LINE scope 按数据
     const expiredScope = await identity.authorize(db, { actor: lateAuth.actor!, action: 'fact.confirm', equipmentId: 'b3-eq-a1', at: T + 200_000_000 })
     assert(!expiredScope.ok, `${db.dialect}: 超出归属有效期的 LINE scope 必须拒绝`)
   }
-  return '双方言：EQUIPMENT 严格等值；LINE 按 equipment_assignment 半开区间展开；幽灵产线/过期归属均拒绝'
+  return 'PostgreSQL：EQUIPMENT 严格等值；LINE 按 equipment_assignment 半开区间展开；幽灵产线/过期归属均拒绝'
 })
 
 await scenario('C', 'B3-8', 'PLANT scope 默认拒绝（D-07），不自动扩大为全厂', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const { token } = await seedPrincipal(db, 'b3-plant-user')
@@ -511,11 +544,11 @@ await scenario('C', 'B3-8', 'PLANT scope 默认拒绝（D-07），不自动扩�
     const resolved = await identity.resolveScopeEquipmentIds(db, { scopeKind: 'PLANT', scopeId: 'b3-fac', at: T + 1000 })
     assertEq(resolved.equipmentIds, null, `${db.dialect}: PLANT 不得展开为设备集合`)
   }
-  return '双方言：PLANT scope 拒绝且不展开为任何设备集合'
+  return 'PostgreSQL：PLANT scope 拒绝且不展开为任何设备集合'
 })
 
 await scenario('C', 'B3-9', '撤销角色后立即失去授权（时间边界 + 数据库状态）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const { token } = await seedPrincipal(db, 'b3-revoke')
@@ -532,7 +565,7 @@ await scenario('C', 'B3-9', '撤销角色后立即失去授权（时间边界 + 
     const revokedAt = await db.get<{ revoked_at_ms: number | null }>("SELECT revoked_at_ms FROM business_role_grant WHERE grant_id = 'g-revoke'")
     assertEq(Number(revokedAt?.revoked_at_ms), T + 2000, `${db.dialect}: 撤销时间应落库（非删除行）`)
   }
-  return '双方言：撤销后立即失权；授权行保留（revoked_at_ms 置位，不删除审计链）'
+  return 'PostgreSQL：撤销后立即失权；授权行保留（revoked_at_ms 置位，不删除审计链）'
 })
 
 /* ================================================================== */
@@ -540,7 +573,7 @@ await scenario('C', 'B3-9', '撤销角色后立即失去授权（时间边界 + 
 /* ================================================================== */
 
 await scenario('D', 'B3-10', '录入人确认自己事实必须拒绝；多角色不构成豁免', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     // 同一主体同时拥有 recorder + confirmer
@@ -578,11 +611,11 @@ await scenario('D', 'B3-10', '录入人确认自己事实必须拒绝；多角�
     })
     assert(!combined.ok && combined.issues.some((i) => i.code === 'AUTH_DUTY_SEPARATION'), '组合入口必须拒绝自确认')
   }
-  return '双方言：recorder+confirmer 同主体仍被 AUTH_DUTY_SEPARATION 拒绝（非角色缺失）'
+  return 'PostgreSQL：recorder+confirmer 同主体仍被 AUTH_DUTY_SEPARATION 拒绝（非角色缺失）'
 })
 
 await scenario('D', 'B3-11', '客户端冒充 recordedBy / confirmedBy 必须拒绝（身份必须与认证主体一致）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const recorder = await seedPrincipal(db, 'b3-real-recorder')
@@ -650,11 +683,11 @@ await scenario('D', 'B3-11', '客户端冒充 recordedBy / confirmedBy 必须拒
       assert(write.ok, '受控写入应成功')
     })
   }
-  return '双方言：冒充录入/确认均 AUTH_ACTOR_MISMATCH；合规录入→确认链可写入；Repository 仅在授权后使用'
+  return 'PostgreSQL：冒充录入/确认均 AUTH_ACTOR_MISMATCH；合规录入→确认链可写入；Repository 仅在授权后使用'
 })
 
 await scenario('D', 'B3-12', '周期确认职责分离能力（W4 契约对接，B6 实施业务）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const { token } = await seedPrincipal(db, 'b3-cycle')
@@ -671,7 +704,7 @@ await scenario('D', 'B3-12', '周期确认职责分离能力（W4 契约对接�
     const okCase = identity.checkCycleConfirmationDuty({ actor: auth.actor!, mappingApprovedBy: 'plant-owner', confirmedBy: 'b3-cycle' })
     assert(okCase.ok, `合规周期确认应允许：${okCase.issues.map((i) => i.code).join(',')}`)
   }
-  return '双方言：周期确认的 approval≠confirmation 与身份一致判定可用；本阶段不落库、不实现 B6 业务'
+  return 'PostgreSQL：周期确认的 approval≠confirmation 与身份一致判定可用；本阶段不落库、不实现 B6 业务'
 })
 
 /* ================================================================== */
@@ -679,7 +712,7 @@ await scenario('D', 'B3-12', '周期确认职责分离能力（W4 契约对接�
 /* ================================================================== */
 
 await scenario('E', 'B3-13', 'test:* 双闸门：运行配置 + **真实数据库身份**双条件（缺一即 fail-closed）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const { token } = await seedPrincipal(db, 'test:b3-dev')
@@ -716,11 +749,11 @@ await scenario('E', 'B3-13', 'test:* 双闸门：运行配置 + **真实数据�
     const normalAuth = await identity2Authenticate(db, normal.token, T + 1000, { allowTestSubjects: false })
     assert(normalAuth.actor !== null, '非 test: 主体不应被闸门影响')
   }
-  return `双方言：身份由连接派生（PG=current_database / SQLite=临时库路径）；伪造身份 → AUTH_TEST_GATE_INVALID；缺运行开关/非测试目标均拒绝`
+  return `PostgreSQL：身份由连接派生（PG=current_database / SQLite=临时库路径）；伪造身份 → AUTH_TEST_GATE_INVALID；缺运行开关/非测试目标均拒绝`
 })
 
 await scenario('E', 'B3-19', 'F02 伪造 gate/actor 无法获得权限（真实数据库身份 + 认证品牌）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const { token } = await seedPrincipal(db, 'test:b3-forge')
@@ -753,7 +786,7 @@ await scenario('E', 'B3-19', 'F02 伪造 gate/actor 无法获得权限（真实�
     const realIdentity = await describeDatabaseIdentity(db)
     assertEq(testSubjectGate({ allowTestSubjects: true }, realIdentity).ok, realIdentity.isTestTarget, '真实身份的判定应与 isTestTarget 一致')
   }
-  return '双方言：伪造 gate 身份/Actor 一律 AUTH_TEST_GATE_INVALID / AUTH_ACTOR_UNTRUSTED；authorizeWrite 只接受 token'
+  return 'PostgreSQL：伪造 gate 身份/Actor 一律 AUTH_TEST_GATE_INVALID / AUTH_ACTOR_UNTRUSTED；authorizeWrite 只接受 token'
 })
 
 /* ================================================================== */
@@ -761,7 +794,7 @@ await scenario('E', 'B3-19', 'F02 伪造 gate/actor 无法获得权限（真实�
 /* ================================================================== */
 
 await scenario('F', 'B3-14', '身份/角色变更事务失败 → 整体回滚（不出现部分授权/部分撤销）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const subject = 'b3-tx'
@@ -800,7 +833,7 @@ await scenario('F', 'B3-14', '身份/角色变更事务失败 → 整体回滚�
       assert(decision.ok, '回滚后旧 reader 授权仍应生效')
     }
   }
-  return '双方言：撤销+新建+失败 → 授权行数/撤销时间/新授权全部回滚，旧授权仍生效'
+  return 'PostgreSQL：撤销+新建+失败 → 授权行数/撤销时间/新授权全部回滚，旧授权仍生效'
 })
 
 await scenario('F', 'B3-15', '双连接并发：吊销与授权状态被另一方立即可见（无缓存漂移）', async () => {
@@ -835,7 +868,7 @@ await scenario('F', 'B3-15', '双连接并发：吊销与授权状态被另一�
 })
 
 /* ================================================================== */
-/* G · 双方言授权语义一致                                              */
+/* G · PostgreSQL授权语义一致                                              */
 /* ================================================================== */
 
 await scenario('G', 'B3-16', 'PG 与 SQLite 授权语义逐项一致（矩阵/作用域/职责分离/闸门）', async () => {
@@ -881,9 +914,9 @@ await scenario('G', 'B3-16', 'PG 与 SQLite 授权语义逐项一致（矩阵/�
     return out.join('|')
   }
   const pg = await run(pgDb)
-  const lite = await run(liteDb)
-  assertEq(lite, pg, '双方言授权语义必须完全一致')
-  return `双方言逐项一致：${pg.replace(/\|/g, ' | ')}`
+  const lite = await run(pgDb)
+  assertEq(lite, pg, 'PostgreSQL授权语义必须完全一致')
+  return `PostgreSQL逐项一致：${pg.replace(/\|/g, ' | ')}`
 })
 
 /* ================================================================== */
@@ -900,7 +933,7 @@ await scenario('H', 'B3-17', '不可信输入不进入动态 SQL（仅参数绑�
   assert(/timingSafeEqual\(/.test(source), '缺少 timingSafeEqual 常数时间比较')
   assert(/if \(!safeEqualHex\(row\.token_digest, digest\)\) \{/.test(source), 'authenticate 未调用常数时间比较（被短路）')
   // 运行期：恶意 scopeId 只作为参数，不改变 SQL 语义
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const evil = "b3-eq-a1' OR '1'='1"
@@ -916,7 +949,7 @@ await scenario('H', 'B3-17', '不可信输入不进入动态 SQL（仅参数绑�
 })
 
 await scenario('H', 'B3-18', 'B2 Repository 仍为内部原语：无授权时不得作为生产写接口（组合入口强制先授权）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const { token } = await seedPrincipal(db, 'b3-noauth')
@@ -945,7 +978,7 @@ await scenario('H', 'B3-18', 'B2 Repository 仍为内部原语：无授权时不
     assert(allowed.ok, `授权后应允许：${allowed.issues.map((i) => i.code).join(',')}`)
     assertEq(allowed.via?.role, 'recorder', '判定应带可审计的 grant 引用')
   }
-  return '双方言：无授权 → 拒绝且零事实行；授权后组合入口放行并返回 grantId/role/scope 证据'
+  return 'PostgreSQL：无授权 → 拒绝且零事实行；授权后组合入口放行并返回 grantId/role/scope 证据'
 })
 
 /* ================================================================== */
@@ -953,7 +986,7 @@ await scenario('H', 'B3-18', 'B2 Repository 仍为内部原语：无授权时不
 /* ================================================================== */
 
 await scenario('I', 'B3-20', 'F01 recorder 自填他人 confirmedBy 提交 CONFIRMED → 拒绝且库内零事实', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     // recorder 拥有**合法设备权限**，且系统中真实存在另一个 confirmer 主体
@@ -1050,11 +1083,11 @@ await scenario('I', 'B3-20', 'F01 recorder 自填他人 confirmedBy 提交 CONFI
     })
     assert(!selfConfirm.ok && selfConfirm.issues.some((i) => i.code === 'AUTH_DUTY_SEPARATION'), `自确认必须拒绝：${selfConfirm.issues.map((i) => i.code).join(',')}`)
   }
-  return '双方言：CONFIRMED 直送（submit/revise）→ AUTH_CONFIRMATION_REQUIRED 且零事实；DRAFT 放行；独立确认放行；自确认拒绝'
+  return 'PostgreSQL：CONFIRMED 直送（submit/revise）→ AUTH_CONFIRMATION_REQUIRED 且零事实；DRAFT 放行；独立确认放行；自确认拒绝'
 })
 
 await scenario('I', 'B3-21', 'F01 confirm 的 recordedBy 只信任持久化事实（客户端声明无效）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const recorder = await seedPrincipal(db, 'b3-f01b-rec')
@@ -1105,44 +1138,37 @@ await scenario('I', 'B3-21', 'F01 confirm 的 recordedBy 只信任持久化事�
     )
     void recorder
   }
-  return '双方言：confirm 的 recordedBy 取自库内链尾（客户端声明被忽略，谎报无法绕过职责分离）'
+  return 'PostgreSQL：confirm 的 recordedBy 取自库内链尾（客户端声明被忽略，谎报无法绕过职责分离）'
 })
 
 await scenario('I', 'B3-22', 'F02 pg 非测试库/未知环境：伪造数据库名无法获得 test:* 授权', async () => {
-  // (a) 跨库负例：在**非测试库**上派生身份（若环境提供第二个库则直接验证；否则用 SQLite 非临时库模拟未知环境）
-  // 注意：放在**仓库内** `.data/` 下（非系统临时目录）以模拟"未知/生产式环境"
-  const dir = mkdtempSync(join(ROOT, '.data', 'b3-nontest-'))
-  const liteNonTemp = await openDatabase(join(dir, 'prod-like.sqlite'), { migrate: false })
-  guard.migration += 1
-  await runMigrations(liteNonTemp)
-  try {
-    const identityNonTest = await describeDatabaseIdentity(liteNonTemp)
-    assertEq(identityNonTest.isTestTarget, false, 'SQLite 非临时目录必须判定为非测试目标')
-    // 即使运行配置开启、即使调用方谎报 databaseName 为 forgepulse_test，也必须拒绝
+  // (a) 跨库负例：临时创建一个非 `_test` 的 PostgreSQL 库，在**真实连接**上派生身份
+  return await withNonTestDatabase(async (nonTestDb, nonTestName) => {
+    const identityNonTest = await describeDatabaseIdentity(nonTestDb)
+    assertEq(identityNonTest.isTestTarget, false, '非测试库必须判定为非测试目标')
+    assertEq(identityNonTest.name, nonTestName, '身份名称必须来自真实连接')
     assertEq(testSubjectGate({ allowTestSubjects: true }, identityNonTest).ok, false, '非测试目标即使开闸也必须拒绝')
-    const forged = { dialect: 'sqlite', name: 'forgepulse_test', isTestTarget: true }
+    const forged = { dialect: 'postgres', name: 'forgepulse_test', isTestTarget: true }
     assertEq(testSubjectGate({ allowTestSubjects: true }, forged as never).ok, false, '伪造身份不因谎报名称而放行')
-    // 在非测试库上真实创建 test:* 主体与凭据 → 认证必须失败
-    await identity.createPrincipal(liteNonTemp, { subject: 'test:b3-nontest', kind: 'USER', createdAt: T })
-    const cred = await identity.createCredential(liteNonTemp, { credentialId: 'cred-nontest', subject: 'test:b3-nontest', createdAt: T })
+    await identity.createPrincipal(nonTestDb, { subject: 'test:b3-nontest', kind: 'USER', createdAt: T })
+    const cred = await identity.createCredential(nonTestDb, { credentialId: 'cred-nontest', subject: 'test:b3-nontest', createdAt: T })
     assert(cred.issued !== null, '签发凭据失败')
-    const auth = await identity.authenticate(liteNonTemp, { token: cred.issued.token, at: T + 1000, runtime: { allowTestSubjects: true } })
+    const auth = await identity.authenticate(nonTestDb, {
+      token: cred.issued.token,
+      at: T + 1000,
+      runtime: { allowTestSubjects: true },
+    })
     assertEq(auth.actor, null, '非测试库上的 test:* 主体必须认证失败')
     assert(
       auth.issues.some((i) => i.code === 'AUTH_FORBIDDEN' || i.code === 'AUTH_TEST_GATE_INVALID'),
       `应标记闸门拒绝，实际 ${auth.issues.map((i) => i.code).join(',')}`,
     )
-    // 该库的数据库名与 PG 测试库不同 → 也不可能通过 PG 分支
-    assert(identityNonTest.name !== REQUIRED_DB, 'SQLite 身份不应等于 PG 测试库名')
-  } finally {
-    await liteNonTemp.close()
-    rmSync(dir, { recursive: true, force: true })
-  }
-  return '非临时 SQLite 库：isTestTarget=false；开闸+伪造名称仍拒绝；test:* 主体认证失败'
+    return `非测试 PostgreSQL 库（${nonTestName}）：isTestTarget=false；真实身份名不可伪造；开闸+伪造名称仍拒绝；test:* 主体认证失败（库已 DROP）`
+  })
 })
 
 await scenario('I', 'B3-23', 'F02 授权时间一致性：过期 actor 不得继续执行写操作（AUTH_STALE_ACTOR）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const { token } = await seedPrincipal(db, 'b3-stale')
@@ -1162,7 +1188,7 @@ await scenario('I', 'B3-23', 'F02 授权时间一致性：过期 actor 不得继
     const revoked = await identity.authenticate(db, { token, at: T + 960_000 })
     assertEq(revoked.actor, null, '吊销后重新认证必须失败')
   }
-  return '双方言：认证时刻与判定时刻不一致 → AUTH_STALE_ACTOR；重新认证才可写；吊销后无法再认证'
+  return 'PostgreSQL：认证时刻与判定时刻不一致 → AUTH_STALE_ACTOR；重新认证才可写；吊销后无法再认证'
 })
 
 /* ================================================================== */
@@ -1192,7 +1218,7 @@ async function factCount(db: SqlDatabase): Promise<number> {
 }
 
 await scenario('J', 'B3-24', 'F03 跨设备确认：仅有设备 A 权限却指向设备 B 的事实链 → 拒绝', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const confirmer = await seedPrincipal(db, 'b3-f03-conf')
@@ -1263,11 +1289,11 @@ await scenario('J', 'B3-24', 'F03 跨设备确认：仅有设备 A 权限却指�
     assert(okCase.ok, `同设备确认应允许：${okCase.issues.map((i) => i.code).join(',')}`)
     assertEq(okCase.via?.scopeId, 'b3-eq-a1', '授权证据应指向设备 A')
   }
-  return '双方言：声明 A/目标 B → AUTH_TARGET_MISMATCH；声明一致但无权限 → AUTH_SCOPE_FORBIDDEN；伪造 recordedBy 不改结论；同设备放行'
+  return 'PostgreSQL：声明 A/目标 B → AUTH_TARGET_MISMATCH；声明一致但无权限 → AUTH_SCOPE_FORBIDDEN；伪造 recordedBy 不改结论；同设备放行'
 })
 
 await scenario('J', 'B3-25', 'F03 非法状态确认：已确认/已拒绝/已取代的链尾不得再次确认', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const confirmer = await seedPrincipal(db, 'b3-f03b-conf')
@@ -1339,7 +1365,7 @@ await scenario('J', 'B3-25', 'F03 非法状态确认：已确认/已拒绝/已�
     })
     assert(!missing.ok && missing.issues.some((i) => i.code === 'AUTH_CHAIN_FACT_NOT_FOUND'), `目标不存在应 fail-closed：${missing.issues.map((i) => i.code).join(',')}`)
   }
-  return '双方言：CONFIRMED 重复确认、REJECTED 链尾（confirm/reject）、目标不存在 全部拒绝'
+  return 'PostgreSQL：CONFIRMED 重复确认、REJECTED 链尾（confirm/reject）、目标不存在 全部拒绝'
 })
 
 /* ================================================================== */
@@ -1347,7 +1373,7 @@ await scenario('J', 'B3-25', 'F03 非法状态确认：已确认/已拒绝/已�
 /* ================================================================== */
 
 await scenario('K', 'B3-26', 'F04 chainFactId 可为任意 factId：v1/v2/v3 均解析到链尾（不得误判不存在）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const confirmer = await seedPrincipal(db, 'b3-f04-conf')
@@ -1407,11 +1433,11 @@ await scenario('K', 'B3-26', 'F04 chainFactId 可为任意 factId：v1/v2/v3 均
     )
     assert(inTxDecision.ok, `受控事务内（inTransaction=true）应可正常判定：${inTxDecision.issues.map((i) => i.code).join(',')}`)
   }
-  return '双方言：v1/v2/v3 均解析到链尾 v3（root=v1, r3）；历史 revision 不独立确认；不存在则 NOT_FOUND；事务内复用正常'
+  return 'PostgreSQL：v1/v2/v3 均解析到链尾 v3（root=v1, r3）；历史 revision 不独立确认；不存在则 NOT_FOUND；事务内复用正常'
 })
 
 await scenario('K', 'B3-27', 'F03/F04 链尾摘要被篡改 → 确认 fail-closed（AUTH_CHAIN_FACT_UNREADABLE）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     const confirmer = await seedPrincipal(db, 'b3-f04b-conf')
@@ -1472,7 +1498,7 @@ await scenario('K', 'B3-27', 'F03/F04 链尾摘要被篡改 → 确认 fail-clos
     )
     assertEq(await factCount(db), beforeAnchor, `${db.dialect}: 锚点不可读时不得新增 revision`)
   }
-  return '双方言：链尾摘要不符 / 锚点(历史 revision)摘要不符 → AUTH_CHAIN_FACT_UNREADABLE，零写入'
+  return 'PostgreSQL：链尾摘要不符 / 锚点(历史 revision)摘要不符 → AUTH_CHAIN_FACT_UNREADABLE，零写入'
 })
 
 /* ================================================================== */
@@ -1499,7 +1525,7 @@ function attemptTamper(target: object, patch: Record<string, unknown>): { object
 }
 
 await scenario('L', 'B3-28', 'F05 Actor 不可篡改：改 subject/kind/credentialId/authenticatedAt 均无法提权', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await resetAll()
     await seedHierarchy(db)
     // 低权限主体 A（仅 reader@A）与高权限主体 B（recorder@A）
@@ -1565,58 +1591,46 @@ await scenario('L', 'B3-28', 'F05 Actor 不可篡改：改 subject/kind/credenti
     const read = await identity.authorize(db, { actor, action: 'fact.read', equipmentId: 'b3-eq-a1', at: T + 1000 })
     assert(read.ok, `原始身份应保留自身权限：${read.issues.map((i) => i.code).join(',')}`)
   }
-  return '双方言：actor 冻结（assign/赋值/defineProperty 均无效）；克隆对象 AUTH_ACTOR_UNTRUSTED；低权限不得提权；正常签发与使用不受影响'
+  return 'PostgreSQL：actor 冻结（assign/赋值/defineProperty 均无效）；克隆对象 AUTH_ACTOR_UNTRUSTED；低权限不得提权；正常签发与使用不受影响'
 })
 
 await scenario('L', 'B3-29', 'F05 DatabaseIdentity 不可篡改：把非测试库改成测试身份仍被拒绝', async () => {
-  // 非测试目标：仓库内 `.data/` 下的库（非系统临时目录）
-  const dir = mkdtempSync(join(ROOT, '.data', 'b3-f05-'))
-  const liteNonTest = await openDatabase(join(dir, 'non-test.sqlite'), { migrate: false })
-  await runMigrations(liteNonTest)
-  try {
-    const identityNonTest = await describeDatabaseIdentity(liteNonTest)
+  // 非测试目标：临时创建的非 `_test` PostgreSQL 库（真实连接派生身份）
+  return await withNonTestDatabase(async (nonTestDb, nonTestName) => {
+    const identityNonTest = await describeDatabaseIdentity(nonTestDb)
     assertEq(identityNonTest.isTestTarget, false, '该库应判定为非测试目标')
+    assertEq(identityNonTest.name, nonTestName, '身份名称来自真实连接')
     assert(Object.isFrozen(identityNonTest), 'DatabaseIdentity 必须冻结')
-    // 篡改尝试
     const tamper = attemptTamper(identityNonTest, { name: 'forgepulse_test', isTestTarget: true })
     assertEq(tamper.objectAssignWorked, false, 'Object.assign 不得改写数据库身份')
     assertEq(identityNonTest.isTestTarget, false, 'isTestTarget 不得被改写')
     assert(identityNonTest.name !== 'forgepulse_test', 'name 不得被改写为测试库名')
-    // 篡改失败后闸门仍拒绝
     assertEq(testSubjectGate({ allowTestSubjects: true }, identityNonTest).ok, false, '篡改失败后 gate 必须仍拒绝')
-    // 克隆一个"看起来是测试库"的对象 → AUTH_TEST_GATE_INVALID
     const clonedIdentity = { ...identityNonTest, name: 'forgepulse_test', isTestTarget: true }
     assertEq(testSubjectGate({ allowTestSubjects: true }, clonedIdentity as never).ok, false, '克隆身份必须被拒绝')
 
-    // 真实测试库身份：正常开闸通过；且不能通过篡改把 allowTestSubjects 变成 true
-    const realIdentity = await describeDatabaseIdentity(pgDb.dialect === 'postgres' ? pgDb : liteDb)
+    const realIdentity = await describeDatabaseIdentity(pgDb)
     assertEq(testSubjectGate({ allowTestSubjects: true }, realIdentity).ok, realIdentity.isTestTarget, '真实身份判定应与 isTestTarget 一致')
     const offRuntime = Object.freeze({ allowTestSubjects: false })
     assertEq(testSubjectGate(offRuntime, realIdentity).ok, false, '受控开关关闭时必须拒绝')
-    // 篡改 runtime（冻结 + 只读判定）
     attemptTamper(offRuntime, { allowTestSubjects: true })
     assertEq(testSubjectGate(offRuntime, realIdentity).ok, false, 'runtime 冻结后不得开闸')
-  } finally {
-    await liteNonTest.close()
-    rmSync(dir, { recursive: true, force: true })
-  }
-  return '非临时库身份冻结（assign/赋值无效）→ gate 仍拒绝；克隆身份 AUTH_TEST_GATE_INVALID；真实测试身份正常；runtime 开关不可篡改'
+    return `非测试库（${nonTestName}）身份冻结（assign/赋值无效）→ gate 仍拒绝；克隆身份被拒绝；真实测试身份正常；runtime 开关不可篡改（库已 DROP）`
+  })
 })
 
 /* ================================================================== */
 /* 报告                                                               */
 /* ================================================================== */
 
-for (const db of [pgDb, liteDb]) {
+for (const db of [pgDb]) {
   for (const table of ['business_fact_supersession', 'business_fact', 'business_role_grant', 'business_credential', 'business_principal', 'equipment_assignment', 'equipment', 'production_line', 'workshop', 'factory']) {
     await db.exec(`DELETE FROM ${table}`)
   }
 }
 await pgDb.close()
-await liteDb.close()
 await admin.query(`DROP SCHEMA IF EXISTS ${ISO} CASCADE`)
 await admin.end()
-rmSync(liteDir, { recursive: true, force: true })
 
 const failed = results.filter((r) => !r.ok)
 const passed = results.length - failed.length

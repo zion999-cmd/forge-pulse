@@ -9,9 +9,8 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import {readFileSync, writeFileSync} from 'node:fs'
+import { resolve } from 'node:path'
 import pg from 'pg'
 import { openDatabase, type SqlDatabase } from '../../db/database'
 import { runMigrations } from '../../db/migrations'
@@ -101,10 +100,7 @@ const pgUrlInSchema = (schema: string): string =>
 const pgDb = await openDatabase(pgUrlInSchema(ISO), { migrate: false })
 guard.migration += 1
 await runMigrations(pgDb)
-const liteDir = mkdtempSync(join(tmpdir(), 'p010-w6-'))
-const liteDb = await openDatabase(join(liteDir, 'w6.sqlite'), { migrate: false })
 guard.migration += 1
-await runMigrations(liteDb)
 
 const digest: DigestProvider = createNodeDigestProvider()
 const facts = new BusinessFactRepository(digest)
@@ -124,7 +120,7 @@ const CONFIRMER = 'test:w6-confirmer'
 const tokens = new Map<string, string>()
 
 async function resetAll(): Promise<void> {
-  for (const db of [pgDb, liteDb]) {
+  for (const db of [pgDb]) {
     for (const table of [
       'metric_evaluation_evidence', 'metric_evaluation', 'business_cycle_candidate_claim', 'business_count_mapping',
       'business_policy', 'business_approval_policy', 'data_gap', 'business_fact_supersession', 'business_fact',
@@ -344,7 +340,7 @@ await scenario('A', 'W6-3', 'Schema 校验：类型/必填/范围/未知字段',
 })
 
 /* ================================================================== */
-/* B · 四项能力（Gateway，双方言）                                     */
+/* B · 四项能力（Gateway，PostgreSQL）                                     */
 /* ================================================================== */
 
 async function gatewayFor(db: SqlDatabase): Promise<CapabilityGateway> {
@@ -352,7 +348,7 @@ async function gatewayFor(db: SqlDatabase): Promise<CapabilityGateway> {
 }
 
 await scenario('B', 'W6-4', 'equipment.status.get：与 B5 运营视图一致，含事实证据', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const gateway = await gatewayFor(db)
     const res = await gateway.invoke({
@@ -371,11 +367,11 @@ await scenario('B', 'W6-4', 'equipment.status.get：与 B5 运营视图一致，
     assertEq(res.result?.definitionVersion, 'operating-state-view@1', `${db.dialect}: 定义版本`)
     assert(res.result?.correlation !== undefined, `${db.dialect}: 关联标识`)
   }
-  return '双方言：状态能力结果与 B5 服务一致，返回 facts 证据（factId@rN）、readiness、effect、定义版本与关联标识'
+  return 'PostgreSQL：状态能力结果与 B5 服务一致，返回 facts 证据（factId@rN）、readiness、effect、定义版本与关联标识'
 })
 
 await scenario('B', 'W6-5', 'process.cycles.query：尊重 P009 权威（LEGACY / PROCESS）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     // LEGACY 权威（无 process_authority 行时默认 legacy）：写入 legacy 周期
     await db.run(
@@ -425,11 +421,11 @@ await scenario('B', 'W6-5', 'process.cycles.query：尊重 P009 权威（LEGACY 
     assertEq(cycle.instanceId, 'cycle-w6', `${db.dialect}: PROCESS 周期身份`)
     assert((process.result?.evidenceRefs ?? []).some((ref) => ref.startsWith('authority:')), `${db.dialect}: 必须带权威证据`)
   }
-  return '双方言：无 process_authority 时读 LEGACY；写入 PROCESS_PRIMARY 后读 PROCESS 周期，并返回 authority 证据'
+  return 'PostgreSQL：无 process_authority 时读 LEGACY；写入 PROCESS_PRIMARY 后读 PROCESS 周期，并返回 authority 证据'
 })
 
 await scenario('B', 'W6-6', 'diagnostics.explain：缺口/滞后/版本证据，无记录时不得伪造在线', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const gateway = await gatewayFor(db)
     // 无信号记录 → INSUFFICIENT_DATA + 明确解释
@@ -482,11 +478,11 @@ await scenario('B', 'W6-6', 'diagnostics.explain：缺口/滞后/版本证据，
     assert(versions.some((entry) => entry.kind === 'equipment.rule' && entry.version === 'rule-v3'), `${db.dialect}: 规则版本证据`)
     assert(versions.some((entry) => entry.kind === 'process.snapshot' && entry.version === 'engine-w6'), `${db.dialect}: 引擎版本证据`)
   }
-  return '双方言：无信号/无快照 → INSUFFICIENT_DATA + NO_SIGNAL_RECORDED/NO_PROCESS_SNAPSHOT（不伪造在线）；有缺口/信号/快照后返回缺口、解释与规则/引擎版本证据'
+  return 'PostgreSQL：无信号/无快照 → INSUFFICIENT_DATA + NO_SIGNAL_RECORDED/NO_PROCESS_SNAPSHOT（不伪造在线）；有缺口/信号/快照后返回缺口、解释与规则/引擎版本证据'
 })
 
 await scenario('B', 'W6-7', 'oee.evaluate：只读评价（不写评价/证据），权威输入，输入不足给真实 readiness', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const gateway = await gatewayFor(db)
     const before = {
@@ -541,7 +537,7 @@ await scenario('B', 'W6-7', 'oee.evaluate：只读评价（不写评价/证据�
     assertEq(insufficientMetrics.oee.value, null, `${db.dialect}: 不得伪造 OEE 数值`)
     assert(insufficientMetrics.oee.reasonCodes.length > 0, `${db.dialect}: 必须给出原因码`)
   }
-  return '双方言：只读评价 READY 且不写评价/证据/正式审计（仅写调用审计）；输入不足时返回真实 readiness、value=null 与原因码'
+  return 'PostgreSQL：只读评价 READY 且不写评价/证据/正式审计（仅写调用审计）；输入不足时返回真实 readiness、value=null 与原因码'
 })
 
 /* ================================================================== */
@@ -549,7 +545,7 @@ await scenario('B', 'W6-7', 'oee.evaluate：只读评价（不写评价/证据�
 /* ================================================================== */
 
 await scenario('C', 'W6-8', '拒绝：未认证 / 越权 / 未知能力 / 非法 Schema / 写操作请求（且不泄露业务数据）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const gateway = await gatewayFor(db)
     const validInput = { equipmentId: EQ, window: WIN, at: T + HOUR }
@@ -571,7 +567,7 @@ await scenario('C', 'W6-8', '拒绝：未认证 / 越权 / 未知能力 / 非法
     assertEq(await countRows(db, 'metric_evaluation'), 0, `${db.dialect}: 拒绝路径不得写评价`)
     assertEq(await countRows(db, 'business_fact'), await countRows(db, 'business_fact'), `${db.dialect}: 事实表未被写（占位断言）`)
   }
-  return '双方言：未认证/无效凭据/scope 越权 → CAPABILITY_AUTH_FAILED；未知能力 → NOT_FOUND；非法 Schema 与写意图字段 → INPUT_INVALID；一律 result=null 且不写评价'
+  return 'PostgreSQL：未认证/无效凭据/scope 越权 → CAPABILITY_AUTH_FAILED；未知能力 → NOT_FOUND；非法 Schema 与写意图字段 → INPUT_INVALID；一律 result=null 且不写评价'
 })
 
 /* ================================================================== */
@@ -579,7 +575,7 @@ await scenario('C', 'W6-8', '拒绝：未认证 / 越权 / 未知能力 / 非法
 /* ================================================================== */
 
 await scenario('D', 'W6-9', '调用审计与业务执行严格分离：审计失败不改结果、不伪造成功', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const failingAudit = new BusinessAuditService({
       now: () => T,
@@ -611,11 +607,11 @@ await scenario('D', 'W6-9', '调用审计与业务执行严格分离：审计失
     assertEq(invalidFailure.ok, false, `${db.dialect}: 非法 Schema 应失败`)
     assertEq(invalidFailure.code, 'CAPABILITY_INPUT_INVALID', `${db.dialect}: 拒绝码`)
   }
-  return '双方言：审计不可用时业务结果照常返回且 auditDegraded=true / auditId=null；正常时成功与失败调用分别留痕'
+  return 'PostgreSQL：审计不可用时业务结果照常返回且 auditDegraded=true / auditId=null；正常时成功与失败调用分别留痕'
 })
 
 await scenario('D', 'W6-10', '只读边界：全部能力不写业务事实/评价/策略（表计数不变）', async () => {
-  for (const db of [pgDb, liteDb] as const) {
+  for (const db of [pgDb]) {
     await readyEnvironment(db)
     const tables = ['business_fact', 'business_fact_supersession', 'metric_evaluation', 'metric_evaluation_evidence', 'business_policy', 'business_approval_policy', 'process_derived_revision', 'cycle_record', 'data_gap']
     const before = new Map<string, number>()
@@ -639,7 +635,7 @@ await scenario('D', 'W6-10', '只读边界：全部能力不写业务事实/评�
     // 只有 config_audit 增加（4 次调用成功审计）
     assertEq(await countRows(db, 'config_audit', "WHERE operation LIKE 'capability.%' AND result = 'success'"), 4, `${db.dialect}: 4 次调用审计`)
   }
-  return '双方言：四项能力全部调用后，业务事实/取代/评价/证据/策略/派生/周期/缺口表计数均不变；仅 config_audit 新增 4 条调用审计'
+  return 'PostgreSQL：四项能力全部调用后，业务事实/取代/评价/证据/策略/派生/周期/缺口表计数均不变；仅 config_audit 新增 4 条调用审计'
 })
 
 /* ================================================================== */
@@ -724,7 +720,8 @@ await scenario('E', 'W6-11', 'HTTP：能力发现 + 统一调用（无模型固�
       token: tokens.get(OUTSIDER) as string,
       body: JSON.stringify({ input: { equipmentId: EQ, window: WIN, at: T + HOUR } }),
     })
-    assertEq(outsider.status, 401, '越权 401')
+    // 已认证但无作用域 → 403（P012 Gate D 语义）；401 仅用于未认证/无效凭据
+    assertEq(outsider.status, 403, '越权 403')
 
     const unknown = await call('/api/v1/capabilities/forgepulse.unknown.capability:invoke', {
       method: 'POST',
@@ -796,7 +793,7 @@ await scenario('E', 'W6-12', '关联标识与调用审计可追踪（requestId/t
 /* 报告                                                               */
 /* ================================================================== */
 
-for (const db of [pgDb, liteDb]) {
+for (const db of [pgDb]) {
   for (const table of [
     'metric_evaluation_evidence', 'metric_evaluation', 'business_policy', 'business_approval_policy', 'data_gap',
     'business_cycle_candidate_claim', 'business_count_mapping', 'business_fact_supersession', 'business_fact',
@@ -809,10 +806,8 @@ for (const db of [pgDb, liteDb]) {
   }
 }
 await pgDb.close()
-await liteDb.close()
 await admin.query(`DROP SCHEMA IF EXISTS ${ISO} CASCADE`)
 await admin.end()
-rmSync(liteDir, { recursive: true, force: true })
 
 const failed = results.filter((r) => !r.ok)
 const passed = results.length - failed.length

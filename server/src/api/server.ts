@@ -597,7 +597,7 @@ export function createApiServer(opts: ApiServerOptions) {
         const snapshot = metricsSnapshot()
         ok(res, {
           ...snapshot,
-          database: opts.db?.dialect === 'postgres' ? await postgresPoolStats(opts.db) : { dialect: 'sqlite' },
+          database: opts.db ? await postgresPoolStats(opts.db) : { dialect: 'postgres' },
         })
         return
       }
