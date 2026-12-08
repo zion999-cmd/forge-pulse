@@ -76,8 +76,7 @@
 
 | 数据源 | 来源 | 说明 |
 | --- | --- | --- |
-| PostgreSQL | `.env.local` 的 `DATABASE_URL` | 正式库；界面显示「数据库：PostgreSQL …」 |
-| SQLite | 未配置 `DATABASE_URL` 时的本地文件库 | **本地开发数据源**；界面显示「数据库：SQLite 本地开发 …」 |
+| PostgreSQL | `.env.local` 的 `DATABASE_URL`（**唯一支持**） | 界面显示「数据库：PostgreSQL …」；未配置时 API 拒绝启动（ADR：PostgreSQL 单数据库） |
 
 采集输入（模拟从站 / 现场设备）与现场验证状态在页面顶部单独标注，与数据库来源互不替代。
 用 `npm run ps` 可查看本项目进程与端口（不会列出其它项目）。
@@ -129,7 +128,6 @@ npm run stop -- collector       # 只停某段
 
 | 数据源 | 已有主体（示例） | 说明 |
 | --- | --- | --- |
-| 本地 SQLite（`npm run start` 默认） | 由用户用 §8 的命令初始化 | 空库起步，未初始化时任何账号登录均为 401 |
 | PostgreSQL 验收库（`forgepulse_p012_chain_4` 等） | `acct:admin`、`acct:approver2`、`acct:confirmer`、`acct:recorder` | 由受控初始化脚本创建；口令由用户自行设定，不写入本手册。历史测试库里的 `acct:demo-viewer` 仅为测试数据，产品不再预置演示账号 |
 
 判断"某主体是否存在"而不是猜：

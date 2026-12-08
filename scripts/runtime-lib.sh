@@ -42,6 +42,11 @@ config() {
   FP_READY_TIMEOUT_MS="${FP_READY_TIMEOUT_MS:-60000}"
   FP_STOP_TIMEOUT_MS="${FP_STOP_TIMEOUT_MS:-20000}"
   FP_PLANT_CONFIG="${FP_PLANT_CONFIG:-server/config/plant.poc.json}"
+  # ADR：服务端唯一业务数据库是 PostgreSQL（无 SQLite 后备）
+  if [[ -z "${DATABASE_URL:-}" && -f .env.local ]]; then
+    DATABASE_URL="$(grep -E '^DATABASE_URL=' .env.local 2>/dev/null | tail -1 | cut -d= -f2- || true)"
+  fi
+  DATABASE_URL="${DATABASE_URL:-}"
   # 本地联调链路（模拟从站 + Collector）默认端口与配置
   FP_SIM_CONFIG="${FP_SIM_CONFIG:-server/config/simulator.example.json}"
   FP_SIM_PORTS="${FP_SIM_PORTS:-15021,15022,15023,15024}"
@@ -154,34 +159,42 @@ takeover_pid() { # $1=pid $2=label
   return 0
 }
 
+# ADR-postgresql-only：必须提供 PostgreSQL 连接串（不降级到 SQLite）
+require_postgres() {
+  if [[ -z "${DATABASE_URL:-}" ]]; then
+    echo "[preflight] 未配置 DATABASE_URL：ForgePulse 只使用 PostgreSQL（见 docs/decisions/ADR-postgresql-only.md），不提供 SQLite 本地库。" >&2
+    echo "  请设置 DATABASE_URL=postgres://<user>:<pass>@<host>:5432/<db>（开发/测试请使用独立的隔离库），" >&2
+    echo "  或写入 .env.local： DATABASE_URL=postgres://…" >&2
+    return 1
+  fi
+  case "${DATABASE_URL}" in
+    postgres://*|postgresql://*) return 0 ;;
+    *) echo "[preflight] DATABASE_URL 协议必须是 postgres://（当前：${DATABASE_URL%%:*}…）" >&2; return 1 ;;
+  esac
+}
+
 mask_dsn() { # 只显示库名，不泄露凭据
   local dsn="${DATABASE_URL:-}"
-  if [[ -z "$dsn" ]]; then echo "SQLite ${P002_DB:-.data/p002.sqlite}"; return; fi
+  if [[ -z "$dsn" ]]; then echo "未配置（需要 DATABASE_URL=postgres://…）"; return; fi
   node -e '
     try { const u = new URL(process.argv[1]); console.log(`PostgreSQL ${u.hostname}:${u.port || 5432}/${u.pathname.replace(/^\//, "")}`) }
     catch { console.log("PostgreSQL (DATABASE_URL 无法解析)") }
   ' "$dsn"
 }
 
-# 数据源类型与性质（供启动/状态输出；避免把本地 SQLite 误当成 PostgreSQL 正式数据）
-db_kind() {
-  if [[ -n "${DATABASE_URL:-}" ]]; then echo "PostgreSQL"; else echo "SQLite"; fi
-}
+# 数据源：唯一 PostgreSQL（ADR-postgresql-only）
+db_kind() { echo "PostgreSQL"; }
 db_summary() {
-  if [[ -n "${DATABASE_URL:-}" ]]; then
-    echo "$(mask_dsn)（正式库：由 DATABASE_URL 指定）"
-  else
-    echo "SQLite 本地开发数据源 → $(mask_dsn | sed 's/^SQLite //')（非 PostgreSQL 正式验收库）"
-  fi
+  if [[ -n "${DATABASE_URL:-}" ]]; then echo "$(mask_dsn)"; else echo "未配置 DATABASE_URL（API 将拒绝启动）"; fi
 }
 db_warning() {
   [[ -n "${DATABASE_URL:-}" ]] && return 0
-  echo "⚠ 当前是本地开发数据源（SQLite）：页面里的设备/事实/OEE 来自本地文件库，不代表 PostgreSQL 正式验收数据。"
-  echo "  如需正式库：在 .env.local 设置 DATABASE_URL=postgres://<user>:<pass>@<host>:5433/<db> 后重启。"
+  echo "⚠ 未配置 DATABASE_URL：ForgePulse 只使用 PostgreSQL，不提供 SQLite 本地库（ADR-postgresql-only）。"
+  echo "  请在 .env.local 设置 DATABASE_URL=postgres://<user>:<pass>@<host>:5432/<db>，或使用隔离的测试库。"
 }
 
 check_db() {
-  # 有 DATABASE_URL 时用项目自带的 pg 驱动做一次连接自检（5s 超时，失败即明确报错）
+  # 连接自检（唯一目标：PostgreSQL；5s 超时，失败即明确报错）
   if [[ -n "${DATABASE_URL:-}" ]]; then
     node --input-type=module -e '
       const { default: pg } = await import("pg")

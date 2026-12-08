@@ -20,13 +20,14 @@ npm run stop
 首次使用需要初始化账号（正式身份服务，口令自定、不要提交）：
 
 ```bash
-P002_DB=.data/p002.sqlite \
+DATABASE_URL=postgres://<user>:<pass>@<host>:5432/<db> \
 SEED_ADMIN_SUBJECT=acct:admin SEED_ADMIN_PASSWORD='<≥12 位强口令>' \
 SEED_ADMIN_EQUIPMENT=press01,press02,press03,welder01 \
 npx tsx deploy/scripts/seed-admin.ts
 ```
 
-- 连 PostgreSQL：在 `.env.local` 写入 `DATABASE_URL=postgres://…`（该文件已 gitignore），`npm run status` 显示 `source PostgreSQL …` 才算生效。
+- **必须连接 PostgreSQL**（ADR：PostgreSQL 单数据库架构决策，SQLite 已移除）：在 `.env.local` 写入
+  `DATABASE_URL=postgres://<user>:<pass>@<host>:5432/<db>`（该文件已 gitignore）；未配置时 `npm run start` 与 API 都会明确拒绝启动。
 - UI 与 API 的地址在启动时注入（`dist/fp-runtime.json` + `index.html` 内联），端口变更后无需手工改构建产物。
 
 **本地完整采集链路（模拟从站 + Collector + API + UI）**：

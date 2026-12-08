@@ -39,7 +39,7 @@ if (!replayId && !equipmentArg) {
   process.exit(2)
 }
 
-const dbTarget = process.env.DATABASE_URL ?? process.env.P002_DB ?? '.data/p002.sqlite'
+const dbTarget = process.env.DATABASE_URL ?? ''
 const db = await openDatabase(dbTarget)
 
 let configSnapshot

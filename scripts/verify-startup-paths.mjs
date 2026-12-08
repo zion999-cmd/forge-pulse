@@ -119,13 +119,14 @@ try {
   await admin(`select pg_terminate_backend(pid) from pg_stat_activity where datname='${blankDb}'`)
   await admin(`DROP DATABASE IF EXISTS ${blankDb}`)
 
-  // ---------- S5：SQLite 本地库（无 PLANT_CONFIG）→ 内置起始配置（BUILTIN，非 DEMO）----------
+  // ---------- S5：未配置 DATABASE_URL → 拒绝启动（不再有 SQLite 本地库）----------
   const sqlitePath = `/tmp/forgepulse-boot-${NONCE}.sqlite`
-  const s5 = await runServer({ P002_DB: sqlitePath, DATABASE_URL: '' })
-  // 读运行来源需要认证；这里用日志与后续 runtime 接口判断来源标记
-  ok('S5', 'SQLite 本地库改用内置起始配置并标注来源（非演示模式）',
-    s5.healthy === true && /内置起始配置/.test(s5.log) && /BUILTIN|内置/.test(s5.log) && !/演示模式/.test(s5.log),
-    `healthy=${s5.healthy} 提示=${(s5.log.match(/内置起始配置[^\\n]{0,40}/) ?? ['无'])[0]}`)
+  const s5 = await runServer({ DATABASE_URL: '', P002_DB: sqlitePath }, { expectExit: 0 })
+  const { existsSync } = await import('node:fs')
+  ok('S5', '未配置 DATABASE_URL → 明确拒绝启动，且不创建 SQLite 文件',
+    s5.code !== 0 && /DATABASE_URL/.test(s5.log) && !existsSync(sqlitePath),
+    `exit=${s5.code} sqliteCreated=${existsSync(sqlitePath)} 提示=${(s5.log.match(/拒绝启动[^\\n]{0,50}/) ?? [''])[0]}`)
+
 } catch (error) {
   ok('X', '执行未完成', false, String(error?.message ?? error))
 } finally {

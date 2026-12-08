@@ -15,8 +15,8 @@ import { compilePlant, validatePlantConfig } from '../../../src/models/domain/pl
  *   npm run config -- active plant
  */
 const [cmd, arg] = process.argv.slice(2)
-const dbFile = process.env.P002_DB ?? '.data/p002.sqlite'
-const db = await openDatabase(process.env.DATABASE_URL ?? dbFile)
+// ADR：只使用 PostgreSQL；缺少 DATABASE_URL 时 openDatabase 会明确报错
+const db = await openDatabase(process.env.DATABASE_URL ?? '')
 const store = new ConfigStore(db)
 
 const usage = `用法：

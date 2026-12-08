@@ -1,7 +1,6 @@
 import { openDatabase } from '../db/database'
 import { Repository } from '../db/repository'
 import { IngestionService } from '../ingest/service'
-import { seedConfigs } from '../domain/equipment'
 import { loadPlant } from '../domain/plant'
 import { PlantRepository } from '../db/plantRepository'
 import { EventHub } from './hub'
@@ -13,7 +12,6 @@ import { buildConfigSnapshot } from '../replay/engine'
 import { ShadowQueue } from '../process/shadowQueue'
 import { adaptEvents } from '../../../src/models/process/execution/evidence'
 import type { EquipmentEvent } from '../../../src/models/types'
-import { DEFAULT_EQUIPMENT } from '../../../src/mock/equipmentConfig'
 import { BusinessFactRepository, createNodeDigestProvider } from '../business/factRepository'
 import { IdentityRepository } from '../business/identity'
 import { BusinessAuditService } from '../business/audit'
@@ -46,7 +44,7 @@ import { resolveDataSourceDeclaration } from '../../../src/models/domain/dataSou
  * 后端服务入口。
  *
  *   npm run server                                   # 默认 127.0.0.1:8090
- *   PORT=8090 P002_DB=.data/p002.sqlite INGEST_TOKEN=xxx npm run server
+ *   DATABASE_URL=postgres://… PORT=8090 INGEST_TOKEN=xxx npm run server
  *
  * INGEST_TOKEN 未设置时 POST /api/v1/ingest 返回 503（写入接口关闭），
  * 避免在无认证情况下暴露写入面。
@@ -56,13 +54,21 @@ const logApi = log().child({ component: 'bootstrap' })
 
 const port = Number(process.env.PORT ?? 8090)
 const host = process.env.HOST ?? '127.0.0.1'
-const dbFile = process.env.P002_DB ?? '.data/p002.sqlite'
+// ADR：服务端唯一业务数据库是 PostgreSQL；不读取 P002_DB，也不创建 SQLite 文件
+const databaseUrl = (process.env.DATABASE_URL ?? '').trim()
 const ingestToken = process.env.INGEST_TOKEN ?? ''
 
 const plantConfigPath = process.env.PLANT_CONFIG ?? ''
 
-// 实际数据库目标（空串不参与判定）：用于运行来源与自检，不依赖环境变量是否存在
-const dbTargetUsed = (process.env.DATABASE_URL ?? '').trim().length > 0 ? String(process.env.DATABASE_URL) : dbFile
+if (databaseUrl.length === 0) {
+  console.error(
+    '[forge-pulse] 拒绝启动：未配置 DATABASE_URL。\n' +
+      '  ForgePulse 只使用 PostgreSQL（见 docs/decisions/ADR-postgresql-only.md），不再提供 SQLite 本地库。\n' +
+      '  请设置：DATABASE_URL=postgres://<user>:<pass>@<host>:<port>/<db>（开发/测试请使用独立的隔离库）。',
+  )
+  process.exit(1)
+}
+const dbTargetUsed = databaseUrl
 const db = await openDatabase(dbTargetUsed)
 const repo = new Repository(db)
 
@@ -210,21 +216,10 @@ if (restoredPlant && effectiveRow) {
       `；规则时间线 ${Object.values(timelines).reduce((a, t) => a + t.length, 0)} 段`,
   )
 } else {
-  configs = seedConfigs()
-  replaySnapshot = buildConfigSnapshot(
-    configs.map((c) => ({
-      config: c,
-      ruleTimeline: [{ from: 0, to: null, ruleVersionId: c.rule.version, rule: c.rule }],
-    })),
-  )
-  replayConfigVersionId = 'builtin-start'
-  // 仅在 SQLite 本地开发库出现（PostgreSQL 已在上面拒绝启动）：内置起始配置用于本地引导
-  await repo.upsertEquipment(configs, Date.now())
-  console.warn(
-    `[forge-pulse] 本地开发库（SQLite）未提供 PLANT_CONFIG：使用内置起始配置（设备 ${configs.length} 台）。` +
-      '该来源不是已批准/已发布的正式配置版本，不适用于正式库。',
-  )
-  void DEFAULT_EQUIPMENT
+  // 理论不可达：PostgreSQL 且无库内版本/无 PLANT_CONFIG 已在上面拒绝启动
+  console.error('[forge-pulse] 拒绝启动：没有可用的正式配置（库内无生效版本且未提供 PLANT_CONFIG）')
+  await db.close()
+  process.exit(1)
 }
 
 const hub = new EventHub()
@@ -523,10 +518,19 @@ const actual = await api.listen()
 logApi.info('lifecycle.started', 'API 已启动', {
   event: 'lifecycle.started',
   port: actual,
-  dialect: db.dialect,
+  dialect: 'postgres',
   deviceCount: configs.length,
 })
-console.log(`[forge-pulse] API 已启动 http://${host}:${actual}  (db=${dbFile})`)
+// 只显示库名，不泄露连接凭据
+const dbLabel = (() => {
+  try {
+    const url = new URL(dbTargetUsed)
+    return `postgres ${url.hostname}:${url.port || 5432}/${url.pathname.replace(/^\//, '')}`
+  } catch {
+    return 'postgres (DATABASE_URL 无法解析)'
+  }
+})()
+console.log(`[forge-pulse] API 已启动 http://${host}:${actual}  (db=${dbLabel})`)
 console.log(`[forge-pulse] 写入接口：${ingestToken ? '已启用（Bearer Token）' : '已关闭（未设置 INGEST_TOKEN）'}`)
 console.log('[forge-pulse] 业务能力：/api/v1/business/capabilities（只读视图需 fact.read，正式确认需 cycle.confirm，OEE 评价需 metric.persist）')
 console.log('[forge-pulse] AI-Ready 只读能力：GET /api/v1/capabilities 发现，POST /api/v1/capabilities/<id>:invoke 调用（READ_ONLY）')

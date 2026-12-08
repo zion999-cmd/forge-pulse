@@ -20,10 +20,8 @@
     "verify:p003": "tsx server/src/verify/p003/run.ts",
     "sim": "tsx server/src/modbus/sim/index.ts",
     "verify:p003.1": "tsx server/src/verify/p003-1/run.ts",
-    "verify:p004": "tsx server/src/verify/p004/run.ts",
     "config:examples": "tsx server/src/config/generate-examples.ts",
     "config": "tsx server/src/config/cli.ts",
-    "verify:p004.1": "tsx server/src/verify/p004-1/run.ts",
     "verify:p005": "tsx server/src/verify/p005/run.ts",
     "verify:p005.1": "tsx server/src/verify/p005-1/run.ts",
     "verify:p005.2": "tsx server/src/verify/p005-2/run.ts",
@@ -84,7 +82,8 @@
     "verify:chain": "node scripts/verify-chain-authority.mjs",
     "verify:p013.deviceCard": "tsx server/src/verify/p013/deviceStatusLabels.ts && TSX_TSCONFIG_PATH=tsconfig.app.json tsx server/src/verify/p013/deviceCardRender.tsx",
     "verify:p013.dock": "node scripts/verify-copilot-dock.mjs",
-    "start:chain": "./scripts/start.sh --with-sim"
+    "start:chain": "./scripts/start.sh --with-sim",
+    "verify:p004": "tsx server/src/verify/p004/run.ts"
   },
   "dependencies": {
     "echarts": "^6.1.0",

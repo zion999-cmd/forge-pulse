@@ -91,7 +91,7 @@ for target in "${TARGETS[@]}"; do
 done
 
 log_line "数据源：$(db_summary)"
-db_warning || true
+require_postgres || exit 3
 check_db
 
 # ---------- 启动 API ----------

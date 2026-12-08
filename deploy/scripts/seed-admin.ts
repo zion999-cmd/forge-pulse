@@ -10,15 +10,13 @@ import { openDatabase } from '../../server/src/db/database'
 import { IdentityRepository } from '../../server/src/business/identity'
 import { SessionService } from '../../server/src/auth/session'
 
-// PostgreSQL（DATABASE_URL）或本地 SQLite（P002_DB）。SQLite 仅用于**本地开发数据源**：
-// 账号同样经 IdentityRepository/SessionService 创建，不绕过正式登录流程。
-const url = process.env.DATABASE_URL ?? process.env.P002_DB ?? ''
-const isPostgres = url.startsWith('postgres')
-const isSqlite = url.length > 0 && !isPostgres
-if (!isPostgres && !isSqlite) {
-  console.error('拒绝执行：需要 DATABASE_URL（PostgreSQL）或 P002_DB（本地 SQLite 文件路径）')
+// ADR-postgresql-only：账号只存在于 PostgreSQL；SQLite 支持已移除
+const url = (process.env.DATABASE_URL ?? '').trim()
+if (!/^postgres(ql)?:\/\//.test(url)) {
+  console.error('拒绝执行：需要 PostgreSQL 连接串 DATABASE_URL（ForgePulse 不再支持 SQLite）')
   process.exit(78)
 }
+const isPostgres = true
 const subject = process.env.SEED_ADMIN_SUBJECT ?? ''
 const password = process.env.SEED_ADMIN_PASSWORD ?? ''
 const equipmentIds = (process.env.SEED_ADMIN_EQUIPMENT ?? '').split(',').map((s) => s.trim()).filter(Boolean)
@@ -61,5 +59,5 @@ if (!setResult.ok) {
   console.error(`设置密码失败：${String(setResult.code)}`)
   process.exit(1)
 }
-console.log(`[seed] 账号 ${subject} 已就绪；数据源 ${isPostgres ? 'PostgreSQL' : 'SQLite(本地开发)'}；设备 ${equipmentIds.join(',')}；角色 ${roles.join('/')}`)
+console.log(`[seed] 账号 ${subject} 已就绪；数据源 PostgreSQL；设备 ${equipmentIds.join(',')}；角色 ${roles.join('/')}`)
 await db.close()
