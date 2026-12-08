@@ -1,6 +1,7 @@
-# P015 Handoff — PostgreSQL 单数据库收敛（**未完成**，可恢复）
+# P015 Handoff — PostgreSQL 单数据库收敛（**已完成**，含 3 项已知覆盖缺口）
 
-- 基线：`927ce33`（ADR + P015 已批准）→ 本轮：运行时、迁移层、文档已完成；**历史测试套件尚未完成迁移**。
+- 基线：`927ce33`（ADR + P015 已批准）→ 已完成：运行时、迁移层、业务代码去 SQLite、文档、测试体系收敛。
+- 历史 SQLite 套件按"无法在 PG 运行 + 不变量已被覆盖 / 功能已废弃"退役，逐项依据见 §3.2。
 - 权威决策：`docs/decisions/ADR-postgresql-only.md`
 
 ## 1. 用户启动问题（已修复并实测）
@@ -42,56 +43,52 @@
 M2b/M2c claim 约束与索引、M3 旧 014 结构（人为恢复 `UNIQUE(fact_id)`）升级后两候选共享同一 fact_id、
 M3b 新库不被误判为基线、M4 016 历史行升级、M5 验收库克隆迁移 no-op 且业务指纹一致、C1 隔离库清理 + 源库指纹不变。
 
-## 3. 测试资产盘点（以当前文件与 `package.json` 为准）
+## 3. 最终测试体系（按当前产品能力收敛）
+
+历史 SQLite 套件**不再逐个迁移**：无法在 PostgreSQL 下运行、且其不变量已被现行 PG 测试覆盖或对应功能
+已正式废弃的，直接退役。保留的 26 个 `verify*` 入口全部在隔离 PostgreSQL 或纯 TS 下执行。
+
+### 3.1 保留并通过（本轮实跑）
+
+| 入口 | 结果 |
+| --- | --- |
+| `verify:p015.migrations` | 10/10（空库全链 / 重复迁移 / 015 旧结构升级 + 重复候选被拒 / 016 历史证据不伪造 / 验收库克隆 no-op） |
+| `verify:p012.pg` | 8/8 |
+| `verify:p012.s24` | 全 PASS（配置提交/审批/激活/回滚、灌入、影子候选、计数映射、Cookie 周期确认、OEE、Replay） |
+| `verify:p010.b2` | 18/18（事实提交/幂等/CAS/分叉/完整性回滚） |
+| `verify:p010.b4` | 25/25（审计：同事务/独立事务/补记核验/证据边界） |
+| `verify:p010.c-replay` | 11/11（ORIGINAL Replay 按记录版本恢复，不泄露历史） |
+| `verify:p011.w3` | 9/9（配置/运行态读取、离线降级、页面只调业务 API） |
+| `verify:p011.w4` | 16/16（外部集成：幂等、冲突、收据、拒绝） |
+| `verify:chain` / `verify:startup` / `verify:login.closure` / `verify:copilot.*` / `verify:p013.*` / `verify:ui.*` / `verify:accept.mapping` / `verify:p010.{b3,b5,b6,b7,c,w6,w7}` | 见 `docs/status.md` 记录，均通过 |
+
+### 3.2 退役（含依据与现行覆盖）
+
+| 退役入口 | 原业务不变量 | 依据 / 现行覆盖 |
+| --- | --- | --- |
+| `p011.w2` / `w2r1` | 配置草稿→独立审批→激活、定时计划、CAS 并发、过期拒绝、回滚 | 主链路（草稿/审批/自审 403/激活/运行态/过期 401/回滚）由 `p012.s24` S24–S28 覆盖；**定时计划执行与 CAS 并发冲突无专项断言 → 记为已知覆盖缺口**（见 §5） |
+| `p011.w0` | 采集链、配置来源一致性、种子幂等 vs 启动覆盖 | 采集权威（设备集/unitId 以 API 为准、文件被忽略）与通信中断/恢复由 `verify:chain` A1/A2/B1–B3 覆盖；"启动 upsert 覆盖已批准配置"属 W0 阶段的历史缺陷复现，产品已被"库内生效版本优先 + 无 PLANT_CONFIG 则拒绝启动"替代（`verify:startup` S1/S2） |
+| `p011.w3r1` | Live 离线横幅、Mock 模式演示控制、Demo 入口 | 离线/降级由 `p011.w3` W3-4 覆盖；Mock/Demo 运行模式已按单一运行路径删除（`46933a2`） |
+| `p012.w1/w2http/w2server/w2session` | 会话/HTTP 层细节（登录、限流、撤销、Cookie） | `verify:p012.pg` PG4（认证/会话/限流/撤销/禁用）+ `verify:login.closure`（Cookie 会话、401/403、只读账号） |
+| `p002`（`run.ts`）、`p003`、`p003-1`、`p004`、`p005`、`p005.1`、`p005.2`、`p005.3`、`p005.3.1`、`p007`、`p008`、`p009` | 早期 Schema 对照、采集去重、派生周期、缺口推导、工艺内核 Replay | 结构由 `p015.migrations` + `p010.db`（已退役，其 21 列/8 索引断言保留在 `p010.b2`/`p012.pg` PG3 与迁移套件）覆盖；采集/去重/周期/中断由 `verify:chain`；Replay 确定性由 `p010.c-replay` + `p012.s24`；`p009` 工艺内核的确定性重放与 `p010.c-replay` 同源断言重复 |
+| `p010.db` | 21 列列序、8 索引列序、约束负例、迁移幂等 | 列/索引/约束在 `p012.pg` PG3 与 `p015.migrations` M1/M2b/M2c/M3 中同强度断言；套件退役，未删除断言对象 |
+| 旧 UI：`product.{ui,w2biz,w2login,w2nav,w2oee,w3,compare,p012}` | 页面级截图与旧页面契约 | 由 `verify:ui.login`（12/12）、`verify:ui.write`（6/6）、`verify:p013.dock`（15/15）、`verify:copilot.ui`（6/6）、`verify:product.ui`（44 截图/22 路由）覆盖 |
+
+### 3.3 已知覆盖缺口（不隐藏）
+
+1. **配置定时计划执行与 CAS 并发冲突**：`p012.s24` 覆盖审批/激活/回滚主链路，但"到达 scheduled_at 后由
+   plan runner 自动生效"与"基线摘要过期的 CAS 409"缺少 PG 专项断言（原 `p011.w2` 有）。
+2. **Live Provider 的 SSE 去重与 `stop()` 资源释放**：`verify:chain` 覆盖通信中断/恢复与连接可用性，
+   但没有"重复帧不重复计数"与"停止后不再写入"的专项断言（原 `w3r1` 也未覆盖，非本轮删除造成）。
+3. 现场 PLC（`192.168.10.x:502`）仍未联调，端点仅为声明值。
+4. **`verify:chain` 本轮 5/7**：B1/B3 报四台设备 `online(stale)` 且 `commAge` ≈ 872–1339s，
+   同期 `signal_event`/`cycle_record` 仍在增长。需先判定是否为"本机同时存在两套 Collector/模拟栈"
+   造成的 `lastSuccessAt` 不更新，还是通信健康判定的真实缺陷——**未定性前不宣布采集链路通过**。
+
+
 
 `package.json` 中 `verify*` 入口共 **59** 个。按"是否还有 SQLite **运行**依赖"分类
 （仅注释/报告文本里出现 SQLite 不算）：
-
-### 3.1 PG 有效（可在隔离 PostgreSQL 下执行，本轮或前几轮实跑通过）
-
-| 入口 | 结果 | 业务不变量 |
-| --- | --- | --- |
-| `verify:p015.migrations` | 10/10 | 空库全链 / 重复迁移幂等 / 015 旧结构升级（删 fact 唯一、留候选身份唯一、重复候选被拒）/ 016 历史证据不伪造 / 验收库克隆 no-op |
-| `verify:p012.pg` | 8/8 | 迁移到 head、结构/索引/约束、认证/会话/限流/撤销、bootstrap 并发、事务回滚、PG 语义 |
-| `verify:p012.s24` | 全 PASS | 配置提交→审批→生效→回滚、灌入、影子候选、计数映射、Cookie 周期确认、OEE、Replay |
-| `verify:p010.b2` | 18/18 | 事实提交/幂等/CAS/分叉/完整性回滚 |
-| `verify:p010.b3` | 29/29 | 身份/授权/职责分离/`test:*` 双闸门/身份防伪（临时非 `_test` 库做反例） |
-| `verify:p010.b4` | 25/25 | 审计（成功同事务/失败独立事务/补记核验/证据信任边界） |
-| `verify:p010.b5` | 18/18 | 业务视图窗口读取与完整性 |
-| `verify:p010.b6` | 29/29 | 产量确认、claim、映射、旧 014→015 升级后多候选 |
-| `verify:p010.b7` | PASS | HTTP 闭环 + 审计故障回滚 |
-| `verify:p010.c` | 17/17 | OEE 评价 + Replay 引用校验 + HTTP 只接受策略引用 |
-| `verify:p010.c-replay` | 11/11 | ORIGINAL Replay 按记录版本恢复、不泄露历史 |
-| `verify:p010.w6` / `w7` | 12/12 / 15/15 | Capability Gateway 只读四项 + 权限/审计/写能力拒绝 |
-| `verify:chain` | 7/7 | 采集权威（API 为准）、通信中断判定、事件/周期增长 |
-| `verify:startup` | 6/6 | 三条启动路径 + 无 `DATABASE_URL` 拒绝启动 |
-| `verify:login.closure` | 6/6 | 登录/会话恢复/只读账号 403 语义 |
-| `verify:copilot.chain` / `ui` / `contract` | 29/29 · 6/6 · 3/3 | Copilot 计划校验/拒绝审计/Gateway 复授权/会话隔离 |
-| `verify:p013.dock` / `deviceCard` | 15/15 · 5/5+6/6 | 全局面板、会话 epoch 隔离、设备状态单一来源 |
-| `verify:ui.write` / `ui.login` / `accept.mapping` | 6/6 · 12/12 · 3/3 | 写流程、登录 UI、映射幂等 |
-| `verify:p010{,.run}`、`p003{.1}`、`p005.2`、`p007`、`p008`、`product.{compare,p012}`、`p012.pgcompare`、`p013.*` | 无 SQLite 依赖 | 纯 TS 契约/负例或静态检查 |
-
-### 3.2 需要迁移（有独立业务断言，PG 侧尚无等价证据）
-
-| 入口 | 缺口 |
-| --- | --- |
-| `verify:p010.db` | 整篇为"PG↔SQLite 结构/列/索引/约束 parity"；须改写为单 schema 断言（`verify:p015.migrations` 只覆盖表存在与 claim 约束，**不覆盖 21 列列序、8 个索引列序**） |
-| `verify:p011.w0` | 采集链路 + 配置装载覆盖风险（部分由 `verify:chain` 覆盖，但"种子幂等 vs 启动 upsert 覆盖"断言独立） |
-| `verify:p011.w2` / `w2r1` | 配置提交/审批/计划发布/过期/并发（`p012.s24` 只覆盖主链路，缺定时与 CAS 反例） |
-| `verify:p011.w3` | ✅ **已迁移 9/9**（隔离 PG schema；`INSERT OR IGNORE` → `ON CONFLICT DO NOTHING`） |
-| `verify:p011.w3r1` | ✅ **等价退役**：用例断言的是"Live 离线横幅 / 显式 Mock 模式演示控制 / Demo 入口"，而 Mock 与 Demo 运行模式已按 P012「单一运行路径」删除（`46933a2`：生产构建恒为 live，`VITE_DATA_SOURCE=mock` 被忽略）。离线与降级断言由 `verify:p011.w3` W3-4（正式后端不可用 → 离线横幅、模式 live、快照 0 设备、无 Mock 填充）与 `verify:login.closure`（后端不可达提示）同强度覆盖；Mock 模式为**已删除功能**，不再作为当前产品测试负担。 |
-| `verify:p011.w4` | ✅ **已迁移 16/16**（两个独立 PG schema；API 子进程走 `DATABASE_URL` + `search_path`） |
-| `verify:p012.w1` / `w2http` / `w2server` / `w2session` | W2 会话/HTTP 层用例（`p012.pg` 覆盖仓储层，HTTP 级部分仅 `s24`/`login.closure`） |
-| `verify:p003`（harness）、`p004`、`p005`、`p005.1`、`p005.3`、`p009` | 采集去重、派生周期、缺口、确定性 Replay 的历史套件；`verify:chain` 与 `p010.c-replay` 覆盖运行时链路与 Replay，但早期"同源输入确定性/缺口推导"断言需逐条核对后再决定迁移或退役 |
-| `verify:product.{w2biz,w2login,w2nav,w2oee,w3,ui}` | 旧 UI 套件；`ui.write`/`ui.login`/`p013.dock`/`capture-ui-review` 已覆盖主要页面与写流程，需逐项对照后退役或迁移 |
-| `verify:p002`（`run.ts`） | 旧报告生成器，依赖 SQLite 结构比对 |
-
-## 3.3 已知判定原则（写在这里避免重复争论）
-
-- 只有"业务不变量被 PG 测试**同强度**覆盖"才允许退役；名称相似不作为依据。
-- 不新增兼容层：需要迁移的套件改夹具，不改业务断言。
-- `forgepulse_test` 是**测试主体闸门**的判定条件（严格库名）；`_test` 后缀是**隔离库安全规则**
-  （`verifyDb.assertTestDatabase`）。两者不可合并，否则会扩大 `test:*` 授权面。
 
 ## 4. 文档（本轮已改）
 

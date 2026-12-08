@@ -13,7 +13,7 @@
  *  - **内容摘要重算**：读取时用 `countMappingContentDigest()` 重算并比对（拒绝被改写的映射）；
  *  - **授权与审计**：发布走 B3 `policy.publish`（approver）+ B4 `business.count_mapping.publish`
  *    **同一受控事务**；
- *  - **双方言同源**：DDL 来自 `server/db/schema.{postgres,sqlite}.sql`（014 迁移提取，无手写漂移）。
+ *  - **单 schema 同源**：DDL 来自 `server/db/schema.postgres.sql`（014 迁移提取，无手写漂移）。
  */
 
 import type { SqlDatabase } from '../db/database'

@@ -1423,12 +1423,11 @@ await scenario('J', 'B6-25', '迁移 014：仅前向新增，PostgreSQL结构一
       assert(versions.includes(version), `${db.dialect}: 缺少迁移版本 ${version}（实际 ${versions.join(',')}）`)
     }
     // 014 表存在
-    const tables =
-      db.dialect === 'postgres'
-        ? (await db.all<{ table_name: string }>(
-            "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()",
-          )).map((row) => row.table_name)
-        : (await db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")).map((row) => row.name)
+    const tables = (
+      await db.all<{ table_name: string }>(
+        'SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema()',
+      )
+    ).map((row) => row.table_name)
     for (const table of ['business_count_mapping', 'business_cycle_candidate_claim']) {
       assert(tables.includes(table), `${db.dialect}: 缺 014 表 ${table}`)
     }

@@ -787,9 +787,7 @@ await scenario('H', 'B5-14', '与 legacy / P009 权威边界无冲突（不读�
     assertEq(ctx.status, 'NO_FACTS', `${db.dialect}: legacy 上下文不得自动升级为正式业务事实`)
     assertEq(ctx.segments.length, 0, `${db.dialect}: 不得基于 legacy 行产出分段`)
     const processTables = await db.get<{ c: number }>(
-      db.dialect === 'postgres'
-        ? "SELECT COUNT(*)::int AS c FROM information_schema.tables WHERE table_schema = current_schema() AND table_name LIKE 'process_%'"
-        : "SELECT COUNT(*) AS c FROM sqlite_master WHERE type='table' AND name LIKE 'process_%'",
+      "SELECT COUNT(*)::int AS c FROM information_schema.tables WHERE table_schema = current_schema() AND table_name LIKE 'process\_%'",
     )
     assert(Number(processTables?.c ?? 0) >= 0, '统计 process_* 失败')
     // 服务调用不应改变任何 legacy/process 行数（以 equipment 为例）

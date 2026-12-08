@@ -207,8 +207,9 @@ function safeEqualHex(a: string, b: string): boolean {
 
 const DB_IDENTITY_BRAND: unique symbol = Symbol('forgepulse.business.database-identity')
 const dbIdentities = new WeakSet<object>()
+/** F02：测试主体闸门的数据库身份（唯一方言 PostgreSQL） */
 interface DatabaseIdentitySnapshot {
-  dialect: 'postgres' | 'sqlite'
+  dialect: 'postgres'
   name: string
   isTestTarget: boolean
 }

@@ -591,7 +591,7 @@ if (verifyDb.dialect === 'postgres') {
     "SELECT metric_key, value, readiness FROM metric_evaluation WHERE metric_key = 'oee' ORDER BY created_at_ms DESC LIMIT 1")
   console.log(`PG-SUMMARY | dialect=postgres | candidates=${candidates.length} | production.count=${String(productionCount)} | claims=${String(claimCount)} | oee=${String(evalRow?.value)}[${String(evalRow?.readiness)}] | replay=${String(replayVerdict)}`)
 } else {
-  console.log(`SQLITE-SUMMARY | dialect=sqlite | candidates=${candidates.length} | production.count=${String(productionCount)} | claims=${String(claimCount)} | oee=${String(evalRowFinal?.value)}[${String(evalRowFinal?.readiness)}] | replay=${String(replayVerdict)}`)
+  console.log(`PG-SUMMARY | dialect=postgres | candidates=${candidates.length} | production.count=${String(productionCount)} | claims=${String(claimCount)} | oee=${String(evalRowFinal?.value)}[${String(evalRowFinal?.readiness)}] | replay=${String(replayVerdict)}`)
 }
 }
 

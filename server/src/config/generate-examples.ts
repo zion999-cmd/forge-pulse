@@ -1,6 +1,6 @@
 import { writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { buildPocPlant, buildMultiPlant } from '../verify/p004/fixtures'
+import { buildPocPlant, buildMultiPlant } from './plantFixtures'
 import { validatePlantConfig } from '../../../src/models/domain/plantConfig'
 
 /**

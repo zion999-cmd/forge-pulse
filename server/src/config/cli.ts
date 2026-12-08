@@ -1,4 +1,3 @@
-import { rmSync } from 'node:fs'
 import { openDatabase } from '../db/database'
 import { PlantRepository } from '../db/plantRepository'
 import { ConfigStore } from './store'
@@ -91,5 +90,4 @@ try {
   }
 } finally {
   await db.close()
-  if (process.env.CONFIG_CLI_CLEAN === '1') rmSync('.data/config-cli.sqlite', { force: true })
 }

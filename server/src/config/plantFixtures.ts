@@ -1,5 +1,5 @@
-import type { PlantConfig } from '../../../../src/models/domain/plantConfig'
-import { DEFAULT_EQUIPMENT } from '../../../../src/mock/equipmentConfig'
+import type { PlantConfig } from '../../../src/models/domain/plantConfig'
+import { DEFAULT_EQUIPMENT } from '../../../src/mock/equipmentConfig'
 
 /**
  * P004 配置夹具（同时用于生成 `server/config/*.json` 示例与自动化验证）
