@@ -17,8 +17,8 @@
 >
 > **运行来源（无演示分支）**：正式库只接受①库内生效配置版本②显式 `PLANT_CONFIG`；两者都无 → 拒绝启动且零写入；
 > SQLite 已按 ADR（`docs/decisions/ADR-postgresql-only.md`）移除：服务端只使用 PostgreSQL，缺少 `DATABASE_URL`
-> 一律拒绝启动。**P015 进行中**：运行/迁移/文档已完成，历史验证套件的 PG 迁移尚未完成
-> （进度与清单见 `docs/handoffs/P015-sqlite-removal.md`）。
+> 一律拒绝启动。**P015 CLOSED / PASS（`8929581`）**：运行、迁移、业务代码去 SQLite、文档与测试体系全部收敛；
+> 详细证据见 `docs/handoffs/P015-sqlite-removal.md`。
 > 生产构建的数据源恒为正式 API（`VITE_DATA_SOURCE=mock` 在生产构建被忽略，Mock 仅 `npm run dev:mock`）。
 >
 > **P013 全局助手与分析平台入口（CLOSED / PASS；`b6e8795`）**：Copilot 由独立工作区改为**全局面板**（所有已认证页面可见、默认收起、
