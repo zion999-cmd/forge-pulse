@@ -55,14 +55,29 @@ M3b 新库不被误判为基线、M4 016 历史行升级、M5 验收库克隆迁
 | `p010/b2.ts`（事实账本） | 0 | ✅ 只保留 PG 变体 → **18/18**（提交/幂等/CAS/分叉/完整性/回滚） |
 | `p010/c.ts`（OEE+Replay） | 0 | ✅ 只保留 PG 变体 → **17/17**（含 HTTP 只接受策略引用、审计只记权威输入） |
 | `p003/harness`、`p004`、`p005`、`p005-1`、`p005-3`、`p009` | 1–11 | **待迁移**：采集/派生/Replay 早期套件，核心断言需在隔离 PG 重建 |
-| `p010/{b3,b4,b5,b6,b7,cReplay,db,w6,w7}` | 1–7 | **待迁移**（b2/c 已完成）；`p010/db.ts` 还比对 `schema.sqlite.sql`（文件已删，需改为单 schema 结构断言） |
+| `p010/b3` 身份/授权 | 0 | ✅ **29/29**（新增真实非测试 PG 库夹具：身份不可伪造、`test:*` 被拒、身份对象冻结） |
+| `p010/b4` 审计 | 0 | ✅ **25/25** |
+| `p010/b5` 业务视图 | 0 | ✅ **18/18** |
+| `p010/b6` 产量确认 | 0 | ✅ **29/29**（含旧 014→015 升级后多候选确认） |
+| `p010/b7` HTTP 闭环 | 0 | ✅ PASS |
+| `p010/cReplay` | 0 | ✅ **11/11**（越权断言由 401 更正为 403：401 仅未认证/无效凭据） |
+| `p010/w6`/`w7` Gateway | 0 | ✅ **12/12** / **15/15** |
+| `p010/db.ts` | 6 | **待迁移**：整篇是"PG↔SQLite 结构/索引/列 parity"套件，需改写为单 schema 结构断言（不能只删分支） |
+| 业务代码残留 | — | ✅ 已清：`business/identity.ts` 删掉 SQLite `PRAGMA` 分支与 `dialect:'sqlite'` 类型；`process/store.ts` 删无用 SQLite 发布锁；`api/server.ts` 删 `dialect:'sqlite'` 指标默认 |
 | `p011/{w0,w2,w2r1,w3,w3r1,w4}` | 2–13 | 配置发布/集成；同样依赖双 schema 对照 |
-| `product/{w2biz,w2login,w2nav,w2oee,w3,uiShots}` | 2–3 | UI 套件用本地 SQLite 栈起 API，需改为隔离 PG 栈 |
+| `product/{w2biz,w2login,w2nav,w2oee,w3,uiShots}` | 1–2 | **待迁移**：用本地 SQLite 栈起 API，需改为隔离 PG 栈 |
+| `p012/{w1,w2http,w2server,w2session,pgCompare}` | 1–18 | **待迁移**：W2 会话/HTTP 与 PG 对照套件 |
 | `run.ts`、`support/verifyDb.ts` | 4–6 | 公共入口：`verifyDb` 保留 PG 模式，SQLite 默认分支应删除 |
 
-已有 PG 证据（本轮实跑）：`verify:p015.migrations` 9/9、`verify:p012.pg` 8/8、
+已有 PG 证据（累计实跑）：`verify:p015.migrations` 9/9、`verify:p012.pg` 8/8、
 `verify:startup` 6/6、`verify:chain` 7/7、`verify:login.closure` 6/6、`verify:p013.dock` 15/15、
-`verify:p013.deviceCard` 5/5 —— 覆盖启动路径、采集链、Cookie/RBAC、Copilot Gateway、OEE 面板只读调用。
+`verify:p013.deviceCard` 5/5；P010 组 b2 18/18、b3 29/29、b4 25/25、b5 18/18、b6 29/29、b7 PASS、
+c 17/17、cReplay 11/11、w6 12/12、w7 15/15 —— 覆盖启动路径、采集链、Cookie/RBAC、事实/产量/审计/
+OEE+Replay/Gateway、Copilot、OEE 面板只读调用。
+
+**待迁移（17 个文件）**：`p010/db.ts`（结构 parity 套件，需改写）、`p011/{w0,w2,w2r1,w3,w3r1,w4}`、
+`p012/{w1,w2http,w2server,w2session,pgCompare}`、`product/{w2biz,w2login,w2nav,w2oee,w3,uiShots}`、
+`p003/harness`、`p004`、`p005`、`p005-1`、`p005-3`、`p009`、`verify:run`。
 
 ### 迁移层新增检查（10/10）
 
