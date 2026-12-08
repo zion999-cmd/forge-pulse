@@ -69,22 +69,26 @@ export function CopilotDock() {
     if (open) listRef.current?.scrollTo({ top: listRef.current.scrollHeight })
   }, [messages, open])
 
+  /**
+   * 统一身份保护：任何异步结果（成功/失败/回落/错误）在**修改会话状态之前**都必须校验身份纪元。
+   * 纪元不符（已登出或已切换到其它主体）→ 直接丢弃，不写消息、不改 busy、不动输入与面板。
+   */
+  const isCurrentEpoch = useCallback((expected: number) => expected === epochRef.current, [])
+
   const askHelp = useCallback(
-    async (text: string, page: CopilotPageContext) => {
+    async (text: string, page: CopilotPageContext, expectedEpoch: number) => {
       const params = new URLSearchParams({ q: text, page: page.path })
       const res = await apiRequest<HelpResponse>(`/api/v1/business/copilot/help?${params.toString()}`, { signal: abortRef.current?.signal })
+      if (!isCurrentEpoch(expectedEpoch)) return false
       if (res.ok && res.data) {
-        push({
-          role: 'assistant',
-          text: res.data.answer,
-          source: 'help',
-        })
+        push({ role: 'assistant', text: res.data.answer, source: 'help' })
         return true
       }
+      if (!isCurrentEpoch(expectedEpoch)) return false
       push({ role: 'assistant', text: `帮助暂时不可用：${res.error?.message ?? `HTTP ${res.status}`}`, source: 'error' })
       return false
     },
-    [push],
+    [isCurrentEpoch, push],
   )
 
   const submit = useCallback(
@@ -104,7 +108,7 @@ export function CopilotDock() {
           signal: controller.signal,
         })
         // 身份已切换（或请求被取消）：丢弃结果，绝不写入新会话
-        if (myEpoch !== epochRef.current) return
+        if (!isCurrentEpoch(myEpoch)) return
         if (res.ok && res.data) {
           push({
             role: 'assistant',
@@ -117,11 +121,13 @@ export function CopilotDock() {
         const code = (res.error as { businessCode?: string } | null)?.businessCode ?? ''
         // 只有**明确未配置模型**才回落内置帮助；其它错误必须如实区分，不能被帮助掩盖
         if (code === 'COPILOT_NOT_CONFIGURED') {
-          await askHelp(trimmed, context)
-          if (myEpoch !== epochRef.current) return
+          await askHelp(trimmed, context, myEpoch)
+          if (!isCurrentEpoch(myEpoch)) return
           push({ role: 'assistant', text: '（外部模型未配置：以上为内置帮助，不是业务分析结果。）', source: 'help' })
           return
         }
+        // 下面每个分支都是"写会话状态"，同样必须先校验身份纪元
+        if (!isCurrentEpoch(myEpoch)) return
         if (res.status === 401) {
           push({ role: 'assistant', text: '会话已失效（401）：请重新登录后使用助手。', source: 'error' })
           return
@@ -143,11 +149,16 @@ export function CopilotDock() {
           text: `请求被拒绝（HTTP ${res.status}${code ? ` ${code}` : ''}）：${res.error?.message ?? '未知原因'}`,
           source: 'error',
         })
+      } catch (error) {
+        // 取消失败/异常同样受身份保护：旧请求不得改动新会话
+        if (!isCurrentEpoch(myEpoch)) return
+        push({ role: 'assistant', text: `助手调用异常：${error instanceof Error ? error.message : String(error)}`, source: 'error' })
       } finally {
-        setBusy(false)
+        // busy 属于**发起请求的那个身份**：纪元已变时不覆盖新会话的 busy
+        if (isCurrentEpoch(myEpoch)) setBusy(false)
       }
     },
-    [askHelp, busy, context, push, setBusy],
+    [askHelp, busy, context, isCurrentEpoch, push, setBusy],
   )
 
   return (
@@ -197,7 +208,7 @@ export function CopilotDock() {
           <div ref={listRef} className="flex-1 space-y-2 overflow-y-auto px-3 py-3" data-testid="copilot-dock-messages">
             {messages.length === 0 ? (
               <div className="rounded-md border border-edge bg-base-950/60 px-2.5 py-2 text-[11.5px] text-muted">
-                可以问我：当前页面能做什么、字段与指标口径、操作步骤、常见错误与权限说明；也可以直接查询你**有权访问**的设备状态、周期与 OEE（只读）。
+                可以问我：当前页面能做什么、字段与指标口径、操作步骤、常见错误与权限说明；也可以直接查询你有权限访问的设备状态、周期与 OEE（只读）。
                 <div className="mt-2 flex flex-wrap gap-1.5">
                   {QUICK_QUESTIONS.map((item) => (
                     <button
@@ -235,8 +246,8 @@ export function CopilotDock() {
                     ))}
                   </div>
                 ) : null}
-                {message.source === 'help' ? <div className="mt-1 text-[10px] text-muted">来源：内置产品帮助</div> : null}
-                {message.source === 'gateway' ? <div className="mt-1 text-[10px] text-muted">来源：服务端 Gateway（已鉴权并写审计）</div> : null}
+                {message.source === 'help' ? <div className="mt-1 text-[10px] text-muted">来源：内置帮助</div> : null}
+                {message.source === 'gateway' ? <div className="mt-1 text-[10px] text-muted">来源：系统查询（已校验权限并记录审计）</div> : null}
               </div>
             ))}
             {busy ? <div className="text-[11px] text-muted">处理中…</div> : null}

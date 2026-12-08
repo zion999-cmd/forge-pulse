@@ -67,7 +67,7 @@ try {
   await page.click('[data-testid=copilot-dock-send]')
   await page.waitForSelector('[data-testid=copilot-dock-msg-assistant]', { timeout: 25_000 })
   const helpText = (await page.textContent('[data-testid=copilot-dock-messages]')) ?? ''
-  ok('D4', '模型未配置时返回内置帮助（不伪造分析结果）', /内置产品帮助/.test(helpText) && /不是业务分析结果/.test(helpText), helpText.replace(/\s+/g, ' ').slice(-90))
+  ok('D4', '模型未配置时返回内置帮助（不伪造分析结果）', /内置帮助/.test(helpText) && /不是业务分析结果/.test(helpText), helpText.replace(/\s+/g, ' ').slice(-90))
   await page.screenshot({ path: `${SHOTS}/dock-help.png` })
 
   // 5) 切工作区后对话仍在
@@ -75,7 +75,7 @@ try {
   await page.waitForSelector('.panel').catch(() => {})
   const stillOpen = await page.locator('[data-testid=copilot-dock-panel]').count()
   const kept = (await page.textContent('[data-testid=copilot-dock-messages]')) ?? ''
-  ok('D5', '切换工作区后面板与对话保持（同一会话内）', stillOpen === 1 && /内置产品帮助/.test(kept), `panel=${stillOpen}`)
+  ok('D5', '切换工作区后面板与对话保持（同一会话内）', stillOpen === 1 && /内置帮助/.test(kept), `panel=${stillOpen}`)
 
   // 6) 上下文随页面变化（不再显示 press01）
   const ctxNow = (await page.textContent('[data-testid=copilot-dock-context]')) ?? ''
@@ -140,7 +140,7 @@ try {
   await failPage.waitForSelector('[data-testid=copilot-dock-msg-assistant]', { timeout: 20_000 })
   const netFailText = (await failPage.textContent('[data-testid=copilot-dock-messages]')) ?? ''
   ok('D9c', '网络/服务不可达时显示连接错误，而不是回落为内置帮助',
-    /无法连接服务/.test(netFailText) && /不可达/.test(netFailText) && !/内置产品帮助/.test(netFailText),
+    /无法连接服务/.test(netFailText) && /不可达/.test(netFailText) && !/内置帮助/.test(netFailText),
     netFailText.replace(/\s+/g, ' ').slice(-90))
   await failPage.close()
 
@@ -171,34 +171,77 @@ try {
   const afterLogout = (await page.textContent('[data-testid=copilot-dock-messages]')) ?? ''
   const inputValue = await page.inputValue('[data-testid=copilot-dock-input]').catch(() => '?')
   ok('D10', '登出/切换账号后不泄露历史对话且输入被清空',
-    /#\/login|#\/overview/.test(loggedOutUrl) && !/内置产品帮助/.test(afterLogout) && /可以问我/.test(afterLogout) && inputValue === '',
+    /#\/login|#\/overview/.test(loggedOutUrl) && !/内置帮助/.test(afterLogout) && /可以问我/.test(afterLogout) && inputValue === '',
     `${loggedOutUrl} input="${inputValue}"`)
 
-  // 10b) A→B 直接切换（不登出，直接以另一主体登录）+ 请求竞态隔离
-  const switchCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } })
-  await login(switchCtx, READER.subject, READER.password)
-  const sp = await switchCtx.newPage()
+  // 10b) 身份切换 + 真实竞态（不 reload、不重启应用；可控延迟释放 A 的请求）
+  const sw = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+  await login(sw, READER.subject, READER.password)
+  const sp = await sw.newPage()
+  let heldRoute = null
   await sp.goto(`${UI}/#/overview`, { waitUntil: 'domcontentloaded' })
-  await sp.waitForSelector('[data-testid=copilot-dock-trigger]', { timeout: 15_000 })
+  await sp.waitForSelector('[data-testid=copilot-dock-trigger]', { timeout: 20_000 })
   await sp.click('[data-testid=copilot-dock-trigger]')
+  // A 先产生一条正常对话（帮助，走真实请求）
   await sp.fill('[data-testid=copilot-dock-input]', '这个页面能做什么？')
   await sp.click('[data-testid=copilot-dock-send]')
   await sp.waitForSelector('[data-testid=copilot-dock-msg-assistant]', { timeout: 25_000 })
-  const beforeSwitch = (await sp.textContent('[data-testid=copilot-dock-messages]')) ?? ''
-  // 发起一个仍在途的请求，然后立刻切换主体（不等待响应）
-  await sp.fill('[data-testid=copilot-dock-input]', ' 在途请求：press01 状态')
+  const aMessages = (await sp.textContent('[data-testid=copilot-dock-messages]')) ?? ''
+  // 从此刻起拦截 ask 并挂起（可控延迟），制造真实竞态
+  await sp.route('**/api/v1/business/copilot/ask', async (route) => {
+    heldRoute = route
+  })
+  // A 发起被挂起的业务查询（响应由测试控制释放）
+  await sp.fill('[data-testid=copilot-dock-input]', 'A 的延迟查询：press01 状态')
   await sp.click('[data-testid=copilot-dock-send]')
-  await login(switchCtx, OTHER.subject, OTHER.password)
-  await sp.reload({ waitUntil: 'domcontentloaded' })
-  await sp.waitForSelector('[data-testid=copilot-dock-trigger]', { timeout: 20_000 })
+  const heldAt = Date.now()
+  while (heldRoute === null && Date.now() - heldAt < 10_000) await sp.waitForTimeout(100)
+  // 通过 SPA 切换身份：登出（路由跳转，无 reload）→ 以 B 登录（同一页面内）
+  await sp.click('[data-testid=session-logout]')
+  await sp.waitForSelector('[data-testid=login-subject]', { timeout: 20_000 })
+  const urlAfterLogout = sp.url()
+  await sp.fill('[data-testid=login-subject]', OTHER.subject)
+  await sp.fill('[data-testid=login-password]', OTHER.password)
+  await sp.click('[data-testid=login-submit]')
+  await sp.waitForSelector('[data-testid=copilot-dock-trigger]', { timeout: 25_000 })
+  await sp.waitForTimeout(800)
+  // 释放 A 的挂起请求（响应此刻才到达；可能已被 abort，一律不得写入 B）
+  let released = 'not-held'
+  try {
+    await heldRoute.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ data: { answer: 'RELEASE_FROM_A_SESSION', explanation: '', executions: [], discovered: [] } }),
+    })
+    released = 'fulfilled'
+  } catch (error) {
+    released = `failed:${String(error?.message ?? error).slice(0, 40)}`
+  }
+  // 释放后解除拦截，保证 B 的独立请求走真实网络
+  await sp.unroute('**/api/v1/business/copilot/ask').catch(() => {})
+  await sp.waitForTimeout(1500)
   await sp.click('[data-testid=copilot-dock-trigger]')
-  await sp.waitForTimeout(2500)
-  const afterSwitch = (await sp.textContent('[data-testid=copilot-dock-messages]')) ?? ''
-  const inputAfter = await sp.inputValue('[data-testid=copilot-dock-input]').catch(() => '?')
-  ok('D10b', 'A→B 直接切换主体：旧对话/输入清空，在途请求结果不写入新会话',
-    /内置产品帮助/.test(beforeSwitch) && !/内置产品帮助/.test(afterSwitch) && !/在途请求/.test(afterSwitch) && /可以问我/.test(afterSwitch) && inputAfter === '',
-    `before=有对话 after_help=${/内置产品帮助/.test(afterSwitch)} after_pending=${/在途请求/.test(afterSwitch)} input="${inputAfter}"`)
-  await switchCtx.close()
+  await sp.waitForSelector('[data-testid=copilot-dock-panel]', { timeout: 15_000 })
+  const bMessages = (await sp.textContent('[data-testid=copilot-dock-messages]')) ?? ''
+  const bInput = await sp.inputValue('[data-testid=copilot-dock-input]').catch(() => '?')
+  const bBusy = await sp.locator('[data-testid=copilot-dock-send]').isDisabled()
+  // B 能独立发起请求并正常完成
+  await sp.fill('[data-testid=copilot-dock-input]', 'B 自己的问题：这个页面能做什么？')
+  await sp.click('[data-testid=copilot-dock-send]')
+  await sp.waitForSelector('[data-testid=copilot-dock-msg-assistant]', { timeout: 25_000 })
+  const bAfterOwn = (await sp.textContent('[data-testid=copilot-dock-messages]')) ?? ''
+  ok('D10b', 'A→B 身份切换（SPA，无 reload）：A 的延迟响应不写入 B，B 可独立完成请求',
+    /内置帮助/.test(aMessages) &&
+      urlAfterLogout.includes('#/login') &&
+      !/RELEASE_FROM_A_SESSION/.test(bMessages) &&
+      !/A 的延迟查询/.test(bMessages) &&
+      !/内置帮助/.test(bMessages) &&
+      bInput === '' &&
+      bBusy === false &&
+      /内置帮助/.test(bAfterOwn) &&
+      !/RELEASE_FROM_A_SESSION/.test(bAfterOwn),
+    `released=${released} aHelp=${/内置帮助/.test(aMessages)} url=${urlAfterLogout} noRelease=${!/RELEASE_FROM_A_SESSION/.test(bMessages)} noAQuery=${!/A 的延迟查询/.test(bMessages)} noHelpInB=${!/内置帮助/.test(bMessages)} input="${bInput}" busy=${bBusy} bOwnOk=${/内置帮助/.test(bAfterOwn)} bOwnClean=${!/RELEASE_FROM_A_SESSION/.test(bAfterOwn)}`)
+  await sw.close()
 
   // 11) 移动端：面板不遮挡核心业务（全宽抽屉 + 可收起）
   const mobile = await browser.newContext({ viewport: { width: 390, height: 844 } })

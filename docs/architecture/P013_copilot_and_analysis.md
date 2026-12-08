@@ -38,7 +38,11 @@ readiness / reasonCodes / 证据引用，不得在前端复制计算算法。
 ### 助手会话安全
 
 - `CopilotSessionProvider` 维护 `epoch`：已认证主体变化（含登出）时递增，并清空消息、面板、输入与页面明细。
-- `CopilotDock` 每次请求捕获 epoch + AbortController；响应回来若 epoch 已变则**丢弃**，绝不写入新会话。
+- `CopilotDock` 每次请求捕获 epoch + AbortController；**所有**异步结果（成功响应、帮助回落、错误分支、`finally`）
+  在修改会话状态前都调用 `isCurrentEpoch(expected)`：纪元不符则直接丢弃——不写消息、不改 `busy`、不动输入与面板。
+  取消失败或响应已经到达（例如被代理挂起后释放）也一样被丢弃。
+- 帮助文案面向业务：不含 Markdown 粗体与 Registry/Gateway/RBAC/readiness 等内部术语；工程细节保留在 `/copilot`
+  的「高级（工程诊断）」折叠区。
 - 页面上下文（工作区 / `/equipment/:id` 设备 / 生产页已选设备 / OEE 面板的有效窗口）仅作查询提示；
   服务端 Gateway 每次重新鉴权，上下文不参与授权。
 - 错误分类：`COPILOT_NOT_CONFIGURED` → 回落内置帮助并标注；401 / 403 / 网络不可达 / 5xx 分别提示，**不**回落为帮助。

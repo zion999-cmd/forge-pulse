@@ -1,8 +1,8 @@
 {
   "meta": {
-    "capturedAt": "2026-12-07T21:54:43.149Z",
-    "sha": "a50973738cdf8b535b7b4e9192272ec8aeabf3f2",
-    "shortSha": "a509737",
+    "capturedAt": "2026-12-08T04:27:52.126Z",
+    "sha": "86976ba4ca835dfdb8cd11108191acd393694af5",
+    "shortSha": "86976ba",
     "ui": "http://127.0.0.1:5279",
     "api": "http://127.0.0.1:8104",
     "subject": "acct:demo-viewer",
@@ -68,11 +68,11 @@
       "note": "桌面主审查尺寸",
       "state": "正常",
       "failedRequests": [
-        "404 /api/v1/business/equipment/press01/oee-evaluations?from=1796676798000&to=1796680398000&at=1796680398000",
-        "404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796676798000&to=1796680398000&at=1796680398000"
+        "404 /api/v1/business/equipment/press01/oee-evaluations?from=1796700379000&to=1796703979000&at=1796703979000",
+        "404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796700379000&to=1796703979000&at=1796703979000"
       ],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:53:18设备总览数据库：PostgreSQL localhost:5433/forgepulse_p012_chain_4采集输入：未知（未读取到运行配置）现场验证：未知四台设备（压力机 01–03、对焊机 01）的采集在线状态、当前可识别动作、事件与周期统计。所有数值均由统一事件日志派生。观测窗口 05:53:18 – 05:53:19正式 API · 模拟设备输入（真实 Modbus TCP 协议）本页面数据来自正式后端 API（Collector → 事件账本 → 派生），设备输入为软件模拟"
+      "textSample": "最近刷新 12:26:20设备总览数据库：PostgreSQL localhost:5433/forgepulse_p012_chain_4采集输入：未知（未读取到运行配置）现场验证：未知四台设备（压力机 01–03、对焊机 01）的采集在线状态、当前可识别动作、事件与周期统计。所有数值均由统一事件日志派生。观测窗口 12:26:20 – 12:26:21正式 API · 模拟设备输入（真实 Modbus TCP 协议）本页面数据来自正式后端 API（Collector → 事件账本 → 派生），设备输入为软件模拟"
     },
     {
       "id": "w1-overview-1024",
@@ -85,11 +85,11 @@
       "marks": "panel-present+no-loading+fonts-ready+content-stable",
       "state": "正常",
       "failedRequests": [
-        "404 /api/v1/business/equipment/press01/oee-evaluations?from=1796676800000&to=1796680400000&at=1796680400000",
-        "404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796676800000&to=1796680400000&at=1796680400000"
+        "404 /api/v1/business/equipment/press01/oee-evaluations?from=1796700382000&to=1796703982000&at=1796703982000",
+        "404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796700382000&to=1796703982000&at=1796703982000"
       ],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:53:21设备总览数据库：PostgreSQL localhost:5433/forgepulse_p012_chain_4采集输入：未知（未读取到运行配置）现场验证：未知四台设备（压力机 01–03、对焊机 01）的采集在线状态、当前可识别动作、事件与周期统计。所有数值均由统一事件日志派生。观测窗口 05:53:21 – 05:53:22正式 API · 模拟设备输入（真实 Modbus TCP 协议）本页面数据来自正式后端 API（Collector → 事件账本 → 派生），设备输入为软件模拟"
+      "textSample": "最近刷新 12:26:22设备总览数据库：PostgreSQL localhost:5433/forgepulse_p012_chain_4采集输入：未知（未读取到运行配置）现场验证：未知四台设备（压力机 01–03、对焊机 01）的采集在线状态、当前可识别动作、事件与周期统计。所有数值均由统一事件日志派生。观测窗口 12:26:22 – 12:26:23正式 API · 模拟设备输入（真实 Modbus TCP 协议）本页面数据来自正式后端 API（Collector → 事件账本 → 派生），设备输入为软件模拟"
     },
     {
       "id": "w1-overview-1920",
@@ -102,11 +102,11 @@
       "marks": "panel-present+no-loading+fonts-ready+content-stable",
       "state": "正常",
       "failedRequests": [
-        "404 /api/v1/business/equipment/press01/oee-evaluations?from=1796676803000&to=1796680403000&at=1796680403000",
-        "404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796676803000&to=1796680403000&at=1796680403000"
+        "404 /api/v1/business/equipment/press01/oee-evaluations?from=1796700384000&to=1796703984000&at=1796703984000",
+        "404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796700384000&to=1796703984000&at=1796703984000"
       ],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:53:23设备总览数据库：PostgreSQL localhost:5433/forgepulse_p012_chain_4采集输入：未知（未读取到运行配置）现场验证：未知四台设备（压力机 01–03、对焊机 01）的采集在线状态、当前可识别动作、事件与周期统计。所有数值均由统一事件日志派生。观测窗口 05:53:23 – 05:53:24正式 API · 模拟设备输入（真实 Modbus TCP 协议）本页面数据来自正式后端 API（Collector → 事件账本 → 派生），设备输入为软件模拟"
+      "textSample": "最近刷新 12:26:25设备总览数据库：PostgreSQL localhost:5433/forgepulse_p012_chain_4采集输入：未知（未读取到运行配置）现场验证：未知四台设备（压力机 01–03、对焊机 01）的采集在线状态、当前可识别动作、事件与周期统计。所有数值均由统一事件日志派生。观测窗口 12:26:25 – 12:26:26正式 API · 模拟设备输入（真实 Modbus TCP 协议）本页面数据来自正式后端 API（Collector → 事件账本 → 派生），设备输入为软件模拟"
     },
     {
       "id": "w2-equipment",
@@ -121,7 +121,7 @@
       "state": "正常",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:53:26设备与采集统一设备模型：设备类型（压力机 / 对焊机 / 未归类）只是模型的实例；端点、点位、实时信号与采集诊断在设备视图中查看。压力机 01PRS-01压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断压力机 02PRS-02压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断压力机 03PRS-03压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断对焊机 01WLD-01对焊机在线规则 WELDER-RULE-v0.1-d"
+      "textSample": "最近刷新 12:26:27设备与采集统一设备模型：设备类型（压力机 / 对焊机 / 未归类）只是模型的实例；端点、点位、实时信号与采集诊断在设备视图中查看。压力机 01PRS-01压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断压力机 02PRS-02压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断压力机 03PRS-03压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断对焊机 01WLD-01对焊机在线规则 WELDER-RULE-v0.1-d"
     },
     {
       "id": "w2-equipment-1024",
@@ -135,7 +135,7 @@
       "state": "正常",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:53:28设备与采集统一设备模型：设备类型（压力机 / 对焊机 / 未归类）只是模型的实例；端点、点位、实时信号与采集诊断在设备视图中查看。压力机 01PRS-01压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断压力机 02PRS-02压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断压力机 03PRS-03压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断对焊机 01WLD-01对焊机在线规则 WELDER-RULE-v0.1-d"
+      "textSample": "最近刷新 12:26:29设备与采集统一设备模型：设备类型（压力机 / 对焊机 / 未归类）只是模型的实例；端点、点位、实时信号与采集诊断在设备视图中查看。压力机 01PRS-01压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断压力机 02PRS-02压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断压力机 03PRS-03压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断对焊机 01WLD-01对焊机在线规则 WELDER-RULE-v0.1-d"
     },
     {
       "id": "w2-equipment-1920",
@@ -149,7 +149,7 @@
       "state": "正常",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:53:30设备与采集统一设备模型：设备类型（压力机 / 对焊机 / 未归类）只是模型的实例；端点、点位、实时信号与采集诊断在设备视图中查看。压力机 01PRS-01压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断压力机 02PRS-02压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断压力机 03PRS-03压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断对焊机 01WLD-01对焊机在线规则 WELDER-RULE-v0.1-d"
+      "textSample": "最近刷新 12:26:31设备与采集统一设备模型：设备类型（压力机 / 对焊机 / 未归类）只是模型的实例；端点、点位、实时信号与采集诊断在设备视图中查看。压力机 01PRS-01压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断压力机 02PRS-02压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断压力机 03PRS-03压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断对焊机 01WLD-01对焊机在线规则 WELDER-RULE-v0.1-d"
     },
     {
       "id": "w3-analysis",
@@ -163,11 +163,11 @@
       "note": "桌面主审查尺寸",
       "state": "正常",
       "failedRequests": [
-        "404 /api/v1/business/equipment/press01/oee-evaluations?from=1796676811000&to=1796680411000&at=1796680411000",
-        "404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796676811000&to=1796680411000&at=1796680411000"
+        "404 /api/v1/business/equipment/press01/oee-evaluations?from=1796700393000&to=1796703993000&at=1796703993000",
+        "404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796700393000&to=1796703993000&at=1796703993000"
       ],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:53:32工艺与分析指标由服务端正式评价产出本页展示已实现的分析能力：生产效率分析（正式 OEE 评价）与历史事件/周期查询。所有指标由服务端计算，页面不做估算。生产效率分析（OEE）历史事件与周期生产效率分析 · 指标结果与评价核验指标结果、数据准备与评价核验（readiness / 原因码 / 证据）在同一面板内呈现；无评价时显示「数据不足」而不是 0。正式 OEE 评价评价窗口起点评价窗口终点最近一次正式评价最近 1 小时刷新评价设备 press01 · 评价窗口 [2026/12/8 04:"
+      "textSample": "最近刷新 12:26:33工艺与分析指标由服务端正式评价产出本页展示已实现的分析能力：生产效率分析（正式 OEE 评价）与历史事件/周期查询。所有指标由服务端计算，页面不做估算。生产效率分析（OEE）历史事件与周期生产效率分析 · 指标结果与评价核验指标结果、数据准备与评价核验（readiness / 原因码 / 证据）在同一面板内呈现；无评价时显示「数据不足」而不是 0。正式 OEE 评价评价窗口起点评价窗口终点最近一次正式评价最近 1 小时刷新评价设备 press01 · 评价窗口 [2026/12/8 11:"
     },
     {
       "id": "w3-analysis-1024",
@@ -180,11 +180,11 @@
       "marks": "panel-present+no-loading+fonts-ready+content-stable",
       "state": "正常",
       "failedRequests": [
-        "404 /api/v1/business/equipment/press01/oee-evaluations?from=1796676813000&to=1796680413000&at=1796680413000",
-        "404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796676813000&to=1796680413000&at=1796680413000"
+        "404 /api/v1/business/equipment/press01/oee-evaluations?from=1796700395000&to=1796703995000&at=1796703995000",
+        "404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796700395000&to=1796703995000&at=1796703995000"
       ],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:53:34工艺与分析指标由服务端正式评价产出本页展示已实现的分析能力：生产效率分析（正式 OEE 评价）与历史事件/周期查询。所有指标由服务端计算，页面不做估算。生产效率分析（OEE）历史事件与周期生产效率分析 · 指标结果与评价核验指标结果、数据准备与评价核验（readiness / 原因码 / 证据）在同一面板内呈现；无评价时显示「数据不足」而不是 0。正式 OEE 评价评价窗口起点评价窗口终点最近一次正式评价最近 1 小时刷新评价设备 press01 · 评价窗口 [2026/12/8 04:"
+      "textSample": "最近刷新 12:26:35工艺与分析指标由服务端正式评价产出本页展示已实现的分析能力：生产效率分析（正式 OEE 评价）与历史事件/周期查询。所有指标由服务端计算，页面不做估算。生产效率分析（OEE）历史事件与周期生产效率分析 · 指标结果与评价核验指标结果、数据准备与评价核验（readiness / 原因码 / 证据）在同一面板内呈现；无评价时显示「数据不足」而不是 0。正式 OEE 评价评价窗口起点评价窗口终点最近一次正式评价最近 1 小时刷新评价设备 press01 · 评价窗口 [2026/12/8 11:"
     },
     {
       "id": "w3-analysis-1920",
@@ -197,11 +197,11 @@
       "marks": "panel-present+no-loading+fonts-ready+content-stable",
       "state": "正常",
       "failedRequests": [
-        "404 /api/v1/business/equipment/press01/oee-evaluations?from=1796676815000&to=1796680415000&at=1796680415000",
-        "404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796676815000&to=1796680415000&at=1796680415000"
+        "404 /api/v1/business/equipment/press01/oee-evaluations?from=1796700397000&to=1796703997000&at=1796703997000",
+        "404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796700397000&to=1796703997000&at=1796703997000"
       ],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:53:36工艺与分析指标由服务端正式评价产出本页展示已实现的分析能力：生产效率分析（正式 OEE 评价）与历史事件/周期查询。所有指标由服务端计算，页面不做估算。生产效率分析（OEE）历史事件与周期生产效率分析 · 指标结果与评价核验指标结果、数据准备与评价核验（readiness / 原因码 / 证据）在同一面板内呈现；无评价时显示「数据不足」而不是 0。正式 OEE 评价评价窗口起点评价窗口终点最近一次正式评价最近 1 小时刷新评价设备 press01 · 评价窗口 [2026/12/8 04:"
+      "textSample": "最近刷新 12:26:37工艺与分析指标由服务端正式评价产出本页展示已实现的分析能力：生产效率分析（正式 OEE 评价）与历史事件/周期查询。所有指标由服务端计算，页面不做估算。生产效率分析（OEE）历史事件与周期生产效率分析 · 指标结果与评价核验指标结果、数据准备与评价核验（readiness / 原因码 / 证据）在同一面板内呈现；无评价时显示「数据不足」而不是 0。正式 OEE 评价评价窗口起点评价窗口终点最近一次正式评价最近 1 小时刷新评价设备 press01 · 评价窗口 [2026/12/8 11:"
     },
     {
       "id": "w3b-oee",
@@ -215,12 +215,12 @@
       "note": "桌面主审查尺寸",
       "state": "正常",
       "failedRequests": [
-        "403 /api/v1/business/equipment/press02/oee-evaluations?at=1796680418056",
-        "403 /api/v1/business/equipment/press03/oee-evaluations?at=1796680418056",
-        "403 /api/v1/business/equipment/welder01/oee-evaluations?at=1796680418056"
+        "403 /api/v1/business/equipment/press02/oee-evaluations?at=1796703999802",
+        "403 /api/v1/business/equipment/press03/oee-evaluations?at=1796703999802",
+        "403 /api/v1/business/equipment/welder01/oee-evaluations?at=1796703999802"
       ],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:53:38OEE 看板最近一次正式评价刷新指标由服务端正式 OEE 评价产出（展示每台设备最近一次已持久化的评价，含其真实评价窗口与时长）； 未就绪时只显示原因，不显示估算比例。压力机 01已就绪时间稼动率 A100.0%性能效率 P15.4%质量合格率 Q100.0%OEE15.4%评价窗口 2026-12-08 00:44:51.000 → 2026-12-08 00:46:22.034（时长 91.03s）· 评价时间 2026/12/8 01:07:00最近评价01:07:0015.4%01"
+      "textSample": "最近刷新 12:26:39OEE 看板最近一次正式评价刷新指标由服务端正式 OEE 评价产出（展示每台设备最近一次已持久化的评价，含其真实评价窗口与时长）； 未就绪时只显示原因，不显示估算比例。压力机 01已就绪时间稼动率 A100.0%性能效率 P15.4%质量合格率 Q100.0%OEE15.4%评价窗口 2026-12-08 00:44:51.000 → 2026-12-08 00:46:22.034（时长 91.03s）· 评价时间 2026/12/8 01:07:00最近评价01:07:0015.4%01"
     },
     {
       "id": "w3b-oee-1024",
@@ -233,12 +233,12 @@
       "marks": "panel-present+no-loading+fonts-ready+content-stable",
       "state": "正常",
       "failedRequests": [
-        "403 /api/v1/business/equipment/press02/oee-evaluations?at=1796680420006",
-        "403 /api/v1/business/equipment/press03/oee-evaluations?at=1796680420006",
-        "403 /api/v1/business/equipment/welder01/oee-evaluations?at=1796680420006"
+        "403 /api/v1/business/equipment/press02/oee-evaluations?at=1796704001830",
+        "403 /api/v1/business/equipment/press03/oee-evaluations?at=1796704001830",
+        "403 /api/v1/business/equipment/welder01/oee-evaluations?at=1796704001830"
       ],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:53:40OEE 看板最近一次正式评价刷新指标由服务端正式 OEE 评价产出（展示每台设备最近一次已持久化的评价，含其真实评价窗口与时长）； 未就绪时只显示原因，不显示估算比例。压力机 01已就绪时间稼动率 A100.0%性能效率 P15.4%质量合格率 Q100.0%OEE15.4%评价窗口 2026-12-08 00:44:51.000 → 2026-12-08 00:46:22.034（时长 91.03s）· 评价时间 2026/12/8 01:07:00最近评价01:07:0015.4%01"
+      "textSample": "最近刷新 12:26:41OEE 看板最近一次正式评价刷新指标由服务端正式 OEE 评价产出（展示每台设备最近一次已持久化的评价，含其真实评价窗口与时长）； 未就绪时只显示原因，不显示估算比例。压力机 01已就绪时间稼动率 A100.0%性能效率 P15.4%质量合格率 Q100.0%OEE15.4%评价窗口 2026-12-08 00:44:51.000 → 2026-12-08 00:46:22.034（时长 91.03s）· 评价时间 2026/12/8 01:07:00最近评价01:07:0015.4%01"
     },
     {
       "id": "w3b-oee-1920",
@@ -251,12 +251,12 @@
       "marks": "panel-present+no-loading+fonts-ready+content-stable",
       "state": "正常",
       "failedRequests": [
-        "403 /api/v1/business/equipment/press02/oee-evaluations?at=1796680422027",
-        "403 /api/v1/business/equipment/press03/oee-evaluations?at=1796680422027",
-        "403 /api/v1/business/equipment/welder01/oee-evaluations?at=1796680422027"
+        "403 /api/v1/business/equipment/press02/oee-evaluations?at=1796704003921",
+        "403 /api/v1/business/equipment/press03/oee-evaluations?at=1796704003921",
+        "403 /api/v1/business/equipment/welder01/oee-evaluations?at=1796704003921"
       ],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:53:42OEE 看板最近一次正式评价刷新指标由服务端正式 OEE 评价产出（展示每台设备最近一次已持久化的评价，含其真实评价窗口与时长）； 未就绪时只显示原因，不显示估算比例。压力机 01已就绪时间稼动率 A100.0%性能效率 P15.4%质量合格率 Q100.0%OEE15.4%评价窗口 2026-12-08 00:44:51.000 → 2026-12-08 00:46:22.034（时长 91.03s）· 评价时间 2026/12/8 01:07:00最近评价01:07:0015.4%01"
+      "textSample": "最近刷新 12:26:44OEE 看板最近一次正式评价刷新指标由服务端正式 OEE 评价产出（展示每台设备最近一次已持久化的评价，含其真实评价窗口与时长）； 未就绪时只显示原因，不显示估算比例。压力机 01已就绪时间稼动率 A100.0%性能效率 P15.4%质量合格率 Q100.0%OEE15.4%评价窗口 2026-12-08 00:44:51.000 → 2026-12-08 00:46:22.034（时长 91.03s）· 评价时间 2026/12/8 01:07:00最近评价01:07:0015.4%01"
     },
     {
       "id": "w4-production",
@@ -271,7 +271,7 @@
       "state": "正常",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:53:44当前设备设备请选择设备…压力机 01（press01）压力机 02（press02）压力机 03（press03）对焊机 01（welder01）未选择设备（下方操作不可用）业务操作请先在上方选择设备；未选择时不会对任何设备执行提交或确认。宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
+      "textSample": "最近刷新 12:26:46当前设备设备请选择设备…压力机 01（press01）压力机 02（press02）压力机 03（press03）对焊机 01（welder01）未选择设备（下方操作不可用）业务操作请先在上方选择设备；未选择时不会对任何设备执行提交或确认。宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
     },
     {
       "id": "w4-production-1024",
@@ -285,7 +285,7 @@
       "state": "正常",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:53:46当前设备设备请选择设备…压力机 01（press01）压力机 02（press02）压力机 03（press03）对焊机 01（welder01）未选择设备（下方操作不可用）业务操作请先在上方选择设备；未选择时不会对任何设备执行提交或确认。宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
+      "textSample": "最近刷新 12:26:48当前设备设备请选择设备…压力机 01（press01）压力机 02（press02）压力机 03（press03）对焊机 01（welder01）未选择设备（下方操作不可用）业务操作请先在上方选择设备；未选择时不会对任何设备执行提交或确认。宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
     },
     {
       "id": "w4-production-1920",
@@ -299,7 +299,7 @@
       "state": "正常",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:53:47当前设备设备请选择设备…压力机 01（press01）压力机 02（press02）压力机 03（press03）对焊机 01（welder01）未选择设备（下方操作不可用）业务操作请先在上方选择设备；未选择时不会对任何设备执行提交或确认。宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
+      "textSample": "最近刷新 12:26:50当前设备设备请选择设备…压力机 01（press01）压力机 02（press02）压力机 03（press03）对焊机 01（welder01）未选择设备（下方操作不可用）业务操作请先在上方选择设备；未选择时不会对任何设备执行提交或确认。宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
     },
     {
       "id": "w5-governance",
@@ -317,7 +317,7 @@
         "403 /api/v1/config/runtime"
       ],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:53:49配置工作台配置包编辑 / 校验 / 草稿，以及历史仿真 · 独立审批 · 生效 · 回滚数据库：PostgreSQL localhost:5433/forgepulse_p012_chain_4采集输入：未知（未读取到运行配置）现场验证：未知配置编辑（四设备七点）静态校验保存草稿草稿说明配置中没有任何设备：先用工程师 JSON 编辑补齐设备基线。相对载入基线的变更（保存草稿前确认）（无可比较基线）工程师高级：直接编辑 PlantConfig JSON草稿基线：(无生效版本)（并发保护：基线"
+      "textSample": "最近刷新 12:26:52配置工作台配置包编辑 / 校验 / 草稿，以及历史仿真 · 独立审批 · 生效 · 回滚数据库：PostgreSQL localhost:5433/forgepulse_p012_chain_4采集输入：未知（未读取到运行配置）现场验证：未知配置编辑（四设备七点）静态校验保存草稿草稿说明配置中没有任何设备：先用工程师 JSON 编辑补齐设备基线。相对载入基线的变更（保存草稿前确认）（无可比较基线）工程师高级：直接编辑 PlantConfig JSON草稿基线：(无生效版本)（并发保护：基线"
     },
     {
       "id": "w5-governance-1024",
@@ -334,7 +334,7 @@
         "403 /api/v1/config/runtime"
       ],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:53:52配置工作台配置包编辑 / 校验 / 草稿，以及历史仿真 · 独立审批 · 生效 · 回滚数据库：PostgreSQL localhost:5433/forgepulse_p012_chain_4采集输入：未知（未读取到运行配置）现场验证：未知配置编辑（四设备七点）静态校验保存草稿草稿说明配置中没有任何设备：先用工程师 JSON 编辑补齐设备基线。相对载入基线的变更（保存草稿前确认）（无可比较基线）工程师高级：直接编辑 PlantConfig JSON草稿基线：(无生效版本)（并发保护：基线"
+      "textSample": "最近刷新 12:26:54配置工作台配置包编辑 / 校验 / 草稿，以及历史仿真 · 独立审批 · 生效 · 回滚数据库：PostgreSQL localhost:5433/forgepulse_p012_chain_4采集输入：未知（未读取到运行配置）现场验证：未知配置编辑（四设备七点）静态校验保存草稿草稿说明配置中没有任何设备：先用工程师 JSON 编辑补齐设备基线。相对载入基线的变更（保存草稿前确认）（无可比较基线）工程师高级：直接编辑 PlantConfig JSON草稿基线：(无生效版本)（并发保护：基线"
     },
     {
       "id": "w5-governance-1920",
@@ -351,7 +351,7 @@
         "403 /api/v1/config/runtime"
       ],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:53:54配置工作台配置包编辑 / 校验 / 草稿，以及历史仿真 · 独立审批 · 生效 · 回滚数据库：PostgreSQL localhost:5433/forgepulse_p012_chain_4采集输入：未知（未读取到运行配置）现场验证：未知配置编辑（四设备七点）静态校验保存草稿草稿说明配置中没有任何设备：先用工程师 JSON 编辑补齐设备基线。相对载入基线的变更（保存草稿前确认）（无可比较基线）工程师高级：直接编辑 PlantConfig JSON草稿基线：(无生效版本)（并发保护：基线"
+      "textSample": "最近刷新 12:26:56配置工作台配置包编辑 / 校验 / 草稿，以及历史仿真 · 独立审批 · 生效 · 回滚数据库：PostgreSQL localhost:5433/forgepulse_p012_chain_4采集输入：未知（未读取到运行配置）现场验证：未知配置编辑（四设备七点）静态校验保存草稿草稿说明配置中没有任何设备：先用工程师 JSON 编辑补齐设备基线。相对载入基线的变更（保存草稿前确认）（无可比较基线）工程师高级：直接编辑 PlantConfig JSON草稿基线：(无生效版本)（并发保护：基线"
     },
     {
       "id": "w6-integrations",
@@ -366,7 +366,7 @@
       "state": "正常",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:53:56系统集成（只读）外部接入复用既有 Integration Adapter 与对账能力。本页**只读**：不执行导入、不执行对账、不连接外部生产系统。来源标识（source）查询来源健康与导入事件后端缺口（已核实）：**没有**外部来源清单接口、**没有**导入收据历史查询接口、**没有**对账结果持久化查询。 本页因此需要手工输入来源标识，且仅展示 `health` 与窗口内 `events`（收据）真实返回。宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成"
+      "textSample": "最近刷新 12:26:59系统集成（只读）外部接入复用既有 Integration Adapter 与对账能力。本页**只读**：不执行导入、不执行对账、不连接外部生产系统。来源标识（source）查询来源健康与导入事件后端缺口（已核实）：**没有**外部来源清单接口、**没有**导入收据历史查询接口、**没有**对账结果持久化查询。 本页因此需要手工输入来源标识，且仅展示 `health` 与窗口内 `events`（收据）真实返回。宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成"
     },
     {
       "id": "w6-integrations-1024",
@@ -380,7 +380,7 @@
       "state": "正常",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:53:58系统集成（只读）外部接入复用既有 Integration Adapter 与对账能力。本页**只读**：不执行导入、不执行对账、不连接外部生产系统。来源标识（source）查询来源健康与导入事件后端缺口（已核实）：**没有**外部来源清单接口、**没有**导入收据历史查询接口、**没有**对账结果持久化查询。 本页因此需要手工输入来源标识，且仅展示 `health` 与窗口内 `events`（收据）真实返回。宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成"
+      "textSample": "最近刷新 12:27:01系统集成（只读）外部接入复用既有 Integration Adapter 与对账能力。本页**只读**：不执行导入、不执行对账、不连接外部生产系统。来源标识（source）查询来源健康与导入事件后端缺口（已核实）：**没有**外部来源清单接口、**没有**导入收据历史查询接口、**没有**对账结果持久化查询。 本页因此需要手工输入来源标识，且仅展示 `health` 与窗口内 `events`（收据）真实返回。宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成"
     },
     {
       "id": "w6-integrations-1920",
@@ -394,7 +394,7 @@
       "state": "正常",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:54:00系统集成（只读）外部接入复用既有 Integration Adapter 与对账能力。本页**只读**：不执行导入、不执行对账、不连接外部生产系统。来源标识（source）查询来源健康与导入事件后端缺口（已核实）：**没有**外部来源清单接口、**没有**导入收据历史查询接口、**没有**对账结果持久化查询。 本页因此需要手工输入来源标识，且仅展示 `health` 与窗口内 `events`（收据）真实返回。宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成"
+      "textSample": "最近刷新 12:27:03系统集成（只读）外部接入复用既有 Integration Adapter 与对账能力。本页**只读**：不执行导入、不执行对账、不连接外部生产系统。来源标识（source）查询来源健康与导入事件后端缺口（已核实）：**没有**外部来源清单接口、**没有**导入收据历史查询接口、**没有**对账结果持久化查询。 本页因此需要手工输入来源标识，且仅展示 `health` 与窗口内 `events`（收据）真实返回。宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成"
     },
     {
       "id": "w7-copilot",
@@ -409,7 +409,7 @@
       "state": "正常",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:54:02自然语言查询（只读）经 Gateway 执行用中文描述要查的设备与时间窗口。服务端按你的权限与设备作用域发现能力，模型只生成调用计划，真正执行由服务端 Gateway 完成（执行时重新鉴权并写入调用审计）。 模型不直接访问数据库，也不允许任何写操作。提问AI Copilot · 只读能力工作台Registry 4 项能力由服务端 Registry 与 Gateway 提供；本工作台**只**调用 READ_ONLY 能力，不提供写操作、自动确认或规划代理。 身份、设备作用域与审计均由服务端"
+      "textSample": "最近刷新 12:27:05自然语言查询（只读）经 Gateway 执行用中文描述要查的设备与时间窗口。服务端按你的权限与设备作用域发现能力，模型只生成调用计划，真正执行由服务端 Gateway 完成（执行时重新鉴权并写入调用审计）。 模型不直接访问数据库，也不允许任何写操作。提问AI Copilot · 只读能力工作台Registry 4 项能力由服务端 Registry 与 Gateway 提供；本工作台**只**调用 READ_ONLY 能力，不提供写操作、自动确认或规划代理。 身份、设备作用域与审计均由服务端"
     },
     {
       "id": "w7-copilot-1024",
@@ -423,7 +423,7 @@
       "state": "正常",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:54:04自然语言查询（只读）经 Gateway 执行用中文描述要查的设备与时间窗口。服务端按你的权限与设备作用域发现能力，模型只生成调用计划，真正执行由服务端 Gateway 完成（执行时重新鉴权并写入调用审计）。 模型不直接访问数据库，也不允许任何写操作。提问AI Copilot · 只读能力工作台Registry 4 项能力由服务端 Registry 与 Gateway 提供；本工作台**只**调用 READ_ONLY 能力，不提供写操作、自动确认或规划代理。 身份、设备作用域与审计均由服务端"
+      "textSample": "最近刷新 12:27:07自然语言查询（只读）经 Gateway 执行用中文描述要查的设备与时间窗口。服务端按你的权限与设备作用域发现能力，模型只生成调用计划，真正执行由服务端 Gateway 完成（执行时重新鉴权并写入调用审计）。 模型不直接访问数据库，也不允许任何写操作。提问AI Copilot · 只读能力工作台Registry 4 项能力由服务端 Registry 与 Gateway 提供；本工作台**只**调用 READ_ONLY 能力，不提供写操作、自动确认或规划代理。 身份、设备作用域与审计均由服务端"
     },
     {
       "id": "w7-copilot-1920",
@@ -437,7 +437,7 @@
       "state": "正常",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:54:06自然语言查询（只读）经 Gateway 执行用中文描述要查的设备与时间窗口。服务端按你的权限与设备作用域发现能力，模型只生成调用计划，真正执行由服务端 Gateway 完成（执行时重新鉴权并写入调用审计）。 模型不直接访问数据库，也不允许任何写操作。提问AI Copilot · 只读能力工作台Registry 4 项能力由服务端 Registry 与 Gateway 提供；本工作台**只**调用 READ_ONLY 能力，不提供写操作、自动确认或规划代理。 身份、设备作用域与审计均由服务端"
+      "textSample": "最近刷新 12:27:09自然语言查询（只读）经 Gateway 执行用中文描述要查的设备与时间窗口。服务端按你的权限与设备作用域发现能力，模型只生成调用计划，真正执行由服务端 Gateway 完成（执行时重新鉴权并写入调用审计）。 模型不直接访问数据库，也不允许任何写操作。提问AI Copilot · 只读能力工作台Registry 4 项能力由服务端 Registry 与 Gateway 提供；本工作台**只**调用 READ_ONLY 能力，不提供写操作、自动确认或规划代理。 身份、设备作用域与审计均由服务端"
     },
     {
       "id": "i3-header-final",
@@ -468,7 +468,7 @@
         "403 /api/v1/config/runtime"
       ],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:54:10压力机 01（PRS-01）压力机通信状态：online（暂无数据）数据质量：good采集点位：2 个规则版本：PRESS-RULE-v0.1-demo进入生产业务进入工艺与分析配置与治理采集诊断压力机 01待机PRS-01冲压线 A · 通过 DI-01「开始下压」与 DI-02「到底/回位」两个实际观测点识别动作并统计时间。压力机 01压力机 02压力机 03数据库：PostgreSQL localhost:5433/forgepulse_p012_chain_4采集输入：未知（未读取"
+      "textSample": "最近刷新 12:27:14压力机 01（PRS-01）压力机通信状态：online（暂无数据）数据质量：good采集点位：2 个规则版本：PRESS-RULE-v0.1-demo进入生产业务进入工艺与分析配置与治理采集诊断压力机 01待机PRS-01冲压线 A · 通过 DI-01「开始下压」与 DI-02「到底/回位」两个实际观测点识别动作并统计时间。压力机 01压力机 02压力机 03数据库：PostgreSQL localhost:5433/forgepulse_p012_chain_4采集输入：未知（未读取"
     },
     {
       "id": "d2-equipment-press02",
@@ -483,7 +483,7 @@
       "state": "正常",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:54:12压力机 02（PRS-02）压力机通信状态：online（暂无数据）数据质量：good采集点位：2 个规则版本：PRESS-RULE-v0.1-demo本页的采集元数据（通信状态 / 数据质量 / 点位数 / 规则版本）来自正式采集 API；业务数据（事实 / 周期 / OEE）对当前账号不可读——你的角色在该设备上没有被授权。进入生产业务进入工艺与分析配置与治理采集诊断业务数据无权限当前账号在该设备上没有业务读权限（尚未获得该设备作用域的角色授权）。本页仅显示采集元数据（通信状态 / 数"
+      "textSample": "最近刷新 12:27:17压力机 02（PRS-02）压力机通信状态：online（暂无数据）数据质量：good采集点位：2 个规则版本：PRESS-RULE-v0.1-demo本页的采集元数据（通信状态 / 数据质量 / 点位数 / 规则版本）来自正式采集 API；业务数据（事实 / 周期 / OEE）对当前账号不可读——你的角色在该设备上没有被授权。进入生产业务进入工艺与分析配置与治理采集诊断业务数据无权限当前账号在该设备上没有业务读权限（尚未获得该设备作用域的角色授权）。本页仅显示采集元数据（通信状态 / 数"
     },
     {
       "id": "d3-equipment-welder01",
@@ -498,7 +498,7 @@
       "state": "正常",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:54:14对焊机 01（WLD-01）对焊机通信状态：online（暂无数据）数据质量：good采集点位：1 个规则版本：WELDER-RULE-v0.1-demo本页的采集元数据（通信状态 / 数据质量 / 点位数 / 规则版本）来自正式采集 API；业务数据（事实 / 周期 / OEE）对当前账号不可读——你的角色在该设备上没有被授权。进入生产业务进入工艺与分析配置与治理采集诊断业务数据无权限当前账号在该设备上没有业务读权限（尚未获得该设备作用域的角色授权）。本页仅显示采集元数据（通信状态 / "
+      "textSample": "最近刷新 12:27:19对焊机 01（WLD-01）对焊机通信状态：online（暂无数据）数据质量：good采集点位：1 个规则版本：WELDER-RULE-v0.1-demo本页的采集元数据（通信状态 / 数据质量 / 点位数 / 规则版本）来自正式采集 API；业务数据（事实 / 周期 / OEE）对当前账号不可读——你的角色在该设备上没有被授权。进入生产业务进入工艺与分析配置与治理采集诊断业务数据无权限当前账号在该设备上没有业务读权限（尚未获得该设备作用域的角色授权）。本页仅显示采集元数据（通信状态 / "
     },
     {
       "id": "d4-equipment-unknown",
@@ -513,7 +513,7 @@
       "state": "设备不可见（页面提示未找到）",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:54:16设备视图未找到设备 no-such-device（设备清单来自正式 API；离线时不显示 Mock 数据）若确定该设备存在，请检查：① 后端是否在线；② 你是否拥有该设备的作用域（无权限时本页不会展示业务数据）。宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
+      "textSample": "最近刷新 12:27:21设备视图未找到设备 no-such-device（设备清单来自正式 API；离线时不显示 Mock 数据）若确定该设备存在，请检查：① 后端是否在线；② 你是否拥有该设备的作用域（无权限时本页不会展示业务数据）。宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
     },
     {
       "id": "d5-equipment-diagnostics",
@@ -530,7 +530,7 @@
         "403 /api/v1/config/runtime"
       ],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:54:18采集诊断与点位配置前端临时调整（不写库）查看 Modbus TCP 通道、轮询参数、点位映射与信号变化；点位变更请在「配置与治理」通过配置草稿完成。通信正常 4/4规则版本 PRESS-RULE-v0.1-demo本页的点位新增 / 重命名 / 恢复默认 = 仅前端临时生效（内存态）：不写入数据库、不修改设备采集配置、不产生配置草稿、 刷新页面即恢复；不构成正式配置变更。正式的结构化点位编辑将在配置工作台（草稿 → 校验 → 审批 → 发布）中提供， 当前请勿把这里的操作当作已下发到现场。"
+      "textSample": "最近刷新 12:27:23采集诊断与点位配置前端临时调整（不写库）查看 Modbus TCP 通道、轮询参数、点位映射与信号变化；点位变更请在「配置与治理」通过配置草稿完成。通信正常 4/4规则版本 PRESS-RULE-v0.1-demo本页的点位新增 / 重命名 / 恢复默认 = 仅前端临时生效（内存态）：不写入数据库、不修改设备采集配置、不产生配置草稿、 刷新页面即恢复；不构成正式配置变更。正式的结构化点位编辑将在配置工作台（草稿 → 校验 → 审批 → 发布）中提供， 当前请勿把这里的操作当作已下发到现场。"
     },
     {
       "id": "x0-root",
@@ -544,11 +544,11 @@
       "note": "旧入口已移除验证",
       "state": "正常",
       "failedRequests": [
-        "404 /api/v1/business/equipment/press01/oee-evaluations?from=1796676860000&to=1796680460000&at=1796680460000",
-        "404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796676860000&to=1796680460000&at=1796680460000"
+        "404 /api/v1/business/equipment/press01/oee-evaluations?from=1796700446000&to=1796704046000&at=1796704046000",
+        "404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796700446000&to=1796704046000&at=1796704046000"
       ],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:54:20设备总览数据库：PostgreSQL localhost:5433/forgepulse_p012_chain_4采集输入：未知（未读取到运行配置）现场验证：未知四台设备（压力机 01–03、对焊机 01）的采集在线状态、当前可识别动作、事件与周期统计。所有数值均由统一事件日志派生。观测窗口 05:54:20 – 05:54:22正式 API · 模拟设备输入（真实 Modbus TCP 协议）本页面数据来自正式后端 API（Collector → 事件账本 → 派生），设备输入为软件模拟"
+      "textSample": "最近刷新 12:27:26设备总览数据库：PostgreSQL localhost:5433/forgepulse_p012_chain_4采集输入：未知（未读取到运行配置）现场验证：未知四台设备（压力机 01–03、对焊机 01）的采集在线状态、当前可识别动作、事件与周期统计。所有数值均由统一事件日志派生。观测窗口 12:27:26 – 12:27:28正式 API · 模拟设备输入（真实 Modbus TCP 协议）本页面数据来自正式后端 API（Collector → 事件账本 → 派生），设备输入为软件模拟"
     },
     {
       "id": "x1-press",
@@ -563,7 +563,7 @@
       "state": "404",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:54:23页面不存在当前路径不在七工作区内，也不是受支持的旧入口。可用入口：/overview · /equipment · /copilot宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
+      "textSample": "最近刷新 12:27:30页面不存在当前路径不在七工作区内，也不是受支持的旧入口。可用入口：/overview · /equipment · /copilot宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
     },
     {
       "id": "x2-welder",
@@ -578,7 +578,7 @@
       "state": "404",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:54:25页面不存在当前路径不在七工作区内，也不是受支持的旧入口。可用入口：/overview · /equipment · /copilot宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
+      "textSample": "最近刷新 12:27:32页面不存在当前路径不在七工作区内，也不是受支持的旧入口。可用入口：/overview · /equipment · /copilot宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
     },
     {
       "id": "x3-history",
@@ -593,7 +593,7 @@
       "state": "404",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:54:26页面不存在当前路径不在七工作区内，也不是受支持的旧入口。可用入口：/overview · /equipment · /copilot宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
+      "textSample": "最近刷新 12:27:34页面不存在当前路径不在七工作区内，也不是受支持的旧入口。可用入口：/overview · /equipment · /copilot宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
     },
     {
       "id": "x4-diagnostics",
@@ -608,7 +608,7 @@
       "state": "404",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:54:28页面不存在当前路径不在七工作区内，也不是受支持的旧入口。可用入口：/overview · /equipment · /copilot宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
+      "textSample": "最近刷新 12:27:36页面不存在当前路径不在七工作区内，也不是受支持的旧入口。可用入口：/overview · /equipment · /copilot宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
     },
     {
       "id": "x5-config",
@@ -623,7 +623,7 @@
       "state": "404",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:54:30页面不存在当前路径不在七工作区内，也不是受支持的旧入口。可用入口：/overview · /equipment · /copilot宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
+      "textSample": "最近刷新 12:27:38页面不存在当前路径不在七工作区内，也不是受支持的旧入口。可用入口：/overview · /equipment · /copilot宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
     },
     {
       "id": "x6-migration",
@@ -638,7 +638,7 @@
       "state": "404",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:54:32页面不存在当前路径不在七工作区内，也不是受支持的旧入口。可用入口：/overview · /equipment · /copilot宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
+      "textSample": "最近刷新 12:27:40页面不存在当前路径不在七工作区内，也不是受支持的旧入口。可用入口：/overview · /equipment · /copilot宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
     },
     {
       "id": "s1-notfound",
@@ -653,7 +653,7 @@
       "state": "404",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:54:34页面不存在当前路径不在七工作区内，也不是受支持的旧入口。可用入口：/overview · /equipment · /copilot宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
+      "textSample": "最近刷新 12:27:42页面不存在当前路径不在七工作区内，也不是受支持的旧入口。可用入口：/overview · /equipment · /copilot宇翔设备运行阶段数据采集系统采集方式：Modbus TCP未接入真实设备或未完成现场验证时，界面数据仅供联调AI助手 "
     },
     {
       "id": "w1-overview-390",
@@ -667,11 +667,11 @@
       "note": "手机宽度响应式检查",
       "state": "正常",
       "failedRequests": [
-        "404 /api/v1/business/equipment/press01/oee-evaluations?from=1796676876000&to=1796680476000&at=1796680476000",
-        "404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796676876000&to=1796680476000&at=1796680476000"
+        "404 /api/v1/business/equipment/press01/oee-evaluations?from=1796700464000&to=1796704064000&at=1796704064000",
+        "404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796700464000&to=1796704064000&at=1796704064000"
       ],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:54:36设备总览数据库：PostgreSQL localhost:5433/forgepulse_p012_chain_4采集输入：未知（未读取到运行配置）现场验证：未知四台设备（压力机 01–03、对焊机 01）的采集在线状态、当前可识别动作、事件与周期统计。所有数值均由统一事件日志派生。观测窗口 05:54:36 – 05:54:38正式 API · 模拟设备输入（真实 Modbus TCP 协议）本页面数据来自正式后端 API（Collector → 事件账本 → 派生），设备输入为软件模拟"
+      "textSample": "最近刷新 12:27:45设备总览数据库：PostgreSQL localhost:5433/forgepulse_p012_chain_4采集输入：未知（未读取到运行配置）现场验证：未知四台设备（压力机 01–03、对焊机 01）的采集在线状态、当前可识别动作、事件与周期统计。所有数值均由统一事件日志派生。观测窗口 12:27:45 – 12:27:46正式 API · 模拟设备输入（真实 Modbus TCP 协议）本页面数据来自正式后端 API（Collector → 事件账本 → 派生），设备输入为软件模拟"
     },
     {
       "id": "w2-equipment-390",
@@ -686,7 +686,7 @@
       "state": "正常",
       "failedRequests": [],
       "consoleErrors": [],
-      "textSample": "最近刷新 05:54:38设备与采集统一设备模型：设备类型（压力机 / 对焊机 / 未归类）只是模型的实例；端点、点位、实时信号与采集诊断在设备视图中查看。压力机 01PRS-01压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断压力机 02PRS-02压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断压力机 03PRS-03压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断对焊机 01WLD-01对焊机在线规则 WELDER-RULE-v0.1-d"
+      "textSample": "最近刷新 12:27:47设备与采集统一设备模型：设备类型（压力机 / 对焊机 / 未归类）只是模型的实例；端点、点位、实时信号与采集诊断在设备视图中查看。压力机 01PRS-01压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断压力机 02PRS-02压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断压力机 03PRS-03压力机在线规则 PRESS-RULE-v0.1-demo设备视图采集诊断对焊机 01WLD-01对焊机在线规则 WELDER-RULE-v0.1-d"
     },
     {
       "id": "s3-api-unavailable",

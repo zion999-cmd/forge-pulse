@@ -6,7 +6,7 @@
 
 | 项 | 值 |
 | --- | --- |
-| 提交 | `a50973738cdf8b535b7b4e9192272ec8aeabf3f2` |
+| 提交 | `86976ba4ca835dfdb8cd11108191acd393694af5` |
 | UI | http://127.0.0.1:5279（`vite preview`，运行时 API 地址由 start.sh 注入） |
 | API | http://127.0.0.1:8104 |
 | 数据源 | PostgreSQL localhost:5433/forgepulse_p012_chain_4（PostgreSQL） |
@@ -14,7 +14,7 @@
 | 角色/作用域 | reader/EQUIPMENT:press01 |
 | 会话 | Cookie 会话（名称 forgepulse_session（值不记录）） |
 | 浏览器 | Playwright Chromium，headless |
-| 采集时间 | 2026-12-07T21:54:43.149Z |
+| 采集时间 | 2026-12-08T04:27:52.126Z |
 
 ## 截图清单
 
@@ -23,18 +23,18 @@
 | 1 | `04-states/s1-login.png` | `/login` | 未登录登录页 /login | 1440x900 | 正常 | — | login-form |
 | 2 | `04-states/s2-login-error.png` | `/login` | 登录失败提示（错误口令，单次） | 1440x900 | 正常（预期错误提示） | 401 /api/v1/auth/login | login-error |
 | 3 | `05-responsive/r1-login-390.png` | `/login` | 登录页（390px） | 390x844 | 正常 | — | login-form |
-| 4 | `01-workspaces/w1-overview.png` | `/overview` | 运行总览 | 1440x900 | 正常 | 404 /api/v1/business/equipment/press01/oee-evaluations?from=1796676798000&to=1796680398000&at=1796680398000<br>404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796676798000&to=1796680398000&at=1796680398000 | panel-present+no-loading+fonts-ready+content-stable |
-| 5 | `01-workspaces/w1-overview-1024.png` | `/overview` | 运行总览 · 1024×768 | 1024x768 | 正常 | 404 /api/v1/business/equipment/press01/oee-evaluations?from=1796676800000&to=1796680400000&at=1796680400000<br>404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796676800000&to=1796680400000&at=1796680400000 | panel-present+no-loading+fonts-ready+content-stable |
-| 6 | `01-workspaces/w1-overview-1920.png` | `/overview` | 运行总览 · 1920×1080 | 1920x1080 | 正常 | 404 /api/v1/business/equipment/press01/oee-evaluations?from=1796676803000&to=1796680403000&at=1796680403000<br>404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796676803000&to=1796680403000&at=1796680403000 | panel-present+no-loading+fonts-ready+content-stable |
+| 4 | `01-workspaces/w1-overview.png` | `/overview` | 运行总览 | 1440x900 | 正常 | 404 /api/v1/business/equipment/press01/oee-evaluations?from=1796700379000&to=1796703979000&at=1796703979000<br>404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796700379000&to=1796703979000&at=1796703979000 | panel-present+no-loading+fonts-ready+content-stable |
+| 5 | `01-workspaces/w1-overview-1024.png` | `/overview` | 运行总览 · 1024×768 | 1024x768 | 正常 | 404 /api/v1/business/equipment/press01/oee-evaluations?from=1796700382000&to=1796703982000&at=1796703982000<br>404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796700382000&to=1796703982000&at=1796703982000 | panel-present+no-loading+fonts-ready+content-stable |
+| 6 | `01-workspaces/w1-overview-1920.png` | `/overview` | 运行总览 · 1920×1080 | 1920x1080 | 正常 | 404 /api/v1/business/equipment/press01/oee-evaluations?from=1796700384000&to=1796703984000&at=1796703984000<br>404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796700384000&to=1796703984000&at=1796703984000 | panel-present+no-loading+fonts-ready+content-stable |
 | 7 | `01-workspaces/w2-equipment.png` | `/equipment` | 设备与采集 | 1440x900 | 正常 | — | panel-present+no-loading+fonts-ready+content-stable |
 | 8 | `01-workspaces/w2-equipment-1024.png` | `/equipment` | 设备与采集 · 1024×768 | 1024x768 | 正常 | — | panel-present+no-loading+fonts-ready+content-stable |
 | 9 | `01-workspaces/w2-equipment-1920.png` | `/equipment` | 设备与采集 · 1920×1080 | 1920x1080 | 正常 | — | panel-present+no-loading+fonts-ready+content-stable |
-| 10 | `01-workspaces/w3-analysis.png` | `/analysis` | 工艺与分析 | 1440x900 | 正常 | 404 /api/v1/business/equipment/press01/oee-evaluations?from=1796676811000&to=1796680411000&at=1796680411000<br>404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796676811000&to=1796680411000&at=1796680411000 | panel-present+no-loading+fonts-ready+content-stable |
-| 11 | `01-workspaces/w3-analysis-1024.png` | `/analysis` | 工艺与分析 · 1024×768 | 1024x768 | 正常 | 404 /api/v1/business/equipment/press01/oee-evaluations?from=1796676813000&to=1796680413000&at=1796680413000<br>404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796676813000&to=1796680413000&at=1796680413000 | panel-present+no-loading+fonts-ready+content-stable |
-| 12 | `01-workspaces/w3-analysis-1920.png` | `/analysis` | 工艺与分析 · 1920×1080 | 1920x1080 | 正常 | 404 /api/v1/business/equipment/press01/oee-evaluations?from=1796676815000&to=1796680415000&at=1796680415000<br>404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796676815000&to=1796680415000&at=1796680415000 | panel-present+no-loading+fonts-ready+content-stable |
-| 13 | `01-workspaces/w3b-oee.png` | `/oee` | OEE 看板（/oee） | 1440x900 | 正常 | 403 /api/v1/business/equipment/press02/oee-evaluations?at=1796680418056<br>403 /api/v1/business/equipment/press03/oee-evaluations?at=1796680418056<br>403 /api/v1/business/equipment/welder01/oee-evaluations?at=1796680418056 | panel-present+no-loading+fonts-ready+content-stable |
-| 14 | `01-workspaces/w3b-oee-1024.png` | `/oee` | OEE 看板（/oee） · 1024×768 | 1024x768 | 正常 | 403 /api/v1/business/equipment/press02/oee-evaluations?at=1796680420006<br>403 /api/v1/business/equipment/press03/oee-evaluations?at=1796680420006<br>403 /api/v1/business/equipment/welder01/oee-evaluations?at=1796680420006 | panel-present+no-loading+fonts-ready+content-stable |
-| 15 | `01-workspaces/w3b-oee-1920.png` | `/oee` | OEE 看板（/oee） · 1920×1080 | 1920x1080 | 正常 | 403 /api/v1/business/equipment/press02/oee-evaluations?at=1796680422027<br>403 /api/v1/business/equipment/press03/oee-evaluations?at=1796680422027<br>403 /api/v1/business/equipment/welder01/oee-evaluations?at=1796680422027 | panel-present+no-loading+fonts-ready+content-stable |
+| 10 | `01-workspaces/w3-analysis.png` | `/analysis` | 工艺与分析 | 1440x900 | 正常 | 404 /api/v1/business/equipment/press01/oee-evaluations?from=1796700393000&to=1796703993000&at=1796703993000<br>404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796700393000&to=1796703993000&at=1796703993000 | panel-present+no-loading+fonts-ready+content-stable |
+| 11 | `01-workspaces/w3-analysis-1024.png` | `/analysis` | 工艺与分析 · 1024×768 | 1024x768 | 正常 | 404 /api/v1/business/equipment/press01/oee-evaluations?from=1796700395000&to=1796703995000&at=1796703995000<br>404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796700395000&to=1796703995000&at=1796703995000 | panel-present+no-loading+fonts-ready+content-stable |
+| 12 | `01-workspaces/w3-analysis-1920.png` | `/analysis` | 工艺与分析 · 1920×1080 | 1920x1080 | 正常 | 404 /api/v1/business/equipment/press01/oee-evaluations?from=1796700397000&to=1796703997000&at=1796703997000<br>404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796700397000&to=1796703997000&at=1796703997000 | panel-present+no-loading+fonts-ready+content-stable |
+| 13 | `01-workspaces/w3b-oee.png` | `/oee` | OEE 看板（/oee） | 1440x900 | 正常 | 403 /api/v1/business/equipment/press02/oee-evaluations?at=1796703999802<br>403 /api/v1/business/equipment/press03/oee-evaluations?at=1796703999802<br>403 /api/v1/business/equipment/welder01/oee-evaluations?at=1796703999802 | panel-present+no-loading+fonts-ready+content-stable |
+| 14 | `01-workspaces/w3b-oee-1024.png` | `/oee` | OEE 看板（/oee） · 1024×768 | 1024x768 | 正常 | 403 /api/v1/business/equipment/press02/oee-evaluations?at=1796704001830<br>403 /api/v1/business/equipment/press03/oee-evaluations?at=1796704001830<br>403 /api/v1/business/equipment/welder01/oee-evaluations?at=1796704001830 | panel-present+no-loading+fonts-ready+content-stable |
+| 15 | `01-workspaces/w3b-oee-1920.png` | `/oee` | OEE 看板（/oee） · 1920×1080 | 1920x1080 | 正常 | 403 /api/v1/business/equipment/press02/oee-evaluations?at=1796704003921<br>403 /api/v1/business/equipment/press03/oee-evaluations?at=1796704003921<br>403 /api/v1/business/equipment/welder01/oee-evaluations?at=1796704003921 | panel-present+no-loading+fonts-ready+content-stable |
 | 16 | `01-workspaces/w4-production.png` | `/production` | 生产业务 | 1440x900 | 正常 | — | panel-present+no-loading+fonts-ready+content-stable |
 | 17 | `01-workspaces/w4-production-1024.png` | `/production` | 生产业务 · 1024×768 | 1024x768 | 正常 | — | panel-present+no-loading+fonts-ready+content-stable |
 | 18 | `01-workspaces/w4-production-1920.png` | `/production` | 生产业务 · 1920×1080 | 1920x1080 | 正常 | — | panel-present+no-loading+fonts-ready+content-stable |
@@ -53,7 +53,7 @@
 | 31 | `02-equipment-detail/d3-equipment-welder01.png` | `/equipment/welder01` | 设备详情 /equipment/welder01（未授权，预期拒绝） | 1440x900 | 正常 | — | panel-present+no-loading+fonts-ready+content-stable |
 | 32 | `02-equipment-detail/d4-equipment-unknown.png` | `/equipment/no-such-device` | 设备详情 /equipment/no-such-device（未知设备） | 1440x900 | 设备不可见（页面提示未找到） | — | panel-present+no-loading+fonts-ready+content-stable |
 | 33 | `02-equipment-detail/d5-equipment-diagnostics.png` | `/equipment/diagnostics` | 采集诊断（迁移目标）/equipment/diagnostics | 1440x900 | 正常 | 403 /api/v1/config/runtime | panel-present+no-loading+fonts-ready+content-stable |
-| 34 | `03-removed-routes/x0-root.png` | `/` | 根路由 /（重定向到 /overview，保留） | 1440x900 | 正常 | 404 /api/v1/business/equipment/press01/oee-evaluations?from=1796676860000&to=1796680460000&at=1796680460000<br>404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796676860000&to=1796680460000&at=1796680460000 | panel-present+no-loading+fonts-ready+content-stable |
+| 34 | `03-removed-routes/x0-root.png` | `/` | 根路由 /（重定向到 /overview，保留） | 1440x900 | 正常 | 404 /api/v1/business/equipment/press01/oee-evaluations?from=1796700446000&to=1796704046000&at=1796704046000<br>404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796700446000&to=1796704046000&at=1796704046000 | panel-present+no-loading+fonts-ready+content-stable |
 | 35 | `03-removed-routes/x1-press.png` | `/press/press01` | 已移除 /press/press01（应 404） | 1440x900 | 404 | — | panel-present+no-loading+fonts-ready+content-stable |
 | 36 | `03-removed-routes/x2-welder.png` | `/welder/welder01` | 已移除 /welder/welder01（应 404） | 1440x900 | 404 | — | panel-present+no-loading+fonts-ready+content-stable |
 | 37 | `03-removed-routes/x3-history.png` | `/history` | 已移除 /history（应 404） | 1440x900 | 404 | — | panel-present+no-loading+fonts-ready+content-stable |
@@ -61,7 +61,7 @@
 | 39 | `03-removed-routes/x5-config.png` | `/config` | 已移除 /config（应 404） | 1440x900 | 404 | — | panel-present+no-loading+fonts-ready+content-stable |
 | 40 | `03-removed-routes/x6-migration.png` | `/migration` | 已移除 /migration（应 404） | 1440x900 | 404 | — | panel-present+no-loading+fonts-ready+content-stable |
 | 41 | `04-states/s1-notfound.png` | `/__no_such_route__` | 404 未知路由 /__no_such_route__ | 1440x900 | 404 | — | panel-present+no-loading+fonts-ready+content-stable |
-| 42 | `01-workspaces/w1-overview-390.png` | `/overview` | 运行总览 · 390×844 | 390x844 | 正常 | 404 /api/v1/business/equipment/press01/oee-evaluations?from=1796676876000&to=1796680476000&at=1796680476000<br>404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796676876000&to=1796680476000&at=1796680476000 | panel-present+no-loading+fonts-ready+content-stable |
+| 42 | `01-workspaces/w1-overview-390.png` | `/overview` | 运行总览 · 390×844 | 390x844 | 正常 | 404 /api/v1/business/equipment/press01/oee-evaluations?from=1796700464000&to=1796704064000&at=1796704064000<br>404 /api/v1/business/equipment/press01/oee-evaluations/history?from=1796700464000&to=1796704064000&at=1796704064000 | panel-present+no-loading+fonts-ready+content-stable |
 | 43 | `01-workspaces/w2-equipment-390.png` | `/equipment` | 设备与采集 · 390×844 | 390x844 | 正常 | — | panel-present+no-loading+fonts-ready+content-stable |
 | 44 | `04-states/s3-api-unavailable.png` | `/overview` | API 不可用（浏览器层拦截 /api/v1，非破坏服务端） | 1440x900 | 失败/不可用（预期） | aborted /api/v1/** | route-abort |
 
