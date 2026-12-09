@@ -49,3 +49,4 @@
 - Token 只存在于采集脚本内存与浏览器 localStorage；截图前对含 `fp_` 前缀的输入框做视觉遮蔽，任何图片中都不出现明文凭据。
 - 业务事实数量（1200）是**明确标注的测试数据**，不代表任何真实产量；OEE 因缺计划/质量/班次事实而显示 `INSUFFICIENT_DATA`，
   这是**正确行为**，未填造指标。
+- [Copilot 真实模型接入](ai-copilot-model-integration.md)（P016：OpenAI 兼容接入、配置与验证现状）

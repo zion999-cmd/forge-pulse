@@ -57,7 +57,8 @@
     "verify:p015.live": "tsx server/src/verify/p015/liveProvider.ts",
     "verify:p014.admin": "tsx server/src/verify/p014/admin.ts",
     "verify:p014.seed": "tsx server/src/verify/p014/seed.ts",
-    "verify:p014.ui": "node scripts/verify-p014-admin-ui.mjs"
+    "verify:p014.ui": "node scripts/verify-p014-admin-ui.mjs",
+    "verify:p016.model": "tsx server/src/verify/p016/model.ts"
   },
   "dependencies": {
     "echarts": "^6.1.0",
