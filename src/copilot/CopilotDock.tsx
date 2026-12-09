@@ -9,6 +9,7 @@
  * 页面上下文只作为查询提示（工作区/设备/路由），不参与授权。
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { useLocation } from 'react-router-dom'
 import { apiRequest } from '../services/apiClient'
 import { useCopilotSession, type CopilotPageContext } from './CopilotSession'
 import { Badge } from '../components/ui'
@@ -50,6 +51,9 @@ function buildPageContext(context: CopilotPageContext): Record<string, unknown> 
 
 export function CopilotDock() {
   const { open, setOpen, toggle, messages, push, busy, setBusy, context, epoch, subject } = useCopilotSession()
+  const location = useLocation()
+  // 完整视图（/copilot）由页面自身平铺展示：不再渲染侧边浮层与入口，避免两层 UI 互相覆盖
+  const fullView = location.pathname === '/copilot'
   const [question, setQuestion] = useState('')
   const listRef = useRef<HTMLDivElement | null>(null)
   // 身份纪元同步：异步结果只有在纪元未变时才允许写入会话（A→B 切换后旧请求必须丢弃）
@@ -161,9 +165,11 @@ export function CopilotDock() {
     [askHelp, busy, context, isCurrentEpoch, push, setBusy],
   )
 
+  if (fullView) return null
+
   return (
     <>
-      {/* 入口：所有已认证页面始终可见 */}
+      {/* 入口：所有已认证页面始终可见（完整视图页面除外，由页面自身呈现） */}
       <button
         type="button"
         data-testid="copilot-dock-trigger"
@@ -196,7 +202,17 @@ export function CopilotDock() {
               </div>
             </div>
             <div className="flex items-center gap-1.5">
-              <a href="#/copilot" className="rounded-md px-2 py-1 text-[11px] text-slate-300 hover:bg-white/5" data-testid="copilot-dock-fullview">
+              <a
+                href="#/copilot"
+                className="rounded-md px-2 py-1 text-[11px] text-slate-300 hover:bg-white/5"
+                data-testid="copilot-dock-fullview"
+                onClick={() => {
+                  // 先收起侧边浮层，再通过 hash 导航进入完整视图：
+                  // 使用真实锚点（hashchange）而不是编程式 navigate——后者在多次路由切换后
+                  // 会出现"URL 已变但路由未重新渲染"的情况，导致浮层与完整页面并存。
+                  setOpen(false)
+                }}
+              >
                 完整视图
               </a>
               <button type="button" onClick={() => setOpen(false)} className="rounded-md px-2 py-1 text-[11px] text-slate-300 hover:bg-white/5" data-testid="copilot-dock-close">
