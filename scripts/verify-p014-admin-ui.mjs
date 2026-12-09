@@ -1,0 +1,233 @@
+#!/usr/bin/env node
+/**
+ * P014 管理后台浏览器验收（Chromium + 真实 Cookie 会话 + 隔离 PostgreSQL schema）
+ *
+ * 覆盖：管理员登录 → /admin → 创建用户 → 设初始口令 → 新账号登录（无管理入口）→ 授 recorder@press01 →
+ *       撤销 → 审计过滤/分页 → auditor 只读 → approver 无入口且 API 403 → 停用后旧会话失效 → 移动端布局。
+ */
+import { chromium } from 'playwright'
+import { execFileSync, spawn } from 'node:child_process'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import pg from 'pg'
+
+const ROOT = process.cwd()
+const NONCE = randomBytes(3).toString('hex')
+const SCHEMA = `p014ui_${NONCE}`
+const API_PORT = 8155 + Math.floor(Math.random() * 20)
+const UI_PORT = 5291 + Math.floor(Math.random() * 20)
+const ORIGIN = `http://127.0.0.1:${UI_PORT}`
+const SHOTS = 'docs/screenshots/p014'
+const PASS = { admin: 'P014-Admin-Str0ng', auditor: 'P014-Auditor-Str0ng', approver: 'P014-Approver-Str0ng', created: 'P014-New-User-Str0ng' }
+const results = []
+const check = (id, ok, detail) => {
+  results.push({ id, ok, detail })
+  console.log(`${ok ? 'PASS' : 'FAIL'} | ${id} | ${detail}`.slice(0, 360))
+}
+
+function baseUrlFromEnv() {
+  const fromEnv = process.env.FORGEPULSE_VERIFY_PG_URL ?? process.env.FORGEPULSE_PG_URL
+  if (fromEnv) return fromEnv
+  const text = readFileSync('.env.pg', 'utf8')
+  return /^FORGEPULSE_PG_URL=(.+)$/m.exec(text)?.[1]?.trim() ?? ''
+}
+const BASE = baseUrlFromEnv()
+if (!/\/[^/]*_test(\?|$)/.test(BASE)) throw new Error('需要 *_test 数据库（FORGEPULSE_PG_URL / .env.pg）')
+const admin = new pg.Client({ connectionString: BASE })
+let api = null
+let ui = null
+const cleanup = async () => {
+  if (api) api.kill('SIGTERM')
+  if (ui) ui.kill('SIGTERM')
+  try {
+    await admin.query(`DROP SCHEMA IF EXISTS ${SCHEMA} CASCADE`)
+  } catch (error) {
+    console.error('[cleanup] DROP SCHEMA 失败：', String(error))
+  }
+  await admin.end().catch(() => {})
+}
+const waitFor = async (fn, label, timeout = 45_000) => {
+  const started = Date.now()
+  while (Date.now() - started < timeout) {
+    if (await fn()) return
+    await new Promise((r) => setTimeout(r, 250))
+  }
+  throw new Error(`等待超时：${label}`)
+}
+
+await admin.connect()
+await admin.query(`CREATE SCHEMA ${SCHEMA}`)
+const dsn = `${BASE}${BASE.includes('?') ? '&' : '?'}options=${encodeURIComponent(`-c search_path=${SCHEMA}`)}`
+
+try {
+  mkdirSync(SHOTS, { recursive: true })
+  // 1) API（自动迁移）→ 2) 受控种子账号 → 3) 前端构建产物
+  api = spawn(process.execPath, ['--import', 'tsx', 'server/src/api/index.ts'], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      DATABASE_URL: dsn,
+      PORT: String(API_PORT),
+      HOST: '127.0.0.1',
+      PLANT_CONFIG: 'server/config/plant.poc.json',
+      FP_COOKIE_SECURE: '0',
+      FORGEPULSE_ALLOWED_ORIGINS: `${ORIGIN},http://localhost:${UI_PORT}`,
+    },
+    stdio: 'ignore',
+  })
+  await waitFor(async () => {
+    try {
+      const res = await fetch(`http://127.0.0.1:${API_PORT}/api/v1/health`)
+      return res.ok
+    } catch {
+      return false
+    }
+  }, 'API 就绪')
+  execFileSync('npx', ['tsx', 'server/src/verify/p014/seed.ts'], {
+    cwd: ROOT,
+    env: { ...process.env, DATABASE_URL: dsn, P014_ADMIN_PASSWORD: PASS.admin, P014_AUDITOR_PASSWORD: PASS.auditor, P014_APPROVER_PASSWORD: PASS.approver },
+    stdio: 'ignore',
+  })
+
+  // 前端运行时 API 基址（dist/fp-runtime.json）：避免使用构建期烘焙的旧端口
+  writeFileSync('dist/fp-runtime.json', JSON.stringify({ apiBase: `http://127.0.0.1:${API_PORT}` }, null, 2))
+  ui = spawn('npx', ['vite', 'preview', '--port', String(UI_PORT), '--strictPort', '--host', '127.0.0.1'], {
+    cwd: ROOT,
+    env: { ...process.env, VITE_API_BASE: `http://127.0.0.1:${API_PORT}` },
+    stdio: 'ignore',
+  })
+  await waitFor(async () => {
+    try {
+      return (await fetch(ORIGIN)).ok
+    } catch {
+      return false
+    }
+  }, 'UI 就绪')
+
+  const browser = await chromium.launch({ executablePath: chromium.executablePath() })
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } })
+  const page = await context.newPage()
+  const login = async (subject, password) => {
+    await page.goto(`${ORIGIN}/#/login`)
+    await page.fill('[data-testid="login-subject"]', subject)
+    await page.fill('[data-testid="login-password"]', password)
+    await page.click('[data-testid="login-submit"]')
+    try {
+      await page.waitForFunction(() => !location.hash.includes('/login'), { timeout: 25_000 })
+    } catch (error) {
+      const text = await page.locator('[data-testid="login-error"], .login-error, body').first().innerText().catch(() => '')
+      const runtime = await page.evaluate(() => (window.__FP_API_BASE__ ?? '(none)')).catch(() => '(n/a)')
+      throw new Error(`登录失败 ${subject}：${text.slice(0, 200)} | apiBase=${runtime} | url=${page.url()} | ${String(error).slice(0, 120)}`)
+    }
+  }
+  const logout = async () => {
+    await page.evaluate(async () => {
+      await fetch(`${window.__FP_API_BASE__ ?? ''}/api/v1/auth/logout`, { method: 'POST', credentials: 'include', headers: { 'x-forgepulse-csrf': '1' } })
+    })
+    await page.goto(`${ORIGIN}/#/login`)
+  }
+
+  // ---- 管理员登录 + 管理入口 ----
+  await login('acct:p014-admin', PASS.admin)
+  await page.goto(`${ORIGIN}/#/admin`)
+  await page.waitForSelector('[data-testid="admin-users"]', { timeout: 20_000 })
+  const adminNav = await page.locator('nav a', { hasText: '系统管理' }).count()
+  await page.screenshot({ path: `${SHOTS}/admin-users-desktop.png`, fullPage: true })
+
+  // ---- 创建用户 + 初始口令 ----
+  await page.fill('[data-testid="admin-create-form"] input', 'acct:p014-created')
+  await page.click('[data-testid="admin-create-form"] button')
+  await page.waitForSelector('[data-testid="admin-user-row-acct:p014-created"]', { timeout: 20_000 })
+  await page.fill('[data-testid="admin-reset-form"] input:nth-of-type(1)', 'acct:p014-created')
+  await page.fill('[data-testid="admin-reset-form"] input[type="password"]', PASS.created)
+  await page.click('[data-testid="admin-reset-form"] button')
+  await page.waitForTimeout(600)
+  await page.screenshot({ path: `${SHOTS}/admin-after-create.png`, fullPage: true })
+
+  // ---- 新账号登录：无管理入口，且直接访问 /admin 显示权限不足 ----
+  await logout()
+  await login('acct:p014-created', PASS.created)
+  const newNav = await page.locator('nav a', { hasText: '系统管理' }).count()
+  await page.goto(`${ORIGIN}/#/admin`)
+  await page.waitForSelector('[data-testid="admin-users-forbidden"], [data-testid="admin-users-error"]', { timeout: 20_000 })
+  const forbiddenShown = await page.locator('[data-testid="admin-users-forbidden"]').count()
+  await page.screenshot({ path: `${SHOTS}/admin-forbidden.png`, fullPage: true })
+
+  // ---- 管理员授予 recorder@press01，再撤销 ----
+  await logout()
+  await login('acct:p014-admin', PASS.admin)
+  await page.goto(`${ORIGIN}/#/admin`)
+  await page.waitForSelector('[data-testid="admin-user-row-acct:p014-created"]')
+  await page.click('[data-testid="admin-user-row-acct:p014-created"] button')
+  await page.selectOption('[data-testid="admin-grant-form"] select:nth-of-type(1)', 'recorder')
+  await page.fill('[data-testid="admin-grant-form"] input', 'press01')
+  await page.click('[data-testid="admin-grant-form"] button')
+  await page.waitForTimeout(600)
+  const grantedText = await page.locator('[data-testid="admin-user-row-acct:p014-created"]').innerText()
+  await page.screenshot({ path: `${SHOTS}/admin-granted.png`, fullPage: true })
+  await page.click('[data-testid="admin-grant-form"] .admin-grants button')
+  await page.waitForTimeout(600)
+  const afterRevoke = await page.locator('[data-testid="admin-user-row-acct:p014-created"]').innerText()
+
+  // ---- 审计：过滤 + 分页 ----
+  await page.fill('.admin-filters input:nth-of-type(2)', 'admin.grant.create')
+  await page.click('.admin-filters button')
+  await page.waitForTimeout(600)
+  const auditRows = await page.locator('[data-testid="admin-audit-table"] tbody tr').count()
+  await page.screenshot({ path: `${SHOTS}/admin-audit.png`, fullPage: true })
+
+  // ---- 停用新建账号 → 旧会话失效 ----
+  await page.click('[data-testid="admin-user-row-acct:p014-created"] button:nth-of-type(2)')
+  await page.waitForTimeout(600)
+  const disabledText = await page.locator('[data-testid="admin-user-row-acct:p014-created"]').innerText()
+
+  // ---- auditor 只读 ----
+  await logout()
+  await login('acct:p014-auditor', PASS.auditor)
+  await page.goto(`${ORIGIN}/#/admin`)
+  await page.waitForSelector('[data-testid="admin-users"]')
+  const createDisabled = await page.locator('[data-testid="admin-create-form"] button').isDisabled()
+  const auditVisible = await page.locator('[data-testid="admin-audit-table"]').count()
+  await page.screenshot({ path: `${SHOTS}/admin-auditor.png`, fullPage: true })
+
+  // ---- approver：无入口 + 直接 API 403 ----
+  await logout()
+  await login('acct:p014-approver', PASS.approver)
+  const approverNav = await page.locator('nav a', { hasText: '系统管理' }).count()
+  const approverApi = await page.evaluate(async (apiBase) => {
+    const res = await fetch(`${apiBase}/api/v1/admin/users`, { credentials: 'include' })
+    return res.status
+  }, `http://127.0.0.1:${API_PORT}`)
+
+  // ---- 移动端布局 ----
+  const mobile = await browser.newContext({ viewport: { width: 390, height: 844 } })
+  const mobilePage = await mobile.newPage()
+  await mobilePage.goto(`${ORIGIN}/#/login`)
+  await mobilePage.fill('input[type="text"]', 'acct:p014-admin')
+  await mobilePage.fill('input[type="password"]', PASS.admin)
+  await mobilePage.click('button[type="submit"]')
+  await mobilePage.waitForFunction(() => !location.hash.includes('/login'))
+  await mobilePage.goto(`${ORIGIN}/#/admin`)
+  await mobilePage.waitForSelector('[data-testid="admin-users"]')
+  const overflow = await mobilePage.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)
+  await mobilePage.screenshot({ path: `${SHOTS}/admin-mobile.png`, fullPage: true })
+
+  check('U1', adminNav === 1 && newNav === 0 && forbiddenShown === 1, `管理员入口=${adminNav}；新账号入口=${newNav}；/admin 权限不足状态=${forbiddenShown}`)
+  check('U2', grantedText.includes('recorder@press01') && !afterRevoke.includes('recorder@press01'), `授权后行含 recorder@press01=${grantedText.includes('recorder@press01')}；撤销后=${!afterRevoke.includes('recorder@press01')}`)
+  check('U3', auditRows > 0, `审计过滤后行数=${auditRows}`)
+  check('U4', disabledText.includes('已停用'), `停用后状态=${disabledText.split('\n').slice(0, 3).join(' / ')}`)
+  check('U5', createDisabled && auditVisible === 1, `auditor 创建按钮禁用=${createDisabled}；审计可见=${auditVisible === 1}`)
+  check('U6', approverNav === 0 && approverApi === 403, `approver 入口=${approverNav}；直接调用 API=${approverApi}`)
+  check('U7', overflow <= 1, `移动端横向溢出=${overflow}px`)
+
+  await browser.close()
+  await mobile.close()
+} catch (error) {
+  check('U0', false, String(error).slice(0, 300))
+} finally {
+  await cleanup()
+}
+
+const failed = results.filter((r) => !r.ok)
+console.log(`\n=== P014 管理 UI ${results.length - failed.length}/${results.length} PASS ===`)
+process.exit(failed.length === 0 ? 0 : 1)

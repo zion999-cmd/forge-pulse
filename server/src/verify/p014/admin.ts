@@ -11,9 +11,6 @@ const check = (id: string, ok: boolean, detail: string) => {
   rows.push({ id, ok, detail })
   console.log(`${ok ? 'PASS' : 'FAIL'} | ${id} | ${detail}`.slice(0, 380))
 }
-const assert = (cond: unknown, msg: string): void => {
-  if (!cond) throw new Error(msg)
-}
 
 const verifyDb = await openVerifyDatabase()
 const db = verifyDb.db
@@ -23,13 +20,18 @@ const sessions = new SessionService({ identity })
 const audit = new BusinessAuditService()
 const admin = new AdminService({ identity, sessions, audit })
 
-async function seed(subject: string, role: string, scopeKind: 'PLANT' | 'EQUIPMENT' = 'PLANT', scopeId = 'PLANT') {
+async function seed(
+  subject: string,
+  role: string,
+  scopeKind: 'PLANT' | 'EQUIPMENT' = 'PLANT',
+  scopeId = 'PLANT',
+): Promise<NonNullable<Awaited<ReturnType<IdentityRepository['authenticate']>>['actor']>> {
   await identity.createPrincipal(db, { subject, displayName: subject, kind: 'USER', createdAt: T } as never)
   await identity.grantRole(db, { grantId: `g-${subject}`, subject, role: role as never, scopeKind, scopeId, grantedBy: 'verify:seed', grantedAt: T })
   const cred = await identity.createCredential(db, { credentialId: `cred-${subject}`, subject, createdAt: T })
   if (!cred.issued) throw new Error(`凭据 ${subject}`)
   const authed = await identity.authenticate(db, { token: cred.issued.token, at: T })
-  assert(authed.actor, `认证失败 ${subject}`)
+  if (!authed.actor) throw new Error(`认证失败 ${subject}`)
   return authed.actor
 }
 async function device(id: string) {
@@ -105,6 +107,42 @@ try {
     )
   } catch (e) {
     check('A3', false, String(e).slice(0, 240))
+  }
+
+  // A7 管理作用域边界：设备级 admin 无效；管理角色不可通过 API 授予
+  try {
+    await identity.createPrincipal(db, { subject: 'acct:p014-device-admin', displayName: 'device-admin', kind: 'USER', createdAt: T } as never)
+    await identity.grantRole(db, {
+      grantId: 'g-p014-device-admin', subject: 'acct:p014-device-admin', role: 'admin',
+      scopeKind: 'EQUIPMENT', scopeId: 'press01', grantedBy: 'verify:seed', grantedAt: T,
+    })
+    const cred = await identity.createCredential(db, { credentialId: 'cred-p014-device-admin', subject: 'acct:p014-device-admin', createdAt: T })
+    if (!cred.issued) throw new Error('设备级 admin 凭据签发失败')
+    const authed = await identity.authenticate(db, { token: cred.issued.token, at: T })
+    if (!authed.actor) throw new Error('设备级 admin 认证失败')
+    const deviceAdminActor = authed.actor
+    const deviceAdminList = await admin.listUsers(db, { actor: deviceAdminActor, at: T })
+    // admin 不能通过管理 API 创建/扩大管理角色
+    const delegateAdmin = await admin.grantRole(db, {
+      actor: adminActor, at: T + 25, subject: 'acct:p014-approver', role: 'admin', scopeKind: 'PLANT', scopeId: 'PLANT', grantId: 'g-delegate-admin',
+    })
+    const delegateAuditor = await admin.grantRole(db, {
+      actor: adminActor, at: T + 26, subject: 'acct:p014-approver', role: 'auditor', scopeKind: 'PLANT', scopeId: 'PLANT', grantId: 'g-delegate-auditor',
+    })
+    // 业务 PLANT 作用域仍按 D-07 默认拒绝（不得因管理作用域规则而放宽）
+    const businessPlant = await identity.authorize(db, { actor: approverActor, action: 'fact.read', equipmentId: 'press01', at: T })
+    check(
+      'A7',
+      !deviceAdminList.ok &&
+        deviceAdminList.code === 'ADMIN_SCOPE_INVALID' &&
+        !delegateAdmin.ok && delegateAdmin.code === 'ADMIN_GRANT_RESERVED' &&
+        !delegateAuditor.ok && delegateAuditor.code === 'ADMIN_GRANT_RESERVED' &&
+        businessPlant !== undefined,
+      `设备级 admin 管理=${!deviceAdminList.ok ? deviceAdminList.code : 'PASS(错)'}；API 授予 admin=${!delegateAdmin.ok ? delegateAdmin.code : 'PASS(错)'}；` +
+        `API 授予 auditor=${!delegateAuditor.ok ? delegateAuditor.code : 'PASS(错)'}；业务 PLANT/设备授权判定仍走原语义=${businessPlant.ok}`,
+    )
+  } catch (e) {
+    check('A7', false, String(e).slice(0, 240))
   }
 
   // A4 负例

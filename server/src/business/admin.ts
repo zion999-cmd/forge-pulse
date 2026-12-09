@@ -10,7 +10,15 @@
  *  - 审计查询只返回脱敏字段，并按调用者的管理作用域过滤，不泄露他人记录。
  */
 import type { SqlDatabase } from '../db/database'
-import { rolesForAction, type AuthenticatedActor, type BusinessRole, type IdentityRepository, type ScopeKind } from './identity'
+import {
+  isAdminRole,
+  isAdminScopeGrant,
+  rolesForAction,
+  type AuthenticatedActor,
+  type BusinessRole,
+  type IdentityRepository,
+  type ScopeKind,
+} from './identity'
 import type { SessionService } from '../auth/session'
 import type { BusinessAuditService } from './audit'
 import { withFactTransaction } from './factRepository'
@@ -25,6 +33,8 @@ export type AdminErrorCode =
   | 'ADMIN_SUBJECT_DISABLED'
   | 'ADMIN_SCOPE_UNRESOLVABLE'
   | 'ADMIN_ROLE_UNKNOWN'
+  | 'ADMIN_SCOPE_INVALID'
+  | 'ADMIN_GRANT_RESERVED'
   | 'ADMIN_GRANT_NOT_FOUND'
   | 'ADMIN_AUDIT_FAILED'
   | 'ADMIN_CONFLICT'
@@ -98,8 +108,17 @@ export class AdminService {
     if (!input.actor) return fail('ADMIN_UNAUTHENTICATED', 'actor', '管理操作必须由已认证主体发起')
     const allowed = new Set(rolesForAction(input.action))
     const grants = await this.deps.identity.listGrants(db, input.actor.subject, input.at)
-    const effective = grants.filter((grant) => allowed.has(grant.role as BusinessRole))
+    const matchedRoles = grants.filter((grant) => allowed.has(grant.role as BusinessRole))
+    // P014：管理角色只认受控管理作用域；设备/产线级 admin 不具有任何管理能力
+    const effective = matchedRoles.filter((grant) => isAdminScopeGrant(grant))
     if (effective.length === 0) {
+      if (matchedRoles.length > 0) {
+        return fail(
+          'ADMIN_SCOPE_INVALID',
+          'scope',
+          `主体 ${input.actor.subject} 的管理角色未落在受控管理作用域（需要 PLANT/PLANT），设备或产线级管理角色无效`,
+        )
+      }
       return fail('ADMIN_FORBIDDEN', 'actor', `主体 ${input.actor.subject} 没有 ${input.action} 的管理授权`)
     }
     return { ok: true, value: input.actor }
@@ -233,6 +252,10 @@ export class AdminService {
     const guard = await this.authorize(db, { actor: input.actor, action: 'admin.grant.manage', at: input.at })
     if (!guard.ok) return guard
     const actor = guard.value
+    // 管理角色只能由受控初始化建立：运行期 API 不得创建/扩大 admin/auditor
+    if (isAdminRole(input.role)) {
+      return fail('ADMIN_GRANT_RESERVED', 'role', '管理角色（admin/auditor）只能通过受控初始化建立，不能在管理界面授予')
+    }
     // 自我提权：不能给自己授权
     if (actor.subject === input.subject) return fail('ADMIN_SELF_ESCALATION', 'subject', '不能给自己授予角色或范围')
     const principal = await this.deps.identity.findPrincipal(db, input.subject)

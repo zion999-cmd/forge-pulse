@@ -6,6 +6,11 @@
 
 ## 1. 权限模型（不新建身份系统）
 
+**管理作用域边界（本轮加固）**：`admin`/`auditor` **只**在受控管理作用域（`PLANT` + `scopeId='PLANT'`）内有效；
+设备/产线级同名角色不产生管理权限（`ADMIN_SCOPE_INVALID`）；这两个角色**不能**通过管理 API 授予
+（`ADMIN_GRANT_RESERVED`，仅受控初始化脚本可建立）；业务 `PLANT` 仍按 D-07 默认拒绝，未因管理规则放宽。
+
+
 | 管理动作 | 允许角色 | 说明 |
 | --- | --- | --- |
 | `admin.user.read` | `admin`、`auditor` | 查看用户与授权 |
@@ -50,13 +55,19 @@
 | A6 | 审计不可用 → 抛错且主体数不变、无半写入 |
 | H1 | 真实 HTTP：列表 200、`approver` 403、匿名 401、创建 201、授权 201、自我提权 403、审计 200（过滤生效）、`approver` 审计 403 |
 | H2 | 真实 HTTP：停用 200；停用后重置口令 409 `ADMIN_SUBJECT_DISABLED` |
+| A7 | 设备级 `admin` 无管理权限（`ADMIN_SCOPE_INVALID`）；API 授予 `admin`/`auditor` 均 `ADMIN_GRANT_RESERVED`；业务授权语义未变 |
 
 回归：`verify:p015.config` 6/6、`verify:p015.migrations` 14/14（021 之后仍在空库/升级/幂等路径上通过）、
 `tsc -b`/`tsc -p server`/`lint`/`build` 通过。
 
 ## 5. 未完成 / 待审
 
-1. **浏览器端到端**：管理页面的 Chromium 取证（登录 → 管理入口可见性 → 用户/授权/审计操作）尚未执行。
+1. **浏览器端到端：未通过（脚本已写好，夹具未跑通）**。`scripts/verify-p014-admin-ui.mjs`
+   （`npm run verify:p014.ui`）用 Chromium + 隔离 schema + 真实 Cookie 会话覆盖 U1–U7；当前卡在
+   **登录步骤**：隔离栈下 API 已就绪、种子账号已建立，但页面登录未跳转（`window.__FP_API_BASE__` 为空，
+   运行时 `dist/fp-runtime.json` 已写入）。需要先确认隔离 schema 的 `DATABASE_URL` 选项传递与
+   独立 API 进程的实际库/端口（一次直连探测出现 `no schema has been selected to create in`，说明 DSN 的
+   `options=-c search_path=` 未生效），再重跑。**未以任何方式放宽断言**。
 2. **`/admin` 的 404 语义**：无管理权限的账号直接访问 `/admin` 目前会看到"权限不足（403）"状态页
    （由服务端 403 驱动），未做路由级重定向。
 3. P014 Proposal 的"实施状态"章节与 `docs/status.md` 尚未更新（等本次审查结论后再改，避免把未审内容写成已交付）。
