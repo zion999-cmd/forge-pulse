@@ -14,7 +14,9 @@ import {
   type AdminUserRow,
 } from '../../services/adminApi'
 
-const ROLES = ['reader', 'recorder', 'confirmer', 'approver', 'admin', 'auditor'] as const
+// 管理角色（admin/auditor）只能通过受控初始化（deploy/scripts/seed-admin.ts）建立，
+// 管理 API 一律返回 ADMIN_GRANT_RESERVED，因此这里不提供选项。
+const ROLES = ['reader', 'recorder', 'confirmer', 'approver'] as const
 const SCOPES = ['EQUIPMENT', 'PLANT'] as const
 
 export function AdminPage() {
@@ -201,6 +203,9 @@ export function AdminPage() {
               创建
             </button>
             <p className="muted small">口令由「重置口令」单独发放（独立审计）。</p>
+            <p className="muted small" data-testid="admin-roles-note">
+              系统管理角色（admin / auditor）只能通过受控初始化脚本建立，不能在页面委派。
+            </p>
           </div>
 
           <div className="admin-form" data-testid="admin-grant-form">
