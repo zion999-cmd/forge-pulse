@@ -2066,6 +2066,8 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     const allowed = discovered.map((entry) => ({
       id: entry.id,
       description: `${entry.title}｜${entry.description}；可用设备：${entry.equipmentIds.join(',')}`,
+      // 把真实输入 Schema 交给模型（提示用），校验仍以注册表为准
+      inputSchema: (entry as { inputSchema?: unknown }).inputSchema,
     }))
     const audit = new BusinessAuditService()
     const context = currentContext()
@@ -2085,7 +2087,12 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
       sendError(res, status, apiCode as never, message, { businessCode: code, ...extra, audit: recorded })
     }
     try {
-      const plan = await requestPlan(copilotConfigFromEnv(), { question, actor, allowedCapabilities: allowed })
+      const plan = await requestPlan(copilotConfigFromEnv(), {
+        question,
+        actor,
+        allowedCapabilities: allowed,
+        nowMs: handlers.now(),
+      })
       // ② 计划严格校验（未知能力/未知字段/类型/必填/作用域）→ 不合规则整份拒绝
       const validation = validatePlanCalls(plan.toolCalls, discovered)
       if (!validation.ok) {

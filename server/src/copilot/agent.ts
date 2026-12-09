@@ -20,7 +20,8 @@ export interface DiscoveredCapability {
   description: string
   version: string
   /** 当前主体在该能力所需动作下**确实有权**的设备（作用域交集结果） */
-  equipmentIds: readonly string[]
+  equipmentIds: readonly string[]  /** 输入 Schema（提示给模型，实际校验以注册表为准） */
+  inputSchema?: unknown
 }
 
 export interface CopilotCallFailure {
@@ -85,6 +86,8 @@ export async function discoverCapabilities(input: {
         description: capability.description,
         version: capability.version,
         equipmentIds,
+        // 让模型按真实 Schema 填写参数（不再"猜字段"）；校验仍以注册表为准
+        inputSchema: capability.inputSchema,
       })
     }
   }

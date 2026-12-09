@@ -24,9 +24,24 @@ export function copilotConfigFromEnv(env: NodeJS.ProcessEnv = process.env): Copi
     baseUrl: (env.COPILOT_BASE_URL ?? '').trim(),
     model: (env.COPILOT_MODEL ?? '').trim(),
     apiKey: (env.COPILOT_API_KEY ?? '').trim(),
-    timeoutMs: Number(env.COPILOT_TIMEOUT_MS ?? 20_000),
+    // 推理型模型在多能力场景下可能较慢：默认 45s（仍可通过 COPILOT_TIMEOUT_MS 覆盖）
+    timeoutMs: Number(env.COPILOT_TIMEOUT_MS ?? 45_000),
     maxToolCalls: Math.min(Number(env.COPILOT_MAX_TOOL_CALLS ?? 3), 5),
   }
+}
+
+/** 单条能力在提示中的输入契约（只保留字段名/类型/必填，控制 token 体积） */
+function summarizeSchema(schema: unknown, depth = 0): string {
+  if (schema === null || typeof schema !== 'object' || depth > 3) return ''
+  const node = schema as { type?: unknown; required?: unknown; properties?: Record<string, unknown> }
+  const type = typeof node.type === 'string' ? node.type : 'object'
+  if (type !== 'object' || !node.properties) return type === 'integer' ? 'integer(epochMs)' : type
+  const required = new Set(Array.isArray(node.required) ? (node.required as string[]) : [])
+  const fields = Object.entries(node.properties).map(([key, value]) => {
+    const summary = summarizeSchema(value, depth + 1)
+    return `${key}${required.has(key) ? '*' : ''}:${summary || 'any'}`
+  })
+  return `{${fields.join(', ')}}`
 }
 
 /** 配置是否足以发起真实调用（缺任一项都视为未配置） */
@@ -38,7 +53,9 @@ export interface CopilotAskInput {
   question: string
   actor: AuthenticatedActor
   /** 当前主体可调用的只读能力（Registry + RBAC 过滤后传入；模型不得扩展此集合） */
-  allowedCapabilities: readonly { id: string; description: string }[]
+  allowedCapabilities: readonly { id: string; description: string; inputSchema?: unknown }[]
+  /** 服务端当前时刻（epoch ms）：模型必须用它填写 at/窗口，不得凭猜测生成时间 */
+  nowMs?: number
 }
 
 export interface CopilotToolCall {
@@ -68,7 +85,9 @@ const PLAN_SYSTEM_PROMPT = [
   '你是工厂设备数据平台的只读查询助手。',
   '只能从给定的只读能力列表中选择能力并填写参数，禁止编造任何业务数字。',
   '只输出 JSON：{"explanation": string, "toolCalls": [{"capabilityId": string, "payload": object}]}。',
-  'toolCalls 最多 MAX 条；不需要调用时返回空数组。',
+  'toolCalls 最多 MAX 条。',
+  '凡是询问设备状态、历史周期、采集诊断或 OEE 的问题，必须调用对应能力获取真实数据，不得用空数组回避；只有纯概念/操作说明类问题才返回空数组。',
+  '参数必须严格按能力给出的输入契约填写：字段名不得自造，时间为 epoch 毫秒整数；窗口使用服务端给出的 now 与默认时长。',
 ].join(' ')
 
 /**
@@ -139,7 +158,14 @@ export async function requestPlan(
   }
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), config.timeoutMs)
-  const capabilityList = input.allowedCapabilities.map((capability) => `- ${capability.id}: ${capability.description}`).join('\n')
+  // 提示中给出**真实输入契约**（字段名/类型/必填标记），避免模型臆造字段名或字符串时间
+  const capabilityList = input.allowedCapabilities
+    .map((capability) => {
+      const schema = (capability as { inputSchema?: unknown }).inputSchema
+      const contract = schema ? summarizeSchema(schema) : ''
+      return `- ${capability.id}: ${capability.description}${contract ? `\n  输入: ${contract}（带 * 为必填；时间一律 epoch 毫秒整数，窗口为半开区间 [from,to)）` : ''}`
+    })
+    .join('\n')
   try {
     const res = await fetchImpl(`${config.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
       method: 'POST',
@@ -150,7 +176,12 @@ export async function requestPlan(
         temperature: 0,
         messages: [
           { role: 'system', content: PLAN_SYSTEM_PROMPT.replace('MAX', String(config.maxToolCalls)) },
-          { role: 'user', content: `可用只读能力：\n${capabilityList}\n\n用户问题：${input.question}` },
+          {
+            role: 'user',
+            content:
+              `服务端当前时间 nowMs=${input.nowMs ?? Date.now()}（epoch 毫秒；查询请据此填写 at，默认窗口为 [nowMs-3600000, nowMs)）。\n` +
+              `可用只读能力：\n${capabilityList}\n\n用户问题：${input.question}`,
+          },
         ],
       }),
     })
