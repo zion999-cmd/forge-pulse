@@ -993,7 +993,7 @@ CREATE TABLE IF NOT EXISTS business_role_grant (
   granted_by    TEXT   NOT NULL,
   granted_at_ms BIGINT NOT NULL,
   revoked_at_ms BIGINT,
-  CONSTRAINT business_role_grant_role CHECK (role IN ('recorder','confirmer','approver','reader')),
+  CONSTRAINT business_role_grant_role CHECK (role IN ('recorder','confirmer','approver','reader','admin','auditor')),
   CONSTRAINT business_role_grant_scope CHECK (scope_kind IN ('EQUIPMENT','LINE','PLANT'))
 );
 CREATE INDEX IF NOT EXISTS idx_business_role_grant_subject ON business_role_grant (subject, role, scope_id);

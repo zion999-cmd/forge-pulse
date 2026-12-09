@@ -18,6 +18,7 @@ import type { SqlDatabase } from '../db/database'
 import type { BusinessAction } from './../business/identity'
 import { IdentityRepository, type AuthenticatedActor } from '../business/identity'
 import { checkOriginAndCsrf, resolveCredential, sessionTokenFromRequest, type AuthHttpDeps } from '../auth/http'
+import { AdminService } from '../business/admin'
 import { SessionService } from '../auth/session'
 import { verifyProcessDerivedRevision } from '../process/derivedIntegrity'
 import {
@@ -312,6 +313,7 @@ export const BUSINESS_CAPABILITIES: readonly BusinessCapability[] = [
 /* ------------------------------------------------------------------ */
 
 export interface BusinessApiDeps {
+  admin?: AdminService
   /** P012/W2-2：认证依赖（Bearer/Cookie 分离 + CSRF/Origin）；未提供时业务仍为 Bearer-only */
   auth?: AuthHttpDeps
   db: SqlDatabase
@@ -383,6 +385,11 @@ function sendError(
 ): void {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...extraHeaders })
   res.end(JSON.stringify({ error: { code, message, ...(details ? { details } : {}) }, meta: meta() }))
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+  res.end(JSON.stringify({ ...(payload as Record<string, unknown>), meta: meta() }))
 }
 
 async function readJson(req: IncomingMessage, limit = 512 * 1024): Promise<{ ok: true; body: unknown } | { ok: false; reason: string }> {
@@ -781,6 +788,7 @@ interface HandlerDeps {
   metrics: MetricEvaluationService
   replays: MetricReplayService
   factEntry: BusinessFactEntryService
+  admin?: AdminService
   configWorkbench: ConfigWorkbenchService
   configRelease: ConfigReleaseService
   configSimulation: ConfigSimulationService
@@ -930,7 +938,8 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     !path.startsWith(PREFIX) &&
     !path.startsWith('/api/v1/capabilities') &&
     !path.startsWith('/api/v1/config') &&
-    !path.startsWith('/api/v1/integrations')
+    !path.startsWith('/api/v1/integrations') &&
+    !path.startsWith('/api/v1/admin')
   ) {
     return false
   }
@@ -946,6 +955,7 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
     metrics: deps.metrics ?? new MetricEvaluationService({ identity }),
     replays: deps.replays ?? new MetricReplayService({ identity }),
     factEntry: deps.factEntry ?? new BusinessFactEntryService({ identity }),
+    admin: deps.admin ?? new AdminService({ identity, sessions: new SessionService({ identity }), audit: new BusinessAuditService() }),
     configWorkbench: deps.configWorkbench ?? new ConfigWorkbenchService({ identity }),
     configRelease: deps.configRelease ?? new ConfigReleaseService(unboundRuntime(), { identity }),
     configSimulation: deps.configSimulation ?? new ConfigSimulationService({ identity }),
@@ -960,6 +970,177 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
         effectiveAt: (db: SqlDatabase, equipmentId: string, at: number) => new SnapshotStore(db).effectiveAt(equipmentId, at),
       },
     now,
+  }
+
+
+  // ---------------- P014：系统管理后台（用户与权限管理 + 管理审计查询） ----------------
+  if (path.startsWith('/api/v1/admin')) {
+    if (handlers.auth && sessionTokenFromRequest(req) !== null && req.method !== 'GET') {
+      const guard = checkOriginAndCsrf(req, handlers.auth.config)
+      if (!guard.ok) {
+        sendError(res, guard.status, 'forbidden', guard.message, { businessCode: guard.code })
+        return true
+      }
+    }
+    const at = handlers.now()
+    const credential = await resolveBusinessCredential(handlers, req, at)
+    if (!credential.ok) {
+      sendError(res, credential.status, 'unauthenticated', credential.issues[0]?.message ?? '管理操作必须经真实用户授权', {
+        businessCode: credential.issues[0]?.code,
+      })
+      return true
+    }
+    const adminService = handlers.admin as AdminService
+    const mapAdminError = (code: string): { status: number; errorCode: ApiErrorCode } => {
+      switch (code) {
+        case 'ADMIN_UNAUTHENTICATED':
+          return { status: 401, errorCode: 'unauthenticated' }
+        case 'ADMIN_FORBIDDEN':
+        case 'ADMIN_SELF_ESCALATION':
+          return { status: 403, errorCode: 'forbidden' }
+        case 'ADMIN_SUBJECT_NOT_FOUND':
+        case 'ADMIN_GRANT_NOT_FOUND':
+          return { status: 404, errorCode: 'not_found' }
+        case 'ADMIN_SUBJECT_DISABLED':
+        case 'ADMIN_SCOPE_UNRESOLVABLE':
+        case 'ADMIN_ROLE_UNKNOWN':
+        case 'ADMIN_CONFLICT':
+          return { status: 409, errorCode: 'business_conflict' }
+        default:
+          return { status: 500, errorCode: 'internal' }
+      }
+    }
+    const guardResult = async <T>(result: { ok: true; value: T } | { ok: false; code: string; issues?: readonly { code: string; message: string }[] }): Promise<T | null> => {
+      if (result.ok) return result.value
+      const mapped = mapAdminError(result.code)
+      sendError(res, mapped.status, mapped.errorCode, result.issues?.[0]?.message ?? result.code, { businessCode: result.code })
+      return null
+    }
+
+    if (path === '/api/v1/admin/users' && req.method === 'GET') {
+      const value = await guardResult(await adminService.listUsers(handlers.db, { actor: credential.actor, at }))
+      if (value === null) return true
+      sendJson(res, 200, { data: value })
+      return true
+    }
+    if (path === '/api/v1/admin/users' && req.method === 'POST') {
+      const body = await readJson(req)
+      if (!body.ok) {
+        sendError(res, 400, 'invalid_argument', body.reason)
+        return true
+      }
+      const payload = (body.body ?? {}) as { subject?: unknown; displayName?: unknown }
+      if (typeof payload.subject !== 'string' || payload.subject.trim().length === 0) {
+        sendError(res, 400, 'invalid_argument', 'subject 必填')
+        return true
+      }
+      const value = await guardResult(
+        await adminService.createUser(handlers.db, {
+          actor: credential.actor,
+          at,
+          subject: payload.subject,
+          ...(typeof payload.displayName === 'string' ? { displayName: payload.displayName } : {}),
+        }),
+      )
+      if (value === null) return true
+      sendJson(res, 201, { data: value })
+      return true
+    }
+    const adminUserMatch = /^\/api\/v1\/admin\/users\/([^/]+)(\/disable|\/password|\/grants(?:\/([^/]+)\/revoke)?)?$/.exec(path)
+    if (adminUserMatch) {
+      const subject = decodeURIComponent(adminUserMatch[1])
+      const action = adminUserMatch[2] ?? ''
+      if (action === '/disable' && req.method === 'POST') {
+        const value = await guardResult(await adminService.disableUser(handlers.db, { actor: credential.actor, at, subject }))
+        if (value === null) return true
+        sendJson(res, 200, { data: value })
+        return true
+      }
+      if (action === '/password' && req.method === 'POST') {
+        const body = await readJson(req)
+        if (!body.ok) {
+          sendError(res, 400, 'invalid_argument', body.reason)
+          return true
+        }
+        const password = (body.body as { password?: unknown })?.password
+        if (typeof password !== 'string') {
+          sendError(res, 400, 'invalid_argument', 'password 必填')
+          return true
+        }
+        const value = await guardResult(await adminService.resetPassword(handlers.db, { actor: credential.actor, at, subject, password }))
+        if (value === null) return true
+        sendJson(res, 200, { data: value })
+        return true
+      }
+      if (action.startsWith('/grants') && req.method === 'POST') {
+        if (action.endsWith('/revoke')) {
+          const grantId = decodeURIComponent(adminUserMatch[3] ?? '')
+          const value = await guardResult(await adminService.revokeGrant(handlers.db, { actor: credential.actor, at, subject, grantId }))
+          if (value === null) return true
+          sendJson(res, 200, { data: value })
+          return true
+        }
+        const body = await readJson(req)
+        if (!body.ok) {
+          sendError(res, 400, 'invalid_argument', body.reason)
+          return true
+        }
+        const payload = (body.body ?? {}) as { role?: unknown; scopeKind?: unknown; scopeId?: unknown; grantId?: unknown }
+        if (typeof payload.role !== 'string' || typeof payload.scopeKind !== 'string' || typeof payload.scopeId !== 'string') {
+          sendError(res, 400, 'invalid_argument', 'role / scopeKind / scopeId 必填')
+          return true
+        }
+        const grantId = typeof payload.grantId === 'string' && payload.grantId.length > 0 ? payload.grantId : `grant-${subject}-${payload.role}-${payload.scopeId}-${at}`
+        const value = await guardResult(
+          await adminService.grantRole(handlers.db, {
+            actor: credential.actor,
+            at,
+            subject,
+            role: payload.role as never,
+            scopeKind: payload.scopeKind as never,
+            scopeId: payload.scopeId,
+            grantId,
+          }),
+        )
+        if (value === null) return true
+        sendJson(res, 201, { data: value })
+        return true
+      }
+      sendError(res, 405, 'invalid_argument', '不支持的管理操作')
+      return true
+    }
+    if (path === '/api/v1/admin/audit' && req.method === 'GET') {
+      const query = url.searchParams
+      const numeric = (key: string): number | undefined => {
+        const raw = query.get(key)
+        if (raw === null || raw.length === 0) return undefined
+        const parsed = Number(raw)
+        return Number.isFinite(parsed) ? parsed : undefined
+      }
+      const value = await guardResult(
+        await adminService.listAudit(handlers.db, {
+          actor: credential.actor,
+          at,
+          filter: {
+            ...(query.get('subject') ? { subject: String(query.get('subject')) } : {}),
+            ...(query.get('operation') ? { operation: String(query.get('operation')) } : {}),
+            ...(query.get('targetKind') ? { targetKind: String(query.get('targetKind')) } : {}),
+            ...(query.get('targetId') ? { targetId: String(query.get('targetId')) } : {}),
+            ...(query.get('equipmentId') ? { equipmentId: String(query.get('equipmentId')) } : {}),
+            ...(query.get('result') === 'success' || query.get('result') === 'failure' ? { result: query.get('result') as 'success' | 'failure' } : {}),
+            ...(numeric('from') !== undefined ? { from: numeric('from') as number } : {}),
+            ...(numeric('to') !== undefined ? { to: numeric('to') as number } : {}),
+            ...(numeric('limit') !== undefined ? { limit: numeric('limit') as number } : {}),
+            ...(numeric('offset') !== undefined ? { offset: numeric('offset') as number } : {}),
+          },
+        }),
+      )
+      if (value === null) return true
+      sendJson(res, 200, { data: value })
+      return true
+    }
+    sendError(res, 404, 'not_found', '未知的管理接口')
+    return true
   }
 
   // ---------------- W7-R01：受控业务事实录入（提交 / 修订 / 确认 / 拒绝 / 查询） ----------------

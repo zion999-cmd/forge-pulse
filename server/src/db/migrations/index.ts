@@ -217,6 +217,18 @@ export async function runMigrations(
 
     const migrations: MigrationRunner[] = options.migrations ?? [
       {
+        version: '021_admin_roles',
+        name: 'P014 首期：独立管理角色（admin / auditor）与审计检索索引——默认拒绝，不隐含业务权限',
+        up: async (d) => {
+          await d.exec('ALTER TABLE business_role_grant DROP CONSTRAINT IF EXISTS business_role_grant_role')
+          await d.exec(
+            "ALTER TABLE business_role_grant ADD CONSTRAINT business_role_grant_role CHECK (role IN ('recorder','confirmer','approver','reader','admin','auditor'))",
+          )
+          await d.exec('CREATE INDEX IF NOT EXISTS idx_config_audit_actor ON config_audit (actor, at_ms DESC)')
+          await d.exec('CREATE INDEX IF NOT EXISTS idx_config_audit_operation ON config_audit (operation, at_ms DESC)')
+        },
+      },
+      {
         version: '001_baseline',
         name: '基础 Schema（35 张表，幂等）',
         up: async (d) => {

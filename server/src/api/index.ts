@@ -15,6 +15,7 @@ import type { EquipmentEvent } from '../../../src/models/types'
 import { BusinessFactRepository, createNodeDigestProvider } from '../business/factRepository'
 import { IdentityRepository } from '../business/identity'
 import { BusinessAuditService } from '../business/audit'
+import { AdminService } from '../business/admin'
 import { BusinessOperationsViewService } from '../business/operationsView'
 import { CycleConfirmationService, ProcessDerivedCycleCandidateSource } from '../business/cycleConfirmation'
 import { SqlCountMappingSource, CountMappingPublisher } from '../business/countMapping'
@@ -460,6 +461,8 @@ const business = {
   }),
   metrics: metricService,
   factEntry: new BusinessFactEntryService({ facts: businessFacts, identity: businessIdentity, audit: businessAudit, digest: businessDigest }),
+  // P014：系统管理后台（用户/权限管理 + 管理审计查询），复用同一 Cookie 会话与 B3/B4
+  admin: new AdminService({ identity: businessIdentity, sessions: authSessions, audit: businessAudit }),
   configWorkbench: new ConfigWorkbenchService({ identity: businessIdentity }),
   configRelease: runtimeRelease,
   configSimulation: new ConfigSimulationService({ identity: businessIdentity }),
