@@ -84,31 +84,66 @@ try {
   await page.screenshot({ path: `${SHOTS}/dock-open-desktop.png`, fullPage: false })
   check('U1', clicksOk && toggles >= 20 && assistantMsgs >= 1, `开合次数=${toggles}；全部点击成功=${clicksOk}${failedStep ? `；失败点 ${failedStep}` : ''}；助手回复条数=${assistantMsgs}`)
 
-  // ---- U2：完整视图 ----
+  // ---- U2：桌面「完整视图」= 左右平铺（业务区收缩 + 助手固定右栏） ----
   await page.click('[data-testid=copilot-dock-fullview]')
-  await page.waitForFunction(() => location.hash.startsWith('#/copilot'), { timeout: 10_000 })
-  // 谓词等待：完整视图页面已渲染，且侧边浮层/入口确实消失（不依赖固定等待）
-  await page.waitForSelector('[data-testid=copilot-workspace]', { timeout: 10_000 })
+  await page.waitForSelector('[data-testid=copilot-side-panel]', { timeout: 10_000 })
   await page.waitForFunction(
     () => document.querySelectorAll('[data-testid=copilot-dock-panel]').length === 0 && document.querySelectorAll('[data-testid=copilot-dock-trigger]').length === 0,
     { timeout: 10_000 },
   )
-  const full = await state(page)
-  const fullHasPage = (await page.locator('[data-testid=copilot-workspace]').count()) > 0
-  await page.screenshot({ path: `${SHOTS}/full-view-desktop.png`, fullPage: false })
-  // 完整视图里的主内容区可交互：点击页面内元素（若被浮层覆盖会点到浮层）
-  const centerClickable = await page.evaluate(() => {
-    const el = document.elementFromPoint(window.innerWidth / 2, window.innerHeight / 2)
-    return !el?.closest('[data-testid=copilot-dock-panel]')
+  const split = await page.evaluate(() => {
+    const side = document.querySelector('[data-testid=copilot-side-panel]')
+    const main = document.querySelector('main')
+    const sideRect = side?.getBoundingClientRect()
+    const mainRect = main?.getBoundingClientRect()
+    const el = document.elementFromPoint((mainRect?.left ?? 0) + (mainRect?.width ?? 0) / 2, (mainRect?.top ?? 0) + 120)
+    return {
+      sideWidth: Math.round(sideRect?.width ?? 0),
+      sideOnRight: (sideRect?.left ?? 0) >= (mainRect?.right ?? 0) - 1,
+      overlap: Math.max(0, Math.round((mainRect?.right ?? 0) - (sideRect?.left ?? 0))),
+      overflow: document.documentElement.scrollWidth - window.innerWidth,
+      centreHitsMain: Boolean(el?.closest('main')),
+      sideScrolls: side ? getComputedStyle(side).overflowY : '',
+      mainScrolls: main ? getComputedStyle(main).overflowY : '',
+    }
   })
-  // 返回工作区后入口应重新出现
+  // 平铺状态下切换工作区：右栏保持、会话保持
   await page.locator('nav a', { hasText: '设备与采集' }).first().click()
-  await page.waitForSelector('[data-testid=copilot-dock-trigger]', { timeout: 10_000 })
-  const back = await state(page)
+  await page.waitForFunction(() => location.hash.startsWith('#/equipment'), { timeout: 10_000 })
+  const splitAfterNav = await page.evaluate(() => ({
+    side: document.querySelectorAll('[data-testid=copilot-side-panel]').length,
+    msgs: document.querySelectorAll('[data-testid=copilot-dock-msg-assistant]').length,
+  }))
+  await page.screenshot({ path: `${SHOTS}/split-desktop.png`, fullPage: false })
   check(
     'U2',
-    full.dock === 0 && full.trigger === 0 && full.centerInsideDock === false && centerClickable && fullHasPage && back.trigger === 1,
-    `完整视图：浮层=${full.dock}、入口=${full.trigger}、中心被浮层覆盖=${full.centerInsideDock}、页面已渲染=${fullHasPage}；返回工作区后入口=${back.trigger}`,
+    split.sideWidth >= 380 && split.sideOnRight && split.overlap === 0 && split.overflow <= 1 && split.centreHitsMain &&
+      split.sideScrolls === 'auto' && split.mainScrolls === 'auto' && splitAfterNav.side === 1 && splitAfterNav.msgs >= 1,
+    `平铺：右栏宽=${split.sideWidth}px、位于业务区右侧=${split.sideOnRight}、重叠=${split.overlap}px、横向溢出=${split.overflow}px、` +
+      `中心命中业务区=${split.centreHitsMain}、独立滚动=${split.mainScrolls}/${split.sideScrolls}；切工作区后右栏=${splitAfterNav.side}、消息=${splitAfterNav.msgs}`,
+  )
+
+  // ---- U2b：收起后恢复浮层入口；旧 /copilot 路由仍可用且共用会话 ----
+  await page.locator('[data-testid=copilot-inline-panel] [data-testid=copilot-dock-close]').click()
+  await page.waitForSelector('[data-testid=copilot-dock-trigger]', { timeout: 10_000 })
+  const afterCollapse = await page.evaluate(() => ({
+    side: document.querySelectorAll('[data-testid=copilot-side-panel]').length,
+    trigger: document.querySelectorAll('[data-testid=copilot-dock-trigger]').length,
+  }))
+  await page.goto(`${UI}/#/copilot`)
+  await page.waitForSelector('[data-testid=copilot-page-panel]', { timeout: 15_000 })
+  const legacyRoute = await page.evaluate(() => ({
+    hash: location.hash,
+    side: document.querySelectorAll('[data-testid=copilot-side-panel]').length,
+    dock: document.querySelectorAll('[data-testid=copilot-dock-panel]').length,
+  }))
+  await page.screenshot({ path: `${SHOTS}/legacy-route-desktop.png`, fullPage: false })
+  await page.locator('nav a', { hasText: '运行总览' }).first().click()
+  await page.waitForSelector('[data-testid=copilot-dock-trigger]', { timeout: 10_000 })
+  check(
+    'U2b',
+    afterCollapse.side === 0 && afterCollapse.trigger === 1 && legacyRoute.hash.startsWith('#/copilot') && legacyRoute.side === 0 && legacyRoute.dock === 0,
+    `收起后右栏=${afterCollapse.side}、入口=${afterCollapse.trigger}；/copilot 路由仍渲染页面（浮层=${legacyRoute.dock}、右栏=${legacyRoute.side}）`,
   )
 
   // ---- U3：普通路由切换不丢消息 ----

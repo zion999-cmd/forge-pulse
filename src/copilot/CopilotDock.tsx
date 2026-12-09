@@ -49,11 +49,12 @@ function buildPageContext(context: CopilotPageContext): Record<string, unknown> 
   }
 }
 
-export function CopilotDock() {
-  const { open, setOpen, toggle, messages, push, busy, setBusy, context, epoch, subject } = useCopilotSession()
-  const location = useLocation()
-  // 完整视图（/copilot）由页面自身平铺展示：不再渲染侧边浮层与入口，避免两层 UI 互相覆盖
-  const fullView = location.pathname === '/copilot'
+/**
+ * 助手面板内容（侧边抽屉与桌面平铺共用同一份会话状态，不建第二套 AI 会话）。
+ * variant='drawer'：固定在右下/底部的浮层；variant='inline'：随布局平铺在右侧栏或页面内。
+ */
+export function CopilotPanel({ variant }: { variant: 'drawer' | 'inline' }) {
+  const { open, setOpen, toggle, setPinned, isDesktop, messages, push, busy, setBusy, context, epoch, subject } = useCopilotSession()
   const [question, setQuestion] = useState('')
   const listRef = useRef<HTMLDivElement | null>(null)
   // 身份纪元同步：异步结果只有在纪元未变时才允许写入会话（A→B 切换后旧请求必须丢弃）
@@ -165,12 +166,10 @@ export function CopilotDock() {
     [askHelp, busy, context, isCurrentEpoch, push, setBusy],
   )
 
-  if (fullView) return null
-
   return (
     <>
-      {/* 入口：所有已认证页面始终可见（完整视图页面除外，由页面自身呈现） */}
-      <button
+      {/* 入口：仅浮层模式渲染（平铺模式由 AppShell 的右侧栏承载） */}
+      {variant === 'drawer' ? <button
         type="button"
         data-testid="copilot-dock-trigger"
         aria-expanded={open}
@@ -179,13 +178,17 @@ export function CopilotDock() {
       >
         <span className="grid h-5 w-5 place-items-center rounded-full bg-accent/30 text-[11px]">AI</span>
         助手
-      </button>
+      </button> : null}
 
-      {open ? (
+      {open || variant === 'inline' ? (
         <section
-          data-testid="copilot-dock-panel"
+          data-testid={variant === 'drawer' ? 'copilot-dock-panel' : 'copilot-inline-panel'}
           aria-label="全局助手"
-          className="fixed inset-x-0 bottom-0 z-40 flex h-[70vh] flex-col border-t border-edge bg-base-900/95 backdrop-blur-xl sm:inset-y-0 sm:left-auto sm:h-auto sm:w-[380px] sm:border-l sm:border-t-0"
+          className={
+            variant === 'drawer'
+              ? 'fixed inset-x-0 bottom-0 z-40 flex h-[70vh] flex-col border-t border-edge bg-base-900/95 backdrop-blur-xl sm:inset-y-0 sm:left-auto sm:h-auto sm:w-[380px] sm:border-l sm:border-t-0'
+              : 'flex h-full min-h-0 flex-col border-t border-edge bg-base-900/80 lg:border-l lg:border-t-0'
+          }
         >
           <header className="flex items-center justify-between gap-2 border-b border-edge px-3 py-2">
             <div className="min-w-0">
@@ -202,20 +205,38 @@ export function CopilotDock() {
               </div>
             </div>
             <div className="flex items-center gap-1.5">
-              <a
-                href="#/copilot"
-                className="rounded-md px-2 py-1 text-[11px] text-slate-300 hover:bg-white/5"
-                data-testid="copilot-dock-fullview"
+              {isDesktop ? (
+                <button
+                  type="button"
+                  className="rounded-md px-2 py-1 text-[11px] text-slate-300 hover:bg-white/5"
+                  data-testid="copilot-dock-fullview"
+                  onClick={() => {
+                    // 桌面端：切换为"业务 + 助手左右平铺"，不再使用覆盖式浮层 / 独立路由
+                    setOpen(false)
+                    setPinned(true)
+                  }}
+                >
+                  完整视图（平铺）
+                </button>
+              ) : (
+                <a
+                  href="#/copilot"
+                  className="rounded-md px-2 py-1 text-[11px] text-slate-300 hover:bg-white/5"
+                  data-testid="copilot-dock-fullview"
+                  onClick={() => setOpen(false)}
+                >
+                  完整视图
+                </a>
+              )}
+              <button
+                type="button"
                 onClick={() => {
-                  // 先收起侧边浮层，再通过 hash 导航进入完整视图：
-                  // 使用真实锚点（hashchange）而不是编程式 navigate——后者在多次路由切换后
-                  // 会出现"URL 已变但路由未重新渲染"的情况，导致浮层与完整页面并存。
                   setOpen(false)
+                  setPinned(false)
                 }}
+                className="rounded-md px-2 py-1 text-[11px] text-slate-300 hover:bg-white/5"
+                data-testid="copilot-dock-close"
               >
-                完整视图
-              </a>
-              <button type="button" onClick={() => setOpen(false)} className="rounded-md px-2 py-1 text-[11px] text-slate-300 hover:bg-white/5" data-testid="copilot-dock-close">
                 收起
               </button>
             </div>
@@ -289,6 +310,31 @@ export function CopilotDock() {
           </form>
         </section>
       ) : null}
+    </>
+  )
+}
+
+/** 浮层入口（含底部抽屉）；桌面端"完整视图"已改为左右平铺，由 AppShell 承载 */
+export function CopilotDock() {
+  const { open, toggle, pinned, isDesktop } = useCopilotSession()
+  const location = useLocation()
+  // /copilot 旧路由：页面自身平铺，不再叠加浮层
+  if (location.pathname === '/copilot') return null
+  // 桌面平铺模式：右侧栏已由 AppShell 渲染，隐藏浮层入口与抽屉
+  if (pinned && isDesktop) return null
+  return (
+    <>
+      <button
+        type="button"
+        data-testid="copilot-dock-trigger"
+        aria-expanded={open}
+        onClick={toggle}
+        className="fixed bottom-5 right-5 z-40 inline-flex items-center gap-2 rounded-full border border-accent/50 bg-accent/20 px-4 py-2.5 text-[12.5px] font-medium text-accent-soft shadow-panel backdrop-blur transition hover:border-accent hover:bg-accent/30"
+      >
+        <span className="grid h-5 w-5 place-items-center rounded-full bg-accent/30 text-[11px]">AI</span>
+        助手
+      </button>
+      {open ? <CopilotPanel variant="drawer" /> : null}
     </>
   )
 }

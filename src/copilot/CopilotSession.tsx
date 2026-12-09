@@ -33,6 +33,11 @@ export interface CopilotMessage {
 }
 
 interface CopilotSessionState {
+  /** 桌面端"左右平铺"：业务区收缩、助手常驻右侧 */
+  pinned: boolean
+  setPinned: (next: boolean) => void
+  /** 是否桌面宽度（>=1024px）；移动端即使 pinned 也继续用底部抽屉 */
+  isDesktop: boolean
   /** 身份纪元：主体变化时递增；异步响应若纪元不符必须丢弃（防止旧请求写入新会话） */
   epoch: number
   /** 当前已认证主体（未认证为 null） */
@@ -68,6 +73,15 @@ export function CopilotSessionProvider({ children }: { children: ReactNode }) {
   const session = useSession()
   const location = useLocation()
   const [open, setOpen] = useState(false)
+  const [pinned, setPinned] = useState(false)
+  const [isDesktop, setIsDesktop] = useState(() => (typeof window === 'undefined' ? false : window.matchMedia('(min-width: 1024px)').matches))
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const query = window.matchMedia('(min-width: 1024px)')
+    const onChange = () => setIsDesktop(query.matches)
+    query.addEventListener('change', onChange)
+    return () => query.removeEventListener('change', onChange)
+  }, [])
   const [messages, setMessages] = useState<CopilotMessage[]>([])
   const [busy, setBusy] = useState(false)
   const [epoch, setEpoch] = useState(0)
@@ -79,7 +93,10 @@ export function CopilotSessionProvider({ children }: { children: ReactNode }) {
     setMessages([])
     setBusy(false)
     setEpoch((previous) => previous + 1)
-    if (identity === null) setOpen(false)
+    if (identity === null) {
+      setOpen(false)
+      setPinned(false)
+    }
   }, [identity])
 
   const push = useCallback((message: Omit<CopilotMessage, 'id' | 'at'>) => {
@@ -100,6 +117,9 @@ export function CopilotSessionProvider({ children }: { children: ReactNode }) {
       subject: identity,
       open,
       setOpen,
+      pinned,
+      setPinned,
+      isDesktop,
       toggle: () => setOpen((previous) => !previous),
       messages,
       push,
@@ -108,7 +128,7 @@ export function CopilotSessionProvider({ children }: { children: ReactNode }) {
       context,
       setPageDetail: setDetail,
     }),
-    [epoch, identity, open, messages, push, busy, context],
+    [epoch, identity, open, pinned, isDesktop, messages, push, busy, context],
   )
   return <CopilotSessionContext.Provider value={value}>{children}</CopilotSessionContext.Provider>
 }

@@ -1,4 +1,5 @@
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
+import type { ReactNode } from 'react'
 import { useLiveState, useProviderKind, useSnapshot } from '../app/store'
 import { Icon } from './Icon'
 import { Badge, Dot } from './ui'
@@ -9,8 +10,8 @@ import { ADMIN_WORKSPACE, WORKSPACES, isWorkspaceActive } from '../app/workspace
 import { useAuthz } from '../auth/useAuthz'
 
 import { useSession } from '../auth/SessionContext'
-import { CopilotDock } from '../copilot/CopilotDock'
-import { CopilotSessionProvider } from '../copilot/CopilotSession'
+import { CopilotDock, CopilotPanel } from '../copilot/CopilotDock'
+import { CopilotSessionProvider, useCopilotSession } from '../copilot/CopilotSession'
 import { useNavigate } from 'react-router-dom'
 
 /**
@@ -25,6 +26,31 @@ const NAV_ICONS: Record<string, string> = {
   governance: 'settings',
   integrations: 'link',
   copilot: 'bolt',
+}
+
+/**
+ * 桌面端"业务 + 助手左右平铺"布局（P0xx 后续 UI 调整）：
+ *  - 业务区自适应收缩、独立滚动；
+ *  - 助手固定宽度右栏、独立滚动，不覆盖业务控件；
+ *  - 移动端不使用分栏（继续底部抽屉）。
+ */
+function SplitLayout({ children }: { children: ReactNode }) {
+  const { pinned, isDesktop } = useCopilotSession()
+  const sideBySide = pinned && isDesktop
+  return (
+    <div className="flex min-h-0 flex-1">
+      {children}
+      {sideBySide ? (
+        <aside
+          data-testid="copilot-side-panel"
+          aria-label="全局助手（右侧平铺）"
+          className="hidden w-[420px] shrink-0 overflow-y-auto border-l border-edge bg-base-900/60 lg:block"
+        >
+          <CopilotPanel variant="inline" />
+        </aside>
+      ) : null}
+    </div>
+  )
 }
 
 export function AppShell() {
@@ -176,11 +202,15 @@ export function AppShell() {
           数据；请检查后端 /api/v1 服务与网络。
         </div>
       ) : null}
-      <main className="mx-auto w-full max-w-[1840px] flex-1 px-5 py-5">
-        <PageErrorBoundary resetKey={location.pathname}>
-          <Outlet />
-        </PageErrorBoundary>
-      </main>
+      <SplitLayout>
+        <main className="min-w-0 flex-1 overflow-y-auto">
+          <div className="mx-auto w-full max-w-[1840px] px-5 py-5">
+            <PageErrorBoundary resetKey={location.pathname}>
+              <Outlet />
+            </PageErrorBoundary>
+          </div>
+        </main>
+      </SplitLayout>
 
       <footer className="mx-auto w-full max-w-[1840px] px-5 pb-4 pt-1">
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-edge pt-3 text-[10.5px] text-muted">
