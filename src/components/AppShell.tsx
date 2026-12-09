@@ -5,7 +5,8 @@ import { Badge, Dot } from './ui'
 import { PageErrorBoundary } from './ErrorBoundary'
 import { useNow } from '../hooks/useNow'
 import { formatTime } from '../services/format'
-import { WORKSPACES, isWorkspaceActive } from '../app/workspaces'
+import { ADMIN_WORKSPACE, WORKSPACES, isWorkspaceActive } from '../app/workspaces'
+import { useAuthz } from '../auth/useAuthz'
 
 import { useSession } from '../auth/SessionContext'
 import { CopilotDock } from '../copilot/CopilotDock'
@@ -46,6 +47,10 @@ export function AppShell() {
 
   const isActive = (workspace: { key: string; match: string }) => isWorkspaceActive(workspace, location.pathname)
 
+
+  const authz = useAuthz()
+  // P014：管理入口仅对具备管理动作的主体出现（服务端仍独立鉴权）
+  const visibleWorkspaces = authz.can('admin.user.read') ? [...WORKSPACES, ADMIN_WORKSPACE] : WORKSPACES
 
   return (
     <CopilotSessionProvider>
@@ -95,7 +100,7 @@ export function AppShell() {
           ) : null}
 
           <nav className="order-last flex w-full min-w-0 flex-wrap items-center gap-0.5 sm:flex-nowrap sm:overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-            {WORKSPACES.map((item) => {
+            {visibleWorkspaces.map((item) => {
               const active = isActive(item)
               return (
                 <NavLink

@@ -30,7 +30,7 @@ import type { SqlDatabase } from '../db/database'
 
 export type PrincipalKind = 'USER' | 'SERVICE'
 export type PrincipalStatus = 'ACTIVE' | 'DISABLED'
-export type BusinessRole = 'reader' | 'recorder' | 'confirmer' | 'approver'
+export type BusinessRole = 'reader' | 'recorder' | 'confirmer' | 'approver' | 'admin' | 'auditor'
 export type ScopeKind = 'EQUIPMENT' | 'LINE' | 'PLANT'
 export type BusinessAction =
   | 'fact.read'
@@ -42,9 +42,14 @@ export type BusinessAction =
   | 'metric.persist'
   | 'cycle.confirm'
   | 'audit.backfill'
+  // P014：独立管理动作（approver 不天然拥有管理权限）
+  | 'admin.user.read'
+  | 'admin.user.manage'
+  | 'admin.grant.manage'
+  | 'admin.audit.read'
 
 /** 允许的角色/作用域类型（与 012/013 CHECK 一致；参数绑定，不拼进 SQL） */
-const KNOWN_ROLES: ReadonlySet<string> = new Set(['reader', 'recorder', 'confirmer', 'approver'])
+const KNOWN_ROLES: ReadonlySet<string> = new Set(['reader', 'recorder', 'confirmer', 'approver', 'admin', 'auditor'])
 const KNOWN_SCOPE_KINDS: ReadonlySet<string> = new Set(['EQUIPMENT', 'LINE', 'PLANT'])
 
 /** 冻结的权限矩阵（W5-A §4.4）；未列出的组合一律拒绝 */
@@ -59,6 +64,38 @@ const ACTION_ROLES: Record<BusinessAction, readonly BusinessRole[]> = {
   'cycle.confirm': ['confirmer'],
   // 审计补记是高风险更正动作：只允许 approver，且需证据核验（见 B4 backfillAudit）
   'audit.backfill': ['approver'],
+  // P014：管理动作独立成矩阵；`approver` 不隐含任何管理权限
+  'admin.user.read': ['admin', 'auditor'],
+  'admin.user.manage': ['admin'],
+  'admin.grant.manage': ['admin'],
+  'admin.audit.read': ['admin', 'auditor'],
+}
+
+/**
+ * P014：管理角色与受控管理作用域。
+ *
+ *  - `admin` / `auditor` **只**在明确的受控管理作用域（`PLANT` + `scopeId='PLANT'`）内有效；
+ *    设备/产线级别的同名角色不产生任何管理权限（避免用设备授权放大成全局管理）。
+ *  - 这两个角色**只能**通过受控初始化建立（部署脚本），不接受运行期 API 授予，防止管理员自我扩张。
+ *  - 该约束与 D-07（业务 `PLANT` 作用域默认拒绝）无关：管理路径不复用业务作用域展开。
+ */
+export const ADMIN_ROLES: ReadonlySet<string> = new Set(['admin', 'auditor'])
+export const ADMIN_PLANT_SCOPE = { kind: 'PLANT', scopeId: 'PLANT' } as const
+
+export function isAdminRole(role: string): boolean {
+  return ADMIN_ROLES.has(role)
+}
+
+/** 管理授权是否落在受控管理作用域（设备/产线级管理角色一律无效） */
+export function isAdminScopeGrant(grant: { scopeKind?: string; scope_kind?: string; scopeId?: string; scope_id?: string }): boolean {
+  const kind = grant.scopeKind ?? grant.scope_kind
+  const id = grant.scopeId ?? grant.scope_id
+  return kind === ADMIN_PLANT_SCOPE.kind && id === ADMIN_PLANT_SCOPE.scopeId
+}
+
+/** 某动作允许的角色（供管理授权/验证复用，避免复制权限矩阵） */
+export function rolesForAction(action: BusinessAction): readonly BusinessRole[] {
+  return ACTION_ROLES[action] ?? []
 }
 
 export type AuthzErrorCode =

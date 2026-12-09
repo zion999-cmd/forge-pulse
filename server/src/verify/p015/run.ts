@@ -379,10 +379,12 @@ async function main() {
   const cloneDb = await openDatabase(dsn(clone), { migrate: false })
   const cloneRun = await runMigrations(cloneDb)
   const cloneAfter = await fingerprint(clone)
+  // 克隆库可能是**较旧**的版本：允许本次新增迁移（021 及以后）被应用，但业务数据指纹必须不变。
+  const onlyAdditive = cloneRun.applied.every((v) => Number(v.slice(0, 3)) >= 21)
   ok(
     'M5',
-    '既有验收库克隆上迁移为 no-op，业务指纹不变',
-    cloneRun.applied.length === 0 && cloneBefore === cloneAfter,
+    '既有验收库克隆：仅应用新增迁移，业务指纹不变',
+    onlyAdditive && cloneBefore === cloneAfter,
     `applied=${cloneRun.applied.length} 指纹 ${cloneBefore === cloneAfter ? '一致' : '不一致'}（${cloneBefore.split(':')[1].replace(/\|/g, '/')}）`,
   )
 

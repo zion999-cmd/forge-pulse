@@ -19,8 +19,12 @@ export type UiAction =
   | 'cycle.confirm'
   | 'policy.publish'
   | 'metric.persist'
+  | 'admin.user.read'
+  | 'admin.user.manage'
+  | 'admin.grant.manage'
+  | 'admin.audit.read'
 
-type Role = 'reader' | 'recorder' | 'confirmer' | 'approver'
+type Role = 'reader' | 'recorder' | 'confirmer' | 'approver' | 'admin' | 'auditor'
 
 /** 镜像 server/src/business/identity.ts 的 ACTION_ROLES（顺序与内容保持一致） */
 const ACTION_ROLES: Record<UiAction, readonly Role[]> = {
@@ -31,6 +35,11 @@ const ACTION_ROLES: Record<UiAction, readonly Role[]> = {
   // 配置草稿/审批/生效/回滚在服务端都按 policy.publish 授权
   'policy.publish': ['approver'],
   'metric.persist': ['confirmer', 'approver'],
+  // P014：管理动作（仅呈现用；服务端仍独立裁决）
+  'admin.user.read': ['admin', 'auditor'],
+  'admin.user.manage': ['admin'],
+  'admin.grant.manage': ['admin'],
+  'admin.audit.read': ['admin', 'auditor'],
 }
 
 export interface RoleGrant {
@@ -40,11 +49,19 @@ export interface RoleGrant {
 }
 
 /** 纯函数：给定角色集合，判断是否可在某设备上执行某动作（fail-closed） */
+/** P014：管理动作只认受控管理作用域（PLANT/PLANT），设备级管理角色无效 */
+const ADMIN_SCOPED_ACTIONS: ReadonlySet<UiAction> = new Set(['admin.user.read', 'admin.user.manage', 'admin.grant.manage', 'admin.audit.read'])
+
 export function canAct(grants: readonly RoleGrant[], action: UiAction, equipmentId?: string): boolean {
   const allowedRoles = ACTION_ROLES[action]
   if (!allowedRoles || allowedRoles.length === 0) return false
+  const requiresAdminScope = ADMIN_SCOPED_ACTIONS.has(action)
   for (const grant of grants) {
     if (!allowedRoles.includes(grant.role as Role)) continue
+    if (requiresAdminScope) {
+      if (grant.scopeKind === 'PLANT' && grant.scopeId === 'PLANT') return true
+      continue
+    }
     if (equipmentId === undefined) return true
     if (grant.scopeKind === 'PLANT') return true
     if (grant.scopeKind === 'EQUIPMENT' && grant.scopeId === equipmentId) return true
