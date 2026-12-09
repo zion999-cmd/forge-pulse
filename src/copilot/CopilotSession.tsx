@@ -10,7 +10,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useLocation } from 'react-router-dom'
 import { useSession } from '../auth/SessionContext'
-import { WORKSPACES } from '../app/workspaces'
+import { ADMIN_WORKSPACE, WORKSPACES } from '../app/workspaces'
 
 export interface CopilotPageContext {
   path: string
@@ -52,7 +52,10 @@ interface CopilotSessionState {
 const CopilotSessionContext = createContext<CopilotSessionState | null>(null)
 
 export function currentPageContext(pathname: string): CopilotPageContext {
-  const workspace = WORKSPACES.find((entry) => pathname === entry.match || pathname.startsWith(`${entry.match}/`)) ?? null
+  // P014：/admin 也有页面上下文（只用于帮助解释；授权仍由服务端裁决）
+  const workspace =
+    WORKSPACES.find((entry) => pathname === entry.match || pathname.startsWith(`${entry.match}/`)) ??
+    (pathname === ADMIN_WORKSPACE.match || pathname.startsWith(`${ADMIN_WORKSPACE.match}/`) ? ADMIN_WORKSPACE : null)
   const equipmentMatch = pathname.match(/^\/equipment\/([^/]+)/)
   return {
     path: pathname,

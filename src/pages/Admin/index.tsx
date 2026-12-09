@@ -133,6 +133,7 @@ export function AdminPage() {
         ) : null}
         {usersState === 'ok' && users.length === 0 ? <p className="muted">暂无用户（空列表）。</p> : null}
         {usersState === 'ok' && users.length > 0 ? (
+          <div className="table-scroll">
           <table className="table" data-testid="admin-user-table">
             <thead>
               <tr>
@@ -172,6 +173,7 @@ export function AdminPage() {
               ))}
             </tbody>
           </table>
+          </div>
         ) : null}
 
         <div className="admin-forms">
@@ -343,6 +345,7 @@ export function AdminPage() {
             {auditState === 'ok' && audit && audit.rows.length === 0 ? <p className="muted">没有符合条件的记录。</p> : null}
             {auditState === 'ok' && audit && audit.rows.length > 0 ? (
               <>
+                <div className="table-scroll">
                 <table className="table" data-testid="admin-audit-table">
                   <thead>
                     <tr>
@@ -367,6 +370,7 @@ export function AdminPage() {
                     ))}
                   </tbody>
                 </table>
+                </div>
                 <div className="admin-pager">
                   <button
                     type="button"

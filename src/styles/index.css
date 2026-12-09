@@ -149,3 +149,62 @@ body {
 .echarts-tip {
   font-family: inherit !important;
 }
+
+/* P014 管理后台：窄屏下列表横向滚动，不撑破页面 */
+.table-scroll {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+.table-scroll > table {
+  min-width: 640px;
+}
+.admin-forms {
+  display: grid;
+  gap: 16px;
+  margin-top: 16px;
+}
+@media (min-width: 1024px) {
+  .admin-forms {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+.admin-form label {
+  display: block;
+  margin-bottom: 8px;
+}
+.admin-form input,
+.admin-form select {
+  width: 100%;
+  max-width: 100%;
+}
+.admin-grants {
+  list-style: none;
+  padding: 0;
+  margin: 8px 0 0;
+  display: grid;
+  gap: 6px;
+}
+.admin-grants li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.admin-filters {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+@media (min-width: 1024px) {
+  .admin-filters {
+    grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+    align-items: end;
+  }
+}
+.admin-pager {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 12px;
+  flex-wrap: wrap;
+}
