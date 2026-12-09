@@ -147,6 +147,31 @@ npm run stop && npm run start
 npm run status            # 确认 source 显示 PostgreSQL 才算切换成功
 ```
 
+## 8.1 常见误判：登录 401 不代表密码错误
+
+账号是**库内数据**：某个库如果从未被初始化过该主体，登录一定返回「账号或密码不正确」——
+这是防枚举的统一文案，不是"密码错了"的提示。
+
+诊断顺序（只读）：
+
+```bash
+docker exec postgres psql -U postgres -d forgepulse_dev -c "select subject, status from business_principal order by 1"
+docker exec postgres psql -U postgres -d forgepulse_dev -c "select subject, algorithm from business_password_credential order by 1"
+docker exec postgres psql -U postgres -d forgepulse_dev -c "select \"subject\", role, scope_kind, scope_id, revoked_at_ms from business_role_grant order by 1"
+```
+
+恢复某个本地测试账号（不重建库、不清数据；口令写入 `.run/`，不进 Git/日志）：
+
+```bash
+DATABASE_URL=postgres://…/forgepulse_dev \
+SEED_ADMIN_SUBJECT=acct:confirmer SEED_ADMIN_PASSWORD="$(cat .run/…)" \
+SEED_ADMIN_EQUIPMENT=press01,press02,press03,welder01 SEED_ROLES=confirmer,reader \
+npx tsx deploy/scripts/seed-admin.ts
+```
+
+> 典型现象：`acct:confirmer` 在 PostgreSQL 验收库 `forgepulse_p012_chain_4` 中存在，但在本地开发库
+> `forgepulse_dev` 中从未初始化 → 本地登录 401。用上面的种子脚本按需补齐即可。
+
 ## 8. 本地账号初始化（PostgreSQL）
 
 新建的开发库是**空库**：没有任何主体，因此任何账号登录都会返回 401。用正式认证服务初始化（幂等）：
