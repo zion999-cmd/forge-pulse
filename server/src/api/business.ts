@@ -997,6 +997,8 @@ export async function handleBusinessRequest(req: IncomingMessage, res: ServerRes
           return { status: 401, errorCode: 'unauthenticated' }
         case 'ADMIN_FORBIDDEN':
         case 'ADMIN_SELF_ESCALATION':
+        case 'ADMIN_SCOPE_INVALID':
+        case 'ADMIN_GRANT_RESERVED':
           return { status: 403, errorCode: 'forbidden' }
         case 'ADMIN_SUBJECT_NOT_FOUND':
         case 'ADMIN_GRANT_NOT_FOUND':

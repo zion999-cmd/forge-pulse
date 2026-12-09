@@ -7,7 +7,7 @@
  */
 import { chromium } from 'playwright'
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import pg from 'pg'
 
@@ -71,9 +71,12 @@ try {
       HOST: '127.0.0.1',
       PLANT_CONFIG: 'server/config/plant.poc.json',
       FP_COOKIE_SECURE: '0',
+      FP_COOKIE_AUTH: '1',
+      FORGEPULSE_COOKIE_SECURE: '0',
+      FORGEPULSE_COOKIE_AUTH: '1',
       FORGEPULSE_ALLOWED_ORIGINS: `${ORIGIN},http://localhost:${UI_PORT}`,
     },
-    stdio: 'ignore',
+    stdio: ['ignore', openSync('/tmp/p014-ui-api.log', 'w'), openSync('/tmp/p014-ui-api.log', 'a')],
   })
   await waitFor(async () => {
     try {
@@ -83,6 +86,12 @@ try {
       return false
     }
   }, 'API 就绪')
+  const identity = await admin.query(
+    `SELECT current_database() AS db, (SELECT count(*)::int FROM information_schema.tables WHERE table_schema = $1) AS tables`,
+    [SCHEMA],
+  )
+  console.log(`[p014-ui] schema=${SCHEMA} db=${identity.rows[0].db} tables=${identity.rows[0].tables}`)
+  if (Number(identity.rows[0].tables) < 20) throw new Error(`隔离 schema 未迁移（tables=${identity.rows[0].tables}）`)
   execFileSync('npx', ['tsx', 'server/src/verify/p014/seed.ts'], {
     cwd: ROOT,
     env: { ...process.env, DATABASE_URL: dsn, P014_ADMIN_PASSWORD: PASS.admin, P014_AUDITOR_PASSWORD: PASS.auditor, P014_APPROVER_PASSWORD: PASS.approver },
@@ -107,8 +116,24 @@ try {
   const browser = await chromium.launch({ executablePath: chromium.executablePath() })
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } })
   const page = await context.newPage()
+  const consoleErrors = []
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') consoleErrors.push(msg.text())
+  })
+  page.on('pageerror', (err) => consoleErrors.push(`pageerror: ${String(err).slice(0, 160)}`))
   const login = async (subject, password) => {
+    // 清掉可能残留的会话/缓存，确保每次登录都是真实凭据路径
+    await context.clearCookies()
     await page.goto(`${ORIGIN}/#/login`)
+    await page.evaluate(() => {
+      try { localStorage.clear(); sessionStorage.clear() } catch {}
+    })
+    await page.goto(`${ORIGIN}/#/login`)
+    await page.waitForSelector('[data-testid="login-subject"]', { timeout: 20_000 }).catch(async () => {
+      const body = await page.locator('body').innerText().catch(() => '')
+      await page.screenshot({ path: `${SHOTS}/login-debug.png`, fullPage: true })
+      throw new Error(`登录页未渲染：body="${body.slice(0, 160)}" console=${consoleErrors.slice(0, 3).join(' | ')}`)
+    })
     await page.fill('[data-testid="login-subject"]', subject)
     await page.fill('[data-testid="login-password"]', password)
     await page.click('[data-testid="login-submit"]')

@@ -288,6 +288,20 @@ try {
       // 停用后旧凭据立即失效（HTTP 层）
       const disabled = await call('POST', '/api/v1/admin/users/acct:p014-http-user/disable', adminToken)
       const afterDisable = await call('POST', '/api/v1/admin/users/acct:p014-http-user/password', adminToken, { password: 'Reset-After-Disable-1' })
+      // HTTP：设备级管理员 403（ADMIN_SCOPE_INVALID），委派管理角色 403（ADMIN_GRANT_RESERVED）
+      const deviceAdminCred = await identity.createCredential(db, { credentialId: 'cred-p014-http-devadmin', subject: 'acct:p014-device-admin', createdAt: T + 51 })
+      if (!deviceAdminCred.issued) throw new Error('设备级 admin HTTP 凭据签发失败')
+      const deviceAdminCall = await call('GET', '/api/v1/admin/users', deviceAdminCred.issued.token)
+      const reservedGrant = await call('POST', '/api/v1/admin/users/acct:p014-approver/grants', adminToken, {
+        role: 'auditor', scopeKind: 'PLANT', scopeId: 'PLANT',
+      })
+      check(
+        'H3',
+        deviceAdminCall.status === 403 && /ADMIN_SCOPE_INVALID/.test(deviceAdminCall.text) &&
+          reservedGrant.status === 403 && /ADMIN_GRANT_RESERVED/.test(reservedGrant.text),
+        `设备级 admin 调管理 API=${deviceAdminCall.status}（期望 403 ADMIN_SCOPE_INVALID）；` +
+          `委派 auditor=${reservedGrant.status}（期望 403 ADMIN_GRANT_RESERVED）；均非 500`,
+      )
       check(
         'H2',
         disabled.status === 200 && afterDisable.status === 409 && /ADMIN_SUBJECT_DISABLED/.test(afterDisable.text),

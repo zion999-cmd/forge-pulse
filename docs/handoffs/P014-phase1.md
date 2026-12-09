@@ -55,6 +55,7 @@
 | A6 | 审计不可用 → 抛错且主体数不变、无半写入 |
 | H1 | 真实 HTTP：列表 200、`approver` 403、匿名 401、创建 201、授权 201、自我提权 403、审计 200（过滤生效）、`approver` 审计 403 |
 | H2 | 真实 HTTP：停用 200；停用后重置口令 409 `ADMIN_SUBJECT_DISABLED` |
+| H3 | 真实 HTTP：设备级 admin 调管理 API → 403 `ADMIN_SCOPE_INVALID`；委派 auditor → 403 `ADMIN_GRANT_RESERVED`（均非 500） |
 | A7 | 设备级 `admin` 无管理权限（`ADMIN_SCOPE_INVALID`）；API 授予 `admin`/`auditor` 均 `ADMIN_GRANT_RESERVED`；业务授权语义未变 |
 
 回归：`verify:p015.config` 6/6、`verify:p015.migrations` 14/14（021 之后仍在空库/升级/幂等路径上通过）、
@@ -62,7 +63,11 @@
 
 ## 5. 未完成 / 待审
 
-1. **浏览器端到端：未通过（脚本已写好，夹具未跑通）**。`scripts/verify-p014-admin-ui.mjs`
+1. **浏览器端到端：仍未通过**（脚本已按指令补齐 Cookie 开关、API 日志落盘、schema 身份断言
+   `[p014-ui] schema=… tables=66`）。当前症状：全新 Chromium context 打开 `/#/login` 却渲染**已登录外壳**
+   （body 显示 `acct:p014-admin / 系统管理 / 退出`），同时伴随 401 资源错误；已排除残留 vite/API 进程
+   （`ps.sh` 与端口扫描均无本项目服务）。需要下一步定位：前端在 session 401 后是否仍按旧缓存渲染外壳
+   （若属产品缺陷则修 UI，属夹具则继续查）。**未放宽任何断言**。`scripts/verify-p014-admin-ui.mjs`
    （`npm run verify:p014.ui`）用 Chromium + 隔离 schema + 真实 Cookie 会话覆盖 U1–U7；当前卡在
    **登录步骤**：隔离栈下 API 已就绪、种子账号已建立，但页面登录未跳转（`window.__FP_API_BASE__` 为空，
    运行时 `dist/fp-runtime.json` 已写入）。需要先确认隔离 schema 的 `DATABASE_URL` 选项传递与
