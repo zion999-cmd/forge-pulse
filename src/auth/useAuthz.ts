@@ -19,8 +19,12 @@ export type UiAction =
   | 'cycle.confirm'
   | 'policy.publish'
   | 'metric.persist'
+  | 'admin.user.read'
+  | 'admin.user.manage'
+  | 'admin.grant.manage'
+  | 'admin.audit.read'
 
-type Role = 'reader' | 'recorder' | 'confirmer' | 'approver'
+type Role = 'reader' | 'recorder' | 'confirmer' | 'approver' | 'admin' | 'auditor'
 
 /** 镜像 server/src/business/identity.ts 的 ACTION_ROLES（顺序与内容保持一致） */
 const ACTION_ROLES: Record<UiAction, readonly Role[]> = {
@@ -31,6 +35,11 @@ const ACTION_ROLES: Record<UiAction, readonly Role[]> = {
   // 配置草稿/审批/生效/回滚在服务端都按 policy.publish 授权
   'policy.publish': ['approver'],
   'metric.persist': ['confirmer', 'approver'],
+  // P014：管理动作（仅呈现用；服务端仍独立裁决）
+  'admin.user.read': ['admin', 'auditor'],
+  'admin.user.manage': ['admin'],
+  'admin.grant.manage': ['admin'],
+  'admin.audit.read': ['admin', 'auditor'],
 }
 
 export interface RoleGrant {

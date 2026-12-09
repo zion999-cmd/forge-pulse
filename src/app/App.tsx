@@ -7,6 +7,7 @@ import { AnalysisPage } from '../pages/Analysis'
 import { ProductionPage } from '../pages/Production'
 import { GovernancePage } from '../pages/Governance'
 import { CopilotPage } from '../pages/Copilot'
+import { AdminPage } from '../pages/Admin'
 import { IntegrationsPage } from '../pages/Integrations'
 import { NotFoundPage } from '../pages/NotFound'
 import { LoginPage } from '../pages/Login'
@@ -36,6 +37,7 @@ export default function App() {
         <Route path="/governance" element={<GovernancePage />} />
         <Route path="/integrations" element={<IntegrationsPage />} />
         <Route path="/copilot" element={<CopilotPage />} />
+        <Route path="/admin" element={<AdminPage />} />
 
         {/* 未知路由：显式 404 页面（不静默冒充业务页面） */}
         <Route path="*" element={<NotFoundPage />} />

@@ -81,3 +81,16 @@ export function workspaceByPath(pathname: string): Workspace | undefined {
   if (pathname === '/' || pathname.startsWith('/overview')) return WORKSPACES[0]
   return WORKSPACES.find((workspace) => workspace.key !== 'overview' && isWorkspaceActive(workspace, pathname))
 }
+
+/**
+ * P014：管理入口独立于七个业务工作区，仅对具备管理动作的主体出现。
+ * 服务端仍对每个管理请求独立鉴权（隐藏入口不是授权手段）。
+ */
+export const ADMIN_WORKSPACE: Workspace = {
+  key: 'admin',
+  to: '/admin',
+  label: '系统管理',
+  match: '/admin',
+  status: 'live',
+  summary: '用户与权限管理、管理审计查询（仅授权主体可见）',
+}
