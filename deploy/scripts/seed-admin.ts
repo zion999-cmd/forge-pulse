@@ -14,7 +14,7 @@
  * 说明：复用 IdentityRepository / SessionService（P010 受控身份），不新建权限体系。
  * 系统管理角色只能通过本脚本建立（管理 API 一律 ADMIN_GRANT_RESERVED）。
  */
-import { openDatabase } from '../../server/src/db/database'
+import { openDatabase, type SqlDatabase } from '../../server/src/db/database'
 import { IdentityRepository } from '../../server/src/business/identity'
 import { SessionService } from '../../server/src/auth/session'
 
@@ -71,9 +71,14 @@ const identity = new IdentityRepository()
 const sessions = new SessionService({ identity })
 const at = Date.now()
 
-/** 部署审计（可追溯）：写 config_audit；**不含**任何口令材料 */
-async function recordSeedAudit(operation: string, detail: Record<string, unknown>): Promise<void> {
-  await db.run(
+/**
+ * 部署审计（可追溯）：写 config_audit；**不含**任何口令材料。
+ *
+ * 必须使用**初始化事务提供的 tx** 执行（不能走外层连接池）：否则审计在事务外提交，
+ * 一旦后续步骤失败就会留下"有审计、无账号"的不一致状态。
+ */
+async function recordSeedAudit(tx: SqlDatabase, operation: string, detail: Record<string, unknown>): Promise<void> {
+  await tx.run(
     `INSERT INTO config_audit (audit_id, at_ms, operation, target_kind, target_id, actor, result, detail, request_id, trace_id)
      VALUES (?,?,?,?,?,?,?,?,?,?)`,
     [
@@ -133,12 +138,12 @@ try {
 
     let passwordChanged = false
     if (password.length > 0) {
-      const setResult = await sessions.setPassword(tx, { subject, password, at, revokeSessions: true })
+      const setResult = await sessions.setPassword(tx, { subject, password, at, revokeSessions: true, inTransaction: true })
       if (!setResult.ok) throw new Error(`设置密码失败：${String(setResult.code)}`)
       passwordChanged = true
     }
 
-    await recordSeedAudit('admin.bootstrap', {
+    await recordSeedAudit(tx, 'admin.bootstrap', {
       granted,
       skipped,
       passwordChanged,
@@ -146,11 +151,17 @@ try {
       equipmentIds,
       roles,
     })
+    const credentialRow = await tx.get<{ c: number }>(
+      'SELECT COUNT(*)::int AS c FROM business_password_credential WHERE subject = ?',
+      [subject],
+    )
+    const canLogin = Number(credentialRow?.c ?? 0) > 0
     console.log(
       `[seed] 账号 ${subject} 已就绪；数据源 PostgreSQL；` +
         `业务角色 ${roles.length > 0 ? roles.join('/') + ' @ ' + equipmentIds.join(',') : '(未授予)'}；` +
         `系统管理 ${systemAdmin ? `${systemAdminRole}@PLANT/PLANT` : '(未授予)'}；` +
-        `新增授权 ${granted.length}、已存在 ${skipped.length}；口令${passwordChanged ? '已更新' : '未改动'}`,
+        `新增授权 ${granted.length}、已存在 ${skipped.length}；口令${passwordChanged ? '已更新' : '未改动'}；` +
+        (canLogin ? '可登录' : '⚠ 该账号尚无密码凭据，**尚不可登录**（需再次以 SEED_ADMIN_PASSWORD 运行）'),
     )
   })
 } catch (error) {

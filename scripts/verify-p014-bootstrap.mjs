@@ -102,6 +102,58 @@ try {
     `重复执行授权不变=${JSON.stringify(grants1) === JSON.stringify(grants2)}；口令未变=${Number(cred1.updated_at_ms) === Number(cred2.updated_at_ms)}；输出=${(second.split('\n')[0] ?? '').slice(0, 80)}`,
   )
 
+  // ---- A13：审计写入被强制失败 → 主体/授权/凭据全部回滚 ----
+  try {
+    await probe.query(`
+      CREATE OR REPLACE FUNCTION p014_fail_seed_audit() RETURNS trigger AS $$
+      BEGIN
+        IF NEW.actor = 'deploy:seed' THEN
+          RAISE EXCEPTION 'INJECTED_AUDIT_FAILURE';
+        END IF;
+        RETURN NEW;
+      END;
+      $$ LANGUAGE plpgsql`)
+    await probe.query(`CREATE TRIGGER p014_fail_seed_audit BEFORE INSERT ON config_audit FOR EACH ROW EXECUTE FUNCTION p014_fail_seed_audit()`)
+    let failedSeed = ''
+    try {
+      seed({ SEED_ADMIN_SUBJECT: 'acct:boot-rollback', SEED_ADMIN_PASSWORD: 'Rollback-Str0ng-Pw1', SEED_SYSTEM_ADMIN: '1', SEED_ROLES: 'reader', SEED_ADMIN_EQUIPMENT: 'press01' })
+    } catch (error) {
+      failedSeed = String(error.stdout ?? '') + String(error.stderr ?? '')
+    }
+    const rollbackProbe = await probe.query(
+      `SELECT
+         (SELECT count(*)::int FROM business_principal WHERE subject='acct:boot-rollback') AS principals,
+         (SELECT count(*)::int FROM business_role_grant WHERE "subject"='acct:boot-rollback') AS grants,
+         (SELECT count(*)::int FROM business_password_credential WHERE subject='acct:boot-rollback') AS credentials,
+         (SELECT count(*)::int FROM config_audit WHERE target_id='acct:boot-rollback') AS audits`,
+    )
+    const r = rollbackProbe.rows[0]
+    check(
+      'A13',
+      Number(r.principals) === 0 && Number(r.grants) === 0 && Number(r.credentials) === 0 && Number(r.audits) === 0 && failedSeed.length > 0,
+      `注入审计失败 → 脚本失败=${failedSeed.length > 0}；残留 principal=${r.principals}、grant=${r.grants}、凭据=${r.credentials}、审计=${r.audits}（应全为 0）`,
+    )
+  } finally {
+    await probe.query('DROP TRIGGER IF EXISTS p014_fail_seed_audit ON config_audit')
+    await probe.query('DROP FUNCTION IF EXISTS p014_fail_seed_audit()')
+  }
+
+  // ---- A14：首次创建但**不给密码** → 明确报告"尚不可登录"，且真实登录 401 ----
+  const noPasswordOut = seed({ SEED_ADMIN_SUBJECT: 'acct:boot-nopw', SEED_SYSTEM_ADMIN: '1', SEED_ROLES: '' })
+  const noPwCred = await probe.query("SELECT count(*)::int AS c FROM business_password_credential WHERE subject='acct:boot-nopw'")
+  // 每次成功初始化写 **1 条** admin.bootstrap 审计（不是每个授权各写一条）：此处共运行 2 次 → 2 条
+  const auditCount = await probe.query("SELECT count(*)::int AS c FROM config_audit WHERE operation='admin.bootstrap' AND target_id='acct:boot-admin'")
+  const grantCount = await probe.query("SELECT count(*)::int AS c FROM business_role_grant WHERE \"subject\"='acct:boot-admin' AND revoked_at_ms IS NULL")
+  check(
+    'A14',
+    /尚不可登录/.test(noPasswordOut) &&
+      Number(noPwCred.rows[0].c) === 0 &&
+      Number(auditCount.rows[0].c) === 2 &&
+      Number(grantCount.rows[0].c) === 2,
+    `无口令创建提示=${/尚不可登录/.test(noPasswordOut)}；凭据行=${noPwCred.rows[0].c}；` +
+      `两次成功初始化 → admin.bootstrap 审计=${auditCount.rows[0].c} 条（每次 1 条）；该账号实际授权=${grantCount.rows[0].c} 条（重复执行未新增）`,
+  )
+
   // ---- 启动 API（同一库）+ UI ----
   api = spawn(process.execPath, ['--import', 'tsx', 'server/src/api/index.ts'], {
     cwd: process.cwd(),

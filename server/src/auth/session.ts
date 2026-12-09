@@ -205,7 +205,14 @@ export class SessionService {
 
   async setPassword(
     db: SqlDatabase,
-    input: { subject: string; password: string; at: number; revokeSessions?: boolean },
+    input: {
+      subject: string
+      password: string
+      at: number
+      revokeSessions?: boolean
+      /** 调用方已在受控事务内时置 true：直接使用该连接写入，避免嵌套事务破坏原子性 */
+      inTransaction?: boolean
+    },
   ): Promise<SessionResult<{ updated: true }>> {
     try {
       assertPasswordStrength(input.password)
@@ -216,12 +223,18 @@ export class SessionService {
     if (!principal || principal.status !== 'ACTIVE') return fail('AUTH_BOOTSTRAP_PRINCIPAL_INVALID')
     const hashed = await hashPasswordAsync(input.password)
     // 密码写入与（可选）会话撤销**同一事务**：任一步失败整体回滚
-    await db.transaction(async (tx) => {
+    const apply = async (tx: SqlDatabase): Promise<void> => {
       await this.writeCredential(tx, principal.subject, hashed, input.at)
       if (input.revokeSessions !== false) {
         await tx.run('UPDATE business_session SET revoked_at_ms = ? WHERE subject = ? AND revoked_at_ms IS NULL', [input.at, principal.subject])
       }
-    })
+    }
+    if (input.inTransaction === true) {
+      // 调用方事务边界已经存在（例如部署初始化）：不得再开嵌套事务
+      await apply(db)
+    } else {
+      await db.transaction(apply)
+    }
     return okay({ updated: true as const })
   }
 

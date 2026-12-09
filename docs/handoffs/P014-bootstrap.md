@@ -21,9 +21,13 @@
 - 系统管理角色**固定** `PLANT/PLANT`；显式传其它作用域会被拒绝。
 - 业务角色仍需显式 `SEED_ROLES` + `SEED_ADMIN_EQUIPMENT`（不自动全厂）。
 - `SEED_ADMIN_PASSWORD` **可选**：省略即不改动已有密码、不撤销会话（补授权场景）。
-- 整个初始化在**单事务**内：任何一步失败整体回滚，不留半个管理员。
+- 整个初始化在**单事务**内（主体、授权、密码、`admin.bootstrap` 审计同一 `tx`）：任何一步失败整体回滚，不留半个管理员。
+  审计写入使用事务连接（不再经外层连接池）；`SessionService.setPassword` 新增 `inTransaction` 选项，
+  调用方已有事务边界时不再嵌套事务（否则密码会单独提交，破坏原子性）。
 - 幂等：已存在的 `role@scope` 跳过并计入"已存在"，不产生重复授权。
-- 可追溯：写一条 `config_audit`（`operation=admin.bootstrap`，`actor=deploy:seed`），**不含口令材料**。
+- 可追溯：**每次成功初始化写一条** `config_audit`（`operation=admin.bootstrap`，`actor=deploy:seed`），
+  与授权条数无关；**不含口令材料**。
+- 无口令首次创建：输出中明确标注 `⚠ 该账号尚无密码凭据，尚不可登录`（不误报为可登录管理员）。
 - 停用账号拒绝初始化；本地受控命令执行，不暴露任何 HTTP 入口。
 
 正式命令（首次建管理员 / 给已有账号补管理角色）：
@@ -50,7 +54,7 @@ npx tsx deploy/scripts/seed-admin.ts
 - 实测：`POST /auth/login` 200、`GET /api/v1/admin/users` 200；Chromium 登录后可见并进入「系统管理」，用户表 3 条，角色下拉仅 `reader/recorder/confirmer/approver`。
 - 截图：`docs/screenshots/p014/admin-workspace-desktop.png`
 
-## 4. 全新库端到端（`npm run verify:p014.bootstrap` 14/14 PASS）
+## 4. 全新库端到端（`npm run verify:p014.bootstrap` 16/16 PASS）
 
 隔离库 `forgepulse_p014_boot_<nonce>`（容器管理员创建、库主=验证账号），结束后 `DROP DATABASE`，残留 0。
 
@@ -68,6 +72,8 @@ npx tsx deploy/scripts/seed-admin.ts
 | A10 | 普通用户访问管理 API → 403 |
 | A11 | 管理 API 委派 admin → 403 `ADMIN_GRANT_RESERVED` |
 | A12 | 审计可追溯到 create/reset_password/grant/revoke/bootstrap；无口令、salt、token_digest |
+| A13 | 用触发器强制 `config_audit` 写入失败 → 脚本失败且 principal/grant/凭据/审计**全部为 0**（真回滚，非"看起来回滚"） |
+| A14 | 无口令创建：提示"尚不可登录"、凭据行 0、每次成功初始化仅 1 条 bootstrap 审计（2 次运行 = 2 条，与授权数无关） |
 
 ## 5. 回归
 
