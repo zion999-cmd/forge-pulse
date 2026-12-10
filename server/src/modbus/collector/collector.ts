@@ -193,6 +193,7 @@ export class Collector {
     this.pollers = []
     // 停机前尽力把已采集数据投递出去（失败则保留，下次启动继续）
     await this.flushOnce()
+    this.queue.releaseOwnership()
   }
 
   /* ---------------- 事件入队 ---------------- */

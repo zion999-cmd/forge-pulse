@@ -292,6 +292,54 @@ try {
       (tasksLeft.length > 0 ? `、lastError=${tasksLeft[0].lastError}` : ''),
   )
 
+  /* ---------------- E7 迟到超出上下文：必须落到受控全量（不能被任务删除吞掉） ---------------- */
+  const cyclesBeforeAncient = Number(
+    (await db.get<{ c: number }>('SELECT COUNT(*)::int AS c FROM cycle_record WHERE equipment_id = ?', [config.id]))?.c ?? 0,
+  )
+  await db.run('DELETE FROM derivation_task WHERE equipment_id = ?', [config.id])
+  await db.run('DELETE FROM signal_event WHERE event_id = ?', ['p017-ancient-signal'])
+  await db.run(
+    `INSERT INTO signal_event (event_id, dedupe_key, schema_version, equipment_id, point_id, channel, level, edge,
+        observed_at_ms, received_at_ms, sequence, quality, collector_id, event_origin)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [
+      'p017-ancient-signal',
+      `${config.id}|${point!.point_id}|1|rising|1`,
+      '1',
+      config.id,
+      String(point!.point_id),
+      String(point!.channel),
+      1,
+      'rising',
+      1,
+      2,
+      0,
+      'good',
+      'p017',
+      'transition',
+    ],
+  )
+  await enqueueTask(db, { equipmentId: config.id, dirtyFromObservedAt: 1, reason: 'ingest', now: Date.now() })
+  const workerLate = new DerivationWorker(db, {
+    getEquipment: () => ({ configs: [config], timelines: { [config.id]: timeline } }),
+    intervalMs: 10,
+  })
+  await workerLate.tick()
+  const afterLateTick = (await listTasks(db)).filter((task) => task.equipmentId === config.id)
+  await workerLate.tick()
+  const afterFull = (await listTasks(db)).filter((task) => task.equipmentId === config.id)
+  const checkpointAfterFull = await loadCheckpoint(db, config.id)
+  const cyclesAfterAncient = Number(
+    (await db.get<{ c: number }>('SELECT COUNT(*)::int AS c FROM cycle_record WHERE equipment_id = ?', [config.id]))?.c ?? 0,
+  )
+  check(
+    'E7',
+    afterLateTick.length === 1 && afterLateTick[0].fullRecompute && afterFull.length === 0 && checkpointAfterFull != null,
+    `远古迟到事件：第一轮留下降级任务 full_recompute=${afterLateTick[0]?.fullRecompute ?? 'n/a'}；第二轮执行后任务清空=${afterFull.length === 0}、` +
+      `检查点水位=${checkpointAfterFull?.coveredObservedAt}；周期 ${cyclesBeforeAncient}→${cyclesAfterAncient}`,
+  )
+  await db.run('DELETE FROM signal_event WHERE event_id = ?', ['p017-ancient-signal'])
+
   /* ---------------- E6 15 分钟统计桶 ---------------- */
   // 用**真实历史**的最后 45 分钟做窗口（左闭右开、跨桶分摊）
   const bucketTo = bucketStartOf(now) + STAT_BUCKET_MS

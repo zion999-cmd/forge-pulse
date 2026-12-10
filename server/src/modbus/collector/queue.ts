@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import type { EquipmentEvent } from '../../../../src/models/types'
 import { eventDedupeKey } from '../../../../src/models/contract'
@@ -73,12 +73,73 @@ export class PersistentEventQueue {
   private writable: boolean
   private readonly path: string
   private readonly persist: boolean
+  private lockPath: string | null = null
 
   constructor(private readonly opts: QueueOptions) {
     this.path = resolve(opts.path)
     this.persist = opts.persist ?? true
     this.writable = this.persist
+    /**
+     * 单写者保护（P017）：同一个队列文件只允许一个进程写。
+     *
+     * 事故复盘：两个 collector 进程先后持同一队列文件时，后启动的一方用**自己的内存快照**
+     * 覆盖文件（进程 A 尚未 ack 的事件被抹掉，服务端从未收到）——表现为"队列变空但没有入库"。
+     * 现在第二个进程会**拒绝写盘**并保持只读告警状态，原队列内容不被覆盖。
+     */
+    this.writable = this.persist && this.acquireOwnership()
     this.load()
+  }
+
+  /** 抢占队列文件所有权（pid 锁文件）；他人持有时进入只读保护，不覆盖队列 */
+  private acquireOwnership(): boolean {
+    const lockPath = `${this.path}.owner`
+    try {
+      if (existsSync(lockPath)) {
+        const owner = readFileSync(lockPath, 'utf8').trim()
+        const pid = Number(owner)
+        if (Number.isFinite(pid) && pid > 0 && pid !== process.pid) {
+          let alive = false
+          try {
+            process.kill(pid, 0)
+            alive = true
+          } catch {
+            alive = false
+          }
+          if (alive) {
+            log().error('queue.owner_conflict', '队列文件已被其他 collector 进程持有：本进程只读，绝不覆盖队列', {
+              component: 'queue',
+              errorCode: 'QUEUE_OWNER_CONFLICT',
+              path: this.path,
+              ownerPid: pid,
+            })
+            return false
+          }
+        }
+      }
+      writeFileSync(lockPath, String(process.pid), 'utf8')
+      this.lockPath = lockPath
+      return true
+    } catch (err) {
+      log().error('queue.owner_lock_failed', '队列所有权获取失败：进入只读保护', {
+        component: 'queue',
+        errorCode: 'QUEUE_OWNER_LOCK_FAILED',
+        err,
+      })
+      return false
+    }
+  }
+
+  /** 释放所有权（进程正常退出时调用） */
+  releaseOwnership(): void {
+    if (!this.lockPath) return
+    try {
+      if (existsSync(this.lockPath) && readFileSync(this.lockPath, 'utf8').trim() === String(process.pid)) {
+        unlinkSync(this.lockPath)
+      }
+    } catch {
+      // 忽略：锁文件残留会被 pid 存活检测识别
+    }
+    this.lockPath = null
   }
 
   /* ---------------- 载入与损坏保护 ---------------- */

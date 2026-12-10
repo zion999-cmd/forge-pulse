@@ -64,7 +64,9 @@
     "verify:p0.derivation": "tsx server/src/verify/p015/derivationP0.ts",
     "derive:init": "tsx server/src/derivation/cli.ts",
     "verify:p017.incremental": "tsx server/src/verify/p017/incremental.ts",
-    "verify:p017.perf": "tsx server/src/verify/p017/perf.ts"
+    "verify:p017.perf": "tsx server/src/verify/p017/perf.ts",
+    "derive:buckets": "tsx server/src/derivation/bucketsCli.ts",
+    "verify:p017.backlog": "tsx server/src/verify/p017/backlog.ts"
   },
   "dependencies": {
     "echarts": "^6.1.0",

@@ -48,8 +48,11 @@ interface PhaseRow {
  * 相位到"运行/停机/未知"的映射沿用既有 OEE 口径：运行相位计为运行，
  * 停机相位计为停机，其余（换模/调试/未知）计为未知——不在桶层重定义业务含义。
  */
-const RUNNING_PHASES = new Set(['running', 'processing', 'RUNNING', 'PROCESSING'])
-const STOPPED_PHASES = new Set(['stopped', 'idle', 'fault', 'setup', 'STOPPED', 'IDLE', 'FAULT', 'SETUP'])
+/**
+ * 只有明确表示"空闲/停机"的阶段才计入停机；其余阶段（进给/压制/回程/焊接）本身属于周期活动，
+ * 由 `cycle_record` 覆盖为运行；无法归类的一律计入未知，避免把不确定时间算成停机或运行。
+ */
+const STOPPED_PHASES = new Set(['idle', 'stopped', 'fault', 'setup'])
 
 export async function computeBuckets(
   db: SqlDatabase,
@@ -75,29 +78,87 @@ export async function computeBuckets(
   }
   const byStart = new Map(buckets.map((bucket) => [bucket.bucketStart, bucket]))
 
-  // 阶段时长按重叠分摊（一个阶段可以跨多个桶）
-  // 用可索引的条件（`coalesce(...) >` 会让索引失效 → 每桶扫全设备阶段，实测 2–3s）
-  const phases = await db.all<PhaseRow>(
-    `SELECT phase, entered_at_ms, exited_at_ms, duration_ms FROM process_phase
-      WHERE equipment_id = ? AND entered_at_ms < ?
-        AND (exited_at_ms IS NULL OR exited_at_ms > ?)
-      ORDER BY entered_at_ms`,
-    [equipmentId, toMs, firstStart],
-  )
-  for (const phase of phases) {
-    const end = phase.exited_at_ms ?? phase.entered_at_ms + (phase.duration_ms ?? 0)
-    const from = Math.max(phase.entered_at_ms, firstStart)
-    const to = Math.min(end, toMs)
-    if (!(to > from)) continue
-    const target = RUNNING_PHASES.has(phase.phase) ? 'runningMs' : STOPPED_PHASES.has(phase.phase) ? 'stoppedMs' : 'unknownMs'
+  /**
+   * 时长口径：
+   *  - 运行 = 周期覆盖（`cycle_record` 的 [started, ended] 或未闭合至 now）；
+   *  - 未知 = 数据缺口（`data_gap`）+ 无法归类的阶段活动；
+   *  - 停机 = 其余已过去的时间，且只在"有阶段覆盖"的区间计入，避免把"无数据"当停机；
+   *  - 若存在与 OEE 同源的 `equipment_operating_state`（RUNNING/STOPPED），优先使用它。
+   * 三个量互不重叠，且不超过"该桶已过去的时间"。
+   */
+  const addOverlap = (fromAt: number, toAt: number, key: 'runningMs' | 'stoppedMs' | 'unknownMs') => {
+    const from = Math.max(fromAt, firstStart)
+    const to = Math.min(toAt, toMs)
+    if (!(to > from)) return
     for (let start = bucketStartOf(from); start < to; start += STAT_BUCKET_MS) {
       const bucket = byStart.get(start)
       if (!bucket) continue
       const overlap = Math.min(to, start + STAT_BUCKET_MS) - Math.max(from, start)
-      if (overlap > 0) bucket[target] += overlap
+      if (overlap > 0) bucket[key] += overlap
     }
   }
 
+  const states = await db.all<{ state: string; started_at_ms: number; ended_at_ms: number | null }>(
+    `SELECT state, started_at_ms, ended_at_ms FROM equipment_operating_state
+      WHERE equipment_id = ? AND started_at_ms < ? AND (ended_at_ms IS NULL OR ended_at_ms > ?)
+      ORDER BY started_at_ms`,
+    [equipmentId, toMs, firstStart],
+  )
+
+  const cyclesForDuration = await db.all<{ started_at_ms: number; ended_at_ms: number | null }>(
+    `SELECT started_at_ms, ended_at_ms FROM cycle_record
+      WHERE equipment_id = ? AND started_at_ms < ? AND (ended_at_ms IS NULL OR ended_at_ms > ?)
+      ORDER BY started_at_ms`,
+    [equipmentId, toMs, firstStart],
+  )
+  const cycleIntervals = cyclesForDuration
+    .map((cycle) => ({ from: Number(cycle.started_at_ms), to: Math.min(Number(cycle.ended_at_ms ?? now), toMs) }))
+    .filter((interval) => interval.to > interval.from)
+  for (const interval of cycleIntervals) addOverlap(interval.from, interval.to, 'runningMs')
+
+  /** 从区间里扣掉已覆盖部分（周期/缺口），返回残余片段 */
+  const subtract = (from: number, to: number, covered: { from: number; to: number }[]): { from: number; to: number }[] => {
+    let segments = [{ from, to }]
+    for (const cover of covered) {
+      const next: { from: number; to: number }[] = []
+      for (const segment of segments) {
+        if (cover.to <= segment.from || cover.from >= segment.to) {
+          next.push(segment)
+          continue
+        }
+        if (cover.from > segment.from) next.push({ from: segment.from, to: cover.from })
+        if (cover.to < segment.to) next.push({ from: cover.to, to: segment.to })
+      }
+      segments = next
+      if (segments.length === 0) break
+    }
+    return segments
+  }
+
+  if (states.length > 0) {
+    for (const state of states) {
+      const end = Math.min(Number(state.ended_at_ms ?? now), toMs)
+      const key: 'runningMs' | 'stoppedMs' | 'unknownMs' =
+        state.state === 'RUNNING' ? 'runningMs' : state.state === 'STOPPED' || state.state === 'IDLE' ? 'stoppedMs' : 'unknownMs'
+      addOverlap(Number(state.started_at_ms), end, key)
+    }
+  } else {
+    const phases = await db.all<PhaseRow>(
+      `SELECT phase, entered_at_ms, exited_at_ms, duration_ms FROM process_phase
+        WHERE equipment_id = ? AND entered_at_ms < ?
+          AND (exited_at_ms IS NULL OR exited_at_ms > ?)
+        ORDER BY entered_at_ms`,
+      [equipmentId, toMs, firstStart],
+    )
+    for (const phase of phases) {
+      const end = Math.min(phase.exited_at_ms ?? phase.entered_at_ms + (phase.duration_ms ?? 0), toMs)
+      if (!(end > phase.entered_at_ms)) continue
+      // 阶段只在"没有周期覆盖"的部分计入（周期内活动已算作运行，不能重复计时）
+      for (const residual of subtract(phase.entered_at_ms, end, cycleIntervals)) {
+        addOverlap(residual.from, residual.to, STOPPED_PHASES.has(phase.phase) ? 'stoppedMs' : 'unknownMs')
+      }
+    }
+  }
   // 完成周期数：按**周期结束时间**归属桶（不切割周期），只有已闭合周期计入
   const cycles = await db.all<CycleRow>(
     `SELECT started_at_ms, ended_at_ms, total_ms, status FROM cycle_record
@@ -144,11 +205,25 @@ export async function computeBuckets(
   for (const gap of gaps) {
     for (let start = bucketStartOf(Number(gap.from_at_ms)); start < Number(gap.to_at_ms); start += STAT_BUCKET_MS) {
       const bucket = byStart.get(start)
-      if (bucket) bucket.integrity = 'gap'
+      if (!bucket) continue
+      bucket.integrity = 'gap'
     }
   }
 
-  void now
+  // 三量互斥且不超过"该桶已过去的时间"：超出部分优先从未知、再从停机扣除，绝不制造时长
+  for (const bucket of buckets) {
+    const elapsed = Math.max(0, Math.min(bucket.bucketStart + STAT_BUCKET_MS, now) - bucket.bucketStart)
+    let excess = bucket.runningMs + bucket.stoppedMs + bucket.unknownMs - elapsed
+    if (excess > 0) {
+      const fromUnknown = Math.min(excess, bucket.unknownMs)
+      bucket.unknownMs -= fromUnknown
+      excess -= fromUnknown
+    }
+    if (excess > 0) {
+      const fromStopped = Math.min(excess, bucket.stoppedMs)
+      bucket.stoppedMs -= fromStopped
+    }
+  }
   return buckets
 }
 

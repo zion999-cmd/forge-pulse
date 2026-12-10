@@ -50,7 +50,7 @@ const seedTimeline = (config: ReturnType<typeof seedConfigs>[number]) => [
 ]
 const compiledEquipment: { config: ReturnType<typeof seedConfigs>[number]; ruleTimeline: RuleTimelineSegment[] }[] =
   configPath
-    ? ((loadPlant(configPath, now).compiled as unknown as { equipment: unknown[] }).equipment as {
+    ? (loadPlant(configPath, now).compiled as unknown as {
         config: ReturnType<typeof seedConfigs>[number]
         ruleTimeline: RuleTimelineSegment[]
       }[])

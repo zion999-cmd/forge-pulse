@@ -100,9 +100,9 @@ await withTarget(async () => {
 
   // D1：三批（后两批为重复事件 → 无新事实）→ 应几乎不写
   const base = Date.now() - 3600_000
-  const b1 = await service.ingest([event('p0-ev-1', base, 1), event('p0-ev-2', base + 60_000, 0)], { now: base + 60_000 })
-  const b2 = await service.ingest([event('p0-ev-1', base, 1), event('p0-ev-2', base + 60_000, 0)], { now: base + 120_000 })
-  const b3 = await service.ingest([event('p0-ev-1', base, 1), event('p0-ev-2', base + 60_000, 0)], { now: base + 180_000 })
+  const b1 = await service.ingest([event('p0-ev-1', base, 1), event('p0-ev-2', base + 60_000, 0)], { recompute: true, now: base + 60_000 })
+  const b2 = await service.ingest([event('p0-ev-1', base, 1), event('p0-ev-2', base + 60_000, 0)], { recompute: true, now: base + 120_000 })
+  const b3 = await service.ingest([event('p0-ev-1', base, 1), event('p0-ev-2', base + 60_000, 0)], { recompute: true, now: base + 180_000 })
   const stats = (r: typeof b1) => (r.derived ?? []).find((d) => d.equipmentId === device)?.writeStats
   const s1 = stats(b1)
   const s2 = stats(b2)
@@ -121,7 +121,7 @@ await withTarget(async () => {
   )
 
   // D2：一条新信号 → 只写受影响行
-  const b4 = await service.ingest([event('p0-ev-3', base + 240_000, 1)], { now: base + 240_000 })
+  const b4 = await service.ingest([event('p0-ev-3', base + 240_000, 1)], { recompute: true, now: base + 240_000 })
   const s4 = stats(b4)
   const after = await db.get<{ c: number }>('SELECT COUNT(*)::int AS c FROM cycle_record WHERE equipment_id = ?', [device])
   check(
@@ -143,13 +143,13 @@ await withTarget(async () => {
       .join('|')
   const t0 = Date.now()
   const [c1, c2] = await Promise.all([
-    service.ingest([event('p0-ev-4', base + 300_000, 1)], { now: base + 300_000 }),
-    service.ingest([event('p0-ev-5', base + 360_000, 0)], { now: base + 360_000 }),
+    service.ingest([event('p0-ev-4', base + 300_000, 1)], { recompute: true, now: base + 300_000 }),
+    service.ingest([event('p0-ev-5', base + 360_000, 0)], { recompute: true, now: base + 360_000 }),
   ])
   const concurrentMs = Date.now() - t0
   const concurrentDigest = await digest()
   // 顺序重放同一批（幂等）后摘要应不变
-  await service.ingest([event('p0-ev-4', base + 300_000, 1)], { now: base + 400_000 })
+  await service.ingest([event('p0-ev-4', base + 300_000, 1)], { recompute: true, now: base + 400_000 })
   const replayDigest = await digest()
   check(
     'D3',
@@ -158,7 +158,7 @@ await withTarget(async () => {
   )
 
   // D4：乱序（迟到事件）→ 历史派生被修正并写回
-  const late = await service.ingest([event('p0-ev-late', base + 30_000, 1)], { now: base + 420_000 })
+  const late = await service.ingest([event('p0-ev-late', base + 30_000, 1)], { recompute: true, now: base + 420_000 })
   const sLate = stats(late)
   check(
     'D4',
@@ -168,7 +168,7 @@ await withTarget(async () => {
 
   // D5：幂等
   const beforeCount = await db.get<{ c: number }>('SELECT COUNT(*)::int AS c FROM cycle_record WHERE equipment_id = ?', [device])
-  await service.ingest([event('p0-ev-4', base + 300_000, 1), event('p0-ev-5', base + 360_000, 0)], { now: base + 480_000 })
+  await service.ingest([event('p0-ev-4', base + 300_000, 1), event('p0-ev-5', base + 360_000, 0)], { recompute: true, now: base + 480_000 })
   const afterCount = await db.get<{ c: number }>('SELECT COUNT(*)::int AS c FROM cycle_record WHERE equipment_id = ?', [device])
   check('D5', Number(beforeCount?.c) === Number(afterCount?.c), `重复投递后周期行数 ${beforeCount?.c} → ${afterCount?.c}（应不变）`)
 

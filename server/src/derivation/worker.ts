@@ -163,7 +163,17 @@ export class DerivationWorker {
           if (full) {
             await this.runFull(tx, repo, config, timelines[equipmentId] ?? [], equipmentId, now, ruleVersionId)
           } else {
-            await this.runIncremental(tx, repo, config, timelines[equipmentId] ?? [], checkpointRow!, task.dirtyFromObservedAt, now)
+            const outcome = await this.runIncremental(
+              tx,
+              repo,
+              config,
+              timelines[equipmentId] ?? [],
+              checkpointRow!,
+              task.dirtyFromObservedAt,
+              now,
+            )
+            // 增量无法安全覆盖时，本事务已登记"受控全量"任务 → **不能**把它删掉
+            if (outcome === 'full-required') return
           }
           await deleteTask(tx, equipmentId)
         })
@@ -231,15 +241,38 @@ export class DerivationWorker {
     checkpoint: CheckpointState & { equipmentId: string },
     dirtyFromObservedAt: number,
     now: number,
-  ): Promise<void> {
+  ): Promise<'ok' | 'full-required'> {
     const tLoad = this.options.clock()
-    const newEvents = await repo.loadEventsAfter(
-      checkpoint.equipmentId,
-      checkpoint.coveredObservedAt,
-      checkpoint.coveredEventId,
-      this.options.maxEventsPerRun,
-    )
-    void dirtyFromObservedAt
+    /**
+     * 迟到事件必须显式读取：水位之后的读取（`loadEventsAfter`）看不到"时间在水位之前"的新事实。
+     *  - 落在上下文区间内 → 并入上下文重算（有界修正）；
+     *  - 早于上下文起点 → 受控全量（不做固定回看猜测）。
+     */
+    const behindWatermark = dirtyFromObservedAt < checkpoint.coveredObservedAt
+    if (behindWatermark && dirtyFromObservedAt < checkpoint.contextFrom) {
+      await enqueueTask(tx, {
+        equipmentId: checkpoint.equipmentId,
+        dirtyFromObservedAt: 0,
+        reason: 'late',
+        fullRecompute: true,
+        now,
+      })
+      inc(METRIC.derivationFullFallbacks, 1)
+      log().warn('derivation.full_fallback', '迟到事实早于可重建上下文，转受控全量重算', {
+        component: 'derivation',
+        equipmentId: checkpoint.equipmentId,
+        reason: 'late-outside-context',
+      })
+      return 'full-required'
+    }
+    const newEvents = behindWatermark
+      ? await repo.loadEvents({ equipmentId: checkpoint.equipmentId, from: dirtyFromObservedAt })
+      : await repo.loadEventsAfter(
+          checkpoint.equipmentId,
+          checkpoint.coveredObservedAt,
+          checkpoint.coveredEventId,
+          this.options.maxEventsPerRun,
+        )
     observe(METRIC.derivationLoadMs, this.options.clock() - tLoad, { equipmentId: checkpoint.equipmentId })
     const tCompute = this.options.clock()
     const result = deriveIncremental({
@@ -264,7 +297,7 @@ export class DerivationWorker {
         equipmentId: checkpoint.equipmentId,
         reason: result.reason,
       })
-      return
+      return 'full-required'
     }
     const merged = [...checkpoint.contextEvents, ...newEvents]
     observe(METRIC.derivationComputeMs, this.options.clock() - tCompute, { equipmentId: checkpoint.equipmentId })
@@ -310,6 +343,7 @@ export class DerivationWorker {
     observe(METRIC.statBucketWrites, await upsertBuckets(tx, buckets, now), { equipmentId: checkpoint.equipmentId })
     observe(METRIC.derivationEventsScanned, newEvents.length, { equipmentId: checkpoint.equipmentId, mode: 'incremental' })
     observe(METRIC.derivationContextSize, result.mergedEvents, { equipmentId: checkpoint.equipmentId })
+    return 'ok'
     observe(METRIC.derivationBucketMs, this.options.clock() - tBucket, { equipmentId: checkpoint.equipmentId })
   }
 

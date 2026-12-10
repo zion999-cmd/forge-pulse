@@ -122,6 +122,25 @@ npm run stop -- collector       # 只停某段
 - **统计口径**：顶部「数据库累计事件 / 累计周期」来自服务端计数（含历史）；KPI 里的「下拉缓冲」与
   「观测窗口」是页面侧另外两个口径，三者不应强行相等。
 
+## 7.16 派生管线运维（P017）
+
+```bash
+npm run derive:init -- --all                       # 受控建立检查点（一次性全量；API 启动不会自动做）
+npm run derive:init -- --equipment press01          # 单设备
+npm run derive:buckets -- --equipment press01 --from <ms> --to <ms>   # 历史 15 分钟桶补算
+FP_DERIVATION_WORKER=0 npm run start                # 只收事实不派生（排障）
+```
+
+- 采集只负责**事实入库**：`POST /api/v1/ingest` 的 `derived` 为空表示"已排队"，**不是派生失败**；
+  派生由 API 进程内的数据库驱动执行器按设备增量推进（同设备串行、跨设备并行、失败退避重试、重启续跑）。
+- 新设备或检查点被删除时，派生**不会**自动全量；需要显式执行 `derive:init`。执行器对每台设备单次最多重算
+  192 个统计桶（2 天），更早区间用 `derive:buckets` 显式补。
+- 观测：`GET /api/v1/metrics/runtime` 的 `forgepulse_derivation_backlog`（到期任务）、`_tasks_failed_total`、
+  `_duration_ms`（load/compute/write/bucket 分段）与 `forgepulse_stat_bucket_writes_total`；
+  库内 `derivation_task` 的 `attempts/last_error` 表示重试中的任务，`derivation_checkpoint.version` 表示推进次数。
+- 队列文件是**单写者**的：若同一 `.data/*.json` 被第二个 collector 进程持有，后者只读并报
+  `QUEUE_OWNER_CONFLICT`（需要人工介入），不会覆盖未投递事件——不要手工删除 `.data/*.owner`。
+
 ## 7.2 账号是跟**数据源**绑定���（常见误解）
 
 主体与口令存在数据库里，换数据源=换账号体系。两套栈的账号**互不通用**：
