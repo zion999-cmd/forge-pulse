@@ -107,7 +107,6 @@ await withTarget(async () => {
   const s1 = stats(b1)
   const s2 = stats(b2)
   const s3 = stats(b3)
-  const totalCycles = (s?: typeof s1) => (s ? s.cyclesInserted + s.cyclesUpdated + s.cyclesUnchanged : -1)
   // 允许的"变化"仅来自随 now 推进的开放周期/当前阶段（≤20 行）；其余历史行必须全部跳过
   const smallDelta = (s?: typeof s1) => (s ? s.cyclesInserted + s.cyclesUpdated : 999)
   check(
