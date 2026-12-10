@@ -1,0 +1,1495 @@
+{
+  "baseline": {
+    "branch": "main",
+    "sha": "97f4541ad674c5d789fb1da83b20af57dad0cc98"
+  },
+  "software": {
+    "name": "工业设备运行数据采集与分析系统",
+    "version": "V1.0"
+  },
+  "linesPerPage": 55,
+  "pagesEachSide": 30,
+  "totalSourceLines": 62572,
+  "totalSourcePages": 1138,
+  "submitted": "前 30 页 + 后 30 页，共 60 页",
+  "fileCount": 211,
+  "fileIndex": [
+    {
+      "order": 1,
+      "path": "src/app/App.tsx",
+      "lines": 47,
+      "startLine": 2,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 2,
+      "path": "src/app/configRuntime.ts",
+      "lines": 51,
+      "startLine": 50,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 3,
+      "path": "src/app/runtimeInfo.ts",
+      "lines": 79,
+      "startLine": 102,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 4,
+      "path": "src/app/store.ts",
+      "lines": 79,
+      "startLine": 182,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 5,
+      "path": "src/app/workspaces.ts",
+      "lines": 96,
+      "startLine": 262,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 6,
+      "path": "src/auth/RequireSession.tsx",
+      "lines": 62,
+      "startLine": 359,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 7,
+      "path": "src/auth/SessionContext.tsx",
+      "lines": 155,
+      "startLine": 422,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 8,
+      "path": "src/auth/useAuthz.ts",
+      "lines": 100,
+      "startLine": 578,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 9,
+      "path": "src/charts/Chart.tsx",
+      "lines": 63,
+      "startLine": 679,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 10,
+      "path": "src/charts/options.ts",
+      "lines": 240,
+      "startLine": 743,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 11,
+      "path": "src/components/AppShell.tsx",
+      "lines": 233,
+      "startLine": 984,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 12,
+      "path": "src/components/DeviceCard.tsx",
+      "lines": 137,
+      "startLine": 1218,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 13,
+      "path": "src/components/ErrorBoundary.tsx",
+      "lines": 46,
+      "startLine": 1356,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 14,
+      "path": "src/components/Icon.tsx",
+      "lines": 150,
+      "startLine": 1403,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 15,
+      "path": "src/components/business/BusinessPanels.tsx",
+      "lines": 1442,
+      "startLine": 1554,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 16,
+      "path": "src/components/config/StructuredConfigEditor.tsx",
+      "lines": 237,
+      "startLine": 2997,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 17,
+      "path": "src/components/deviceStatus.ts",
+      "lines": 48,
+      "startLine": 3235,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 18,
+      "path": "src/components/equipment/CurrentActionCard.tsx",
+      "lines": 57,
+      "startLine": 3284,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 19,
+      "path": "src/components/equipment/CycleTable.tsx",
+      "lines": 116,
+      "startLine": 3342,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 20,
+      "path": "src/components/equipment/Metrics.tsx",
+      "lines": 42,
+      "startLine": 3459,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 21,
+      "path": "src/components/equipment/SignalPointCard.tsx",
+      "lines": 84,
+      "startLine": 3502,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 22,
+      "path": "src/components/equipment/StatusPanels.tsx",
+      "lines": 101,
+      "startLine": 3587,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 23,
+      "path": "src/components/equipment/TimelineList.tsx",
+      "lines": 50,
+      "startLine": 3689,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 24,
+      "path": "src/components/equipment/index.ts",
+      "lines": 6,
+      "startLine": 3740,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 25,
+      "path": "src/components/ui.tsx",
+      "lines": 287,
+      "startLine": 3747,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 26,
+      "path": "src/components/ui/DataSourceChips.tsx",
+      "lines": 61,
+      "startLine": 4035,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 27,
+      "path": "src/copilot/CopilotDock.tsx",
+      "lines": 340,
+      "startLine": 4097,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 28,
+      "path": "src/copilot/CopilotSession.tsx",
+      "lines": 140,
+      "startLine": 4438,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 29,
+      "path": "src/hooks/useNow.ts",
+      "lines": 11,
+      "startLine": 4579,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 30,
+      "path": "src/main.tsx",
+      "lines": 20,
+      "startLine": 4591,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 31,
+      "path": "src/mock/equipmentConfig.ts",
+      "lines": 194,
+      "startLine": 4612,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 32,
+      "path": "src/mock/simulators.ts",
+      "lines": 308,
+      "startLine": 4807,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 33,
+      "path": "src/models/contract.ts",
+      "lines": 489,
+      "startLine": 5116,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 34,
+      "path": "src/models/derive.ts",
+      "lines": 699,
+      "startLine": 5606,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 35,
+      "path": "src/models/domain/acquisition.ts",
+      "lines": 125,
+      "startLine": 6306,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 36,
+      "path": "src/models/domain/dataSource.ts",
+      "lines": 95,
+      "startLine": 6432,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 37,
+      "path": "src/models/domain/index.ts",
+      "lines": 6,
+      "startLine": 6528,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 38,
+      "path": "src/models/domain/oee.ts",
+      "lines": 132,
+      "startLine": 6535,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 39,
+      "path": "src/models/domain/plantConfig.ts",
+      "lines": 614,
+      "startLine": 6668,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 40,
+      "path": "src/models/domain/resources.ts",
+      "lines": 98,
+      "startLine": 7283,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 41,
+      "path": "src/models/domain/ruleRegistry.ts",
+      "lines": 114,
+      "startLine": 7382,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 42,
+      "path": "src/models/domain/rules.ts",
+      "lines": 101,
+      "startLine": 7497,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 43,
+      "path": "src/models/operations/context.ts",
+      "lines": 444,
+      "startLine": 7599,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 44,
+      "path": "src/models/operations/counts.ts",
+      "lines": 492,
+      "startLine": 8044,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 45,
+      "path": "src/models/operations/downtime.ts",
+      "lines": 171,
+      "startLine": 8537,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 46,
+      "path": "src/models/operations/facts.ts",
+      "lines": 717,
+      "startLine": 8709,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 47,
+      "path": "src/models/operations/index.ts",
+      "lines": 18,
+      "startLine": 9427,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 48,
+      "path": "src/models/operations/metrics.ts",
+      "lines": 1822,
+      "startLine": 9446,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 49,
+      "path": "src/models/operations/operatingState.ts",
+      "lines": 253,
+      "startLine": 11269,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 50,
+      "path": "src/models/operations/revision.ts",
+      "lines": 305,
+      "startLine": 11523,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 51,
+      "path": "src/models/operations/schedule.ts",
+      "lines": 317,
+      "startLine": 11829,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 52,
+      "path": "src/models/process/canonical.ts",
+      "lines": 221,
+      "startLine": 12147,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 53,
+      "path": "src/models/process/compiler.ts",
+      "lines": 872,
+      "startLine": 12369,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 54,
+      "path": "src/models/process/execution/advance.ts",
+      "lines": 273,
+      "startLine": 13242,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 55,
+      "path": "src/models/process/execution/conditions.ts",
+      "lines": 620,
+      "startLine": 13516,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 56,
+      "path": "src/models/process/execution/evidence.ts",
+      "lines": 74,
+      "startLine": 14137,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 57,
+      "path": "src/models/process/execution/index.ts",
+      "lines": 12,
+      "startLine": 14212,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 58,
+      "path": "src/models/process/execution/policy.ts",
+      "lines": 99,
+      "startLine": 14225,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 59,
+      "path": "src/models/process/execution/runtime.ts",
+      "lines": 431,
+      "startLine": 14325,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 60,
+      "path": "src/models/process/execution/signals.ts",
+      "lines": 457,
+      "startLine": 14757,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 61,
+      "path": "src/models/process/execution/types.ts",
+      "lines": 444,
+      "startLine": 15215,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 62,
+      "path": "src/models/process/fixtures.ts",
+      "lines": 717,
+      "startLine": 15660,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 63,
+      "path": "src/models/process/index.ts",
+      "lines": 10,
+      "startLine": 16378,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 64,
+      "path": "src/models/process/schema.ts",
+      "lines": 1039,
+      "startLine": 16389,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 65,
+      "path": "src/models/query.ts",
+      "lines": 37,
+      "startLine": 17429,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 66,
+      "path": "src/models/rules.ts",
+      "lines": 127,
+      "startLine": 17467,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 67,
+      "path": "src/models/types.ts",
+      "lines": 480,
+      "startLine": 17595,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 68,
+      "path": "src/pages/Admin/index.tsx",
+      "lines": 415,
+      "startLine": 18076,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 69,
+      "path": "src/pages/Analysis/index.tsx",
+      "lines": 81,
+      "startLine": 18492,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 70,
+      "path": "src/pages/ConfigWorkbench/index.tsx",
+      "lines": 575,
+      "startLine": 18574,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 71,
+      "path": "src/pages/Copilot/index.tsx",
+      "lines": 238,
+      "startLine": 19150,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 72,
+      "path": "src/pages/Diagnostics/index.tsx",
+      "lines": 560,
+      "startLine": 19389,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 73,
+      "path": "src/pages/Equipment/index.tsx",
+      "lines": 184,
+      "startLine": 19950,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 74,
+      "path": "src/pages/Governance/index.tsx",
+      "lines": 6,
+      "startLine": 20135,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 75,
+      "path": "src/pages/History/index.tsx",
+      "lines": 606,
+      "startLine": 20142,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 76,
+      "path": "src/pages/Integrations/index.tsx",
+      "lines": 146,
+      "startLine": 20749,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 77,
+      "path": "src/pages/Login/index.tsx",
+      "lines": 98,
+      "startLine": 20896,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 78,
+      "path": "src/pages/NotFound/index.tsx",
+      "lines": 20,
+      "startLine": 20995,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 79,
+      "path": "src/pages/OeeBoard/index.tsx",
+      "lines": 283,
+      "startLine": 21016,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 80,
+      "path": "src/pages/Overview/index.tsx",
+      "lines": 285,
+      "startLine": 21300,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 81,
+      "path": "src/pages/Planned/index.tsx",
+      "lines": 74,
+      "startLine": 21586,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 82,
+      "path": "src/pages/PressDetail/index.tsx",
+      "lines": 250,
+      "startLine": 21661,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 83,
+      "path": "src/pages/Production/index.tsx",
+      "lines": 75,
+      "startLine": 21912,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 84,
+      "path": "src/pages/WelderDetail/index.tsx",
+      "lines": 249,
+      "startLine": 21988,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 85,
+      "path": "src/providers/EquipmentDataProvider.ts",
+      "lines": 29,
+      "startLine": 22238,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 86,
+      "path": "src/providers/LiveEquipmentProvider.ts",
+      "lines": 593,
+      "startLine": 22268,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 87,
+      "path": "src/providers/MockEquipmentProvider.ts",
+      "lines": 573,
+      "startLine": 22862,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 88,
+      "path": "src/providers/index.ts",
+      "lines": 36,
+      "startLine": 23436,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 89,
+      "path": "src/services/adminApi.ts",
+      "lines": 77,
+      "startLine": 23473,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 90,
+      "path": "src/services/apiBase.ts",
+      "lines": 79,
+      "startLine": 23551,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 91,
+      "path": "src/services/apiClient.ts",
+      "lines": 160,
+      "startLine": 23631,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 92,
+      "path": "src/services/configApi.ts",
+      "lines": 204,
+      "startLine": 23792,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 93,
+      "path": "src/services/csv.ts",
+      "lines": 105,
+      "startLine": 23997,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 94,
+      "path": "src/services/format.ts",
+      "lines": 82,
+      "startLine": 24103,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 95,
+      "path": "src/services/liveApi.ts",
+      "lines": 415,
+      "startLine": 24186,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 96,
+      "path": "src/services/stats.ts",
+      "lines": 105,
+      "startLine": 24602,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 97,
+      "path": "src/services/tones.ts",
+      "lines": 20,
+      "startLine": 24708,
+      "group": "前端界面与数据模型（src/）"
+    },
+    {
+      "order": 98,
+      "path": "server/src/api/business.ts",
+      "lines": 2987,
+      "startLine": 24729,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 99,
+      "path": "server/src/api/dto.ts",
+      "lines": 207,
+      "startLine": 27717,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 100,
+      "path": "server/src/api/hub.ts",
+      "lines": 52,
+      "startLine": 27925,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 101,
+      "path": "server/src/api/index.ts",
+      "lines": 573,
+      "startLine": 27978,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 102,
+      "path": "server/src/api/ingest.ts",
+      "lines": 407,
+      "startLine": 28552,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 103,
+      "path": "server/src/api/server.ts",
+      "lines": 797,
+      "startLine": 28960,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 104,
+      "path": "server/src/auth/http.ts",
+      "lines": 387,
+      "startLine": 29758,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 105,
+      "path": "server/src/auth/passwords.ts",
+      "lines": 208,
+      "startLine": 30146,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 106,
+      "path": "server/src/auth/session.ts",
+      "lines": 377,
+      "startLine": 30355,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 107,
+      "path": "server/src/business/admin.ts",
+      "lines": 395,
+      "startLine": 30733,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 108,
+      "path": "server/src/business/audit.ts",
+      "lines": 1028,
+      "startLine": 31129,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 109,
+      "path": "server/src/business/auditEvidence.ts",
+      "lines": 79,
+      "startLine": 32158,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 110,
+      "path": "server/src/business/auditEvidenceTestSupport.ts",
+      "lines": 61,
+      "startLine": 32238,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 111,
+      "path": "server/src/business/countMapping.ts",
+      "lines": 411,
+      "startLine": 32300,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 112,
+      "path": "server/src/business/cycleConfirmation.ts",
+      "lines": 934,
+      "startLine": 32712,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 113,
+      "path": "server/src/business/evaluationInputs.ts",
+      "lines": 430,
+      "startLine": 33647,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 114,
+      "path": "server/src/business/factEntry.ts",
+      "lines": 821,
+      "startLine": 34078,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 115,
+      "path": "server/src/business/factRepository.ts",
+      "lines": 926,
+      "startLine": 34900,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 116,
+      "path": "server/src/business/identity.ts",
+      "lines": 1048,
+      "startLine": 35827,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 117,
+      "path": "server/src/business/metricEvaluation.ts",
+      "lines": 1246,
+      "startLine": 36876,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 118,
+      "path": "server/src/business/metricReplay.ts",
+      "lines": 659,
+      "startLine": 38123,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 119,
+      "path": "server/src/business/operationsView.ts",
+      "lines": 933,
+      "startLine": 38783,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 120,
+      "path": "server/src/business/policyRelease.ts",
+      "lines": 374,
+      "startLine": 39717,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 121,
+      "path": "server/src/capabilities/gateway.ts",
+      "lines": 556,
+      "startLine": 40092,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 122,
+      "path": "server/src/capabilities/registry.ts",
+      "lines": 476,
+      "startLine": 40649,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 123,
+      "path": "server/src/collector/index.ts",
+      "lines": 43,
+      "startLine": 41126,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 124,
+      "path": "server/src/config/cli.ts",
+      "lines": 93,
+      "startLine": 41170,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 125,
+      "path": "server/src/config/generate-examples.ts",
+      "lines": 25,
+      "startLine": 41264,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 126,
+      "path": "server/src/config/plantFixtures.ts",
+      "lines": 487,
+      "startLine": 41290,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 127,
+      "path": "server/src/config/release.ts",
+      "lines": 1333,
+      "startLine": 41778,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 128,
+      "path": "server/src/config/runtime.ts",
+      "lines": 517,
+      "startLine": 43112,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 129,
+      "path": "server/src/config/simulate.ts",
+      "lines": 365,
+      "startLine": 43630,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 130,
+      "path": "server/src/config/store.ts",
+      "lines": 245,
+      "startLine": 43996,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 131,
+      "path": "server/src/config/workbench.ts",
+      "lines": 552,
+      "startLine": 44242,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 132,
+      "path": "server/src/copilot/agent.ts",
+      "lines": 278,
+      "startLine": 44795,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 133,
+      "path": "server/src/copilot/help.ts",
+      "lines": 177,
+      "startLine": 45074,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 134,
+      "path": "server/src/copilot/model.ts",
+      "lines": 201,
+      "startLine": 45252,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 135,
+      "path": "server/src/db/database.ts",
+      "lines": 96,
+      "startLine": 45454,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 136,
+      "path": "server/src/db/migration004.ts",
+      "lines": 460,
+      "startLine": 45551,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 137,
+      "path": "server/src/db/migrations/index.ts",
+      "lines": 648,
+      "startLine": 46012,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 138,
+      "path": "server/src/db/plantRepository.ts",
+      "lines": 452,
+      "startLine": 46661,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 139,
+      "path": "server/src/db/postgresDatabase.ts",
+      "lines": 263,
+      "startLine": 47114,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 140,
+      "path": "server/src/db/repository.ts",
+      "lines": 662,
+      "startLine": 47378,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 141,
+      "path": "server/src/domain/engine.ts",
+      "lines": 121,
+      "startLine": 48041,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 142,
+      "path": "server/src/domain/equipment.ts",
+      "lines": 28,
+      "startLine": 48163,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 143,
+      "path": "server/src/domain/plant.ts",
+      "lines": 169,
+      "startLine": 48192,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 144,
+      "path": "server/src/ingest/service.ts",
+      "lines": 253,
+      "startLine": 48362,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 145,
+      "path": "server/src/integrations/contract.ts",
+      "lines": 365,
+      "startLine": 48616,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 146,
+      "path": "server/src/integrations/service.ts",
+      "lines": 897,
+      "startLine": 48982,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 147,
+      "path": "server/src/modbus/collector/client.ts",
+      "lines": 139,
+      "startLine": 49880,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 148,
+      "path": "server/src/modbus/collector/collector.ts",
+      "lines": 370,
+      "startLine": 50020,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 149,
+      "path": "server/src/modbus/collector/config.ts",
+      "lines": 150,
+      "startLine": 50391,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 150,
+      "path": "server/src/modbus/collector/poller.ts",
+      "lines": 348,
+      "startLine": 50542,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 151,
+      "path": "server/src/modbus/collector/queue.ts",
+      "lines": 305,
+      "startLine": 50891,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 152,
+      "path": "server/src/modbus/sim/index.ts",
+      "lines": 79,
+      "startLine": 51197,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 153,
+      "path": "server/src/modbus/sim/scenarios.ts",
+      "lines": 98,
+      "startLine": 51277,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 154,
+      "path": "server/src/modbus/sim/slave.ts",
+      "lines": 303,
+      "startLine": 51376,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 155,
+      "path": "server/src/observability/errors.ts",
+      "lines": 166,
+      "startLine": 51680,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 156,
+      "path": "server/src/observability/logger.ts",
+      "lines": 229,
+      "startLine": 51847,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 157,
+      "path": "server/src/observability/metrics.ts",
+      "lines": 205,
+      "startLine": 52077,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 158,
+      "path": "server/src/process/authority.ts",
+      "lines": 172,
+      "startLine": 52283,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 159,
+      "path": "server/src/process/business.ts",
+      "lines": 111,
+      "startLine": 52456,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 160,
+      "path": "server/src/process/comparison.ts",
+      "lines": 158,
+      "startLine": 52568,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 161,
+      "path": "server/src/process/derivedIntegrity.ts",
+      "lines": 201,
+      "startLine": 52727,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 162,
+      "path": "server/src/process/replay.ts",
+      "lines": 531,
+      "startLine": 52929,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 163,
+      "path": "server/src/process/runner.ts",
+      "lines": 473,
+      "startLine": 53461,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 164,
+      "path": "server/src/process/shadow.ts",
+      "lines": 205,
+      "startLine": 53935,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 165,
+      "path": "server/src/process/shadowQueue.ts",
+      "lines": 545,
+      "startLine": 54141,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 166,
+      "path": "server/src/process/store.ts",
+      "lines": 267,
+      "startLine": 54687,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 167,
+      "path": "server/src/process/types.ts",
+      "lines": 123,
+      "startLine": 54955,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 168,
+      "path": "server/src/replay/cli.ts",
+      "lines": 130,
+      "startLine": 55079,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 169,
+      "path": "server/src/replay/engine.ts",
+      "lines": 872,
+      "startLine": 55210,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 170,
+      "path": "server/src/replay/manifest.ts",
+      "lines": 338,
+      "startLine": 56083,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 171,
+      "path": "server/src/replay/repository.ts",
+      "lines": 294,
+      "startLine": 56422,
+      "group": "服务端采集与分析（server/src/，不含验证脚本）"
+    },
+    {
+      "order": 172,
+      "path": "deploy/scripts/backup.sh",
+      "lines": 20,
+      "startLine": 56717,
+      "group": "部署与初始化（deploy/）"
+    },
+    {
+      "order": 173,
+      "path": "deploy/scripts/build-web.sh",
+      "lines": 15,
+      "startLine": 56738,
+      "group": "部署与初始化（deploy/）"
+    },
+    {
+      "order": 174,
+      "path": "deploy/scripts/down.sh",
+      "lines": 9,
+      "startLine": 56754,
+      "group": "部署与初始化（deploy/）"
+    },
+    {
+      "order": 175,
+      "path": "deploy/scripts/entrypoint.sh",
+      "lines": 9,
+      "startLine": 56764,
+      "group": "部署与初始化（deploy/）"
+    },
+    {
+      "order": 176,
+      "path": "deploy/scripts/gen-certs.sh",
+      "lines": 15,
+      "startLine": 56774,
+      "group": "部署与初始化（deploy/）"
+    },
+    {
+      "order": 177,
+      "path": "deploy/scripts/health.sh",
+      "lines": 12,
+      "startLine": 56790,
+      "group": "部署与初始化（deploy/）"
+    },
+    {
+      "order": 178,
+      "path": "deploy/scripts/lib.sh",
+      "lines": 61,
+      "startLine": 56803,
+      "group": "部署与初始化（deploy/）"
+    },
+    {
+      "order": 179,
+      "path": "deploy/scripts/restore.sh",
+      "lines": 42,
+      "startLine": 56865,
+      "group": "部署与初始化（deploy/）"
+    },
+    {
+      "order": 180,
+      "path": "deploy/scripts/seed-admin.ts",
+      "lines": 172,
+      "startLine": 56908,
+      "group": "部署与初始化（deploy/）"
+    },
+    {
+      "order": 181,
+      "path": "deploy/scripts/up.sh",
+      "lines": 16,
+      "startLine": 57081,
+      "group": "部署与初始化（deploy/）"
+    },
+    {
+      "order": 182,
+      "path": "deploy/scripts/verify-deploy.mjs",
+      "lines": 301,
+      "startLine": 57098,
+      "group": "部署与初始化（deploy/）"
+    },
+    {
+      "order": 183,
+      "path": "deploy/scripts/verify-guards.sh",
+      "lines": 65,
+      "startLine": 57400,
+      "group": "部署与初始化（deploy/）"
+    },
+    {
+      "order": 184,
+      "path": "deploy/scripts/version.sh",
+      "lines": 10,
+      "startLine": 57466,
+      "group": "部署与初始化（deploy/）"
+    },
+    {
+      "order": 185,
+      "path": "scripts/acceptance.mjs",
+      "lines": 735,
+      "startLine": 57477,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 186,
+      "path": "scripts/capture-ui-review.mjs",
+      "lines": 389,
+      "startLine": 58213,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 187,
+      "path": "scripts/deploy.sh",
+      "lines": 76,
+      "startLine": 58603,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 188,
+      "path": "scripts/gen-collector-local.mjs",
+      "lines": 139,
+      "startLine": 58680,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 189,
+      "path": "scripts/lib/db-probe.mjs",
+      "lines": 23,
+      "startLine": 58820,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 190,
+      "path": "scripts/lib/drop-schemas.mjs",
+      "lines": 22,
+      "startLine": 58844,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 191,
+      "path": "scripts/pg-accept-chain.ts",
+      "lines": 123,
+      "startLine": 58867,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 192,
+      "path": "scripts/pg-accept-seed.ts",
+      "lines": 49,
+      "startLine": 58991,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 193,
+      "path": "scripts/preview-smoke.mjs",
+      "lines": 61,
+      "startLine": 59041,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 194,
+      "path": "scripts/ps.sh",
+      "lines": 48,
+      "startLine": 59103,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 195,
+      "path": "scripts/runtime-lib.sh",
+      "lines": 221,
+      "startLine": 59152,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 196,
+      "path": "scripts/start.sh",
+      "lines": 240,
+      "startLine": 59374,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 197,
+      "path": "scripts/status.sh",
+      "lines": 49,
+      "startLine": 59615,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 198,
+      "path": "scripts/stop.sh",
+      "lines": 91,
+      "startLine": 59665,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 199,
+      "path": "scripts/verify-chain-authority.mjs",
+      "lines": 204,
+      "startLine": 59757,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 200,
+      "path": "scripts/verify-copilot-chain.mjs",
+      "lines": 537,
+      "startLine": 59962,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 201,
+      "path": "scripts/verify-copilot-contract.mjs",
+      "lines": 54,
+      "startLine": 60500,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 202,
+      "path": "scripts/verify-copilot-dock.mjs",
+      "lines": 272,
+      "startLine": 60555,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 203,
+      "path": "scripts/verify-copilot-modes.mjs",
+      "lines": 205,
+      "startLine": 60828,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 204,
+      "path": "scripts/verify-copilot-ui.mjs",
+      "lines": 194,
+      "startLine": 61034,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 205,
+      "path": "scripts/verify-login-closure.mjs",
+      "lines": 162,
+      "startLine": 61229,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 206,
+      "path": "scripts/verify-mapping-idempotency.mjs",
+      "lines": 75,
+      "startLine": 61392,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 207,
+      "path": "scripts/verify-p014-admin-ui.mjs",
+      "lines": 296,
+      "startLine": 61468,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 208,
+      "path": "scripts/verify-p014-bootstrap.mjs",
+      "lines": 324,
+      "startLine": 61765,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 209,
+      "path": "scripts/verify-startup-paths.mjs",
+      "lines": 143,
+      "startLine": 62090,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 210,
+      "path": "scripts/verify-ui-login.mjs",
+      "lines": 158,
+      "startLine": 62234,
+      "group": "运行与运维脚本（scripts/）"
+    },
+    {
+      "order": 211,
+      "path": "scripts/verify-ui-write.mjs",
+      "lines": 180,
+      "startLine": 62393,
+      "group": "运行与运维脚本（scripts/）"
+    }
+  ]
+}
