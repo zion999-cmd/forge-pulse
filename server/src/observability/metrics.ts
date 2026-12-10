@@ -189,6 +189,9 @@ export const METRIC = {
   ingestFailed: 'forgepulse_ingest_failed_total',
   ingestDuration: 'forgepulse_ingest_batch_duration_ms',
   recomputeDuration: 'forgepulse_recompute_duration_ms',
+  /** P0：派生写入放大观测（发生变化/未变化的历史周期行数） */
+  derivationCycleWrites: 'forgepulse_derivation_cycle_writes',
+  derivationCycleUnchanged: 'forgepulse_derivation_cycle_unchanged',
   http5xx: 'forgepulse_http_5xx_total',
   dbTxFailed: 'forgepulse_db_tx_failed_total',
 

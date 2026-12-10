@@ -60,7 +60,8 @@
     "verify:p014.ui": "node scripts/verify-p014-admin-ui.mjs",
     "verify:p016.model": "tsx server/src/verify/p016/model.ts",
     "verify:copilot.modes": "node scripts/verify-copilot-modes.mjs",
-    "verify:p014.bootstrap": "node scripts/verify-p014-bootstrap.mjs"
+    "verify:p014.bootstrap": "node scripts/verify-p014-bootstrap.mjs",
+    "verify:p0.derivation": "tsx server/src/verify/p015/derivationP0.ts"
   },
   "dependencies": {
     "echarts": "^6.1.0",

@@ -10,6 +10,7 @@ import type {
 import { CONTRACT_VERSION, observedAtOf, receivedAtOf } from '../../../src/models/contract'
 import type { AcquisitionHealthRecord, DataGap } from '../../../src/models/contract'
 import type { SqlDatabase } from './database'
+import { observe, METRIC } from '../observability/metrics'
 
 /**
  * Repository：事实写入 + 派生结果 UPSERT + 查询。
@@ -57,6 +58,76 @@ async function insertMany(
     const values = chunk.map(() => tuple).join(',')
     await db.run(`${prefix} VALUES ${values} ${suffix}`, chunk.flat())
   }
+}
+
+
+/* ---------------- 派生行构造与内容签名（"只写变化"判定的唯一口径） ---------------- */
+
+function cycleRecordToRow(record: CycleRecord, ruleVersion: string): unknown[] {
+  return [
+    record.cycleKey ?? `${record.equipmentId}|${Math.round(record.startAt)}|${record.ruleVersion ?? ruleVersion}`,
+    record.equipmentId,
+    record.kind,
+    record.seq,
+    Math.round(record.startAt),
+    Math.round(record.endAt),
+    Math.round(record.totalMs),
+    record.metric.key,
+    record.metric.label,
+    Math.round(record.metric.valueMs),
+    'v1',
+    record.status,
+    record.statusNote ?? null,
+    record.quality,
+    record.ruleVersion ?? ruleVersion,
+    JSON.stringify(record.segments ?? []),
+    JSON.stringify(record.evidenceEventIds ?? []),
+  ]
+}
+
+function phaseRecordToRow(phase: ProcessPhaseRecord): unknown[] {
+  return [
+    phase.id,
+    phase.equipmentId,
+    phase.phase,
+    Math.round(phase.enteredAt),
+    phase.exitedAt == null ? null : Math.round(phase.exitedAt),
+    Math.round(phase.durationMs),
+    phase.inferred,
+    phase.ruleVersion,
+    phase.quality,
+    JSON.stringify(phase.evidenceEventIds),
+  ]
+}
+
+const signatureOf = (values: readonly unknown[]): string =>
+  values.map((value) => (value === null || value === undefined ? '\u0000' : String(value))).join('\u0001')
+
+function cycleRowSignatureFromValues(values: readonly unknown[]): string {
+  return signatureOf(values)
+}
+
+function phaseRowSignatureFromValues(values: readonly unknown[]): string {
+  return signatureOf(values)
+}
+
+/** 从数据库行构造与写入值同口径的签名（列顺序必须与 INSERT 一致） */
+function cycleRowSignature(row: Record<string, unknown>): string {
+  return signatureOf([
+    row.cycle_key, row.equipment_id, row.kind, row.seq, row.started_at_ms, row.ended_at_ms, row.total_ms,
+    row.metric_key, row.metric_label, row.metric_value_ms, row.metric_version, row.status, row.status_note,
+    row.quality, row.rule_version,
+    typeof row.segments === 'string' ? row.segments : JSON.stringify(row.segments ?? []),
+    typeof row.evidence_event_ids === 'string' ? row.evidence_event_ids : JSON.stringify(row.evidence_event_ids ?? []),
+  ])
+}
+
+function phaseRowSignature(row: Record<string, unknown>): string {
+  return signatureOf([
+    row.phase_id, row.equipment_id, row.phase, row.entered_at_ms, row.exited_at_ms, row.duration_ms,
+    row.inferred, row.rule_version, row.quality,
+    typeof row.evidence_event_ids === 'string' ? row.evidence_event_ids : JSON.stringify(row.evidence_event_ids ?? []),
+  ])
 }
 
 export class Repository {
@@ -249,26 +320,44 @@ export class Repository {
 
   /* ---------------- 派生结果（UPSERT，可重算） ---------------- */
 
+  /**
+   * 同设备派生写入的**事务级**串行锁：拿到锁之后再读取事实快照，
+   * 避免并发批次用旧快照覆盖新结果；不同设备互不阻塞。
+   */
+  async acquireDeviceDerivationLock(equipmentId: string): Promise<void> {
+    // hashtext 稳定 32 位整数；单个参数即事务级 advisory lock（事务结束自动释放）
+    await this.db.get('SELECT pg_advisory_xact_lock(hashtext(?)) AS locked', [`derive:${equipmentId}`])
+  }
+
+  /** 读取该设备已存在的周期行（用于"只写变化"判定） */
+  private async existingCycles(equipmentId: string): Promise<Map<string, string>> {
+    const rows = await this.db.all<Record<string, unknown>>(
+      `SELECT cycle_key, equipment_id, kind, seq, started_at_ms, ended_at_ms, total_ms, metric_key,
+              metric_label, metric_value_ms, metric_version, status, status_note, quality, rule_version,
+              segments, evidence_event_ids
+         FROM cycle_record WHERE equipment_id = ?`,
+      [equipmentId],
+    )
+    const map = new Map<string, string>()
+    for (const row of rows) map.set(String(row.cycle_key), cycleRowSignature(row))
+    return map
+  }
+
+  /** 读取该设备已存在的阶段行（用于"只写变化"判定） */
+  private async existingPhases(equipmentId: string): Promise<Map<string, string>> {
+    const rows = await this.db.all<Record<string, unknown>>(
+      `SELECT phase_id, equipment_id, phase, entered_at_ms, exited_at_ms, duration_ms, inferred,
+              rule_version, quality, evidence_event_ids
+         FROM process_phase WHERE equipment_id = ?`,
+      [equipmentId],
+    )
+    const map = new Map<string, string>()
+    for (const row of rows) map.set(String(row.phase_id), phaseRowSignature(row))
+    return map
+  }
+
   async upsertCycles(records: CycleRecord[], ruleVersion: string): Promise<void> {
-    const rows = records.map((c) => [
-      c.cycleKey ?? `${c.equipmentId}|${Math.round(c.startAt)}|${c.ruleVersion ?? ruleVersion}`,
-      c.equipmentId,
-      c.kind,
-      c.seq,
-      Math.round(c.startAt),
-      Math.round(c.endAt),
-      Math.round(c.totalMs),
-      c.metric.key,
-      c.metric.label,
-      Math.round(c.metric.valueMs),
-      'v1',
-      c.status,
-      c.statusNote ?? null,
-      c.quality,
-      c.ruleVersion ?? ruleVersion,
-      JSON.stringify(c.segments ?? []),
-      JSON.stringify(c.evidenceEventIds ?? []),
-    ])
+    const rows = records.map((record) => cycleRecordToRow(record, ruleVersion))
     await insertMany(
       this.db,
       `INSERT INTO cycle_record (cycle_key, equipment_id, kind, seq, started_at_ms, ended_at_ms,
@@ -279,24 +368,88 @@ export class Repository {
          total_ms=excluded.total_ms, metric_value_ms=excluded.metric_value_ms,
          status=excluded.status, status_note=excluded.status_note, quality=excluded.quality,
          rule_version=excluded.rule_version, segments=excluded.segments,
-         evidence_event_ids=excluded.evidence_event_ids`,
+         evidence_event_ids=excluded.evidence_event_ids
+       WHERE cycle_record.seq IS DISTINCT FROM excluded.seq
+          OR cycle_record.started_at_ms IS DISTINCT FROM excluded.started_at_ms
+          OR cycle_record.ended_at_ms IS DISTINCT FROM excluded.ended_at_ms
+          OR cycle_record.total_ms IS DISTINCT FROM excluded.total_ms
+          OR cycle_record.metric_value_ms IS DISTINCT FROM excluded.metric_value_ms
+          OR cycle_record.status IS DISTINCT FROM excluded.status
+          OR cycle_record.status_note IS DISTINCT FROM excluded.status_note
+          OR cycle_record.quality IS DISTINCT FROM excluded.quality
+          OR cycle_record.rule_version IS DISTINCT FROM excluded.rule_version
+          OR cycle_record.segments IS DISTINCT FROM excluded.segments
+          OR cycle_record.evidence_event_ids IS DISTINCT FROM excluded.evidence_event_ids`,
       rows,
     )
   }
 
+  /**
+   * 只写变化的周期（P0 整改）：与库内既有行比较，未变化的行不重复 UPDATE。
+   * 语义与 `upsertCycles` 完全一致（新增/变化都写），只是跳过无变化的行。
+   */
+  async upsertCyclesIfChanged(
+    records: CycleRecord[],
+    ruleVersion: string,
+  ): Promise<{ inserted: number; updated: number; unchanged: number }> {
+    if (records.length === 0) return { inserted: 0, updated: 0, unchanged: 0 }
+    const existing = await this.existingCycles(records[0].equipmentId)
+    const changed: CycleRecord[] = []
+    let unchanged = 0
+    let inserted = 0
+    let updated = 0
+    for (const record of records) {
+      const row = cycleRecordToRow(record, ruleVersion)
+      const key = String(row[0])
+      const signature = cycleRowSignatureFromValues(row)
+      const previous = existing.get(key)
+      if (previous === undefined) {
+        inserted += 1
+        changed.push(record)
+      } else if (previous !== signature) {
+        updated += 1
+        changed.push(record)
+      } else {
+        unchanged += 1
+      }
+    }
+    if (changed.length > 0) await this.upsertCycles(changed, ruleVersion)
+    observe(METRIC.derivationCycleWrites, inserted + updated, { kind: 'inserted+updated' })
+    observe(METRIC.derivationCycleUnchanged, unchanged, { kind: 'unchanged' })
+    return { inserted, updated, unchanged }
+  }
+
+  /** 只写变化的阶段（同上） */
+  async upsertPhasesIfChanged(
+    phases: ProcessPhaseRecord[],
+  ): Promise<{ inserted: number; updated: number; unchanged: number }> {
+    if (phases.length === 0) return { inserted: 0, updated: 0, unchanged: 0 }
+    const existing = await this.existingPhases(phases[0].equipmentId)
+    const changed: ProcessPhaseRecord[] = []
+    let unchanged = 0
+    let inserted = 0
+    let updated = 0
+    for (const phase of phases) {
+      const row = phaseRecordToRow(phase)
+      const key = String(row[0])
+      const signature = phaseRowSignatureFromValues(row)
+      const previous = existing.get(key)
+      if (previous === undefined) {
+        inserted += 1
+        changed.push(phase)
+      } else if (previous !== signature) {
+        updated += 1
+        changed.push(phase)
+      } else {
+        unchanged += 1
+      }
+    }
+    if (changed.length > 0) await this.upsertPhases(changed)
+    return { inserted, updated, unchanged }
+  }
+
   async upsertPhases(phases: ProcessPhaseRecord[]): Promise<void> {
-    const rows = phases.map((p) => [
-      p.id,
-      p.equipmentId,
-      p.phase,
-      Math.round(p.enteredAt),
-      p.exitedAt == null ? null : Math.round(p.exitedAt),
-      Math.round(p.durationMs),
-      p.inferred,
-      p.ruleVersion,
-      p.quality,
-      JSON.stringify(p.evidenceEventIds),
-    ])
+    const rows = phases.map((phase) => phaseRecordToRow(phase))
     await insertMany(
       this.db,
       `INSERT INTO process_phase (phase_id, equipment_id, phase, entered_at_ms, exited_at_ms,
@@ -304,7 +457,12 @@ export class Repository {
       `ON CONFLICT(phase_id) DO UPDATE SET
          exited_at_ms=excluded.exited_at_ms, duration_ms=excluded.duration_ms,
          inferred=excluded.inferred, quality=excluded.quality,
-         evidence_event_ids=excluded.evidence_event_ids`,
+         evidence_event_ids=excluded.evidence_event_ids
+       WHERE process_phase.exited_at_ms IS DISTINCT FROM excluded.exited_at_ms
+          OR process_phase.duration_ms IS DISTINCT FROM excluded.duration_ms
+          OR process_phase.inferred IS DISTINCT FROM excluded.inferred
+          OR process_phase.quality IS DISTINCT FROM excluded.quality
+          OR process_phase.evidence_event_ids IS DISTINCT FROM excluded.evidence_event_ids`,
       rows,
     )
   }

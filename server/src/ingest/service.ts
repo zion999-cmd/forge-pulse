@@ -32,10 +32,20 @@ export interface RecomputeResult {
   gaps: DataGap[]
   storedCycles: number
   storedPhases: number
+  /** P0：写放大观测——本次实际写入 / 因内容未变化被跳过的行数 */
+  writeStats?: {
+    cyclesInserted: number
+    cyclesUpdated: number
+    cyclesUnchanged: number
+    phasesInserted: number
+    phasesUpdated: number
+  }
 }
 
 export interface IngestOptions {
   collectorId?: string
+  /** 显式要求全量重算（配置发布/规则变更后使用）；默认只重算本批受影响的设备 */
+  fullRecompute?: boolean
   receivedAt?: number
   batchId?: string
   /** 摄入后是否立即重算并落库派生结果（默认 true） */
@@ -118,7 +128,13 @@ export class IngestionService {
       return result
     })
 
-    const derived = opts.recompute === false ? [] : await this.recomputeAll(opts.now ?? receivedAt)
+    const affectedEquipmentIds = [...new Set(insertedEvents.map((event) => event.equipmentId))]
+    const derived =
+      opts.recompute === false
+        ? []
+        : opts.fullRecompute === true
+          ? await this.recomputeAll(opts.now ?? receivedAt)
+          : await this.recomputeForIngest(affectedEquipmentIds, opts.now ?? receivedAt)
 
     // P009 W3：影子钩子在事实提交后异步触发（失败隔离，不影响本方法返回）
     if (insertedEvents.length > 0 && this.options.onFactsCommitted) {
@@ -158,7 +174,32 @@ export class IngestionService {
     }
   }
 
-  /** 全量重算（从数据库读事实，保证"重启后一致"） */
+  /**
+   * 只重算**本批有新事实**的设备；其余设备按"时间推进"周期兜底重算。
+   *
+   * - 有事件的设备：立即重算（语义与原 `recomputeAll` 相同）。
+   * - 无事件的设备：不做全历史重算（84k 事件 × 4 设备会拖垮采集），
+   *   但会在 `staleSignalMs/3`（下限 5s）内至少重算一次，保证"设备停发 → 通信中断/数据过期"
+   *   的判定仍在阈值内生效，不会因为跳过重算而永久显示在线。
+   * - 配置发布 / 规则变更 / 显式全量仍走 `recomputeAll()`。
+   */
+  private lastRecomputeAt = new Map<string, number>()
+
+  async recomputeForIngest(affectedEquipmentIds: readonly string[], now: number): Promise<RecomputeResult[]> {
+    const affected = new Set(affectedEquipmentIds)
+    const results: RecomputeResult[] = []
+    for (const config of this.configs) {
+      const last = this.lastRecomputeAt.get(config.id) ?? 0
+      const interval = Math.max(5_000, Math.floor((config.rule.staleSignalMs ?? 60_000) / 3))
+      const due = affected.has(config.id) || now - last >= interval
+      if (!due) continue
+      results.push(await this.recompute(config, now))
+      this.lastRecomputeAt.set(config.id, now)
+    }
+    return results
+  }
+
+  /** 全量重算（配置发布 / 规则变更 / 显式重放时使用） */
   /**
    * 全量重算：**串行**执行。
    * SQLite 是单连接，并行事务会互相冲突；PG 上串行也便于失败定位，
@@ -174,22 +215,46 @@ export class IngestionService {
 
   async recompute(config: EquipmentConfig, now: number): Promise<RecomputeResult> {
     const startedAt = Date.now()
-    const events = await this.repo.loadEvents({ equipmentId: config.id })
-    const { runtime, comm } = computeWithRuleTimeline(config, events, now, this.options.timelines?.[config.id] ?? [])
-
-    const health = buildAcquisitionHealth({
-      equipmentId: config.id,
-      comm,
-      events,
-      now,
-      staleSignalMs: config.rule.staleSignalMs,
-      consecutiveFailures: comm.status === 'offline' ? 3 : 0,
-    })
-    const gaps = deriveDataGaps(events, config.id)
-
+    /**
+     * P0 整改：同设备派生写入串行化 + 只写变化。
+     *
+     * - 先取**事务级 advisory lock**（按设备），再在锁内读取事实快照 → 计算 → 写入；
+     *   并发批次因此不会用旧快照覆盖新结果，也不会互相等待行锁。
+     * - 周期/阶段与库内既有行比较，内容未变化的行不再 UPDATE（消除写放大）。
+     * - 不同设备使用不同锁键，跨设备不互相阻塞。
+     */
+    type Computation = ReturnType<typeof computeWithRuleTimeline>
+    let runtime!: Computation['runtime']
+    let comm!: Computation['comm']
+    let health!: AcquisitionHealthRecord
+    let gaps!: DataGap[]
+    let writeStats = { cyclesInserted: 0, cyclesUpdated: 0, cyclesUnchanged: 0, phasesInserted: 0, phasesUpdated: 0 }
     await this.repo.transaction(async (repo) => {
-      await repo.upsertCycles(runtime.cycles, config.rule.version)
-      await repo.upsertPhases(runtime.phases)
+      await repo.acquireDeviceDerivationLock(config.id)
+      // 锁内读取事实快照（必需顺序：先锁后读，避免旧快照覆盖新结果）
+      const events = await repo.loadEvents({ equipmentId: config.id })
+      const computed = computeWithRuleTimeline(config, events, now, this.options.timelines?.[config.id] ?? [])
+      runtime = computed.runtime
+      comm = computed.comm
+      health = buildAcquisitionHealth({
+        equipmentId: config.id,
+        comm,
+        now,
+        events,
+        staleSignalMs: config.rule.staleSignalMs,
+        consecutiveFailures: comm.status === 'offline' ? 3 : 0,
+      })
+      gaps = deriveDataGaps(events, config.id)
+
+      const cycleStats = await repo.upsertCyclesIfChanged(runtime.cycles, config.rule.version)
+      const phaseStats = await repo.upsertPhasesIfChanged(runtime.phases)
+      writeStats = {
+        cyclesInserted: cycleStats.inserted,
+        cyclesUpdated: cycleStats.updated,
+        cyclesUnchanged: cycleStats.unchanged,
+        phasesInserted: phaseStats.inserted,
+        phasesUpdated: phaseStats.updated,
+      }
       await repo.upsertState({
         equipmentId: config.id,
         commStatus: runtime.state.commStatus,
@@ -214,6 +279,7 @@ export class IngestionService {
       gaps,
       storedCycles: runtime.cycles.length,
       storedPhases: runtime.phases.length,
+      writeStats,
     }
   }
 
