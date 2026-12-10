@@ -7,7 +7,7 @@
  */
 import { chromium } from 'playwright'
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
 import pg from 'pg'
 
@@ -20,6 +20,26 @@ const ORIGIN = `http://127.0.0.1:${UI_PORT}`
 const SHOTS = 'docs/screenshots/p014'
 const PASS = { admin: 'P014-Admin-Str0ng', auditor: 'P014-Auditor-Str0ng', approver: 'P014-Approver-Str0ng', created: 'P014-New-User-Str0ng' }
 const results = []
+let restoreRuntime = null
+/**
+ * 备份 / 恢复仓库 `dist/fp-runtime.json`：这些验收脚本只临时借用 dist 作为独立预览，
+ * 必须把运行期 API 基址恢复原样，否则会把临时端口（如 8192）留在构建产物里，
+ * 导致正式 UI 指向并不存在的 API。
+ */
+function backupRuntimeFile() {
+  const path = 'dist/fp-runtime.json'
+  const existed = existsSync(path)
+  const previous = existed ? readFileSync(path, 'utf8') : null
+  return () => {
+    try {
+      if (previous === null) rmSync(path, { force: true })
+      else writeFileSync(path, previous)
+    } catch (error) {
+      console.error(`[cleanup] 恢复 dist/fp-runtime.json 失败：${String(error)}`)
+    }
+  }
+}
+
 const check = (id, ok, detail) => {
   results.push({ id, ok, detail })
   console.log(`${ok ? 'PASS' : 'FAIL'} | ${id} | ${detail}`.slice(0, 360))
@@ -103,6 +123,8 @@ try {
   })
 
   // 前端运行时 API 基址（dist/fp-runtime.json）：避免使用构建期烘焙的旧端口
+  // 备份真实运行时配置：本脚本只借用 dist 做临时预览，结束后必须恢复，不能把临时端口留在产物里
+  restoreRuntime = backupRuntimeFile()
   writeFileSync('dist/fp-runtime.json', JSON.stringify({ apiBase: `http://127.0.0.1:${API_PORT}` }, null, 2))
   ui = spawn('npx', ['vite', 'preview', '--port', String(UI_PORT), '--strictPort', '--host', '127.0.0.1'], {
     cwd: ROOT,
@@ -288,6 +310,7 @@ try {
 } catch (error) {
   check('U0', false, String(error).slice(0, 300))
 } finally {
+  if (restoreRuntime) restoreRuntime()
   await cleanup()
 }
 

@@ -51,6 +51,12 @@ try {
   const page = await ctx.newPage()
   const errors = []
   page.on('pageerror', (e) => errors.push(String(e).slice(0, 120)))
+  const net = []
+  page.on('response', (r) => {
+    const u = r.url()
+    if (u.includes('/copilot/') || u.includes('/auth/')) net.push(`${r.status()} ${u.replace(/^https?:\/\/[^/]+/, '')}`)
+  })
+  page.on('requestfailed', (r) => net.push(`FAILED ${r.url().replace(/^https?:\/\/[^/]+/, '')} ${String(r.failure()?.errorText)}`))
   await login(page, 'acct:confirmer', PW)
 
   // ---- U1：20+ 次开合 × 工作区切换，全部用真实点击 ----
@@ -79,7 +85,19 @@ try {
   await page.locator('[data-testid=copilot-dock-trigger]').click()
   await page.fill('[data-testid=copilot-dock-input]', '本页能做什么？')
   await page.click('[data-testid=copilot-dock-send]')
-  await page.waitForSelector('[data-testid=copilot-dock-msg-assistant]', { timeout: 25_000 })
+  // 助手回复可能走真实模型（服务端可能已配置模型服务，单次计划生成可达数十秒）
+  try {
+    await page.waitForSelector('[data-testid=copilot-dock-msg-assistant]', { timeout: 90_000 })
+  } catch (error) {
+    const dump = await page.evaluate(() => ({
+      panel: document.querySelectorAll('[data-testid=copilot-dock-panel]').length,
+      busyText: document.body.innerText.includes('处理中'),
+      messages: [...document.querySelectorAll('[data-testid^=copilot-dock-msg-]')].map((n) => n.textContent?.slice(0, 60)),
+      net: net.slice(-6),
+      auth: location.hash,
+    }))
+    throw new Error(`助手未在 90s 内回复：${JSON.stringify(dump)} ${String(error).slice(0, 80)}`)
+  }
   const assistantMsgs = await page.locator('[data-testid=copilot-dock-msg-assistant]').count()
   await page.screenshot({ path: `${SHOTS}/dock-open-desktop.png`, fullPage: false })
   check('U1', clicksOk && toggles >= 20 && assistantMsgs >= 1, `开合次数=${toggles}；全部点击成功=${clicksOk}${failedStep ? `；失败点 ${failedStep}` : ''}；助手回复条数=${assistantMsgs}`)
