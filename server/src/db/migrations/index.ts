@@ -229,6 +229,16 @@ export async function runMigrations(
         },
       },
       {
+        version: '024_derivation_task_generation',
+        name: '派生任务版本号 + 统计桶回填进度（并发登记不误删；超出单次上限的修正可续跑）',
+        up: async (d) => {
+          await addColumnIfMissing(d, 'derivation_task', 'generation', 'BIGINT NOT NULL DEFAULT 0')
+          await addColumnIfMissing(d, 'derivation_checkpoint', 'bucket_backlog_from_ms', 'BIGINT')
+          // 桶重算按区间相交筛选阶段：缺 (equipment_id, exited_at_ms) 索引时会退化成大范围扫描（实测 100 万事件下单轮 100 秒）
+          await d.exec('CREATE INDEX IF NOT EXISTS idx_process_phase_equipment_exit ON process_phase (equipment_id, exited_at_ms)')
+        },
+      },
+      {
         version: '023_derivation_pipeline',
         name: '增量派生管线：待派生任务 / 每设备检查点 / 15 分钟统计桶（数据库驱动，无外部中间件）',
         up: async (d) => {

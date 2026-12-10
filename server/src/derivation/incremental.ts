@@ -152,7 +152,13 @@ export function deriveIncremental(input: IncrementalInput): IncrementalResult {
     }
   }
 
-  const merged = sortEventsDeterministic([...checkpoint.contextEvents, ...newEvents])
+  // 上下文与迟到回读区间会重叠：按事件标识去重，保证同一事实只参与计算一次
+  const byKey = new Map<string, EquipmentEvent>()
+  for (const event of [...checkpoint.contextEvents, ...newEvents]) {
+    const key = `${event.id}\u0000${event.dedupeKey ?? ''}`
+    if (!byKey.has(key)) byKey.set(key, event)
+  }
+  const merged = sortEventsDeterministic([...byKey.values()])
   if (merged.length > maxContextEvents) {
     // 上下文异常膨胀（例如周期长期未闭合、长期无新事件）→ 受控全量重算，避免单次任务无界
     return {

@@ -173,7 +173,10 @@ interface Result {
 }
 
 const results: Result[] = []
-const SCALES = [10_000, 100_000, 1_000_000]
+const SCALES = (process.env.P017_PERF_SCALES ?? '10000,100000,1000000')
+  .split(',')
+  .map((value) => Number(value.trim()))
+  .filter((value) => Number.isFinite(value) && value > 0)
 const NEW_BATCH = 200
 let eventIndex = 0
 // 历史时间轴对齐到"现在"：每个规模的历史在 `Date.now() - scale*1s` 处开始，最后一条接近当前时刻。
@@ -234,6 +237,18 @@ for (const scale of SCALES) {
   )
   await worker.tick()
 
+  // 2b) 先把"历史桶待办"一次性排空（生产里只发生在首次建立检查点/大范围历史修正），
+  //     这样后面测的是**稳态**新增批次的成本
+  const backlogStart = Date.now()
+  let backlogRounds = 0
+  for (let i = 0; i < 40; i += 1) {
+    const checkpointBefore = await loadCheckpoint(db, config.id)
+    if (checkpointBefore?.bucketBacklogFromMs == null) break
+    await worker.drainBucketBacklog(config.id, Date.now())
+    backlogRounds += 1
+  }
+  const backlogMs = Date.now() - backlogStart
+
   // 3) 相同规模的新增批次：测量 ingest + 增量派生
   const statsBefore = await tableStats()
   const ingestStart = Date.now()
@@ -260,7 +275,7 @@ for (const scale of SCALES) {
     return entry ? Math.round(entry.sumMs) : null
   }
   console.log(
-    `[perf-detail] 规模 ${scale}: load=${metric('forgepulse_derivation_load_ms')}ms compute=${metric('forgepulse_derivation_compute_ms')}ms write=${metric('forgepulse_derivation_write_ms')}ms bucket=${metric('forgepulse_derivation_bucket_ms')}ms buckets=${metric('forgepulse_derivation_buckets_computed')} ` +
+    `[perf-detail] 规模 ${scale}: load=${metric('forgepulse_derivation_load_ms')}ms compute=${metric('forgepulse_derivation_compute_ms')}ms write=${metric('forgepulse_derivation_write_ms')}ms bucket=${metric('forgepulse_derivation_bucket_ms')}ms buckets=${metric('forgepulse_derivation_buckets_computed')} backlogDrain=${metric('forgepulse_derivation_backlog_drain_ms')}ms ` +
       `counters=${JSON.stringify(metrics.counters.map((c) => `${c.name}=${c.value}`).filter((label) => label.includes('derivation')).slice(0, 8))}`,
   )
 
@@ -281,7 +296,7 @@ for (const scale of SCALES) {
     totalMs: ingestMs + deriveMs,
   })
   console.log(
-    `[perf] 规模 ${scale.toLocaleString()} 事件 → 全量重算 ${baselineFullMs}ms；新增 ${NEW_BATCH} 条：ingest ${ingestMs}ms + 增量派生 ${deriveMs}ms = ${ingestMs + deriveMs}ms，` +
+    `[perf] 规模 ${scale.toLocaleString()} 事件 → 历史桶待办 ${backlogRounds} 轮 / ${backlogMs}ms；全量重算 ${baselineFullMs}ms；新增 ${NEW_BATCH} 条：ingest ${ingestMs}ms + 增量派生 ${deriveMs}ms = ${ingestMs + deriveMs}ms，` +
       `读取 ${(checkpoint?.contextEvents.length ?? 0) + ingestResult.inserted} 行、写周期 ${results[results.length - 1].cyclesWritten} 行 / 阶段 ${results[results.length - 1].phasesWritten} 行、锁等待 ${results[results.length - 1].lockWaiters}`,
   )
 }

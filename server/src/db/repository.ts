@@ -640,6 +640,33 @@ export class Repository {
     )
   }
 
+  /**
+   * 迟到区间读取（有界）：`observed_at` 在 [from, to] 内的事件，按 (observed_at, event_id) 升序。
+   * 迟到回填同样必须受单次读取上限约束，否则一次大范围修正会退化成全历史读取。
+   */
+  async loadEventsRange(
+    equipmentId: string,
+    fromObservedAt: number,
+    toObservedAt: number,
+    limit: number,
+  ): Promise<EquipmentEvent[]> {
+    const signals = await this.db.all<Record<string, any>>(
+      `SELECT * FROM signal_event
+        WHERE equipment_id = ? AND observed_at_ms >= ? AND observed_at_ms <= ?
+        ORDER BY observed_at_ms ASC, event_id ASC LIMIT ?`,
+      [equipmentId, fromObservedAt, toObservedAt, limit],
+    )
+    const systems = await this.db.all<Record<string, any>>(
+      `SELECT * FROM system_event
+        WHERE equipment_id = ? AND observed_at_ms >= ? AND observed_at_ms <= ?
+        ORDER BY observed_at_ms ASC, event_id ASC LIMIT ?`,
+      [equipmentId, fromObservedAt, toObservedAt, limit],
+    )
+    return [...this.eventsFromRows(signals, []), ...this.eventsFromRows([], systems)].sort(
+      (a, b) => Number(a.observedAt ?? a.ts ?? 0) - Number(b.observedAt ?? b.ts ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    )
+  }
+
   /** 缺口按 id 追加/更新（增量路径不能用 replaceGaps 清空历史缺口证据） */
   async upsertGaps(equipmentId: string, gaps: DataGap[]): Promise<void> {
     if (gaps.length === 0) return

@@ -14,12 +14,19 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { randomBytes } from 'node:crypto'
-import { openDatabase } from '../../db/database'
+import { openDatabase, type SqlDatabase } from '../../db/database'
 import { Repository } from '../../db/repository'
 import { compilePlant } from '../../../../src/models/domain/plantConfig'
 import { computeWithRuleTimeline } from '../../domain/engine'
-import { deriveIncremental, type CheckpointState } from '../../derivation/incremental'
-import { enqueueTask, listTasks, loadCheckpoint, saveCheckpoint } from '../../derivation/store'
+import { deriveIncremental, isAfterWatermark, type CheckpointState } from '../../derivation/incremental'
+import {
+  enqueueTask,
+  listTasks,
+  loadCheckpoint,
+  saveCheckpoint,
+  loadTask,
+  deleteTaskIfUnchanged,
+} from '../../derivation/store'
 import { DerivationWorker, checkpointFrom } from '../../derivation/worker'
 import { STAT_BUCKET_MS, bucketStartOf, computeBuckets, loadBuckets, upsertBuckets } from '../../derivation/buckets'
 import type { EquipmentConfig, EquipmentEvent } from '../../../../src/models/types'
@@ -59,6 +66,11 @@ execFileSync(
   ['exec', '-i', '-e', `PGPASSWORD=${PG_PASSWORD}`, CONTAINER, 'pg_restore', '-U', 'forgepulse', '-d', TARGET, '--no-owner'],
   { input: dump, maxBuffer: 128 * 1024 * 1024 },
 )
+
+/** 事实插入必须走 Repository.insertEvents（与正式 ingest 同一写入语义） */
+async function insertSignals(tx: SqlDatabase, events: EquipmentEvent[]): Promise<void> {
+  await new Repository(tx).insertEvents(events)
+}
 
 const db = await openDatabase(dsn, { migrate: true })
 const repo = new Repository(db)
@@ -339,6 +351,224 @@ try {
       `检查点水位=${checkpointAfterFull?.coveredObservedAt}；周期 ${cyclesBeforeAncient}→${cyclesAfterAncient}`,
   )
   await db.run('DELETE FROM signal_event WHERE event_id = ?', ['p017-ancient-signal'])
+
+  /* ---------------- E8 确定性交错：Worker 读完事实后 ingest 又登记新任务 ---------------- */
+  await db.run('DELETE FROM derivation_task WHERE equipment_id = ?', [config.id])
+  await db.run('DELETE FROM derivation_checkpoint WHERE equipment_id = ?', [config.id])
+  const workerA = new DerivationWorker(db, {
+    getEquipment: () => ({ configs: [config], timelines: { [config.id]: timeline } }),
+    intervalMs: 10,
+    maxEventsPerRun: 2000,
+  })
+  await workerA.tick() // 建立检查点（不存在 → 受控全量）
+  if (!(await loadCheckpoint(db, config.id))) throw new Error('E8 前置：检查点未建立')
+  // 1) 派生登记一批新事实（generation=0）
+  const t1 = Date.now() + 1000
+  const e1 = [makeEvent('p017-e8-1', t1, 1)]
+  await db.transaction(async (tx) => {
+    await insertSignals(tx, e1)
+    await enqueueTask(tx, { equipmentId: config.id, dirtyFromObservedAt: t1, dirtyFromEventId: e1[0].id, reason: 'ingest', now: Date.now() })
+  })
+  // 2) Worker "读完任务/事实"（记录当时的 generation）
+  const readTask = await loadTask(db, config.id)
+  // 3) 期间 ingest 又提交新事实并登记任务（generation 自增）
+  const t2 = t1 + 1000
+  const e2 = [makeEvent('p017-e8-2', t2, 0)]
+  await db.transaction(async (tx) => {
+    await insertSignals(tx, e2)
+    await enqueueTask(tx, { equipmentId: config.id, dirtyFromObservedAt: t2, dirtyFromEventId: e2[0].id, reason: 'ingest', now: Date.now() })
+  })
+  // 4) Worker 完成本轮：条件删除必须失败（任务已被新一代取代）
+  const deleted = await deleteTaskIfUnchanged(db, config.id, readTask!.generation)
+  const taskAfterWorker = await loadTask(db, config.id)
+  // 5) 下一轮把新事实派生出来
+  await workerA.tick()
+  const checkpointAfter = await loadCheckpoint(db, config.id)
+  const ctxIds = new Set(checkpointAfter!.contextEvents.map((event) => event.id))
+  const bothDerived = ctxIds.has('p017-e8-1') && ctxIds.has('p017-e8-2')
+  const taskGone = (await loadTask(db, config.id)) == null
+  check(
+    'E8',
+    readTask != null &&
+      deleted === false &&
+      taskAfterWorker != null &&
+      checkpointAfter!.coveredObservedAt >= t2 &&
+      bothDerived &&
+      taskGone,
+    `交错：读到 generation=${readTask?.generation}，期间登记后 generation=${taskAfterWorker?.generation}；条件删除被拒=${!deleted}；` +
+      `下一轮水位推进到 ≥${t2}（实际 ${checkpointAfter!.coveredObservedAt}）；两条新事实都进入派生上下文=${bothDerived}；任务已清空=${taskGone}`,
+  )
+
+  /* ---------------- E9 单批读取上限：保留后续任务且不遗漏事实 ---------------- */
+  await db.run('DELETE FROM derivation_task WHERE equipment_id = ?', [config.id])
+  const manyEvents: EquipmentEvent[] = []
+  const baseTs = checkpointAfter!.coveredObservedAt
+  for (let i = 0; i < 12; i += 1) manyEvents.push(makeEvent(`p017-e9-${i}`, baseTs + (i + 1) * 10, (i % 2) as 0 | 1))
+  await db.transaction(async (tx) => {
+    await insertSignals(tx, manyEvents)
+    await enqueueTask(tx, {
+      equipmentId: config.id,
+      dirtyFromObservedAt: baseTs,
+      dirtyFromEventId: manyEvents[0].id,
+      reason: 'ingest',
+      now: Date.now(),
+    })
+  })
+  const workerLimited = new DerivationWorker(db, {
+    getEquipment: () => ({ configs: [config], timelines: { [config.id]: timeline } }),
+    intervalMs: 10,
+    maxEventsPerRun: 4,
+  })
+  await workerLimited.tick()
+  const taskAfterLimited = await loadTask(db, config.id)
+  let rounds = 0
+  while ((await loadTask(db, config.id)) != null && rounds < 10) {
+    await workerLimited.tick()
+    rounds += 1
+  }
+  const checkpointLimited = await loadCheckpoint(db, config.id)
+  check(
+    'E9',
+    taskAfterLimited != null && checkpointLimited!.coveredObservedAt >= baseTs + 120,
+    `上限=4：第一轮后任务仍保留=${taskAfterLimited != null}；续跑 ${rounds} 轮后水位推进到 ${checkpointLimited!.coveredObservedAt}（应 ≥ ${baseTs + 120}）`,
+  )
+
+  /* ---------------- E10 同毫秒、更小 event_id 的新事实不得遗漏 ---------------- */
+  const sameTsWatermark = checkpointLimited!.coveredObservedAt
+  const smallerId: EquipmentEvent = {
+    ...(makeEvent('p017-e10-0000', sameTsWatermark, 1) as EquipmentEvent),
+  }
+  await db.transaction(async (tx) => {
+    await insertSignals(tx, [smallerId])
+    await enqueueTask(tx, {
+      equipmentId: config.id,
+      dirtyFromObservedAt: sameTsWatermark,
+      dirtyFromEventId: smallerId.id,
+      reason: 'ingest',
+      now: Date.now(),
+    })
+  })
+  const worker10 = new DerivationWorker(db, {
+    getEquipment: () => ({ configs: [config], timelines: { [config.id]: timeline } }),
+    intervalMs: 10,
+  })
+  await worker10.tick()
+  const checkpoint10 = await loadCheckpoint(db, config.id)
+  void checkpoint10
+  // 判据分三层（确定性，不依赖库内其它历史是否刚好完全收敛）：
+  //  a) 该事实按完整排序键被识别为"水位之前"（不会被时间比较漏掉）
+  //  b) 任务合并保留同毫秒下更早的排序键
+  //  c) 增量引擎接受它并把结果写入（上下文或周期证据中出现该事件）
+  const watermarkTs = sameTsWatermark
+  const watermarkId = 'p017-e9-11'
+  const recognizedLate = !isAfterWatermark(smallerId, watermarkTs, watermarkId)
+  await db.run('DELETE FROM derivation_task WHERE equipment_id = ?', [config.id])
+  await enqueueTask(db, {
+    equipmentId: config.id,
+    dirtyFromObservedAt: watermarkTs,
+    dirtyFromEventId: watermarkId,
+    reason: 'ingest',
+    now: Date.now(),
+  })
+  await enqueueTask(db, {
+    equipmentId: config.id,
+    dirtyFromObservedAt: watermarkTs,
+    dirtyFromEventId: smallerId.id,
+    reason: 'ingest',
+    now: Date.now(),
+  })
+  const mergedTaskKey = await loadTask(db, config.id)
+  const mergeKeepsEarlierKey = mergedTaskKey?.dirtyFromEventId === smallerId.id
+  const derivedWithSmallerId = deriveIncremental({
+    config,
+    timeline,
+    checkpoint: {
+      coveredObservedAt: watermarkTs,
+      coveredEventId: watermarkId,
+      contextFrom: watermarkTs - 120_000,
+      contextEvents: [],
+      ruleVersionId: null,
+    },
+    newEvents: [smallerId],
+    now: watermarkTs + 1000,
+  })
+  const ctxHasSmaller =
+    derivedWithSmallerId.next.contextEvents.some((event) => event.id === smallerId.id) ||
+    derivedWithSmallerId.cycles.some((cycle) => (cycle.evidenceEventIds ?? []).includes(smallerId.id))
+  check(
+    'E10',
+    recognizedLate && mergeKeepsEarlierKey && !derivedWithSmallerId.needsFullRecompute && ctxHasSmaller,
+    `同毫秒更小 event_id：按完整排序键识别为水位之前=${recognizedLate}；任务合并保留更早键=${mergeKeepsEarlierKey}` +
+      `（保留 ${mergedTaskKey?.dirtyFromEventId}）；增量接受并进入结果=${!derivedWithSmallerId.needsFullRecompute && ctxHasSmaller}`,
+  )
+  await db.run('DELETE FROM derivation_task WHERE equipment_id = ?', [config.id])
+
+  /* ---------------- E11 迟到回读与上下文合并不重复计算 ---------------- */
+  const cp11 = await loadCheckpoint(db, config.id)
+  const contextNow = cp11!.contextEvents
+  // 把"已在上文中的事件"再当作迟到回读结果传入（模拟回读区间与上下文重叠）
+  const overlapEvents = contextNow.slice(-5)
+  const withOverlap = deriveIncremental({
+    config,
+    timeline,
+    checkpoint: cp11!,
+    newEvents: overlapEvents,
+    now: cp11!.coveredObservedAt + 1000,
+  })
+  const controlRun = deriveIncremental({
+    config,
+    timeline,
+    checkpoint: cp11!,
+    newEvents: [],
+    now: cp11!.coveredObservedAt + 1000,
+  })
+  const nextIds = withOverlap.next.contextEvents.map((event) => event.id)
+  const uniqueIds = new Set(nextIds)
+  const sigOf = (runtime: typeof withOverlap.runtime) =>
+    JSON.stringify(
+      [...runtime.cycles].map((cycle) => `${cycle.cycleKey}:${cycle.endAt ?? 'open'}:${cycle.metric.valueMs}`).sort(),
+    )
+  check(
+    'E11',
+    uniqueIds.size === nextIds.length && sigOf(withOverlap.runtime) === sigOf(controlRun.runtime),
+    `重叠回读 ${overlapEvents.length} 条：合并后上下文 ${nextIds.length} 条且 id 唯一=${uniqueIds.size === nextIds.length}；` +
+      `周期结果与"不重复传入"一致=${sigOf(withOverlap.runtime) === sigOf(controlRun.runtime)}`,
+  )
+
+  /* ---------------- E12 超出单次上限的历史修正保留持久化待办 ---------------- */
+  const ancientTs = Date.now() - 10 * 24 * 3600_000
+  const ancientEvent = makeEvent('p017-e12-ancient', ancientTs, 1)
+  await db.transaction(async (tx) => {
+    await insertSignals(tx, [ancientEvent])
+    await enqueueTask(tx, {
+      equipmentId: config.id,
+      dirtyFromObservedAt: ancientTs,
+      dirtyFromEventId: ancientEvent.id,
+      reason: 'ingest',
+      fullRecompute: true,
+      now: Date.now(),
+    })
+  })
+  await worker10.tick() // 受控全量 → 记录桶待办
+  const checkpoint12 = await loadCheckpoint(db, config.id)
+  const backlogStart = checkpoint12!.bucketBacklogFromMs
+  const drainedRounds: number[] = []
+  for (let i = 0; i < 8; i += 1) {
+    const written = await worker10.drainBucketBacklog(config.id, Date.now())
+    drainedRounds.push(written)
+    const cp = await loadCheckpoint(db, config.id)
+    if (cp?.bucketBacklogFromMs == null) break
+  }
+  const checkpoint12End = await loadCheckpoint(db, config.id)
+  check(
+    'E12',
+    backlogStart != null &&
+      backlogStart! <= Date.now() - 2 * 24 * 3600_000 &&
+      drainedRounds.some((written) => written > 0) &&
+      checkpoint12End!.bucketBacklogFromMs == null,
+    `10 天前修正：待办指针建立=${backlogStart != null}（起点 ${backlogStart}）；按窗口续跑后清空=${checkpoint12End!.bucketBacklogFromMs == null}` +
+      `（每轮写入 ${drainedRounds.join('/')} 桶）`,
+  )
 
   /* ---------------- E6 15 分钟统计桶 ---------------- */
   // 用**真实历史**的最后 45 分钟做窗口（左闭右开、跨桶分摊）

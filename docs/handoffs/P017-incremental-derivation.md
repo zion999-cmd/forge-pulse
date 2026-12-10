@@ -120,3 +120,62 @@ npm run verify:p017.incremental && npm run verify:p017.perf && npm run verify:p0
 
 观测：`GET /api/v1/metrics/runtime`（`forgepulse_derivation_*`、`forgepulse_stat_bucket_writes_total`），
 `derivation_checkpoint.version`（每设备推进次数），`derivation_task`（积压/失败/退避）。
+
+
+## 9. 质量闭环（第二次整改：并发 / 水位 / 队列所有权）
+
+审查发现的三类一致性缺陷已修复，全部补充了反例验证（复用既有脚本，不新增编号体系）。
+
+### 9.1 派生任务并发一致性
+
+| 缺陷 | 修复 | 反例验证 |
+| --- | --- | --- |
+| Worker 读完任务/事实后按设备删除任务，可能删掉期间新登记的任务 | `derivation_task.generation` 每次登记自增；完成时 `deleteTaskIfUnchanged(generation)` | `verify:p017.incremental` **E8**：读到 gen=0 → 期间登记 gen=1 → 条件删除被拒（任务保留）→ 下一轮两条新事实都进入派生 |
+| 达到单次读取上限后任务被删除（剩余事实靠周期 refresh 偶然补救） | 达到上限返回 `more-pending`，`keepTaskForContinuation()` 保留任务、立即再次到期，并把 `dirty_from` 推进到本轮最后一条 | **E9**：上限 4 → 第一轮后任务保留，续跑 3 轮水位推进到目标值 |
+| 迟到回读区间读取无上限 | `loadEventsRange(from,to,limit)`，迟到回读同样受 `maxEventsPerRun` 约束 | E9（迟到路径同源） |
+| refresh 任务与真实任务合并会篡改 `dirty_from` 语义 | 设备已有待处理任务时不再登记 refresh | E9 由「续跑」而非「refresh」推进 |
+
+### 9.2 水位与历史修正
+
+| 缺陷 | 修复 | 反例验证 |
+| --- | --- | --- |
+| 迟到判定只比较时间戳 | 统一 `isAfterWatermark(observed_at, event_id)`；Worker 的 `behindWatermark` 用完整键比较 | **E10**：同毫秒、`event_id` 更小的新事实被识别为"水位之前"，并被增量接受 |
+| 任务合并丢弃同毫秒下更早的排序键 | `enqueueTask` 的 CASE 在时间戳相等时比较 `event_id` 取更小者 | E10：合并后 `dirty_from_event_id` 保留更早键 |
+| 迟到回读与上下文重叠可能重复计算 | 合并前按事件标识去重（`id + dedupeKey`） | **E11**：把已在上下文中的 5 条再次作为回读结果传入，合并后 id 唯一、周期结果与不重复传入一致 |
+| 超出 2 天桶上限的历史修正静默留下过期桶 | 新增 `derivation_checkpoint.bucket_backlog_from_ms` 持久化待办；`drainBucketBacklog()` 每轮最多推进 192 桶，清空后置 NULL | **E12**：10 天前的修正建立待办指针 → 按窗口续跑（193/193/130/1 桶）→ 指针清空 |
+
+### 9.3 Collector 队列所有权
+
+| 缺陷 | 修复 | 反例验证 |
+| --- | --- | --- |
+| 先 `existsSync` 再 `writeFileSync`，两进程同时启动都能自认为拥有队列 | `open(path,'wx')` 原子独占（`O_CREAT|O_EXCL`）；失败方只读；残留锁（持有者已退出）清理后**重试一次原子创建** | `verify:p017.queue`（真实多进程）：**Q1** 两进程同时抢占 → 恰好 1 个持有 |
+| 失败方仍会写/覆盖队列文件 | 未持有所有权 → `writable=false`，不写盘、不隔离（`quarantine` 只报告）、不释放他人锁；同进程重复构造也视为冲突 | **Q2** 抢占过程后队列文件仍为 3 条；**Q4** 重复构造第二个被拒、非持有者释放不动锁 |
+| 未获所有权仍进入采集/投递 | `Collector.start()` fail-closed 抛 `QUEUE_OWNER_CONFLICT`；CLI exit 3 | Q1/Q3/Q5 探针进程直接退出且不触碰队列 |
+| 异常退出/残留锁 | pid 存活检测（`EPERM` 视为存活）；`SIGKILL` 后残留锁被新进程接管 | **Q3** 死 pid 残留锁接管；**Q5** SIGKILL 后新进程接管且 4 条事件不丢 |
+
+队列容量与溢出策略未变（仍为 5,000 条 / `drop-oldest`）。
+
+### 9.4 本轮回归
+
+| 套件 | 结果 |
+| --- | --- |
+| `verify:p017.incremental` | **13/13 PASS**（E1 等价、E2 幂等、E3 同毫秒、E4 迟到、E5 崩溃恢复、E6 桶、E7 迟到降级、E8 并发交错、E9 上限续跑、E10 同毫秒更小键、E11 重叠去重、E12 桶待办、C1 清理） |
+| `verify:p017.queue` | **6/6 PASS**（真实多进程：同时启动、未确认事件不丢、残留锁、重复启动、SIGKILL 恢复、清理） |
+| `verify:p017.perf` | **PASS**（稳态，测前先排空历史桶待办） |
+
+性能（隔离库，同一新增批次 200 条，稳态）：
+
+| 历史规模 | 全量重算（对照） | ingest | 增量派生 | 合计 | 扫描事件行 | 锁等待 | 首次历史桶待办 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 万 | 139ms | 471ms | 105ms | 576ms | 516 | 0 | 0 轮 |
+| 10 万 | 1,172ms | 548ms | 205ms | 753ms | 776 | 0 | 0 轮 / 8ms |
+| 100 万 | 7,602ms | 658ms | 123ms | 781ms | 400 | 0 | 4 轮 / 3,441ms（一次性） |
+
+规模增长 100×，新增批次处理 1.36×。
+
+> 本轮定位并修复了两个真实的性能回归：① 桶重算缺少 `(equipment_id, exited_at_ms)` 索引；② 阶段与周期的覆盖相减是
+> O(阶段 × 周期)（100 万事件下单轮 100 秒）→ 改为合并区间 + 二分。修复后同一场景 107s → 1.3s。
+| `verify:p0.derivation` | 6/6 |
+| `verify:p015.migrations` | 15/15（新增迁移 024 后） |
+| `verify:chain` | 7/7 |
+| tsc / lint / build | 全绿 |

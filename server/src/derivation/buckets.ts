@@ -116,22 +116,36 @@ export async function computeBuckets(
     .filter((interval) => interval.to > interval.from)
   for (const interval of cycleIntervals) addOverlap(interval.from, interval.to, 'runningMs')
 
-  /** 从区间里扣掉已覆盖部分（周期/缺口），返回残余片段 */
+  /**
+   * 合并后的周期覆盖区间（升序、互不重叠）：
+   * 之前每个阶段都遍历全部周期（阶段数 × 周期数），100 万事件下单轮可达 100 秒；
+   * 现在先合并再用二分定位，单次查询 O(log n + k)。
+   */
+  const mergedCycles: { from: number; to: number }[] = []
+  for (const interval of [...cycleIntervals].sort((a, b) => a.from - b.from)) {
+    const last = mergedCycles[mergedCycles.length - 1]
+    if (last && interval.from <= last.to) last.to = Math.max(last.to, interval.to)
+    else mergedCycles.push({ ...interval })
+  }
+
+  /** 从区间里扣掉已覆盖部分（周期），返回残余片段：二分定位起点 + 仅遍历相交覆盖，避免 O(n²) */
   const subtract = (from: number, to: number, covered: { from: number; to: number }[]): { from: number; to: number }[] => {
-    let segments = [{ from, to }]
-    for (const cover of covered) {
-      const next: { from: number; to: number }[] = []
-      for (const segment of segments) {
-        if (cover.to <= segment.from || cover.from >= segment.to) {
-          next.push(segment)
-          continue
-        }
-        if (cover.from > segment.from) next.push({ from: segment.from, to: cover.from })
-        if (cover.to < segment.to) next.push({ from: cover.to, to: segment.to })
-      }
-      segments = next
-      if (segments.length === 0) break
+    let low = 0
+    let high = covered.length
+    while (low < high) {
+      const mid = (low + high) >> 1
+      if (covered[mid].to <= from) low = mid + 1
+      else high = mid
     }
+    const segments: { from: number; to: number }[] = []
+    let cursor = from
+    for (let index = low; index < covered.length && cursor < to; index += 1) {
+      const cover = covered[index]
+      if (cover.from >= to) break
+      if (cover.from > cursor) segments.push({ from: cursor, to: Math.min(cover.from, to) })
+      cursor = Math.max(cursor, cover.to)
+    }
+    if (cursor < to) segments.push({ from: cursor, to })
     return segments
   }
 
@@ -154,7 +168,7 @@ export async function computeBuckets(
       const end = Math.min(phase.exited_at_ms ?? phase.entered_at_ms + (phase.duration_ms ?? 0), toMs)
       if (!(end > phase.entered_at_ms)) continue
       // 阶段只在"没有周期覆盖"的部分计入（周期内活动已算作运行，不能重复计时）
-      for (const residual of subtract(phase.entered_at_ms, end, cycleIntervals)) {
+      for (const residual of subtract(phase.entered_at_ms, end, mergedCycles)) {
         addOverlap(residual.from, residual.to, STOPPED_PHASES.has(phase.phase) ? 'stoppedMs' : 'unknownMs')
       }
     }

@@ -123,13 +123,17 @@ export class IngestionService {
       if (result.insertedEvents.length > 0) {
         for (const equipmentId of new Set(result.insertedEvents.map((event) => event.equipmentId))) {
           const own = result.insertedEvents.filter((event) => event.equipmentId === equipmentId)
-          const earliest = own.reduce(
-            (min, event) => Math.min(min, Number(event.observedAt ?? event.ts ?? receivedAt)),
-            Number.POSITIVE_INFINITY,
-          )
+          // 下界必须用完整排序键 (observed_at, event_id)：同毫秒下更小的 event_id 才是真正更早的事实
+          const earliest = own.reduce((min, event) => {
+            const ts = Number(event.observedAt ?? event.ts ?? receivedAt)
+            if (min == null) return { ts, id: event.id }
+            if (ts < min.ts || (ts === min.ts && event.id < min.id)) return { ts, id: event.id }
+            return min
+          }, null as { ts: number; id: string } | null)
           await enqueueTask(repo.database, {
             equipmentId,
-            dirtyFromObservedAt: Number.isFinite(earliest) ? earliest : receivedAt,
+            dirtyFromObservedAt: earliest?.ts ?? receivedAt,
+            dirtyFromEventId: earliest?.id,
             reason: 'ingest',
             now: receivedAt,
           })

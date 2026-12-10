@@ -1,4 +1,16 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
+import {
+  closeSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import type { EquipmentEvent } from '../../../../src/models/types'
 import { eventDedupeKey } from '../../../../src/models/contract'
@@ -90,56 +102,102 @@ export class PersistentEventQueue {
     this.load()
   }
 
-  /** 抢占队列文件所有权（pid 锁文件）；他人持有时进入只读保护，不覆盖队列 */
+  /**
+   * 原子独占队列文件（`O_CREAT|O_EXCL`，即 `open(path,'wx')`）。
+   *
+   * 旧实现是"先 existsSync 判断、再 writeFileSync"，两个进程同时启动时都能通过判断并先后写入，
+   * 于是两个 collector 都自认为拥有队列 → 后启动者用自己的内存快照覆盖文件，未投递事件被抹掉。
+   *
+   * 现在：
+   *  - 只有 `wx` 创建成功（或拿到已死进程的残留锁）的进程才拥有所有权；
+   *  - 其他进程**只读**，绝不写、覆盖、隔离或删除队列文件；
+   *  - 未获得所有权 = 不允许进入正常采集/投递生命周期（由 Collector 启动时 fail-closed）。
+   */
   private acquireOwnership(): boolean {
     const lockPath = `${this.path}.owner`
-    try {
-      if (existsSync(lockPath)) {
-        const owner = readFileSync(lockPath, 'utf8').trim()
-        const pid = Number(owner)
-        if (Number.isFinite(pid) && pid > 0 && pid !== process.pid) {
-          let alive = false
-          try {
-            process.kill(pid, 0)
-            alive = true
-          } catch {
-            alive = false
-          }
-          if (alive) {
-            log().error('queue.owner_conflict', '队列文件已被其他 collector 进程持有：本进程只读，绝不覆盖队列', {
-              component: 'queue',
-              errorCode: 'QUEUE_OWNER_CONFLICT',
-              path: this.path,
-              ownerPid: pid,
-            })
-            return false
-          }
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const fd = openSync(lockPath, 'wx')
+        try {
+          writeSync(fd, `${process.pid}\n`)
+        } finally {
+          closeSync(fd)
         }
+        this.lockPath = lockPath
+        return true
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+          log().error('queue.owner_lock_failed', '队列所有权获取失败：进入只读保护', {
+            component: 'queue',
+            errorCode: 'QUEUE_OWNER_LOCK_FAILED',
+            err,
+          })
+          return false
+        }
+        const ownerPid = this.readOwnerPid(lockPath)
+        // ownerPid === 本进程 pid：同进程已有另一个队列实例持有（重复启动）→ 同样视为冲突，
+        // 不能把它当成"残留锁"删除，否则会出现两个实例都自认为拥有队列。
+        if (ownerPid != null && (ownerPid === process.pid || this.isAlive(ownerPid))) {
+          log().error('queue.owner_conflict', '队列文件已被其他 collector 进程持有：本进程只读，绝不覆盖队列', {
+            component: 'queue',
+            errorCode: 'QUEUE_OWNER_CONFLICT',
+            path: this.path,
+            ownerPid,
+          })
+          return false
+        }
+        // 残留锁（持有者已退出）：清理后**重试一次原子创建**；并发清理时只有一个能创建成功
+        if (attempt === 0) {
+          try {
+            unlinkSync(lockPath)
+          } catch {
+            // 另一进程可能已清理 → 重试时由 wx 决定唯一持有者
+          }
+          continue
+        }
+        return false
       }
-      writeFileSync(lockPath, String(process.pid), 'utf8')
-      this.lockPath = lockPath
-      return true
-    } catch (err) {
-      log().error('queue.owner_lock_failed', '队列所有权获取失败：进入只读保护', {
-        component: 'queue',
-        errorCode: 'QUEUE_OWNER_LOCK_FAILED',
-        err,
-      })
-      return false
+    }
+    return false
+  }
+
+  private readOwnerPid(lockPath: string): number | null {
+    try {
+      const pid = Number(readFileSync(lockPath, 'utf8').trim())
+      return Number.isFinite(pid) && pid > 0 ? pid : null
+    } catch {
+      return null
     }
   }
 
-  /** 释放所有权（进程正常退出时调用） */
+  private isAlive(pid: number): boolean {
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === 'EPERM'
+    }
+  }
+
+  /** 是否持有队列所有权（未持有 → 只读，禁止任何写盘/隔离/删除） */
+  ownsQueue(): boolean {
+    return this.lockPath != null
+  }
+
+  /** 释放所有权（进程正常退出时调用；只删除属于本进程的锁） */
   releaseOwnership(): void {
     if (!this.lockPath) return
     try {
-      if (existsSync(this.lockPath) && readFileSync(this.lockPath, 'utf8').trim() === String(process.pid)) {
-        unlinkSync(this.lockPath)
-      }
+      if (this.readOwnerPid(this.lockPath) === process.pid) unlinkSync(this.lockPath)
     } catch {
-      // 忽略：锁文件残留会被 pid 存活检测识别
+      // 忽略：残留锁会被 pid 存活检测识别
     }
     this.lockPath = null
+  }
+
+  /** 只读模式原因（未获得所有权时为 `QUEUE_OWNER_CONFLICT`/`QUEUE_OWNER_LOCK_FAILED`） */
+  readOnlyReason(): string | null {
+    return this.writable ? null : 'QUEUE_OWNER_CONFLICT'
   }
 
   /* ---------------- 载入与损坏保护 ---------------- */
@@ -160,6 +218,22 @@ export class PersistentEventQueue {
 
   /** 隔离损坏文件：绝不覆盖原始数据，并进入告警状态 */
   private quarantine(err: unknown): void {
+    if (!this.writable) {
+      // 未持有所有权：只报告，绝不移动/复制/覆盖队列文件
+      log().error('queue.corrupted_readonly', '队列文件异常，但本进程无所有权 → 只读告警，不做隔离动作', {
+        component: 'queue',
+        errorCode: 'QUEUE_OWNER_CONFLICT',
+        path: this.path,
+        err,
+      })
+      this.corruption = {
+        detectedAt: Date.now(),
+        originalPath: this.path,
+        quarantinePath: null,
+        reason: String(err),
+      }
+      return
+    }
     const detectedAt = Date.now()
     const quarantinePath = `${this.path}.corrupt-${detectedAt}`
     let moved: string | null = null

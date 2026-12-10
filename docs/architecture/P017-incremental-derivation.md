@@ -31,8 +31,11 @@ cycle_record / process_phase / equipment_state / acquisition_health / data_gap /
 | 请求返回 | 返回逐条确认（`inserted/duplicates/results`），不含派生结果 | 派生失败不影响确认（也不伪装成功：`derived` 为空表示"已排队"） |
 | 派生执行 | 同一设备串行（`pg_advisory_xact_lock(hashtext('derive:<设备>'))`），设备之间并行 | 锁随事务释放；异常回滚整轮派生 |
 | 检查点 | 水位 + 上下文 + 派生结果 + 统计桶**同一事务**提交 | 不存在"水位前进但结果未提交" |
+| 任务完成 | **条件删除**：只在 `generation` 未变时删除 | 期间有新事实登记（generation 自增）→ 任务保留，下一轮继续 |
+| 单批上限 | 达到 `maxEventsPerRun` 必须保留任务并把 `dirty_from` 推进到本轮最后一条 | 不依赖周期 refresh 补救；迟到回读同样受上限约束 |
 | 迟到事件 | 上下文内 → 增量修正；早于上下文 → 受控全量 | 全量任务持久化在 `derivation_task`，重启后继续 |
-| 队列出队 | 只按服务端逐条确认出队 | 未确认事件保留重试；队列文件单写者保护（`QUEUE_OWNER_CONFLICT`） |
+| 队列出队 | 只按服务端逐条确认出队 | 未确认事件保留重试 |
+| 队列所有权 | `open(path,'wx')` **原子独占**（`O_CREAT|O_EXCL`） | 未获得 → 进程 exit 3，不进入采集/投递；且不得写/覆盖/隔离/删除队列文件 |
 
 ## 3. 关键表
 
@@ -60,6 +63,14 @@ cycle_record / process_phase / equipment_state / acquisition_health / data_gap /
 - 结果只含上下文区间内的周期/阶段（历史已持久化且不可变），所以写入量与历史规模无关。
 
 逐字段证明见 `npm run verify:p017.incremental` E1：真实 87k 事件按 2,000 条分批，最终 18,946 周期 / 75,777 阶段 / 设备状态与一次性全量重算**完全一致**。
+
+### 4.1 并发与批次的三个不变量
+
+1. **任务代际**：`derivation_task.generation` 每次登记自增；Worker 只删除自己读到的那一代。
+2. **完整排序键**：水位、迟到判定、任务合并统一用 `(observed_at, event_id)`；同毫秒下更小的 `event_id`
+   才算"更早的事实"（`isAfterWatermark()`）。
+3. **可续跑**：达到单次读取上限时保留任务并推进 `dirty_from`；历史修正超出单次桶上限（192 桶 = 2 天）时，
+   把待办起点写入 `derivation_checkpoint.bucket_backlog_from_ms`，由执行器按窗口继续推进，不静默留下过期统计。
 
 ## 5. 规则版本与受控全量
 

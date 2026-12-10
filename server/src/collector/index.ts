@@ -21,8 +21,19 @@ const ingestUrlFromEnv = (process.env.INGEST_URL ?? '').trim()
 if (ingestUrlFromEnv.length > 0) config.ingestUrl = ingestUrlFromEnv
 
 const collector = new Collector(config, { onLog: (line) => console.log(`[collector] ${line}`) })
-collector.start()
-console.log(`[collector] ${config.collectorId} 已启动，设备 ${config.devices.length} 台，投递至 ${config.ingestUrl}`)
+
+/**
+ * 启动即校验队列文件所有权（原子独占 `O_CREAT|O_EXCL`）：
+ * 拿不到所有权 → 直接 exit 3，**不进入采集与投递生命周期**，也不触碰队列文件。
+ */
+try {
+  collector.start()
+  console.log(`[collector] ${config.collectorId} 已启动，设备 ${config.devices.length} 台，投递至 ${config.ingestUrl}`)
+} catch (err) {
+  const code = (err as { errorCode?: string }).errorCode ?? 'QUEUE_OWNER_CONFLICT'
+  console.error(`[collector] 启动失败（${code}）：${(err as Error).message}`)
+  process.exit(3)
+}
 
 const report = setInterval(() => {
   const s = collector.stats()

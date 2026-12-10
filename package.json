@@ -66,7 +66,8 @@
     "verify:p017.incremental": "tsx server/src/verify/p017/incremental.ts",
     "verify:p017.perf": "tsx server/src/verify/p017/perf.ts",
     "derive:buckets": "tsx server/src/derivation/bucketsCli.ts",
-    "verify:p017.backlog": "tsx server/src/verify/p017/backlog.ts"
+    "verify:p017.backlog": "tsx server/src/verify/p017/backlog.ts",
+    "verify:p017.queue": "tsx server/src/verify/p017/queueOwnership.ts"
   },
   "dependencies": {
     "echarts": "^6.1.0",

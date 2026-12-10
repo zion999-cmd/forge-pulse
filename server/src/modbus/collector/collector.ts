@@ -163,8 +163,18 @@ export class Collector {
 
   /* ---------------- 生命周期 ---------------- */
 
+  /**
+   * 启动采集：**未持有队列所有权则拒绝进入正常采集/投递生命周期**（fail-closed）。
+   * 第二个 collector 进程必须退出，而不是只读地继续轮询/投递（那会掩盖所有权冲突）。
+   */
   start(): void {
     if (this.running) return
+    if (this.opts.queue == null && !this.queue.ownsQueue()) {
+      throw Object.assign(
+        new Error('队列文件所有权被其他进程持有，拒绝启动采集（QUEUE_OWNER_CONFLICT）'),
+        { errorCode: 'QUEUE_OWNER_CONFLICT', retryable: false },
+      )
+    }
     this.running = true
     for (const device of this.config.devices) {
       const poller = new DevicePoller(

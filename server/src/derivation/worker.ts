@@ -12,9 +12,12 @@ import {
   claimDueTasks,
   countDueTasks,
   deleteTask,
+  deleteTaskIfUnchanged,
   enqueueTask,
+  keepTaskForContinuation,
   loadCheckpoint,
   loadTask,
+  setBucketBacklog,
   markTaskFailed,
   recordCheckpointFailure,
   saveCheckpoint,
@@ -104,6 +107,21 @@ export class DerivationWorker {
         if (this.stopped) break
         await this.runTask(task.equipmentId, now, task.attempts)
       }
+      // 历史修正的桶待办：每轮推进一步（有界），不依赖下一次采集
+      const { configs } = this.options.getEquipment()
+      for (const config of configs) {
+        if (this.stopped) break
+        try {
+          await this.drainBucketBacklog(config.id, this.options.clock())
+        } catch (err) {
+          inc(METRIC.derivationTickErrors, 1)
+          log().error('derivation.bucket_backlog_failed', '统计桶待办推进失败（已隔离，下轮重试）', {
+            component: 'derivation',
+            equipmentId: config.id,
+            err,
+          })
+        }
+      }
       const due = await countDueTasks(this.db, this.options.clock())
       observe(METRIC.derivationBacklog, due, {})
       inc(METRIC.derivationTicks, 1)
@@ -124,6 +142,13 @@ export class DerivationWorker {
       const last = this.lastRefreshAt.get(config.id) ?? 0
       const interval = Math.max(5_000, Math.floor((config.rule.staleSignalMs ?? 60_000) / 3))
       if (now - last < interval) continue
+      // 已有待处理任务时不需要刷新任务：刷新只是"无事件设备的时间推进"，
+      // 合并进真实任务会篡改 dirty_from 语义（也会干扰并发登记计数）
+      const pending = await loadTask(this.db, config.id)
+      if (pending) {
+        this.lastRefreshAt.set(config.id, now)
+        continue
+      }
       this.lastRefreshAt.set(config.id, now)
       await enqueueTask(this.db, {
         equipmentId: config.id,
@@ -160,22 +185,41 @@ export class DerivationWorker {
           const ruleChanged = checkpointRow?.ruleVersionId != null && checkpointRow.ruleVersionId !== ruleVersionId
           const full = task.fullRecompute || !checkpointRow || ruleChanged
 
+          let outcome: 'ok' | 'full-required' | 'more-pending' = 'ok'
+          let lastProcessed: { ts: number; id: string } | null = null
           if (full) {
             await this.runFull(tx, repo, config, timelines[equipmentId] ?? [], equipmentId, now, ruleVersionId)
           } else {
-            const outcome = await this.runIncremental(
+            const result = await this.runIncremental(
               tx,
               repo,
               config,
               timelines[equipmentId] ?? [],
               checkpointRow!,
-              task.dirtyFromObservedAt,
+              task,
               now,
             )
+            outcome = result.outcome
+            lastProcessed = result.lastProcessed
             // 增量无法安全覆盖时，本事务已登记"受控全量"任务 → **不能**把它删掉
             if (outcome === 'full-required') return
           }
-          await deleteTask(tx, equipmentId)
+          // 本轮达到单次读取上限：保留任务并立即再次到期（不依赖周期 refresh 补救）
+          if (outcome === 'more-pending') {
+            await keepTaskForContinuation(
+              tx,
+              equipmentId,
+              task.generation,
+              now,
+              lastProcessed?.ts,
+              lastProcessed?.id,
+            )
+            inc(METRIC.derivationContinuations, 1)
+            return
+          }
+          // 只删除"本轮读到的那一代"：期间新登记的任务（generation 自增）必须保留
+          const removed = await deleteTaskIfUnchanged(tx, equipmentId, task.generation)
+          if (!removed) inc(METRIC.derivationTaskSuperseded, 1)
         })
         observe(METRIC.derivationDuration, this.options.clock() - started, { equipmentId })
         inc(METRIC.derivationTasksDone, 1)
@@ -221,10 +265,18 @@ export class DerivationWorker {
     await repo.upsertHealth(health)
     await repo.replaceGaps(equipmentId, gaps)
     const state = checkpointFrom(events, computed.runtime)
-    await saveCheckpoint(tx, equipmentId, state, now, ruleVersionId)
+    // 全量重算覆盖全部历史 → 统计桶受影响范围从最早事件开始；超出单次上限的部分记入持久化待办
+    const oldest = events.length > 0 ? Number(events[0].observedAt ?? events[0].ts ?? now) : now
+    const previous = (await loadCheckpoint(tx, equipmentId))?.bucketBacklogFromMs ?? null
+    const from = Math.min(state.contextFrom, oldest)
+    const bucketLimit = MAX_BUCKETS_PER_RUN * 15 * 60_000
+    const bucketFrom = Math.max(from, now - bucketLimit)
+    const backlog = bucketFrom > from ? from : null
+    const mergedBacklog = backlog == null ? previous : previous == null ? backlog : Math.min(previous, backlog)
+    await saveCheckpoint(tx, equipmentId, state, now, ruleVersionId, mergedBacklog)
     const buckets = await computeBuckets(tx, {
       equipmentId,
-      fromMs: Math.max(state.contextFrom, now - MAX_BUCKETS_PER_RUN * 15 * 60_000),
+      fromMs: bucketFrom,
       toMs: now,
       now,
     })
@@ -238,18 +290,25 @@ export class DerivationWorker {
     repo: Repository,
     config: EquipmentConfig,
     timeline: RuleTimelineSegment[],
-    checkpoint: CheckpointState & { equipmentId: string },
-    dirtyFromObservedAt: number,
+    checkpoint: CheckpointState & { equipmentId: string; bucketBacklogFromMs?: number | null },
+    task: { dirtyFromObservedAt: number; dirtyFromEventId: string; generation: number },
     now: number,
-  ): Promise<'ok' | 'full-required'> {
+  ): Promise<{
+    outcome: 'ok' | 'full-required' | 'more-pending'
+    lastProcessed: { ts: number; id: string } | null
+  }> {
     const tLoad = this.options.clock()
     /**
      * 迟到事件必须显式读取：水位之后的读取（`loadEventsAfter`）看不到"时间在水位之前"的新事实。
      *  - 落在上下文区间内 → 并入上下文重算（有界修正）；
      *  - 早于上下文起点 → 受控全量（不做固定回看猜测）。
      */
-    const behindWatermark = dirtyFromObservedAt < checkpoint.coveredObservedAt
-    if (behindWatermark && dirtyFromObservedAt < checkpoint.contextFrom) {
+    // 迟到判断用完整排序键 (observed_at, event_id)：同毫秒下更小的 event_id 同样属于"水位之前"
+    const behindWatermark =
+      task.dirtyFromObservedAt < checkpoint.coveredObservedAt ||
+      (task.dirtyFromObservedAt === checkpoint.coveredObservedAt &&
+        task.dirtyFromEventId < checkpoint.coveredEventId)
+    if (behindWatermark && task.dirtyFromObservedAt < checkpoint.contextFrom) {
       await enqueueTask(tx, {
         equipmentId: checkpoint.equipmentId,
         dirtyFromObservedAt: 0,
@@ -263,16 +322,23 @@ export class DerivationWorker {
         equipmentId: checkpoint.equipmentId,
         reason: 'late-outside-context',
       })
-      return 'full-required'
+      return { outcome: 'full-required', lastProcessed: null }
     }
     const newEvents = behindWatermark
-      ? await repo.loadEvents({ equipmentId: checkpoint.equipmentId, from: dirtyFromObservedAt })
+      ? await repo.loadEventsRange(
+          checkpoint.equipmentId,
+          task.dirtyFromObservedAt,
+          checkpoint.coveredObservedAt,
+          this.options.maxEventsPerRun,
+        )
       : await repo.loadEventsAfter(
           checkpoint.equipmentId,
           checkpoint.coveredObservedAt,
           checkpoint.coveredEventId,
           this.options.maxEventsPerRun,
         )
+    // 达到单次读取上限（正查或迟到回读）= 一定还有未处理事实 → 本轮后保留任务继续
+    const truncated = newEvents.length >= this.options.maxEventsPerRun
     observe(METRIC.derivationLoadMs, this.options.clock() - tLoad, { equipmentId: checkpoint.equipmentId })
     const tCompute = this.options.clock()
     const result = deriveIncremental({
@@ -297,7 +363,7 @@ export class DerivationWorker {
         equipmentId: checkpoint.equipmentId,
         reason: result.reason,
       })
-      return 'full-required'
+      return { outcome: 'full-required', lastProcessed: null }
     }
     const merged = [...checkpoint.contextEvents, ...newEvents]
     observe(METRIC.derivationComputeMs, this.options.clock() - tCompute, { equipmentId: checkpoint.equipmentId })
@@ -316,14 +382,18 @@ export class DerivationWorker {
     )
     // 缺口按"上下文 + 新事件"计算后**按 id 追加/更新**（不清空历史缺口，避免丢历史缺口证据）
     await repo.upsertGaps(checkpoint.equipmentId, deriveDataGaps(merged, checkpoint.equipmentId))
-    await saveCheckpoint(tx, checkpoint.equipmentId, result.next, now, checkpoint.ruleVersionId)
     observe(METRIC.derivationWriteMs, this.options.clock() - tWrite, { equipmentId: checkpoint.equipmentId })
     const tBucket = this.options.clock()
     const from = Math.min(
       result.next.contextFrom,
       ...result.cycles.map((c) => c.startAt).filter((v) => Number.isFinite(v)),
     )
-    const bucketFrom = Math.max(from, now - MAX_BUCKETS_PER_RUN * 15 * 60_000)
+    const bucketLimit = MAX_BUCKETS_PER_RUN * 15 * 60_000
+    const bucketFrom = Math.max(from, now - bucketLimit)
+    // 修正范围早于单次上限 → 记录持久化待办（下一轮/后台继续写桶，不静默留下过期统计）
+    const backlog = bucketFrom > from ? from : null
+    const previousBacklog = checkpoint.bucketBacklogFromMs ?? null
+    const mergedBacklog = backlog == null ? previousBacklog : previousBacklog == null ? backlog : Math.min(previousBacklog, backlog)
     const buckets = await computeBuckets(tx, {
       equipmentId: checkpoint.equipmentId,
       fromMs: bucketFrom,
@@ -343,8 +413,40 @@ export class DerivationWorker {
     observe(METRIC.statBucketWrites, await upsertBuckets(tx, buckets, now), { equipmentId: checkpoint.equipmentId })
     observe(METRIC.derivationEventsScanned, newEvents.length, { equipmentId: checkpoint.equipmentId, mode: 'incremental' })
     observe(METRIC.derivationContextSize, result.mergedEvents, { equipmentId: checkpoint.equipmentId })
-    return 'ok'
     observe(METRIC.derivationBucketMs, this.options.clock() - tBucket, { equipmentId: checkpoint.equipmentId })
+    // 待办桶进度：与检查点同事务落库（进程退出后可从指针继续）
+    await saveCheckpoint(tx, checkpoint.equipmentId, result.next, now, checkpoint.ruleVersionId, mergedBacklog)
+    if (mergedBacklog != null) observe(METRIC.derivationBucketBacklogMs, now - mergedBacklog, { equipmentId: checkpoint.equipmentId })
+    const tail = newEvents[newEvents.length - 1]
+    return {
+      outcome: truncated ? 'more-pending' : 'ok',
+      lastProcessed: tail
+        ? { ts: Number(tail.observedAt ?? tail.ts ?? 0), id: tail.id }
+        : null,
+    }
+    observe(METRIC.derivationBucketMs, this.options.clock() - tBucket, { equipmentId: checkpoint.equipmentId })
+  }
+
+  /**
+   * 历史修正超出单次桶上限时，按窗口推进持久化待办（每轮最多 192 桶）。
+   * 进度写在 `derivation_checkpoint.bucket_backlog_from_ms`，进程退出后可继续。
+   */
+  async drainBucketBacklog(equipmentId: string, now: number): Promise<number> {
+    const checkpoint = await loadCheckpoint(this.db, equipmentId)
+    const from = checkpoint?.bucketBacklogFromMs ?? null
+    if (from == null) return 0
+    const windowMs = MAX_BUCKETS_PER_RUN * 15 * 60_000
+    const toMs = Math.min(from + windowMs, now)
+    let written = 0
+    const startedAt = this.options.clock()
+    await this.db.transaction(async (tx) => {
+      const buckets = await computeBuckets(tx, { equipmentId, fromMs: from, toMs, now })
+      written = await upsertBuckets(tx, buckets, now)
+      await setBucketBacklog(tx, equipmentId, toMs >= now - windowMs ? null : toMs)
+    })
+    observe(METRIC.derivationBacklogDrainMs, this.options.clock() - startedAt, { equipmentId })
+    if (written > 0) observe(METRIC.statBucketWrites, written, { equipmentId, mode: 'backlog' })
+    return written
   }
 
   private async writeState(

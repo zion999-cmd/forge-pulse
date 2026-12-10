@@ -138,8 +138,12 @@ FP_DERIVATION_WORKER=0 npm run start                # 只收事实不派生（�
 - 观测：`GET /api/v1/metrics/runtime` 的 `forgepulse_derivation_backlog`（到期任务）、`_tasks_failed_total`、
   `_duration_ms`（load/compute/write/bucket 分段）与 `forgepulse_stat_bucket_writes_total`；
   库内 `derivation_task` 的 `attempts/last_error` 表示重试中的任务，`derivation_checkpoint.version` 表示推进次数。
-- 队列文件是**单写者**的：若同一 `.data/*.json` 被第二个 collector 进程持有，后者只读并报
-  `QUEUE_OWNER_CONFLICT`（需要人工介入），不会覆盖未投递事件——不要手工删除 `.data/*.owner`。
+- 队列文件是**单写者**的（原子独占 `O_CREAT|O_EXCL`）：第二个 collector 进程拿不到所有权会**直接 exit 3**
+  （`QUEUE_OWNER_CONFLICT`），不进入采集/投递，也不写、不覆盖、不隔离、不删除队列文件。
+  持有者异常退出留下的锁文件（pid 已不存在）会被下一次启动自动接管；**不要手工删除 `.data/*.owner`**
+  ——若确有需要，先确认对应 pid 已退出。
+- 派生任务用 `generation` 做并发保护：Worker 只删除自己读到的那一代，期间新登记的任务保留到下一轮；
+  达到单次读取上限时任务保留并立即续跑（不依赖周期刷新）。
 
 ## 7.2 账号是跟**数据源**绑定���（常见误解）
 

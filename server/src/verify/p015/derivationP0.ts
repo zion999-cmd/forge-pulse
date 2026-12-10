@@ -62,7 +62,7 @@ const compiled = compilePlant(plant as never, { at: Date.now() }) as { equipment
 const timelines = Object.fromEntries(compiled.equipment.map((e) => [(e.config as { id: string }).id, e.ruleTimeline]))
 
 await withTarget(async () => {
-  const db = await openDatabase(dsn, { migrate: false })
+  const db = await openDatabase(dsn, { migrate: true })
   const repo = new Repository(db)
   const service = new IngestionService(repo, compiled.equipment.map((e) => e.config) as never, {
     defaultCollectorId: 'p0-collector',

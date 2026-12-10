@@ -12,10 +12,15 @@
 > 锁等待 0；全量重算对照 151ms / 945ms / 8,295ms。
 > **持续采集**：四设备在真实历史规模（84k 事件/台）下跨 5 个 15 分钟窗口稳定运行，队列水位 0–3、`/health` 200、
 > ingest 18–31ms、检查点持续前进、无新增队列溢出、API 重启后派生自动续跑。
-> 验证：`verify:p017.incremental` 8/8、`verify:p017.perf` PASS、`verify:p017.backlog` 4/5（其中 1 项为**如实登记的队列覆盖缺陷**）、
-> `verify:p0.derivation` 6/6、`verify:p015.migrations` 14/14、`verify:chain` 7/7。
-> 已知缺口：`drop-oldest` 峰值 1,519 条不可恢复（记录为数据完整性缺口）；停机窗口内队列文件曾被覆盖（4,800 条经证据重放恢复），
-> 已加**队列单写者保护**（`QUEUE_OWNER_CONFLICT`），根因待专项。详见 `docs/handoffs/P017-incremental-derivation.md`。
+> **质量闭环（第二轮）**：任务并发用 `generation` + 条件删除（不误删新登记任务）、达到读取上限保留续跑任务、
+> 水位与任务合并统一按 `(observed_at, event_id)` 完整排序键、迟到回读与上下文合并去重、超出 2 天的历史修正写入
+> `bucket_backlog_from_ms` 持久化待办；Collector 队列改为 `O_CREAT|O_EXCL` **原子独占**，未获所有权进程 exit 3
+> 且不触碰队列文件（真实多进程验证：同时启动只有 1 个持有、SIGKILL 后接管、未确认事件不丢）。
+> 验证：`verify:p017.incremental` 13/13、`verify:p017.queue` 6/6、`verify:p017.perf` PASS、`verify:p0.derivation` 6/6、
+> `verify:p015.migrations` 14/14、`verify:chain` 7/7、tsc/lint/build 全绿。
+> 已知缺口：`drop-oldest` 峰值 1,519 条不可恢复（记录为数据完整性缺口，不重复计损）；停机窗口内被覆盖的 4,800 条已用
+> 证据队列经真实 API 重放恢复（200 条按 duplicate 确认），与 1,519 条分别记录、互不重复。
+> 队列覆盖缺陷已闭环：原子独占所有权 + 失败方只读/fail-closed。详见 `docs/handoffs/P017-incremental-derivation.md`。
 >
 > **当前状态（以本节为准；下方历史记录保留用于追溯，不代表现行架构）**
 >

@@ -222,5 +222,9 @@ export const METRIC = {
   derivationWriteMs: 'forgepulse_derivation_write_ms',
   derivationBucketMs: 'forgepulse_derivation_bucket_ms',
   derivationBucketsComputed: 'forgepulse_derivation_buckets_computed',
+  derivationContinuations: 'forgepulse_derivation_continuations_total',
+  derivationTaskSuperseded: 'forgepulse_derivation_task_superseded_total',
+  derivationBucketBacklogMs: 'forgepulse_derivation_bucket_backlog_ms',
+  derivationBacklogDrainMs: 'forgepulse_derivation_backlog_drain_ms',
   ingestAckLatency: 'forgepulse_ingest_ack_latency_ms',
 } as const
