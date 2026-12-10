@@ -1,6 +1,7 @@
 import { openDatabase } from '../db/database'
 import { Repository } from '../db/repository'
 import { IngestionService } from '../ingest/service'
+import { DerivationWorker } from '../derivation/worker'
 import { loadPlant } from '../domain/plant'
 import { PlantRepository } from '../db/plantRepository'
 import { EventHub } from './hub'
@@ -517,6 +518,18 @@ const api = createApiServer({
   business,
   auth: { db, identity: businessIdentity, sessions: authSessions, config: authConfig, now: () => Date.now() },
 })
+/**
+ * P017：派生执行器随 API 生命周期启动/停止。
+ *  - 任务来自数据库（事实事务内登记）→ 重启后自动继续，不依赖内存回调；
+ *  - 停机时先停止执行器（等待进行中的一轮结束）再关连接池，避免半个事务被强行断连。
+ */
+const derivationWorker = new DerivationWorker(db, {
+  getEquipment: () => ({ configs, timelines }),
+  intervalMs: Number(process.env.FP_DERIVATION_INTERVAL_MS ?? 500),
+  batchSize: Number(process.env.FP_DERIVATION_BATCH ?? 4),
+})
+if (process.env.FP_DERIVATION_WORKER !== '0') derivationWorker.start()
+
 const actual = await api.listen()
 logApi.info('lifecycle.started', 'API 已启动', {
   event: 'lifecycle.started',
@@ -535,6 +548,9 @@ const dbLabel = (() => {
 })()
 console.log(`[forge-pulse] API 已启动 http://${host}:${actual}  (db=${dbLabel})`)
 console.log(`[forge-pulse] 写入接口：${ingestToken ? '已启用（Bearer Token）' : '已关闭（未设置 INGEST_TOKEN）'}`)
+console.log(
+  `[forge-pulse] 派生执行器：${process.env.FP_DERIVATION_WORKER === '0' ? '已禁用（FP_DERIVATION_WORKER=0）' : '运行中（数据库驱动，按设备增量推进）'}`,
+)
 console.log('[forge-pulse] 业务能力：/api/v1/business/capabilities（只读视图需 fact.read，正式确认需 cycle.confirm，OEE 评价需 metric.persist）')
 console.log('[forge-pulse] AI-Ready 只读能力：GET /api/v1/capabilities 发现，POST /api/v1/capabilities/<id>:invoke 调用（READ_ONLY）')
 console.log('[forge-pulse] 业务录入：POST /api/v1/business/facts（DRAFT）、/facts/<id>/{revise,confirm,reject}、GET /equipment/<id>/facts')
@@ -558,6 +574,7 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
       signal,
     })
     try {
+      await derivationWorker.stop()
       await api.close()
       await db.close()
       logApi.info('lifecycle.stopped', '已停止并关闭数据库连接', { event: 'lifecycle.stopped' })

@@ -205,4 +205,22 @@ export const METRIC = {
 
   replayRuns: 'forgepulse_replay_runs_total',
   replayDuration: 'forgepulse_replay_duration_ms',
+  // P017 派生管线
+  derivationBacklog: 'forgepulse_derivation_backlog',
+  derivationTicks: 'forgepulse_derivation_ticks_total',
+  derivationTickErrors: 'forgepulse_derivation_tick_errors_total',
+  derivationTasksDone: 'forgepulse_derivation_tasks_done_total',
+  derivationTasksFailed: 'forgepulse_derivation_tasks_failed_total',
+  derivationDuration: 'forgepulse_derivation_duration_ms',
+  derivationEventsScanned: 'forgepulse_derivation_events_scanned',
+  derivationContextSize: 'forgepulse_derivation_context_events',
+  derivationFullRuns: 'forgepulse_derivation_full_runs_total',
+  derivationFullFallbacks: 'forgepulse_derivation_full_fallbacks_total',
+  statBucketWrites: 'forgepulse_stat_bucket_writes_total',
+  derivationLoadMs: 'forgepulse_derivation_load_ms',
+  derivationComputeMs: 'forgepulse_derivation_compute_ms',
+  derivationWriteMs: 'forgepulse_derivation_write_ms',
+  derivationBucketMs: 'forgepulse_derivation_bucket_ms',
+  derivationBucketsComputed: 'forgepulse_derivation_buckets_computed',
+  ingestAckLatency: 'forgepulse_ingest_ack_latency_ms',
 } as const

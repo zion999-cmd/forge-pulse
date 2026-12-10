@@ -1,4 +1,5 @@
 import type { DataQuality, EquipmentConfig, EquipmentEvent, EquipmentRuntime } from '../../../src/models/types'
+import { enqueueTask } from '../derivation/store'
 import {
   buildAcquisitionHealth,
   deriveDataGaps,
@@ -22,7 +23,10 @@ export interface IngestResult {
   outOfOrderCount: number
   /** 本次真正写入的新事件（供 SSE 精确推送，重复事件不推送） */
   insertedEvents: EquipmentEvent[]
+  /** 同步派生结果（仅 `recompute: true` 时非空）；为空**不代表派生失败** */
   derived: RecomputeResult[]
+  /** 派生排队状态（P017）：任务已随事实事务落库，由执行器增量推进 */
+  derivation: { queued: boolean; inline: boolean; equipmentIds: string[] }
 }
 
 export interface RecomputeResult {
@@ -115,6 +119,22 @@ export class IngestionService {
      */
     const { inserted, duplicates, insertedEvents } = await this.repo.transaction(async (repo) => {
       const result = await repo.insertEvents(normalized)
+      // P017：派生任务与事实同事务登记 → 事实提交即任务可见（进程退出也不丢），派生不阻塞确认
+      if (result.insertedEvents.length > 0) {
+        for (const equipmentId of new Set(result.insertedEvents.map((event) => event.equipmentId))) {
+          const own = result.insertedEvents.filter((event) => event.equipmentId === equipmentId)
+          const earliest = own.reduce(
+            (min, event) => Math.min(min, Number(event.observedAt ?? event.ts ?? receivedAt)),
+            Number.POSITIVE_INFINITY,
+          )
+          await enqueueTask(repo.database, {
+            equipmentId,
+            dirtyFromObservedAt: Number.isFinite(earliest) ? earliest : receivedAt,
+            reason: 'ingest',
+            now: receivedAt,
+          })
+        }
+      }
       await repo.recordBatch({
         batchId,
         collectorId,
@@ -128,13 +148,18 @@ export class IngestionService {
       return result
     })
 
+    /**
+     * 派生默认**不在请求路径**上执行（P017）：任务已随事实事务落库，由 `DerivationWorker`
+     * 按设备增量推进。`recompute: true` 仍保留同步路径（验证脚本/受控重算需要即时结果），
+     * 但生产调用方不得依赖它保证派生完成——`derived` 为空表示"已排队"，不是"派生成功"。
+     */
     const affectedEquipmentIds = [...new Set(insertedEvents.map((event) => event.equipmentId))]
-    const derived =
-      opts.recompute === false
-        ? []
-        : opts.fullRecompute === true
-          ? await this.recomputeAll(opts.now ?? receivedAt)
-          : await this.recomputeForIngest(affectedEquipmentIds, opts.now ?? receivedAt)
+    const inline = opts.recompute === true
+    const derived = inline
+      ? opts.fullRecompute === true
+        ? await this.recomputeAll(opts.now ?? receivedAt)
+        : await this.recomputeForIngest(affectedEquipmentIds, opts.now ?? receivedAt)
+      : []
 
     // P009 W3：影子钩子在事实提交后异步触发（失败隔离，不影响本方法返回）
     if (insertedEvents.length > 0 && this.options.onFactsCommitted) {
@@ -171,6 +196,11 @@ export class IngestionService {
       outOfOrderCount: outOfOrder.length,
       insertedEvents,
       derived,
+      derivation: {
+        queued: insertedEvents.length > 0,
+        inline,
+        equipmentIds: affectedEquipmentIds,
+      },
     }
   }
 

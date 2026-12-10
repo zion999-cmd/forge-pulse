@@ -229,6 +229,20 @@ export async function runMigrations(
         },
       },
       {
+        version: '023_derivation_pipeline',
+        name: '增量派生管线：待派生任务 / 每设备检查点 / 15 分钟统计桶（数据库驱动，无外部中间件）',
+        up: async (d) => {
+          // DDL 与 schema 文件同源（P009/P010 同一策略），避免迁移里手写第二份定义
+          for (const statement of schemaDdlFor(['derivation_task', 'derivation_checkpoint', 'stat_bucket', 'cycle_record', 'business_fact'])) {
+            await d.exec(statement)
+          }
+          await d.exec('CREATE INDEX IF NOT EXISTS idx_derivation_task_due ON derivation_task (next_attempt_at_ms)')
+          await d.exec('CREATE INDEX IF NOT EXISTS idx_stat_bucket_start ON stat_bucket (bucket_start_ms DESC)')
+          await d.exec('CREATE INDEX IF NOT EXISTS idx_cycle_record_equipment_end ON cycle_record (equipment_id, ended_at_ms)')
+          await d.exec('CREATE INDEX IF NOT EXISTS idx_business_fact_equipment_effective ON business_fact (equipment_id, effective_from_ms)')
+        },
+      },
+      {
         version: '001_baseline',
         name: '基础 Schema（35 张表，幂等）',
         up: async (d) => {

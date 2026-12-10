@@ -1141,3 +1141,56 @@ CREATE TABLE IF NOT EXISTS platform_bootstrap (
   actor_note TEXT,
   CONSTRAINT platform_bootstrap_single CHECK (bootstrap_key = 'admin')
 );
+
+-- P017：增量派生管线（数据库驱动的待派生任务 + 每设备检查点 + 15 分钟统计桶）
+-- 说明：任务与「事实+批次账本」同事务登记；检查点与派生结果同事务提交。
+CREATE TABLE IF NOT EXISTS derivation_task (
+  equipment_id TEXT PRIMARY KEY,
+  dirty_from_observed_at_ms BIGINT NOT NULL,
+  dirty_from_event_id TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT 'ingest',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_attempt_at_ms BIGINT NOT NULL,
+  last_error TEXT,
+  full_recompute BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at_ms BIGINT NOT NULL,
+  updated_at_ms BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_derivation_task_due ON derivation_task (next_attempt_at_ms);
+
+CREATE TABLE IF NOT EXISTS derivation_checkpoint (
+  equipment_id TEXT PRIMARY KEY REFERENCES equipment (equipment_id) ON DELETE CASCADE,
+  covered_observed_at_ms BIGINT NOT NULL,
+  covered_event_id TEXT NOT NULL,
+  context_from_ms BIGINT NOT NULL,
+  context_events JSONB NOT NULL,
+  rule_version_id TEXT,
+  version BIGINT NOT NULL DEFAULT 0,
+  last_success_at_ms BIGINT,
+  last_error TEXT,
+  failed_attempts INTEGER NOT NULL DEFAULT 0,
+  updated_at_ms BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS stat_bucket (
+  equipment_id TEXT NOT NULL REFERENCES equipment (equipment_id) ON DELETE CASCADE,
+  bucket_start_ms BIGINT NOT NULL,
+  running_ms BIGINT NOT NULL DEFAULT 0,
+  stopped_ms BIGINT NOT NULL DEFAULT 0,
+  unknown_ms BIGINT NOT NULL DEFAULT 0,
+  completed_cycles INTEGER NOT NULL DEFAULT 0,
+  production_count BIGINT,
+  production_good_count BIGINT,
+  integrity TEXT NOT NULL DEFAULT 'complete',
+  stat_version INTEGER NOT NULL DEFAULT 1,
+  updated_at_ms BIGINT NOT NULL,
+  PRIMARY KEY (equipment_id, bucket_start_ms)
+);
+CREATE INDEX IF NOT EXISTS idx_stat_bucket_start ON stat_bucket (bucket_start_ms DESC);
+
+-- 统计桶按"周期结束时间/事实生效时间"归属 → 需要对应索引（否则每桶扫全设备历史）
+CREATE INDEX IF NOT EXISTS idx_cycle_record_equipment_end ON cycle_record (equipment_id, ended_at_ms);
+CREATE INDEX IF NOT EXISTS idx_business_fact_equipment_effective ON business_fact (equipment_id, effective_from_ms);
+COMMENT ON TABLE derivation_task IS '待派生任务（事实事务内登记；进程退出不丢；同设备以 advisory lock 互斥）';
+COMMENT ON TABLE derivation_checkpoint IS '每设备派生检查点：水位 + 未闭合上下文 + 规则版本；与派生结果同事务提交';
+COMMENT ON TABLE stat_bucket IS '15 分钟基础统计桶（左闭右开，可合并基础量；不存 OEE 百分比）';

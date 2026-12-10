@@ -25,7 +25,7 @@ import { observe, METRIC } from '../observability/metrics'
  */
 const WRITE_BATCH_ROWS = 500
 
-async function insertMany(
+export async function insertMany(
   db: SqlDatabase,
   prefix: string,
   suffix: string,
@@ -132,6 +132,11 @@ function phaseRowSignature(row: Record<string, unknown>): string {
 
 export class Repository {
   constructor(private readonly db: SqlDatabase) {}
+
+  /** 暴露底层执行器（同一事务连接）——派生任务登记必须与事实写入同事务 */
+  get database(): SqlDatabase {
+    return this.db
+  }
 
   /* ---------------- 元数据 ---------------- */
 
@@ -330,29 +335,37 @@ export class Repository {
   }
 
   /** 读取该设备已存在的周期行（用于"只写变化"判定） */
-  private async existingCycles(equipmentId: string): Promise<Map<string, string>> {
-    const rows = await this.db.all<Record<string, unknown>>(
-      `SELECT cycle_key, equipment_id, kind, seq, started_at_ms, ended_at_ms, total_ms, metric_key,
-              metric_label, metric_value_ms, metric_version, status, status_note, quality, rule_version,
-              segments, evidence_event_ids
-         FROM cycle_record WHERE equipment_id = ?`,
-      [equipmentId],
-    )
+  private async existingCycles(equipmentId: string, keys: readonly string[]): Promise<Map<string, string>> {
     const map = new Map<string, string>()
-    for (const row of rows) map.set(String(row.cycle_key), cycleRowSignature(row))
+    // 只读**本次要写的主键**：不随历史规模增长（此前按设备全量读取，10 万事件时单批 1s+）
+    for (let index = 0; index < keys.length; index += 500) {
+      const chunk = keys.slice(index, index + 500)
+      const rows = await this.db.all<Record<string, unknown>>(
+        `SELECT cycle_key, equipment_id, kind, seq, started_at_ms, ended_at_ms, total_ms, metric_key,
+                metric_label, metric_value_ms, metric_version, status, status_note, quality, rule_version,
+                segments, evidence_event_ids
+           FROM cycle_record WHERE equipment_id = ? AND cycle_key = ANY(?)`,
+        [equipmentId, chunk],
+      )
+      for (const row of rows) map.set(String(row.cycle_key), cycleRowSignature(row))
+    }
     return map
   }
 
   /** 读取该设备已存在的阶段行（用于"只写变化"判定） */
-  private async existingPhases(equipmentId: string): Promise<Map<string, string>> {
-    const rows = await this.db.all<Record<string, unknown>>(
-      `SELECT phase_id, equipment_id, phase, entered_at_ms, exited_at_ms, duration_ms, inferred,
-              rule_version, quality, evidence_event_ids
-         FROM process_phase WHERE equipment_id = ?`,
-      [equipmentId],
-    )
+  private async existingPhases(equipmentId: string, ids: readonly string[]): Promise<Map<string, string>> {
     const map = new Map<string, string>()
-    for (const row of rows) map.set(String(row.phase_id), phaseRowSignature(row))
+    // 同上：只读本次要写的主键，避免"每批扫全设备阶段"（阶段行数是周期行的 4 倍）
+    for (let index = 0; index < ids.length; index += 500) {
+      const chunk = ids.slice(index, index + 500)
+      const rows = await this.db.all<Record<string, unknown>>(
+        `SELECT phase_id, equipment_id, phase, entered_at_ms, exited_at_ms, duration_ms, inferred,
+                rule_version, quality, evidence_event_ids
+           FROM process_phase WHERE equipment_id = ? AND phase_id = ANY(?)`,
+        [equipmentId, chunk],
+      )
+      for (const row of rows) map.set(String(row.phase_id), phaseRowSignature(row))
+    }
     return map
   }
 
@@ -393,7 +406,10 @@ export class Repository {
     ruleVersion: string,
   ): Promise<{ inserted: number; updated: number; unchanged: number }> {
     if (records.length === 0) return { inserted: 0, updated: 0, unchanged: 0 }
-    const existing = await this.existingCycles(records[0].equipmentId)
+    const existing = await this.existingCycles(
+      records[0].equipmentId,
+      records.map((record) => String(record.cycleKey)),
+    )
     const changed: CycleRecord[] = []
     let unchanged = 0
     let inserted = 0
@@ -424,7 +440,10 @@ export class Repository {
     phases: ProcessPhaseRecord[],
   ): Promise<{ inserted: number; updated: number; unchanged: number }> {
     if (phases.length === 0) return { inserted: 0, updated: 0, unchanged: 0 }
-    const existing = await this.existingPhases(phases[0].equipmentId)
+    const existing = await this.existingPhases(
+      phases[0].equipmentId,
+      phases.map((phase) => String(phase.id)),
+    )
     const changed: ProcessPhaseRecord[] = []
     let unchanged = 0
     let inserted = 0
@@ -539,50 +558,8 @@ export class Repository {
 
   /* ---------------- 查询 ---------------- */
 
-  async loadEvents(filter: {
-    equipmentId?: string
-    from?: number
-    to?: number
-    pointId?: string
-    limit?: number
-  } = {}): Promise<EquipmentEvent[]> {
-    const baseWhere: string[] = []
-    const baseParams: unknown[] = []
-    if (filter.equipmentId) {
-      baseWhere.push('equipment_id = ?')
-      baseParams.push(filter.equipmentId)
-    }
-    if (filter.from != null) {
-      baseWhere.push('observed_at_ms >= ?')
-      baseParams.push(filter.from)
-    }
-    if (filter.to != null) {
-      baseWhere.push('observed_at_ms <= ?')
-      baseParams.push(filter.to)
-    }
-
-    const signalWhere = [...baseWhere]
-    const signalParams = [...baseParams]
-    if (filter.pointId) {
-      signalWhere.push('point_id = ?')
-      signalParams.push(filter.pointId)
-    }
-
-    const signals = await this.db.all<Record<string, any>>(
-      `SELECT * FROM signal_event ${signalWhere.length ? `WHERE ${signalWhere.join(' AND ')}` : ''}
-       ORDER BY observed_at_ms ASC, event_id ASC`,
-      signalParams,
-    )
-    // 系统事件没有 point_id，按点位过滤时不返回
-    const systems = filter.pointId
-      ? []
-      : await this.db.all<Record<string, any>>(
-          `SELECT * FROM system_event ${baseWhere.length ? `WHERE ${baseWhere.join(' AND ')}` : ''}
-           ORDER BY observed_at_ms ASC, event_id ASC`,
-          baseParams,
-        )
-
-    const events: EquipmentEvent[] = [
+  private eventsFromRows(signals: Record<string, any>[], systems: Record<string, any>[]): EquipmentEvent[] {
+    return [
       ...signals.map((row) => ({
         id: String(row.event_id),
         dedupeKey: String(row.dedupe_key),
@@ -637,6 +614,88 @@ export class Repository {
         return { ...base, kind: 'info' as const, message: row.message }
       }),
     ]
+  }
+
+  /** 水位之后的新事实（`ORDER BY observed_at_ms, event_id` 的严格后继）——增量派生的唯一读取口径 */
+  async loadEventsAfter(
+    equipmentId: string,
+    observedAt: number,
+    eventId: string,
+    limit: number,
+  ): Promise<EquipmentEvent[]> {
+    const signals = await this.db.all<Record<string, any>>(
+      `SELECT * FROM signal_event
+        WHERE equipment_id = ? AND (observed_at_ms > ? OR (observed_at_ms = ? AND event_id > ?))
+        ORDER BY observed_at_ms ASC, event_id ASC LIMIT ?`,
+      [equipmentId, observedAt, observedAt, eventId, limit],
+    )
+    const systems = await this.db.all<Record<string, any>>(
+      `SELECT * FROM system_event
+        WHERE equipment_id = ? AND (observed_at_ms > ? OR (observed_at_ms = ? AND event_id > ?))
+        ORDER BY observed_at_ms ASC, event_id ASC LIMIT ?`,
+      [equipmentId, observedAt, observedAt, eventId, limit],
+    )
+    return [...this.eventsFromRows(signals, []) , ...this.eventsFromRows([], systems)].sort(
+      (a, b) => Number(a.observedAt ?? a.ts ?? 0) - Number(b.observedAt ?? b.ts ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    )
+  }
+
+  /** 缺口按 id 追加/更新（增量路径不能用 replaceGaps 清空历史缺口证据） */
+  async upsertGaps(equipmentId: string, gaps: DataGap[]): Promise<void> {
+    if (gaps.length === 0) return
+    await insertMany(
+      this.db,
+      `INSERT INTO data_gap (gap_id, equipment_id, from_at_ms, to_at_ms, reason, quality, note)`,
+      `ON CONFLICT(gap_id) DO UPDATE SET from_at_ms=excluded.from_at_ms, to_at_ms=excluded.to_at_ms,
+         reason=excluded.reason, quality=excluded.quality, note=excluded.note`,
+      gaps.map((g) => [g.id, equipmentId, g.fromAt, g.toAt, g.reason, g.quality, g.note]),
+    )
+  }
+
+  async loadEvents(filter: {
+    equipmentId?: string
+    from?: number
+    to?: number
+    pointId?: string
+    limit?: number
+  } = {}): Promise<EquipmentEvent[]> {
+    const baseWhere: string[] = []
+    const baseParams: unknown[] = []
+    if (filter.equipmentId) {
+      baseWhere.push('equipment_id = ?')
+      baseParams.push(filter.equipmentId)
+    }
+    if (filter.from != null) {
+      baseWhere.push('observed_at_ms >= ?')
+      baseParams.push(filter.from)
+    }
+    if (filter.to != null) {
+      baseWhere.push('observed_at_ms <= ?')
+      baseParams.push(filter.to)
+    }
+
+    const signalWhere = [...baseWhere]
+    const signalParams = [...baseParams]
+    if (filter.pointId) {
+      signalWhere.push('point_id = ?')
+      signalParams.push(filter.pointId)
+    }
+
+    const signals = await this.db.all<Record<string, any>>(
+      `SELECT * FROM signal_event ${signalWhere.length ? `WHERE ${signalWhere.join(' AND ')}` : ''}
+       ORDER BY observed_at_ms ASC, event_id ASC`,
+      signalParams,
+    )
+    // 系统事件没有 point_id，按点位过滤时不返回
+    const systems = filter.pointId
+      ? []
+      : await this.db.all<Record<string, any>>(
+          `SELECT * FROM system_event ${baseWhere.length ? `WHERE ${baseWhere.join(' AND ')}` : ''}
+           ORDER BY observed_at_ms ASC, event_id ASC`,
+          baseParams,
+        )
+
+    const events: EquipmentEvent[] = this.eventsFromRows(signals, systems)
 
     const sorted = events.sort((a, b) => {
       const d = observedAtOf(a) - observedAtOf(b)

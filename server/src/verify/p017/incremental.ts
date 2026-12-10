@@ -1,0 +1,335 @@
+#!/usr/bin/env tsx
+/**
+ * P017 增量派生验证（隔离 PostgreSQL 副本库）
+ *
+ * E1 等价性：把真实设备的全部历史按批喂给增量引擎（检查点链），最终周期/阶段/状态
+ *           与"一次性全量重算"逐字段一致。
+ * E2 重复事件：同一批重复投递不改变派生。
+ * E3 相同时间戳：同一毫秒多事件不遗漏、不乱序。
+ * E4 迟到事件：落在上下文内 → 修正历史；早于上下文 → 明确要求受控全量（不静默丢弃）。
+ * E5 崩溃恢复：事实+任务同事务提交，进程退出后任务仍在；检查点缺失不会自动全量。
+ * E6 15 分钟桶：左闭右开、跨桶周期分摊、无产量事实时产量为未知（NULL）、缺口标记。
+ */
+import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { randomBytes } from 'node:crypto'
+import { openDatabase } from '../../db/database'
+import { Repository } from '../../db/repository'
+import { compilePlant } from '../../../../src/models/domain/plantConfig'
+import { computeWithRuleTimeline } from '../../domain/engine'
+import { deriveIncremental, type CheckpointState } from '../../derivation/incremental'
+import { enqueueTask, listTasks, loadCheckpoint, saveCheckpoint } from '../../derivation/store'
+import { DerivationWorker, checkpointFrom } from '../../derivation/worker'
+import { STAT_BUCKET_MS, bucketStartOf, computeBuckets, loadBuckets, upsertBuckets } from '../../derivation/buckets'
+import type { EquipmentConfig, EquipmentEvent } from '../../../../src/models/types'
+import type { RuleTimelineSegment } from '../../domain/engine'
+import { silenceVerifyLogs } from '../support/quiet'
+
+silenceVerifyLogs()
+const ROOT = resolve(import.meta.dirname, '../../../..')
+const NONCE = randomBytes(3).toString('hex')
+const SOURCE = process.env.P017_SOURCE_DB ?? 'forgepulse_dev'
+const TARGET = `forgepulse_p017_verify_${NONCE}`
+const CONTAINER = process.env.FORGEPULSE_PG_CONTAINER ?? 'postgres'
+const PG_USER = process.env.FORGEPULSE_PG_USER ?? 'postgres'
+const PG_PASSWORD = process.env.PGPASSWORD ?? 'postgres'
+const PG_FP_PASSWORD = process.env.FORGEPULSE_PG_PASSWORD ?? 'f3e882b2320e3f2baef5a200'
+const rows: { id: string; ok: boolean; detail: string }[] = []
+const check = (id: string, ok: boolean, detail: string) => {
+  rows.push({ id, ok, detail })
+  console.log(`${ok ? 'PASS' : 'FAIL'} | ${id} | ${detail}`.slice(0, 600))
+}
+const psql = (db: string, statement: string) =>
+  execFileSync(
+    'docker',
+    ['exec', '-e', `PGPASSWORD=${PG_PASSWORD}`, CONTAINER, 'psql', '-U', PG_USER, '-d', db, '-t', '-A', '-v', 'ON_ERROR_STOP=1', '-c', statement],
+    { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+  ).trim()
+
+const dsn = `postgres://forgepulse:${PG_FP_PASSWORD}@127.0.0.1:5433/${TARGET}`
+psql('postgres', `CREATE DATABASE ${TARGET} OWNER forgepulse`)
+const dump = execFileSync(
+  'docker',
+  ['exec', '-e', `PGPASSWORD=${PG_PASSWORD}`, CONTAINER, 'pg_dump', '-U', PG_USER, '-Fc', SOURCE],
+  { maxBuffer: 512 * 1024 * 1024 },
+)
+execFileSync(
+  'docker',
+  ['exec', '-i', '-e', `PGPASSWORD=${PG_PASSWORD}`, CONTAINER, 'pg_restore', '-U', 'forgepulse', '-d', TARGET, '--no-owner'],
+  { input: dump, maxBuffer: 128 * 1024 * 1024 },
+)
+
+const db = await openDatabase(dsn, { migrate: true })
+const repo = new Repository(db)
+const plant = JSON.parse(readFileSync(resolve(ROOT, 'server/config/plant.poc.json'), 'utf8'))
+const compiled = compilePlant(plant as never, { at: Date.now() }) as unknown as {
+  equipment: { config: EquipmentConfig; ruleTimeline: RuleTimelineSegment[] }[]
+}
+const config = compiled.equipment.find((entry) => entry.config.id === 'press01')!.config
+const timeline = compiled.equipment.find((entry) => entry.config.id === 'press01')!.ruleTimeline
+
+try {
+  /* ---------------- E1 增量 == 全量（数据库行级逐字段） ---------------- */
+  const all = await repo.loadEvents({ equipmentId: config.id })
+  const now = Math.max(...all.map((event) => Number(event.observedAt ?? event.ts ?? 0))) + 1000
+  const full = computeWithRuleTimeline(config, all, now, timeline)
+
+  const dumpRows = async () => ({
+    cycles: (
+      await db.all<Record<string, unknown>>(
+        `SELECT cycle_key, started_at_ms, ended_at_ms, total_ms, metric_value_ms, status, quality, rule_version,
+                md5(segments::text) AS seg, md5(evidence_event_ids::text) AS ev
+           FROM cycle_record WHERE equipment_id = ? ORDER BY cycle_key`,
+        [config.id],
+      )
+    ).map((row) => JSON.stringify(row)),
+    phases: (
+      await db.all<Record<string, unknown>>(
+        `SELECT phase_id, phase, entered_at_ms, exited_at_ms, duration_ms, inferred, quality
+           FROM process_phase WHERE equipment_id = ? ORDER BY phase_id`,
+        [config.id],
+      )
+    ).map((row) => JSON.stringify(row)),
+    state: await db.get<Record<string, unknown>>(
+      `SELECT comm_status, phase, phase_since_ms, phase_inferred, quality, quality_reason, active_cycle_key
+         FROM equipment_state WHERE equipment_id = ?`,
+      [config.id],
+    ),
+  })
+
+  const writeFull = async () => {
+    await repo.transaction(async (tx) => {
+      const r = new Repository(tx.database)
+      await r.upsertCycles(full.runtime.cycles, config.rule.version)
+      await r.upsertPhases(full.runtime.phases)
+      await r.upsertState({
+        equipmentId: config.id,
+        commStatus: full.runtime.state.commStatus,
+        phase: full.runtime.state.phase,
+        phaseSince: full.runtime.state.phaseSince,
+        phaseInferred: full.runtime.state.phaseInferred,
+        quality: full.runtime.state.quality,
+        qualityReason: full.runtime.state.qualityReason,
+        activeCycleKey: full.runtime.state.activeCycle?.cycleKey ?? null,
+        lastSuccessAt: full.runtime.state.lastCommAt,
+        updatedAt: now,
+      })
+    })
+  }
+
+  // A：全量派生落库（基准）
+  await db.run('DELETE FROM cycle_record WHERE equipment_id = ?', [config.id])
+  await db.run('DELETE FROM process_phase WHERE equipment_id = ?', [config.id])
+  await db.run('DELETE FROM derivation_checkpoint WHERE equipment_id = ?', [config.id])
+  await writeFull()
+  const baseline = await dumpRows()
+
+  // B：清空后走"检查点 + 逐批增量"重新落库
+  await db.run('DELETE FROM cycle_record WHERE equipment_id = ?', [config.id])
+  await db.run('DELETE FROM process_phase WHERE equipment_id = ?', [config.id])
+  await db.run('DELETE FROM derivation_checkpoint WHERE equipment_id = ?', [config.id])
+  const batchSize = 2000
+  let checkpoint: CheckpointState | null = null
+  let maxContext = 0
+  let incrementalRuns = 0
+  for (let index = 0; index < all.length; index += batchSize) {
+    const batch = all.slice(index, index + batchSize)
+    let skip = false
+    await repo.transaction(async (tx) => {
+      const r = new Repository(tx.database)
+      await r.acquireDeviceDerivationLock(config.id)
+      if (!checkpoint) {
+        // 首次：受控建立检查点（与 derive:init / worker.runFull 同一代码路径）
+        const seeded = computeWithRuleTimeline(config, batch, now, timeline)
+        await r.upsertCyclesIfChanged(seeded.runtime.cycles, config.rule.version)
+        await r.upsertPhasesIfChanged(seeded.runtime.phases)
+        const state = checkpointFrom(batch, seeded.runtime)
+        await saveCheckpoint(tx.database, config.id, state, now, null)
+        checkpoint = state
+        maxContext = Math.max(maxContext, batch.length)
+        incrementalRuns += 1
+        return
+      }
+      const result = deriveIncremental({ config, timeline, checkpoint, newEvents: batch, now })
+      if (result.needsFullRecompute) throw new Error(`E1 意外要求全量：${result.reason}`)
+      await r.upsertCyclesIfChanged(result.cycles, config.rule.version)
+      await r.upsertPhasesIfChanged(result.phases)
+      await r.upsertState({
+        equipmentId: config.id,
+        commStatus: result.runtime.state.commStatus,
+        phase: result.runtime.state.phase,
+        phaseSince: result.runtime.state.phaseSince,
+        phaseInferred: result.runtime.state.phaseInferred,
+        quality: result.runtime.state.quality,
+        qualityReason: result.runtime.state.qualityReason,
+        activeCycleKey: result.runtime.state.activeCycle?.cycleKey ?? null,
+        lastSuccessAt: result.runtime.state.lastCommAt,
+        updatedAt: now,
+      })
+      await saveCheckpoint(tx.database, config.id, result.next, now, null)
+      checkpoint = result.next
+      maxContext = Math.max(maxContext, result.mergedEvents)
+      incrementalRuns += 1
+    })
+    void skip
+  }
+  const incrementalRows = await dumpRows()
+  const sameCycles = JSON.stringify(baseline.cycles) === JSON.stringify(incrementalRows.cycles)
+  const samePhases = JSON.stringify(baseline.phases) === JSON.stringify(incrementalRows.phases)
+  const sameState = JSON.stringify(baseline.state) === JSON.stringify(incrementalRows.state)
+  const diffOf = (a: string[], b: string[]) => {
+    const setA = new Set(a)
+    const setB = new Set(b)
+    const onlyFull = a.filter((row) => !setB.has(row)).slice(0, 2)
+    const onlyIncremental = b.filter((row) => !setA.has(row)).slice(0, 2)
+    return `仅全量=${onlyFull.join(' ; ').slice(0, 300)} 仅增量=${onlyIncremental.join(' ; ').slice(0, 300)}`
+  }
+  check(
+    'E1',
+    sameCycles && samePhases && sameState && baseline.cycles.length > 1000,
+    `事件 ${all.length}：全量 ${baseline.cycles.length} 周期 / ${baseline.phases.length} 阶段；` +
+      `增量 ${incrementalRuns} 批（最大上下文 ${maxContext} 事件）→ ${incrementalRows.cycles.length} 周期 / ${incrementalRows.phases.length} 阶段；` +
+      `周期逐字段一致=${sameCycles}、阶段一致=${samePhases}、状态一致=${sameState}` +
+      (sameCycles ? '' : `\n    [周期差异] ${diffOf(baseline.cycles, incrementalRows.cycles)}`) +
+      (samePhases ? '' : `\n    [阶段差异] ${diffOf(baseline.phases, incrementalRows.phases)}`),
+  )
+
+  /* ---------------- E2 重复事件（幂等） ---------------- */
+  const beforeRepeat = await dumpRows()
+  const lastBatch = all.slice(Math.max(0, all.length - batchSize))
+  await repo.transaction(async (tx) => {
+    const r = new Repository(tx.database)
+    const result = deriveIncremental({ config, timeline, checkpoint, newEvents: lastBatch, now })
+    await r.upsertCyclesIfChanged(result.cycles, config.rule.version)
+    await r.upsertPhasesIfChanged(result.phases)
+    await saveCheckpoint(tx.database, config.id, result.next, now, null)
+    checkpoint = result.next
+  })
+  const afterRepeat = await dumpRows()
+  check(
+    'E2',
+    JSON.stringify(beforeRepeat) === JSON.stringify(afterRepeat),
+    `重复投递上一批 ${lastBatch.length} 条：周期 ${beforeRepeat.cycles.length}→${afterRepeat.cycles.length}、阶段 ${beforeRepeat.phases.length}→${afterRepeat.phases.length}（应完全不变）`,
+  )
+
+  /* ---------------- E3 相同时间戳 ---------------- */
+  const point = await db.get<{ point_id: string; channel: string }>(
+    'SELECT point_id, channel FROM signal_point WHERE equipment_id = ? ORDER BY point_id LIMIT 1',
+    [config.id],
+  )
+  const base = now + 60_000
+  const makeEvent = (id: string, observedAt: number, level: 0 | 1): EquipmentEvent =>
+    ({
+      id,
+      dedupeKey: `${config.id}|${point!.point_id}|${level}|${observedAt}`,
+      schemaVersion: 1,
+      equipmentId: config.id,
+      ts: observedAt,
+      observedAt,
+      receivedAt: observedAt + 1,
+      source: 'live',
+      quality: 'good',
+      collectorId: 'p017',
+      kind: 'signal',
+      pointId: String(point!.point_id),
+      channel: String(point!.channel),
+      level,
+      edge: level === 1 ? 'rising' : 'falling',
+      origin: 'transition',
+    }) as EquipmentEvent
+  const sameTs = [makeEvent('p017-a', base, 1), makeEvent('p017-b', base, 0), makeEvent('p017-c', base, 1)]
+  const tsResult = deriveIncremental({ config, timeline, checkpoint, newEvents: [...sameTs].reverse(), now: base + 60_000 })
+  check(
+    'E3',
+    !tsResult.needsFullRecompute &&
+      tsResult.next.coveredObservedAt === base &&
+      tsResult.next.coveredEventId === 'p017-c',
+    `同毫秒 3 事件（乱序投递）：水位=${tsResult.next.coveredObservedAt}、覆盖到 id=${tsResult.next.coveredEventId}（应按 id 稳定推进到最大）`,
+  )
+
+  /* ---------------- E4 迟到事件 ---------------- */
+  const lateInside = deriveIncremental({
+    config,
+    timeline,
+    checkpoint: tsResult.next,
+    newEvents: [makeEvent('p017-late', base - 1, 0)],
+    now: base + 120_000,
+  })
+  const lateOutside = deriveIncremental({
+    config,
+    timeline,
+    checkpoint: tsResult.next,
+    newEvents: [makeEvent('p017-ancient', 1_000, 1)],
+    now: base + 120_000,
+  })
+  check(
+    'E4',
+    !lateInside.needsFullRecompute && lateOutside.needsFullRecompute && lateOutside.reason === 'late-outside-context',
+    `上下文内迟到可修正=${!lateInside.needsFullRecompute}；早于上下文 → 要求受控全量=${lateOutside.needsFullRecompute}（${lateOutside.reason}）`,
+  )
+
+  /* ---------------- E5 崩溃恢复（任务持久化） ---------------- */
+  await db.run('DELETE FROM derivation_checkpoint WHERE equipment_id = ?', [config.id])
+  await db.run('DELETE FROM derivation_task WHERE equipment_id = ?', [config.id])
+  await db.transaction(async (tx) => {
+    // 模拟"事实+任务同事务提交"，随后进程退出（不执行任务）
+    await enqueueTask(tx, { equipmentId: config.id, dirtyFromObservedAt: base, reason: 'ingest', now: Date.now() })
+  })
+  const taskAfterCrash = (await listTasks(db)).filter((task) => task.equipmentId === config.id)
+  const worker = new DerivationWorker(db, {
+    getEquipment: () => ({ configs: [config], timelines: { [config.id]: timeline } }),
+    intervalMs: 10,
+  })
+  await worker.tick()
+  await worker.tick()
+  const checkpointAfterRestart = await loadCheckpoint(db, config.id)
+  const tasksLeft = (await listTasks(db)).filter((task) => task.equipmentId === config.id)
+  check(
+    'E5',
+    taskAfterCrash.length === 1 && tasksLeft.length === 0 && checkpointAfterRestart != null,
+    `崩溃后任务仍在=${taskAfterCrash.length === 1}；执行器重启后检查点建立=${checkpointAfterRestart != null}、任务清空=${tasksLeft.length === 0}` +
+      (tasksLeft.length > 0 ? `、lastError=${tasksLeft[0].lastError}` : ''),
+  )
+
+  /* ---------------- E6 15 分钟统计桶 ---------------- */
+  // 用**真实历史**的最后 45 分钟做窗口（左闭右开、跨桶分摊）
+  const bucketTo = bucketStartOf(now) + STAT_BUCKET_MS
+  const bucketFrom = bucketTo - 3 * STAT_BUCKET_MS
+  const buckets = await computeBuckets(db, { equipmentId: config.id, fromMs: bucketFrom, toMs: bucketTo, now })
+  const written = await upsertBuckets(db, buckets, now)
+  const stored = await loadBuckets(db, config.id, bucketFrom, bucketTo)
+  const boundaryOk = stored.length === 3 && stored.every((bucket) => bucket.bucketStart % STAT_BUCKET_MS === 0)
+  const consecutive = stored.every((bucket, index) => index === 0 || bucket.bucketStart - stored[index - 1].bucketStart === STAT_BUCKET_MS)
+  const spread = stored.some((bucket) => bucket.runningMs > 0 || bucket.stoppedMs > 0 || bucket.unknownMs > 0)
+  const cyclesInWindow = await db.get<{ c: number }>(
+    `SELECT COUNT(*)::int AS c FROM cycle_record WHERE equipment_id = ? AND status = 'ok' AND ended_at_ms >= ? AND ended_at_ms < ?`,
+    [config.id, bucketFrom, bucketTo],
+  )
+  const sumCycles = stored.reduce((sum, bucket) => sum + bucket.completedCycles, 0)
+  const factsConfirmed = await db.get<{ c: number }>(
+    `SELECT COUNT(*)::int AS c FROM business_fact WHERE equipment_id = ? AND kind = 'production.count' AND confirmed_at_ms IS NOT NULL AND effective_from_ms >= ? AND effective_from_ms < ?`,
+    [config.id, bucketFrom, bucketTo],
+  )
+  const productionIsHonest =
+    Number(factsConfirmed?.c ?? 0) > 0
+      ? stored.some((bucket) => bucket.productionCount != null)
+      : stored.every((bucket) => bucket.productionCount === null)
+  check(
+    'E6',
+    boundaryOk && consecutive && spread && sumCycles === Number(cyclesInWindow?.c ?? -1) && productionIsHonest && written >= 0,
+    `桶 ${stored.length} 个（15min 对齐=${boundaryOk}、连续=${consecutive}）：有用基础时长=${spread}；` +
+      `完成周期合计 ${sumCycles}（库内 ${cyclesInWindow?.c}）；产量事实 ${factsConfirmed?.c} 条 → 产量取值与事实一致=${productionIsHonest}（无事实时为 NULL，不假设产量=周期数）`,
+  )
+
+} finally {
+  await db.close()
+  psql('postgres', `DROP DATABASE IF EXISTS ${TARGET} WITH (FORCE)`)
+  const leftover = psql('postgres', `SELECT count(*) FROM pg_database WHERE datname = '${TARGET}'`)
+  check('C1', leftover === '0', `副本库已删除（残留=${leftover}），源库 ${SOURCE} 未被写入`)
+}
+
+const sha = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim()
+const failed = rows.filter((row) => !row.ok)
+console.log(`\n=== P017 增量派生 ${rows.length - failed.length}/${rows.length} PASS（基线 ${sha}）===`)
+process.exit(failed.length === 0 ? 0 : 1)
