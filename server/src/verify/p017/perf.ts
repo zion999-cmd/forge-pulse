@@ -33,6 +33,44 @@ import { silenceVerifyLogs } from '../support/quiet'
 
 silenceVerifyLogs()
 const ROOT = resolve(import.meta.dirname, '../../../..')
+
+/**
+ * 资源隔离预检（强制）：
+ * 压力测试会灌入 100 万级事件并大量 pg_dump/COPY，若与**正在正常采集**的栈共用同一台机器/同一个 PostgreSQL
+ * 实例，会把 ingest 拖慢到让 Collector 队列溢出（2026-12-11 已发生过 5,409 条丢弃）。
+ * 因此：
+ *  - 检测到本机有运行中的 API（`FP_API_PORT`，默认 8104）→ 默认拒绝执行；
+ *  - 确需在同一台机器上跑，必须显式设置 `P017_ALLOW_SHARED_HOST=1`（并且建议先停 Collector，仅保留 API）；
+ *  - 推荐做法：在与采集环境资源隔离的数据库实例/机器上执行（见 `docs/product/operations-manual.md` §7.17）。
+ */
+async function assertResourceIsolation(): Promise<void> {
+  if (process.env.P017_ALLOW_SHARED_HOST === '1') {
+    console.warn('[perf] 已显式允许与采集环境共用主机（P017_ALLOW_SHARED_HOST=1）——可能拖慢 ingest')
+    return
+  }
+  const port = Number(process.env.FP_API_PORT ?? 8104)
+  let live = false
+  try {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 1500)
+    const res = await fetch(`http://127.0.0.1:${port}/api/v1/health`, { signal: controller.signal })
+    clearTimeout(timer)
+    live = res.ok
+  } catch {
+    live = false
+  }
+  if (live) {
+    console.error(
+      `[perf] 检测到本机正在运行的采集环境（:${port} 健康）：压力测试必须与之资源隔离。\n` +
+        '  - 推荐：在独立的 PostgreSQL 实例/机器上运行本脚本；或\n' +
+        '  - 只保留 API、先停 Collector（npm run stop -- collector），或\n' +
+        '  - 明确接受风险时设置 P017_ALLOW_SHARED_HOST=1',
+    )
+    process.exit(2)
+  }
+}
+
+await assertResourceIsolation()
 const NONCE = randomBytes(3).toString('hex')
 const TARGET = `forgepulse_p017_perf_${NONCE}`
 const CONTAINER = process.env.FORGEPULSE_PG_CONTAINER ?? 'postgres'

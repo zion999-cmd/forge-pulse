@@ -36,7 +36,7 @@ cycle_record / process_phase / equipment_state / acquisition_health / data_gap /
 | 迟到分页 | 迟到区间用完整 `(observed_at, event_id)` **游标分页**：`dirty_from_inclusive` 区分「含首条的登记下界」与「严格其后的续跑游标」 | 同毫秒事件数 > 单批上限时每轮严格前进；迟到区间读完后同一轮继续读水位之后的新事实 |
 | 迟到事件 | 上下文内 → 增量修正；早于上下文 → 受控全量 | 全量任务持久化在 `derivation_task`，重启后继续 |
 | 队列出队 | 只按服务端逐条确认出队 | 未确认事件保留重试 |
-| 队列所有权 | `open(path,'wx')` **原子独占**（`O_CREAT|O_EXCL`）；残留锁用 **rename 原子抢占 + 回读校验** | 未获得 → exit 3，不写/覆盖/隔离/删除队列；锁文件无 PID（他进程刚创建）→ 等待重读，仍不可读则拒绝启动；抢到非预期 PID 的锁 → 放回并放弃 |
+| 队列所有权 | `open(path,'wx')` **原子独占**（`O_CREAT|O_EXCL`）；**不接管任何已存在的锁** | 未获得 → exit 3，不写/覆盖/隔离/删除队列；PID 存活 → 冲突；PID 不可读 → 等待重读后拒绝；PID 已不存在（残留锁）→ 拒绝并交运维人工清理（`QUEUE_OWNER_STALE_LOCK`） |
 
 ## 3. 关键表
 

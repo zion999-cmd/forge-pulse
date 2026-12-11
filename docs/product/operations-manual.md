@@ -140,8 +140,35 @@ FP_DERIVATION_WORKER=0 npm run start                # 只收事实不派生（�
   库内 `derivation_task` 的 `attempts/last_error` 表示重试中的任务，`derivation_checkpoint.version` 表示推进次数。
 - 队列文件是**单写者**的（原子独占 `O_CREAT|O_EXCL`）：第二个 collector 进程拿不到所有权会**直接 exit 3**
   （`QUEUE_OWNER_CONFLICT`），不进入采集/投递，也不写、不覆盖、不隔离、不删除队列文件。
-  持有者异常退出留下的锁文件（pid 已不存在）会被下一次启动自动接管；**不要手工删除 `.data/*.owner`**
-  ——若确有需要，先确认对应 pid 已退出。
+- **不自动接管残留锁**：持有者异常退出后锁文件会留下（内含已退出的 PID）。此时启动会以
+  `QUEUE_OWNER_STALE_LOCK`（PID 可读但进程不存在）或 `QUEUE_OWNER_LOCK_UNREADABLE`（PID 尚未写入/不可读）
+  **拒绝启动**，绝不 `rename`/删除别人的锁文件——自动判定"死进程"在容器重启、PID 复用场景下不可靠。
+  受控恢复流程（仅运维执行，见下），**不要**在采集正常运行期间操作。
+
+### 7.16.1 残留锁的受控恢复（runbook）
+
+```bash
+npm run status                                   # 1. 确认 collector 未在运行（无 pid / 进程不存在）
+ps -p "$(cat .data/collector-local-queue.json.owner 2>/dev/null)" || true   # 2. 确认锁里的 PID 已退出
+cp .data/collector-local-queue.json /tmp/queue-backup-$(date +%s).json      # 3. 备份队列（含未投递事件）
+rm -f .data/collector-local-queue.json.owner                                # 4. 人工删除残留锁
+npm run start -- --with-sim                                                 # 5. 重新启动（新的 wx 独占成功）
+```
+
+- 若第 2 步显示的 PID **仍在运行**：说明另一个 collector 正在采集，**不要**删锁，先停掉那个进程或改用其他队列路径。
+- 若 `collector` 启动报 `QUEUE_OWNER_CONFLICT`：属于"仍有活跃持有者"，同样按上面判断，不要强删。
+
+## 7.17 压力测试与采集环境的资源隔离
+
+`verify:p017.perf` 会灌入 10 万–100 万事件并执行 `pg_dump`/批量写入，与正在采集的栈共用同一 PostgreSQL
+实例时会把 ingest 拖慢，导致 Collector 队列溢出（2026-12-11 曾因此丢弃 5,409 条事件）。
+
+- 脚本自带预检：检测到本机 `FP_API_PORT`（默认 8104）健康时**默认拒绝运行**（`exit 2`）。
+- 推荐做法：在**独立的 PostgreSQL 实例或独立机器**上运行（脚本自建 `forgepulse_p017_perf_*` 库并在结束时删除）。
+- 确需同机运行：先 `npm run stop -- collector`（只停采集，不影响 API/UI），或显式设置
+  `P017_ALLOW_SHARED_HOST=1` 并接受风险。
+- 其它验证脚本（`verify:p017.incremental` / `verify:p017.backlog`）同样以 `pg_dump` 克隆生产库，
+  建议在采集低峰或停 Collector 时运行；它们只读源库，但会占用磁盘与 CPU。
 - 派生任务用 `generation` 做并发保护：Worker 只删除自己读到的那一代，期间新登记的任务保留到下一轮；
   达到单次读取上限时任务保留并立即续跑（不依赖周期刷新）。
 

@@ -23,10 +23,10 @@
 > 验证：`verify:p017.incremental` 15/15（含 E13 同毫秒 12 条迟到分页、E14 迟到+新增混合）、`verify:p017.queue` 8/8
 > （含 Q6 三进程并发接管、Q7 无 PID 锁拒绝）、`verify:p017.backlog` 6/6（含 D5 溢出数字对账）、`verify:p017.perf` PASS、
 > `verify:p0.derivation` 6/6、`verify:p015.migrations` 14/14、`verify:chain` 7/7、tsc/lint/build 全绿。
-> 已知缺口（**已对账**）：`queue.overflow` 日志共 7,496 行 = 7,496 个被 `drop-oldest` 丢弃的事件（`droppedTotal` 是进程级
-> 累计值，重启归零：4 个实例峰值 1,519/568/5,392/17 之和正好等于行数）。此前报告的 2,087 是当时的日志条数，
-> 差额 568 是另一实例的计数，不是额外丢失；2026-12-11 的 5,409 条由本轮压测负载导致。已恢复的 4,800 条来自证据队列
-> 重放（现全部按 duplicate 确认），与不可恢复的 7,496 条分别记录、互不重复计损。
+> 已知缺口（**已对账**）：累计队列丢弃 **7,496** 条（`queue.overflow` 行数，跨全部进程实例累计；`droppedTotal` 为进程级
+> 计数器、重启归零，不可跨进程相加），已恢复 **4,800** 条（证据队列经真实 API 重放，现全部按 duplicate 确认）——
+> 两者分别记录、互不重复计损。残留锁不再自动接管（`QUEUE_OWNER_STALE_LOCK` → 拒绝启动，运维按手册 §7.16.1 人工清理）；
+> 压测脚本内置资源隔离预检（`verify:p017.perf` 检测到本机采集环境时默认拒绝运行）。
 > 队列覆盖缺陷已闭环：原子独占所有权 + 失败方只读/fail-closed。详见 `docs/handoffs/P017-incremental-derivation.md`。
 >
 > **当前状态（以本节为准；下方历史记录保留用于追溯，不代表现行架构）**

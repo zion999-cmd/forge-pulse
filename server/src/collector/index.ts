@@ -32,6 +32,12 @@ try {
 } catch (err) {
   const code = (err as { errorCode?: string }).errorCode ?? 'QUEUE_OWNER_CONFLICT'
   console.error(`[collector] 启动失败（${code}）：${(err as Error).message}`)
+  if (code === 'QUEUE_OWNER_STALE_LOCK' || code === 'QUEUE_OWNER_LOCK_UNREADABLE') {
+    console.error(
+      '[collector] 所有权锁未自动接管。请按运维手册确认持有进程已退出后，人工删除锁文件再启动：\n' +
+        `  rm -f "${config.queue.path}.owner"`,
+    )
+  }
   process.exit(3)
 }
 

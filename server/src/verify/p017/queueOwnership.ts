@@ -4,9 +4,9 @@
  *
  * Q1 同时启动：两个独立进程对同一队列文件同时抢占 → 恰好一个获得所有权
  * Q2 未确认事件不丢：预置 3 条未投递事件，两个进程抢占后文件内容仍完整（失败方不得写/覆盖/删除）
- * Q3 残留锁：锁文件残留死 pid → 新进程可恢复所有权
+ * Q3 残留锁：死 pid 的残留锁 → 拒绝启动（不自动接管、不删除），人工清理后才可启动
  * Q4 重复启动：同一进程重复 start() 不会再次抢占所有权，也不会释放他人所有权
- * Q5 异常退出后重启：SIGKILL 持有者 → 新进程接管且队列事件保持
+ * Q5 异常退出后重启：SIGKILL 持有者 → 新进程拒绝启动（锁仍在、事件不丢）；人工清理后启动成功
  */
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -85,10 +85,18 @@ try {
   /* ---------------- Q2 未确认事件不丢 ---------------- */
   check('Q2', queueSize() === 3, `抢占过程后队列文件事件数 ${queueSize()}（应保持 3，失败方不得覆盖/删除）`)
 
-  /* ---------------- Q3 残留锁 ---------------- */
+  /* ---------------- Q3 残留锁：拒绝启动，人工清理后才可启动 ---------------- */
   writeFileSync(`${QUEUE}.owner`, '999999\n', 'utf8')
   const stale = await spawnProbe(QUEUE, 100)
-  check('Q3', stale.owns === true && queueSize() === 3, `残留锁（死 pid 999999）：新进程接管=${stale.owns}，事件仍为 ${queueSize()} 条`)
+  const staleLockSurvived = existsSync(`${QUEUE}.owner`) && readFileSync(`${QUEUE}.owner`, 'utf8').trim() === '999999'
+  rmSync(`${QUEUE}.owner`, { force: true }) // 受控运维：确认进程已退出后人工清理
+  const afterManualCleanup = await spawnProbe(QUEUE, 100)
+  check(
+    'Q3',
+    stale.owns === false && staleLockSurvived && queueSize() === 3 && afterManualCleanup.owns === true,
+    `残留锁（死 pid 999999）：启动被拒=${!stale.owns}、锁文件未被改写=${staleLockSurvived}、队列仍 ${queueSize()} 条；` +
+      `人工清理后启动成功=${afterManualCleanup.owns}`,
+  )
 
   /* ---------------- Q4 重复启动（同进程二次构造/释放不误删） ---------------- */
   const first = new PersistentEventQueue({ path: QUEUE, maxEvents: 5000, overflow: 'drop-oldest' })
@@ -107,7 +115,7 @@ try {
       `非持有者释放不动锁=${ownerFileAfterLoserRelease}；持有者释放后锁移除=${!ownerFileAfterRelease}`,
   )
 
-  /* ---------------- Q5 异常退出后重启 ---------------- */
+  /* ---------------- Q5 异常退出后重启：拒绝 → 人工清理 → 成功 ---------------- */
   seed(4)
   rmSync(`${QUEUE}.owner`, { force: true })
   const crash = spawn(process.execPath, ['--import', 'tsx', PROBE, QUEUE, '60000'], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] })
@@ -116,39 +124,31 @@ try {
   crash.kill('SIGKILL')
   await new Promise((r) => setTimeout(r, 300))
   const afterCrash = await spawnProbe(QUEUE, 100)
+  const queueIntact = queueSize() === 4
+  rmSync(`${QUEUE}.owner`, { force: true }) // 受控运维：人工清理
+  const afterCleanup = await spawnProbe(QUEUE, 100)
   check(
     'Q5',
-    lockBeforeKill && afterCrash.owns === true && queueSize() === 4,
-    `SIGKILL 后残留锁（存在=${lockBeforeKill}）：新进程接管=${afterCrash.owns}，事件 ${queueSize()} 条（应为 4，不被清空）`,
+    lockBeforeKill && afterCrash.owns === false && queueIntact && afterCleanup.owns === true,
+    `SIGKILL 后残留锁（存在=${lockBeforeKill}）：新进程拒绝启动=${!afterCrash.owns}、事件 ${queueSize()} 条（应为 4，不被清空）；` +
+      `人工清理后启动成功=${afterCleanup.owns}`,
   )
 
-  /* ---------------- Q6 多进程同时接管残留锁：只允许一个成功，且不误删新所有者 ---------------- */
+  /* ---------------- Q6 多进程面对同一残留锁：全部拒绝，锁与队列都不被改动 ---------------- */
   seed(5)
   rmSync(`${QUEUE}.owner`, { force: true })
   writeFileSync(`${QUEUE}.owner`, '999998\n', 'utf8') // 死 pid 的残留锁
-  // 三个进程都在同一时刻尝试接管；持有者驻留期间读取锁文件，确认"没有被别的接管者误删"
-  const takeoverChildren = Array.from({ length: 3 }, () =>
-    spawn(process.execPath, ['--import', 'tsx', PROBE, QUEUE, '2500'], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] }),
-  )
-  const takeoverOut = takeoverChildren.map(() => '')
-  takeoverChildren.forEach((child, index) => child.stdout?.on('data', (chunk) => (takeoverOut[index] += String(chunk))))
-  await new Promise((r) => setTimeout(r, 1800))
-  const ownerFileDuringHold = existsSync(`${QUEUE}.owner`) ? readFileSync(`${QUEUE}.owner`, 'utf8').trim() : ''
-  const ownerPidDuringHold = Number(ownerFileDuringHold)
-  const ownerPidSources = takeoverOut
-    .map((out) => out.split('\n').filter((row) => row.trim().startsWith('{')).pop())
-    .filter(Boolean)
-    .map((line) => JSON.parse(line as string) as { pid: number; owns: boolean })
-  const takeoverOwners = ownerPidSources.filter((row) => row.owns).length
-  const ownerStillAlive = Number.isFinite(ownerPidDuringHold) && ownerPidDuringHold > 0
-  for (const child of takeoverChildren) child.kill('SIGKILL')
-  await new Promise((r) => setTimeout(r, 200))
-  const ownerPidAfterTakeover = ownerStillAlive ? ownerPidDuringHold : null
+  const contenders = await Promise.all([spawnProbe(QUEUE, 200), spawnProbe(QUEUE, 200), spawnProbe(QUEUE, 200)])
+  const anyOwner = contenders.filter((row) => row.owns).length
+  const lockUntouched = existsSync(`${QUEUE}.owner`) && readFileSync(`${QUEUE}.owner`, 'utf8').trim() === '999998'
+  rmSync(`${QUEUE}.owner`, { force: true }) // 受控运维：人工清理
+  const afterCleanupProbes = await Promise.all([spawnProbe(QUEUE, 800), spawnProbe(QUEUE, 800)])
+  const winnersAfterCleanup = afterCleanupProbes.filter((row) => row.owns).length
   check(
     'Q6',
-    takeoverOwners === 1 && queueSize() === 5 && (ownerPidAfterTakeover == null || ownerStillAlive),
-    `3 进程同时接管残留锁：成功 ${takeoverOwners} 个（应为 1）、队列仍 ${queueSize()} 条（应 5）、` +
-      `持有者 ${ownerPidAfterTakeover} 在驻留期间锁未被误删=${ownerStillAlive}`,
+    anyOwner === 0 && lockUntouched && queueSize() === 5 && winnersAfterCleanup === 1,
+    `3 进程面对残留锁：自动接管 ${anyOwner} 个（应 0）、锁文件未被改写=${lockUntouched}、队列仍 ${queueSize()} 条（应 5）；` +
+      `人工清理后同时启动成功 ${winnersAfterCleanup} 个（应 1）`,
   )
 
   /* ---------------- Q7 锁文件存在但 PID 未写入：拒绝启动，不删除 ----------------
@@ -162,6 +162,15 @@ try {
     'Q7',
     unreadable.owns === false && lockSurvived && queueSize() === 2,
     `锁文件无 PID：拒绝启动=${!unreadable.owns}、锁文件保留=${lockSurvived}、队列仍 ${queueSize()} 条（不删除他人的锁）`,
+  )
+
+  /* ---------------- Q8 不产生任何"搬走/替换"痕迹（禁止 rename 覆盖他人所有权文件） ---------------- */
+  const stashLeftovers = execFileSync('find', [DIR, '-name', '*.stale-*'], { encoding: 'utf8' }).trim()
+  const ownerBackups = execFileSync('find', [DIR, '-name', '*.owner.*'], { encoding: 'utf8' }).trim()
+  check(
+    'Q8',
+    stashLeftovers === '' && ownerBackups === '',
+    `目录中不存在残留锁搬运/备份文件（stale=${stashLeftovers || '无'}，owner.*=${ownerBackups || '无'}）`,
   )
 
   /* ---------------- C1 清理 ---------------- */
