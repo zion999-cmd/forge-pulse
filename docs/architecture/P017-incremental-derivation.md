@@ -32,10 +32,11 @@ cycle_record / process_phase / equipment_state / acquisition_health / data_gap /
 | 派生执行 | 同一设备串行（`pg_advisory_xact_lock(hashtext('derive:<设备>'))`），设备之间并行 | 锁随事务释放；异常回滚整轮派生 |
 | 检查点 | 水位 + 上下文 + 派生结果 + 统计桶**同一事务**提交 | 不存在"水位前进但结果未提交" |
 | 任务完成 | **条件删除**：只在 `generation` 未变时删除 | 期间有新事实登记（generation 自增）→ 任务保留，下一轮继续 |
-| 单批上限 | 达到 `maxEventsPerRun` 必须保留任务并把 `dirty_from` 推进到本轮最后一条 | 不依赖周期 refresh 补救；迟到回读同样受上限约束 |
+| 单批上限 | 达到 `maxEventsPerRun` 必须保留任务并把游标推进到本轮最后一条 | 不依赖周期 refresh 补救；迟到回读同样受上限约束 |
+| 迟到分页 | 迟到区间用完整 `(observed_at, event_id)` **游标分页**：`dirty_from_inclusive` 区分「含首条的登记下界」与「严格其后的续跑游标」 | 同毫秒事件数 > 单批上限时每轮严格前进；迟到区间读完后同一轮继续读水位之后的新事实 |
 | 迟到事件 | 上下文内 → 增量修正；早于上下文 → 受控全量 | 全量任务持久化在 `derivation_task`，重启后继续 |
 | 队列出队 | 只按服务端逐条确认出队 | 未确认事件保留重试 |
-| 队列所有权 | `open(path,'wx')` **原子独占**（`O_CREAT|O_EXCL`） | 未获得 → 进程 exit 3，不进入采集/投递；且不得写/覆盖/隔离/删除队列文件 |
+| 队列所有权 | `open(path,'wx')` **原子独占**（`O_CREAT|O_EXCL`）；残留锁用 **rename 原子抢占 + 回读校验** | 未获得 → exit 3，不写/覆盖/隔离/删除队列；锁文件无 PID（他进程刚创建）→ 等待重读，仍不可读则拒绝启动；抢到非预期 PID 的锁 → 放回并放弃 |
 
 ## 3. 关键表
 
@@ -71,6 +72,15 @@ cycle_record / process_phase / equipment_state / acquisition_health / data_gap /
    才算"更早的事实"（`isAfterWatermark()`）。
 3. **可续跑**：达到单次读取上限时保留任务并推进 `dirty_from`；历史修正超出单次桶上限（192 桶 = 2 天）时，
    把待办起点写入 `derivation_checkpoint.bucket_backlog_from_ms`，由执行器按窗口继续推进，不静默留下过期统计。
+
+### 4.2 迟到分页与「迟到 + 新增」混合
+
+- 迟到游标：`derivation_task.dirty_from_*` + `dirty_from_inclusive`
+  （`TRUE` = 新登记下界含首条；`FALSE` = 续跑游标严格其后）。
+- 一轮读取顺序：先读迟到区间 `[游标, 水位]`（按完整排序键分页），**读完后同一轮**继续读水位之后的新事实；
+  任一段达到上限 → 保留任务续跑。
+- 历史修正可能改变周期/阶段边界 → 增量写入后对 `[contextFrom, ∞)` 窗口执行受控清理
+  （`reconcileDerivedRows`：删除本次重算不再产生的旧键），保证不留下与全量重放不一致的残留行。
 
 ## 5. 规则版本与受控全量
 

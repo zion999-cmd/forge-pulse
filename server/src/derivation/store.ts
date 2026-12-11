@@ -22,6 +22,8 @@ export interface DerivationTask {
   fullRecompute: boolean
   /** 任务版本：每次登记自增。Worker 只删除自己读到的那一代 */
   generation: number
+  /** dirty_from 语义：true = 含首条（新登记）；false = 严格其后（迟到分页续跑游标） */
+  dirtyFromInclusive: boolean
 }
 
 export interface CheckpointRow extends CheckpointState {
@@ -52,11 +54,18 @@ export async function enqueueTask(
   // 同一设备多次登记 → 合并为"更早的下界"，避免重复任务与漏算
   await db.run(
     `INSERT INTO derivation_task (equipment_id, dirty_from_observed_at_ms, dirty_from_event_id, reason,
-        attempts, next_attempt_at_ms, last_error, full_recompute, generation, created_at_ms, updated_at_ms)
-     VALUES (?,?,?,?,0,?,NULL,?,0,?,?)
+        attempts, next_attempt_at_ms, last_error, full_recompute, generation, dirty_from_inclusive,
+        created_at_ms, updated_at_ms)
+     VALUES (?,?,?,?,0,?,NULL,?,0,TRUE,?,?)
      ON CONFLICT(equipment_id) DO UPDATE SET
        -- 合并下界必须用完整排序键 (observed_at, event_id)：同毫秒下更小的 event_id 才是真正更早的事实
        generation = derivation_task.generation + 1,
+       -- 新登记的事实下界是"含首条"的；若已有续跑游标且新下界更晚，则保留严格游标语义
+       dirty_from_inclusive = CASE
+          WHEN EXCLUDED.dirty_from_observed_at_ms < derivation_task.dirty_from_observed_at_ms
+            OR (EXCLUDED.dirty_from_observed_at_ms = derivation_task.dirty_from_observed_at_ms
+                AND EXCLUDED.dirty_from_event_id < derivation_task.dirty_from_event_id) THEN TRUE
+          ELSE derivation_task.dirty_from_inclusive END,
        dirty_from_event_id = CASE
           WHEN EXCLUDED.dirty_from_observed_at_ms < derivation_task.dirty_from_observed_at_ms THEN EXCLUDED.dirty_from_event_id
           WHEN EXCLUDED.dirty_from_observed_at_ms = derivation_task.dirty_from_observed_at_ms
@@ -98,6 +107,7 @@ export async function claimDueTasks(db: SqlDatabase, now: number, limit: number)
     lastError: row.last_error == null ? null : String(row.last_error),
     fullRecompute: row.full_recompute === true,
     generation: Number(row.generation ?? 0),
+    dirtyFromInclusive: row.dirty_from_inclusive !== false,
   }))
 }
 
@@ -117,6 +127,7 @@ export async function loadTask(db: SqlDatabase, equipmentId: string): Promise<De
     lastError: row.last_error == null ? null : String(row.last_error),
     fullRecompute: row.full_recompute === true,
     generation: Number(row.generation ?? 0),
+    dirtyFromInclusive: row.dirty_from_inclusive !== false,
   }
 }
 
@@ -158,13 +169,21 @@ export async function keepTaskForContinuation(
   nextDirtyFromObservedAt?: number,
   nextDirtyFromEventId?: string,
 ): Promise<void> {
+  // 续跑游标一律"严格其后"：下一轮不会重复读取刚处理过的边界事件。
+  // 注意：不能用 `CASE WHEN ? IS NULL`（PostgreSQL 无法推断裸参数类型），按是否有游标分别拼装。
+  const advanceCursor = nextDirtyFromObservedAt != null && nextDirtyFromEventId != null
   await db.run(
-    `UPDATE derivation_task
-        SET generation = generation + 1, attempts = 0, next_attempt_at_ms = ?, last_error = NULL, updated_at_ms = ?,
-            dirty_from_observed_at_ms = COALESCE(?, dirty_from_observed_at_ms),
-            dirty_from_event_id = COALESCE(?, dirty_from_event_id)
-      WHERE equipment_id = ? AND generation = ?`,
-    [now, now, nextDirtyFromObservedAt ?? null, nextDirtyFromEventId ?? null, equipmentId, generation],
+    advanceCursor
+      ? `UPDATE derivation_task
+            SET generation = generation + 1, attempts = 0, next_attempt_at_ms = ?, last_error = NULL, updated_at_ms = ?,
+                dirty_from_observed_at_ms = ?, dirty_from_event_id = ?, dirty_from_inclusive = FALSE
+          WHERE equipment_id = ? AND generation = ?`
+      : `UPDATE derivation_task
+            SET generation = generation + 1, attempts = 0, next_attempt_at_ms = ?, last_error = NULL, updated_at_ms = ?
+          WHERE equipment_id = ? AND generation = ?`,
+    advanceCursor
+      ? [now, now, nextDirtyFromObservedAt, nextDirtyFromEventId, equipmentId, generation]
+      : [now, now, equipmentId, generation],
   )
 }
 
@@ -195,6 +214,7 @@ export async function listTasks(db: SqlDatabase): Promise<DerivationTask[]> {
     lastError: row.last_error == null ? null : String(row.last_error),
     fullRecompute: row.full_recompute === true,
     generation: Number(row.generation ?? 0),
+    dirtyFromInclusive: row.dirty_from_inclusive !== false,
   }))
 }
 

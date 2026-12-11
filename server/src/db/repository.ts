@@ -25,6 +25,14 @@ import { observe, METRIC } from '../observability/metrics'
  */
 const WRITE_BATCH_ROWS = 500
 
+/** 按主键去重（保留最后一条）：派生结果在同一主键上出现多次时只写最终状态 */
+function dedupeByKey<T>(items: T[], keyOf: (item: T) => string): T[] {
+  if (items.length < 2) return items
+  const byKey = new Map<string, T>()
+  for (const item of items) byKey.set(keyOf(item), item)
+  return [...byKey.values()]
+}
+
 export async function insertMany(
   db: SqlDatabase,
   prefix: string,
@@ -370,7 +378,7 @@ export class Repository {
   }
 
   async upsertCycles(records: CycleRecord[], ruleVersion: string): Promise<void> {
-    const rows = records.map((record) => cycleRecordToRow(record, ruleVersion))
+    const rows = dedupeByKey(records, (record) => String(record.cycleKey)).map((record) => cycleRecordToRow(record, ruleVersion))
     await insertMany(
       this.db,
       `INSERT INTO cycle_record (cycle_key, equipment_id, kind, seq, started_at_ms, ended_at_ms,
@@ -402,9 +410,12 @@ export class Repository {
    * 语义与 `upsertCycles` 完全一致（新增/变化都写），只是跳过无变化的行。
    */
   async upsertCyclesIfChanged(
-    records: CycleRecord[],
+    input: CycleRecord[],
     ruleVersion: string,
   ): Promise<{ inserted: number; updated: number; unchanged: number }> {
+    // 同一主键在一批里出现多次（例如同毫秒事件让派生在同一毫秒开合两次）→ 保留最后一条，
+    // 批量写入要求批内键唯一（BATCH_DUPLICATE_KEY），且"最后一条"才是该主键的最终状态。
+    const records = dedupeByKey(input, (record) => String(record.cycleKey))
     if (records.length === 0) return { inserted: 0, updated: 0, unchanged: 0 }
     const existing = await this.existingCycles(
       records[0].equipmentId,
@@ -468,7 +479,7 @@ export class Repository {
   }
 
   async upsertPhases(phases: ProcessPhaseRecord[]): Promise<void> {
-    const rows = phases.map((phase) => phaseRecordToRow(phase))
+    const rows = dedupeByKey(phases, (phase) => String(phase.id)).map((phase) => phaseRecordToRow(phase))
     await insertMany(
       this.db,
       `INSERT INTO process_phase (phase_id, equipment_id, phase, entered_at_ms, exited_at_ms,
@@ -665,6 +676,92 @@ export class Repository {
     return [...this.eventsFromRows(signals, []), ...this.eventsFromRows([], systems)].sort(
       (a, b) => Number(a.observedAt ?? a.ts ?? 0) - Number(b.observedAt ?? b.ts ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
     )
+  }
+
+  /**
+   * 迟到区间**分页**读取（严格前进的完整排序键游标）：
+   * `(observed_at, event_id) > (fromTs, fromId)` 且 `(observed_at, event_id) <= (toTs, toId)`。
+   *
+   * 不能用 `observed_at >= from` 的闭区间：同毫秒可能有多条事件，闭区间会让续跑重复读取边界事件，
+   * 永远前进不了（同毫秒事件数 > 单批上限时尤其明显）。
+   */
+  async loadEventsRangeAfter(
+    equipmentId: string,
+    fromTs: number,
+    fromId: string,
+    toTs: number,
+    toId: string,
+    limit: number,
+  ): Promise<EquipmentEvent[]> {
+    const after = `(observed_at_ms > ? OR (observed_at_ms = ? AND event_id > ?))`
+    const until = `(observed_at_ms < ? OR (observed_at_ms = ? AND event_id <= ?))`
+    const params = [equipmentId, fromTs, fromTs, fromId, toTs, toTs, toId, limit]
+    const signals = await this.db.all<Record<string, any>>(
+      `SELECT * FROM signal_event WHERE equipment_id = ? AND ${after} AND ${until}
+        ORDER BY observed_at_ms ASC, event_id ASC LIMIT ?`,
+      params,
+    )
+    const systems = await this.db.all<Record<string, any>>(
+      `SELECT * FROM system_event WHERE equipment_id = ? AND ${after} AND ${until}
+        ORDER BY observed_at_ms ASC, event_id ASC LIMIT ?`,
+      params,
+    )
+    return [...this.eventsFromRows(signals, []), ...this.eventsFromRows([], systems)].sort(
+      (a, b) => Number(a.observedAt ?? a.ts ?? 0) - Number(b.observedAt ?? b.ts ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    )
+  }
+
+  /** 迟到区间读取（**含**游标本身）：用于任务登记的初始下界 */
+  async loadEventsRangeFrom(
+    equipmentId: string,
+    fromTs: number,
+    fromId: string,
+    toTs: number,
+    toId: string,
+    limit: number,
+  ): Promise<EquipmentEvent[]> {
+    const since = `(observed_at_ms > ? OR (observed_at_ms = ? AND event_id >= ?))`
+    const until = `(observed_at_ms < ? OR (observed_at_ms = ? AND event_id <= ?))`
+    const params = [equipmentId, fromTs, fromTs, fromId, toTs, toTs, toId, limit]
+    const signals = await this.db.all<Record<string, any>>(
+      `SELECT * FROM signal_event WHERE equipment_id = ? AND ${since} AND ${until}
+        ORDER BY observed_at_ms ASC, event_id ASC LIMIT ?`,
+      params,
+    )
+    const systems = await this.db.all<Record<string, any>>(
+      `SELECT * FROM system_event WHERE equipment_id = ? AND ${since} AND ${until}
+        ORDER BY observed_at_ms ASC, event_id ASC LIMIT ?`,
+      params,
+    )
+    return [...this.eventsFromRows(signals, []), ...this.eventsFromRows([], systems)].sort(
+      (a, b) => Number(a.observedAt ?? a.ts ?? 0) - Number(b.observedAt ?? b.ts ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    )
+  }
+
+  /**
+   * 历史修正后的**受控清理**：在给定窗口内删除"本次重算不再产生"的周期/阶段。
+   * 只删 `started_at/entered_at >= fromMs` 的行，且只删本次未生成的键——
+   * 迟到事件改变周期边界时，旧键否则会永久残留（与全量重放不一致）。
+   */
+  async reconcileDerivedRows(
+    equipmentId: string,
+    fromMs: number,
+    cycleKeys: readonly string[],
+    phaseIds: readonly string[],
+  ): Promise<{ cyclesRemoved: number; phasesRemoved: number }> {
+    const cycleList = cycleKeys.length > 0 ? cycleKeys : ['']
+    const phaseList = phaseIds.length > 0 ? phaseIds : ['']
+    const cycles = await this.db.run(
+      `DELETE FROM cycle_record
+        WHERE equipment_id = ? AND started_at_ms >= ? AND NOT (cycle_key = ANY(?))`,
+      [equipmentId, fromMs, cycleList],
+    )
+    const phases = await this.db.run(
+      `DELETE FROM process_phase
+        WHERE equipment_id = ? AND entered_at_ms >= ? AND NOT (phase_id = ANY(?))`,
+      [equipmentId, fromMs, phaseList],
+    )
+    return { cyclesRemoved: Number(cycles.changes ?? 0), phasesRemoved: Number(phases.changes ?? 0) }
   }
 
   /** 缺口按 id 追加/更新（增量路径不能用 replaceGaps 清空历史缺口证据） */

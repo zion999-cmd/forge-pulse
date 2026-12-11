@@ -239,6 +239,15 @@ export async function runMigrations(
         },
       },
       {
+        version: '025_derivation_late_cursor',
+        name: '迟到分页游标：区分"含首条"的登记下界与"严格其后"的续跑游标',
+        up: async (d) => {
+          await addColumnIfMissing(d, 'derivation_task', 'dirty_from_inclusive', 'BOOLEAN NOT NULL DEFAULT TRUE')
+          // 统计桶需要"找未闭合阶段"：部分索引让该查询不再全表扫（100 万事件规模实测 290ms → 数毫秒）
+          await d.exec('CREATE INDEX IF NOT EXISTS idx_process_phase_open ON process_phase (equipment_id, entered_at_ms) WHERE exited_at_ms IS NULL')
+        },
+      },
+      {
         version: '023_derivation_pipeline',
         name: '增量派生管线：待派生任务 / 每设备检查点 / 15 分钟统计桶（数据库驱动，无外部中间件）',
         up: async (d) => {

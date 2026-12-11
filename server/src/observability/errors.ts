@@ -46,6 +46,7 @@ export const ERROR_CATALOG = {
   QUEUE_FLUSH_FAILED: { domain: 'queue', retryable: true, affectsData: true, needsHuman: false, description: '批次投递失败（保留重试）' },
   QUEUE_ACK_MISSING: { domain: 'queue', retryable: true, affectsData: true, needsHuman: false, description: '服务端未返回逐条确认' },
   QUEUE_OWNER_CONFLICT: { domain: 'queue', retryable: false, affectsData: true, needsHuman: true, description: '同一队列文件已被其他 collector 进程持有（本进程只读，避免覆盖未投递事件）' },
+  QUEUE_OWNER_LOCK_UNREADABLE: { domain: 'queue', retryable: false, affectsData: true, needsHuman: true, description: '队列所有权锁存在但无法读取持有者 PID（拒绝启动，不删除锁文件）' },
   QUEUE_OWNER_LOCK_FAILED: { domain: 'queue', retryable: true, affectsData: false, needsHuman: true, description: '队列所有权锁获取失败（进入只读保护）' },
 
   // 数据库

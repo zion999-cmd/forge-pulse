@@ -291,7 +291,7 @@ export class DerivationWorker {
     config: EquipmentConfig,
     timeline: RuleTimelineSegment[],
     checkpoint: CheckpointState & { equipmentId: string; bucketBacklogFromMs?: number | null },
-    task: { dirtyFromObservedAt: number; dirtyFromEventId: string; generation: number },
+    task: { dirtyFromObservedAt: number; dirtyFromEventId: string; generation: number; dirtyFromInclusive: boolean },
     now: number,
   ): Promise<{
     outcome: 'ok' | 'full-required' | 'more-pending'
@@ -324,21 +324,59 @@ export class DerivationWorker {
       })
       return { outcome: 'full-required', lastProcessed: null }
     }
-    const newEvents = behindWatermark
-      ? await repo.loadEventsRange(
-          checkpoint.equipmentId,
-          task.dirtyFromObservedAt,
-          checkpoint.coveredObservedAt,
-          this.options.maxEventsPerRun,
-        )
-      : await repo.loadEventsAfter(
-          checkpoint.equipmentId,
-          checkpoint.coveredObservedAt,
-          checkpoint.coveredEventId,
-          this.options.maxEventsPerRun,
-        )
-    // 达到单次读取上限（正查或迟到回读）= 一定还有未处理事实 → 本轮后保留任务继续
-    const truncated = newEvents.length >= this.options.maxEventsPerRun
+    /**
+     * 读取顺序（本轮）：
+     *  1) 迟到区间用**完整排序键游标**分页（严格前进，同毫秒多事件也不会卡住）；
+     *  2) 迟到区间读完后，同一轮继续读取水位之后的新事实（"迟到 + 正常新增混合"不会拖到下一轮/被漏掉）。
+     * 任一段达到单批上限 → 保留任务续跑（不依赖周期 refresh）。
+     */
+    const limit = this.options.maxEventsPerRun
+    const lateCursorId = task.dirtyFromEventId || ''
+    let newEvents: EquipmentEvent[] = []
+    let lateRemaining = false
+    if (behindWatermark) {
+      const lateChunk = task.dirtyFromInclusive
+        ? await repo.loadEventsRangeFrom(
+            checkpoint.equipmentId,
+            task.dirtyFromObservedAt,
+            lateCursorId,
+            checkpoint.coveredObservedAt,
+            checkpoint.coveredEventId,
+            limit,
+          )
+        : await repo.loadEventsRangeAfter(
+            checkpoint.equipmentId,
+            task.dirtyFromObservedAt,
+            lateCursorId,
+            checkpoint.coveredObservedAt,
+            checkpoint.coveredEventId,
+            limit,
+          )
+      newEvents = lateChunk
+      const tail = lateChunk[lateChunk.length - 1]
+      // 迟到区间是否还有剩余：最后一条尚未到达水位终点（含"恰好等于上限但没到终点"）
+      lateRemaining =
+        lateChunk.length === 0
+          ? false
+          : lateChunk.length >= limit &&
+            (Number(tail.observedAt ?? tail.ts ?? 0) < checkpoint.coveredObservedAt ||
+              (Number(tail.observedAt ?? tail.ts ?? 0) === checkpoint.coveredObservedAt &&
+                tail.id < checkpoint.coveredEventId))
+    }
+    let afterRemaining = false
+    if (!lateRemaining) {
+      const remaining = Math.max(1, limit - newEvents.length)
+      const afterChunk = await repo.loadEventsAfter(
+        checkpoint.equipmentId,
+        checkpoint.coveredObservedAt,
+        checkpoint.coveredEventId,
+        remaining,
+      )
+      newEvents = [...newEvents, ...afterChunk]
+      afterRemaining = afterChunk.length >= remaining
+    }
+    // 任一段仍未读完 → 本轮后保留任务继续
+    const truncated = lateRemaining || afterRemaining
     observe(METRIC.derivationLoadMs, this.options.clock() - tLoad, { equipmentId: checkpoint.equipmentId })
     const tCompute = this.options.clock()
     const result = deriveIncremental({
@@ -370,6 +408,22 @@ export class DerivationWorker {
     const tWrite = this.options.clock()
     await repo.upsertCyclesIfChanged(result.cycles, config.rule.version)
     await repo.upsertPhasesIfChanged(result.phases)
+    // 迟到修正可能改变周期/阶段边界：清理窗口内"本次不再产生"的旧键（只在本设备/本窗口内）
+    const reconcileFrom = Math.max(0, result.next.contextFrom)
+    const removed = await repo.reconcileDerivedRows(
+      checkpoint.equipmentId,
+      reconcileFrom,
+      result.cycles.map((cycle) => String(cycle.cycleKey)),
+      result.phases.map((phase) => String(phase.id)),
+    )
+    if (removed.cyclesRemoved > 0 || removed.phasesRemoved > 0) {
+      log().info('derivation.reconciled', '历史修正后清理过期派生行', {
+        component: 'derivation',
+        equipmentId: checkpoint.equipmentId,
+        cyclesRemoved: removed.cyclesRemoved,
+        phasesRemoved: removed.phasesRemoved,
+      })
+    }
     await this.writeState(repo, config, result.runtime, now)
     await repo.upsertHealth(
       buildAcquisitionHealth({

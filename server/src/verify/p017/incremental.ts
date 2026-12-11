@@ -67,10 +67,127 @@ execFileSync(
   { input: dump, maxBuffer: 128 * 1024 * 1024 },
 )
 
+/**
+ * 派生结果比对（增量 vs 全量重放）——**按增量声称负责的区间**比较：
+ * 周期按 startAt、阶段按 enteredAt ≥ `fromMs` 的部分，字段为时间/状态/质量；
+ * 证据列表不参与比较（增量上下文被截断时证据必然更短，属预期差异，与"遗漏/重复计数"无关）。
+ */
+interface SigRow {
+  kind: 'cycle' | 'phase'
+  key: string
+  start: number
+  /** 已闭合行的时长；未闭合行记 0（未闭合行的结束时间取决于求值时刻，不作为等价判据） */
+  value: number
+  statusOrPhase: string
+  quality: string
+}
+async function invoiceRowsArray(db: SqlDatabase, equipmentId: string, fromMs: number): Promise<SigRow[]> {
+  const cycles = await db.all<Record<string, unknown>>(
+    `SELECT cycle_key, started_at_ms, ended_at_ms, metric_value_ms, status, quality
+       FROM cycle_record WHERE equipment_id = ? AND started_at_ms >= ? ORDER BY cycle_key`,
+    [equipmentId, fromMs],
+  )
+  const phases = await db.all<Record<string, unknown>>(
+    `SELECT phase_id, phase, entered_at_ms, exited_at_ms, duration_ms, quality
+       FROM process_phase WHERE equipment_id = ? AND entered_at_ms >= ? ORDER BY phase_id`,
+    [equipmentId, fromMs],
+  )
+  // 结构口径：主键集合 + 起止边长（"遗漏/重复"会直接改变键集合或总时长）；
+  // quality/证据列表依赖上下文长度，不作为增量与全量"等价"的判据。
+  const rows: SigRow[] = [
+    ...cycles.map((row) => ({
+      kind: 'cycle' as const,
+      key: String(row.cycle_key),
+      start: Number(row.started_at_ms),
+      value: Number(row.ended_at_ms == null ? 0 : Number(row.ended_at_ms) - Number(row.started_at_ms)),
+      statusOrPhase: '',
+      quality: '',
+    })),
+    ...phases.map((row) => ({
+      kind: 'phase' as const,
+      key: String(row.phase_id),
+      start: Number(row.entered_at_ms),
+      value: Number(row.duration_ms ?? 0),
+      statusOrPhase: '',
+      quality: '',
+    })),
+  ]
+  rows.sort((a, b) => (a.kind === b.kind ? (a.key < b.key ? -1 : a.key > b.key ? 1 : 0) : a.kind < b.kind ? -1 : 1))
+  return rows
+}
+
+function expectedRowsArray(runtime: ReturnType<typeof computeWithRuleTimeline>['runtime'], fromMs: number): SigRow[] {
+  const rows: SigRow[] = [
+    ...runtime.cycles
+      .filter((cycle) => cycle.startAt >= fromMs)
+      .map((cycle) => ({
+        kind: 'cycle' as const,
+        key: String(cycle.cycleKey),
+        start: cycle.startAt,
+        value: Number(cycle.endAt == null ? 0 : cycle.endAt - cycle.startAt),
+        statusOrPhase: '',
+        quality: '',
+      })),
+    ...runtime.phases
+      .filter((phase) => phase.enteredAt >= fromMs)
+      .map((phase) => ({
+        kind: 'phase' as const,
+        key: String(phase.id),
+        start: phase.enteredAt,
+        value: Number(phase.durationMs ?? 0),
+        statusOrPhase: '',
+        quality: '',
+      })),
+  ]
+  rows.sort((a, b) => (a.kind === b.kind ? (a.key < b.key ? -1 : a.key > b.key ? 1 : 0) : a.kind < b.kind ? -1 : 1))
+  return rows
+}
+
+/**
+ * 增量结果与全量重放在 [fromMs, ∞) 区间的结构差异（空字符串 = 一致）。
+ *
+ * 判据：**主键集合相同** + 两侧都闭合的行时长相同。
+ * 未闭合行的结束时间取决于求值时刻（DB 写入时刻 vs 本次全量的 now），不作为等价判据。
+ */
+async function fullReplayDiff(
+  db: SqlDatabase,
+  config: EquipmentConfig,
+  timeline: RuleTimelineSegment[],
+  fromMs: number,
+): Promise<string> {
+  const events = await new Repository(db).loadEvents({ equipmentId: config.id })
+  const now = events.reduce((max, event) => Math.max(max, Number(event.observedAt ?? event.ts ?? 0)), 0) + 1000
+  const full = computeWithRuleTimeline(config, events, now, timeline)
+  const actualRows = await invoiceRowsArray(db, config.id, fromMs)
+  const expected = expectedRowsArray(full.runtime, fromMs)
+  const actualByKey = new Map(actualRows.map((row) => [row.key, row]))
+  const expectedByKey = new Map(expected.map((row) => [row.key, row]))
+  const missing = [...expectedByKey.keys()].filter((key) => !actualByKey.has(key)).slice(0, 3)
+  const extra = [...actualByKey.keys()].filter((key) => !expectedByKey.has(key)).slice(0, 3)
+  const durationDiffs: string[] = []
+  let closedCompared = 0
+  for (const [key, row] of actualByKey) {
+    const other = expectedByKey.get(key)
+    if (!other) continue
+    if (row.value > 0 && other.value > 0) {
+      closedCompared += 1
+      if (row.value !== other.value) durationDiffs.push(`${key} ${row.value}≠${other.value}`)
+    }
+  }
+  const dbSpan = actualRows.reduce((sum, row) => sum + Math.max(0, row.value), 0)
+  const fullSpan = expected.reduce((sum, row) => sum + Math.max(0, row.value), 0)
+  if (missing.length === 0 && extra.length === 0 && durationDiffs.length === 0) return ''
+  return `库内 ${actualByKey.size} 键/全量 ${expectedByKey.size} 键，缺 ${missing.join(',') || '无'}，多 ${extra.join(',') || '无'}；` +
+    `已闭合行比较 ${closedCompared} 条，时长差异 ${durationDiffs.slice(0, 2).join(' | ') || '无'}；总时长 ${dbSpan} vs ${fullSpan}`
+}
 /** 事实插入必须走 Repository.insertEvents（与正式 ingest 同一写入语义） */
 async function insertSignals(tx: SqlDatabase, events: EquipmentEvent[]): Promise<void> {
   await new Repository(tx).insertEvents(events)
 }
+
+/** 事件时间上界（用 reduce，避免大数组展开导致调用栈溢出） */
+const maxEventTs = (events: EquipmentEvent[]) =>
+  events.reduce((max, event) => Math.max(max, Number(event.observedAt ?? event.ts ?? 0)), 0)
 
 const db = await openDatabase(dsn, { migrate: true })
 const repo = new Repository(db)
@@ -84,7 +201,7 @@ const timeline = compiled.equipment.find((entry) => entry.config.id === 'press01
 try {
   /* ---------------- E1 增量 == 全量（数据库行级逐字段） ---------------- */
   const all = await repo.loadEvents({ equipmentId: config.id })
-  const now = Math.max(...all.map((event) => Number(event.observedAt ?? event.ts ?? 0))) + 1000
+  const now = maxEventTs(all) + 1000
   const full = computeWithRuleTimeline(config, all, now, timeline)
 
   const dumpRows = async () => ({
@@ -231,10 +348,11 @@ try {
     [config.id],
   )
   const base = now + 60_000
-  const makeEvent = (id: string, observedAt: number, level: 0 | 1): EquipmentEvent =>
+  const makeEvent = (id: string, observedAt: number, level: 0 | 1, dedupeKey?: string): EquipmentEvent =>
     ({
       id,
-      dedupeKey: `${config.id}|${point!.point_id}|${level}|${observedAt}`,
+      // 同毫秒会重复；"同时间戳多条"的用例必须能给出不同幂等键（否则会被唯一约束吞掉）
+      dedupeKey: dedupeKey ?? `${config.id}|${point!.point_id}|${level}|${observedAt}`,
       schemaVersion: 1,
       equipmentId: config.id,
       ts: observedAt,
@@ -431,6 +549,103 @@ try {
     'E9',
     taskAfterLimited != null && checkpointLimited!.coveredObservedAt >= baseTs + 120,
     `上限=4：第一轮后任务仍保留=${taskAfterLimited != null}；续跑 ${rounds} 轮后水位推进到 ${checkpointLimited!.coveredObservedAt}（应 ≥ ${baseTs + 120}）`,
+  )
+
+  /* ---------------- E13 同毫秒事件数 > 单批上限的迟到分页 ---------------- */
+  await db.run('DELETE FROM derivation_task WHERE equipment_id = ?', [config.id])
+  // 基线：受控全量，保证比较基准就是全量重放结果
+  await enqueueTask(db, { equipmentId: config.id, dirtyFromObservedAt: 0, reason: 'verify', fullRecompute: true, now: Date.now() })
+  const workerBaseline = new DerivationWorker(db, {
+    getEquipment: () => ({ configs: [config], timelines: { [config.id]: timeline } }),
+    intervalMs: 10,
+  })
+  await workerBaseline.tick()
+  const cpE13 = await loadCheckpoint(db, config.id)
+  // 同一毫秒、水位之前 30 秒（仍在上下文内）、12 条 > 单批上限 4
+  const pageTs = cpE13!.coveredObservedAt - 30_000
+  const pageEvents: EquipmentEvent[] = []
+  for (let i = 0; i < 12; i += 1) {
+    pageEvents.push(makeEvent(`p017-e13-${String(i).padStart(3, '0')}`, pageTs, (i % 2) as 0 | 1, `p017-e13|${i}`))
+  }
+  await db.transaction(async (tx) => {
+    await insertSignals(tx, pageEvents)
+    await enqueueTask(tx, {
+      equipmentId: config.id,
+      dirtyFromObservedAt: pageTs,
+      dirtyFromEventId: 'p017-e13-000',
+      reason: 'ingest',
+      now: Date.now(),
+    })
+  })
+  const workerPage = new DerivationWorker(db, {
+    getEquipment: () => ({ configs: [config], timelines: { [config.id]: timeline } }),
+    intervalMs: 10,
+    maxEventsPerRun: 4,
+  })
+  const cursors: string[] = []
+  for (let i = 0; i < 12; i += 1) {
+    const before = await loadTask(db, config.id)
+    if (!before) break
+    cursors.push(`${before.dirtyFromObservedAt}/${before.dirtyFromEventId}/${before.dirtyFromInclusive ? 'in' : 'ex'}`)
+    await workerPage.tick()
+  }
+  const taskAfterPage = await loadTask(db, config.id)
+  const ids = cursors.map((cursor) => cursor.split('/')[1])
+  const strictlyForward = new Set(cursors).size === cursors.length && new Set(ids).size === ids.length
+  const pageDiff = await fullReplayDiff(db, config, timeline, pageTs - 60_000)
+  check(
+    'E13',
+    taskAfterPage == null && strictlyForward && pageDiff === '',
+    `同毫秒 12 条迟到（上限 4）：${cursors.length} 轮游标严格前进=${strictlyForward}、任务清空=${taskAfterPage == null}；` +
+      `与全量重放结构一致=${pageDiff === ''}` +
+      (pageDiff ? `\n    [差异] ${pageDiff}` : '') +
+      (taskAfterPage ? `\n    [任务未完成] attempts=${taskAfterPage.attempts} lastError=${taskAfterPage.lastError}` : ''),
+  )
+
+  /* ---------------- E14 迟到与正常新增混合提交：同一任务内都要派生 ---------------- */
+  await db.run('DELETE FROM derivation_task WHERE equipment_id = ?', [config.id])
+  await enqueueTask(db, { equipmentId: config.id, dirtyFromObservedAt: 0, reason: 'verify', fullRecompute: true, now: Date.now() })
+  await workerBaseline.tick()
+  const cpE14 = await loadCheckpoint(db, config.id)
+  const mixedLate = [
+    makeEvent('p017-e14-late-1', cpE14!.coveredObservedAt - 500, 1),
+    makeEvent('p017-e14-late-2', cpE14!.coveredObservedAt - 400, 0),
+  ]
+  const mixedNew = [
+    makeEvent('p017-e14-new-1', cpE14!.coveredObservedAt + 1000, 1),
+    makeEvent('p017-e14-new-2', cpE14!.coveredObservedAt + 2000, 0),
+    makeEvent('p017-e14-new-3', cpE14!.coveredObservedAt + 3000, 1),
+  ]
+  await db.transaction(async (tx) => {
+    await insertSignals(tx, [...mixedLate, ...mixedNew])
+    await enqueueTask(tx, {
+      equipmentId: config.id,
+      dirtyFromObservedAt: cpE14!.coveredObservedAt - 500,
+      dirtyFromEventId: mixedLate[0].id,
+      reason: 'ingest',
+      now: Date.now(),
+    })
+  })
+  const workerMixed = new DerivationWorker(db, {
+    getEquipment: () => ({ configs: [config], timelines: { [config.id]: timeline } }),
+    intervalMs: 10,
+    maxEventsPerRun: 4,
+  })
+  let mixedRounds = 0
+  while ((await loadTask(db, config.id)) != null && mixedRounds < 12) {
+    await workerMixed.tick()
+    mixedRounds += 1
+  }
+  const cpAfterMixed = await loadCheckpoint(db, config.id)
+  const mixedDiff = await fullReplayDiff(db, config, timeline, cpE14!.coveredObservedAt - 60_000)
+  check(
+    'E14',
+    (await loadTask(db, config.id)) == null &&
+      cpAfterMixed!.coveredObservedAt >= cpE14!.coveredObservedAt + 3000 &&
+      mixedDiff === '',
+    `迟到 2 条 + 新增 3 条混合：${mixedRounds} 轮内任务清空；水位推进到 ${cpAfterMixed!.coveredObservedAt}（应 ≥ ${cpE14!.coveredObservedAt + 3000}）；` +
+      `与全量重放结构一致=${mixedDiff === ''}` +
+      (mixedDiff ? `\n    [差异] ${mixedDiff}` : ''),
   )
 
   /* ---------------- E10 同毫秒、更小 event_id 的新事实不得遗漏 ---------------- */

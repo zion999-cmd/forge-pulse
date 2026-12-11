@@ -157,12 +157,20 @@ export async function computeBuckets(
       addOverlap(Number(state.started_at_ms), end, key)
     }
   } else {
+    /**
+     * 三段**都可索引**的范围（避免 `entered_at_ms < to` 退化成全表扫）：
+     *  ① 窗口内开始；② 窗口前开始但窗口之后才结束（用 exited_at_ms 索引范围）；③ 仍未闭合（部分索引）。
+     */
     const phases = await db.all<PhaseRow>(
       `SELECT phase, entered_at_ms, exited_at_ms, duration_ms FROM process_phase
-        WHERE equipment_id = ? AND entered_at_ms < ?
-          AND (exited_at_ms IS NULL OR exited_at_ms > ?)
-        ORDER BY entered_at_ms`,
-      [equipmentId, toMs, firstStart],
+        WHERE equipment_id = ? AND entered_at_ms >= ? AND entered_at_ms < ?
+       UNION ALL
+       SELECT phase, entered_at_ms, exited_at_ms, duration_ms FROM process_phase
+        WHERE equipment_id = ? AND entered_at_ms < ? AND exited_at_ms > ?
+       UNION ALL
+       SELECT phase, entered_at_ms, exited_at_ms, duration_ms FROM process_phase
+        WHERE equipment_id = ? AND entered_at_ms < ? AND exited_at_ms IS NULL`,
+      [equipmentId, firstStart, toMs, equipmentId, firstStart, firstStart, equipmentId, firstStart],
     )
     for (const phase of phases) {
       const end = Math.min(phase.exited_at_ms ?? phase.entered_at_ms + (phase.duration_ms ?? 0), toMs)

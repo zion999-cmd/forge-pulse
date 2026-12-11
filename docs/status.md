@@ -16,10 +16,17 @@
 > 水位与任务合并统一按 `(observed_at, event_id)` 完整排序键、迟到回读与上下文合并去重、超出 2 天的历史修正写入
 > `bucket_backlog_from_ms` 持久化待办；Collector 队列改为 `O_CREAT|O_EXCL` **原子独占**，未获所有权进程 exit 3
 > 且不触碰队列文件（真实多进程验证：同时启动只有 1 个持有、SIGKILL 后接管、未确认事件不丢）。
-> 验证：`verify:p017.incremental` 13/13、`verify:p017.queue` 6/6、`verify:p017.perf` PASS、`verify:p0.derivation` 6/6、
-> `verify:p015.migrations` 14/14、`verify:chain` 7/7、tsc/lint/build 全绿。
-> 已知缺口：`drop-oldest` 峰值 1,519 条不可恢复（记录为数据完整性缺口，不重复计损）；停机窗口内被覆盖的 4,800 条已用
-> 证据队列经真实 API 重放恢复（200 条按 duplicate 确认），与 1,519 条分别记录、互不重复。
+> **一致性边界收尾（第三轮）**：迟到回读改为完整 `(observed_at, event_id)` 游标分页（`dirty_from_inclusive` 区分
+> 登记下界与续跑游标），迟到区间读完后同一轮继续读水位之后的新事实；历史修正后对 `[contextFrom, ∞)` 清理过期派生键。
+> 队列所有权改为 rename 原子接管 + 回读校验，锁文件无 PID 时等待重读、仍不可读则拒绝启动（不删锁）；`restore()`
+> 非所有者直接拒绝，释放所有权后立即只读。
+> 验证：`verify:p017.incremental` 15/15（含 E13 同毫秒 12 条迟到分页、E14 迟到+新增混合）、`verify:p017.queue` 8/8
+> （含 Q6 三进程并发接管、Q7 无 PID 锁拒绝）、`verify:p017.backlog` 6/6（含 D5 溢出数字对账）、`verify:p017.perf` PASS、
+> `verify:p0.derivation` 6/6、`verify:p015.migrations` 14/14、`verify:chain` 7/7、tsc/lint/build 全绿。
+> 已知缺口（**已对账**）：`queue.overflow` 日志共 7,496 行 = 7,496 个被 `drop-oldest` 丢弃的事件（`droppedTotal` 是进程级
+> 累计值，重启归零：4 个实例峰值 1,519/568/5,392/17 之和正好等于行数）。此前报告的 2,087 是当时的日志条数，
+> 差额 568 是另一实例的计数，不是额外丢失；2026-12-11 的 5,409 条由本轮压测负载导致。已恢复的 4,800 条来自证据队列
+> 重放（现全部按 duplicate 确认），与不可恢复的 7,496 条分别记录、互不重复计损。
 > 队列覆盖缺陷已闭环：原子独占所有权 + 失败方只读/fail-closed。详见 `docs/handoffs/P017-incremental-derivation.md`。
 >
 > **当前状态（以本节为准；下方历史记录保留用于追溯，不代表现行架构）**

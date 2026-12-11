@@ -103,19 +103,18 @@ export class PersistentEventQueue {
   }
 
   /**
-   * 原子独占队列文件（`O_CREAT|O_EXCL`，即 `open(path,'wx')`）。
+   * 原子独占队列文件（`O_CREAT|O_EXCL`，即 `open(path,'wx')`）——**唯一**的所有权来源。
    *
-   * 旧实现是"先 existsSync 判断、再 writeFileSync"，两个进程同时启动时都能通过判断并先后写入，
-   * 于是两个 collector 都自认为拥有队列 → 后启动者用自己的内存快照覆盖文件，未投递事件被抹掉。
-   *
-   * 现在：
-   *  - 只有 `wx` 创建成功（或拿到已死进程的残留锁）的进程才拥有所有权；
-   *  - 其他进程**只读**，绝不写、覆盖、隔离或删除队列文件；
-   *  - 未获得所有权 = 不允许进入正常采集/投递生命周期（由 Collector 启动时 fail-closed）。
+   * 三条硬约束（第二轮整改）：
+   *  1. 只有 `wx` 成功（或安全接管了**确认已死**的残留锁）的进程才算持有；
+   *  2. 锁文件存在但**尚未写入 PID**（另一进程刚创建）→ 等待后重读，仍读不到就**拒绝启动**，
+   *     绝不把它当残留锁删除；
+   *  3. 残留锁接管用 **rename** 原子抢占并回读校验：只认自己抢到的那一份、内容必须仍是观察到的死 PID；
+   *     校验不通过（说明抢到的是别人刚创建的活锁）就尽力放回并拒绝——绝不 `unlink` 别人可能刚建的锁。
    */
   private acquireOwnership(): boolean {
     const lockPath = `${this.path}.owner`
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    for (let attempt = 0; attempt < 4; attempt += 1) {
       try {
         const fd = openSync(lockPath, 'wx')
         try {
@@ -134,31 +133,102 @@ export class PersistentEventQueue {
           })
           return false
         }
-        const ownerPid = this.readOwnerPid(lockPath)
-        // ownerPid === 本进程 pid：同进程已有另一个队列实例持有（重复启动）→ 同样视为冲突，
-        // 不能把它当成"残留锁"删除，否则会出现两个实例都自认为拥有队列。
-        if (ownerPid != null && (ownerPid === process.pid || this.isAlive(ownerPid))) {
-          log().error('queue.owner_conflict', '队列文件已被其他 collector 进程持有：本进程只读，绝不覆盖队列', {
+      }
+
+      // 已存在锁：先判定它是否可安全接管
+      const observed = this.readOwnerPid(lockPath)
+      if (observed == null) {
+        // 锁文件存在但内容为空/不可解析：可能是另一进程"刚创建还未写完 PID"。
+        // 等待后重读；仍不可读则拒绝启动（不猜测、不删除）。
+        const readable = this.waitForOwnerPid(lockPath, 250)
+        if (readable == null) {
+          log().error('queue.owner_lock_unreadable', '队列所有权锁存在但无法读取持有者 PID：拒绝启动（不删除锁文件）', {
             component: 'queue',
-            errorCode: 'QUEUE_OWNER_CONFLICT',
+            errorCode: 'QUEUE_OWNER_LOCK_UNREADABLE',
             path: this.path,
-            ownerPid,
           })
           return false
         }
-        // 残留锁（持有者已退出）：清理后**重试一次原子创建**；并发清理时只有一个能创建成功
-        if (attempt === 0) {
-          try {
-            unlinkSync(lockPath)
-          } catch {
-            // 另一进程可能已清理 → 重试时由 wx 决定唯一持有者
-          }
-          continue
-        }
-        return false
+        return this.evaluateExistingOwner(lockPath, readable)
       }
+      if (observed === process.pid || this.isAlive(observed)) {
+        return this.evaluateExistingOwner(lockPath, observed)
+      }
+      // 静默期：确认锁内容在短暂间隔内没有变化（避免与"刚写入 PID 的新进程"竞争）
+      const confirmed = this.waitForOwnerPid(lockPath, 60)
+      if (confirmed == null || confirmed !== observed) {
+        // 内容变了 → 有别人在接管/新建，本轮不抢；下一轮按新内容重新判断
+        continue
+      }
+      this.takeOverStaleLock(lockPath, observed)
     }
     return false
+  }
+
+  private evaluateExistingOwner(lockPath: string, ownerPid: number): boolean {
+    log().error('queue.owner_conflict', '队列文件已被其他 collector 进程持有：本进程只读，绝不覆盖队列', {
+      component: 'queue',
+      errorCode: 'QUEUE_OWNER_CONFLICT',
+      path: this.path,
+      ownerPid,
+    })
+    void lockPath
+    return false
+  }
+
+  /** 轮询读取持有者 PID；超时仍不可解析返回 null（调用方据此拒绝启动） */
+  private waitForOwnerPid(lockPath: string, timeoutMs: number): number | null {
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+      const pid = this.readOwnerPid(lockPath)
+      if (pid != null) return pid
+      if (!existsSync(lockPath)) return null
+      if (Date.now() >= deadline) return null
+      const until = Date.now() + 10
+      while (Date.now() < until) {
+        // 短暂忙等（仅几十毫秒级，避免引入异步侵入；构造函数是同步 API）
+      }
+    }
+  }
+
+  /**
+   * 接管残留锁：只通过 `rename` 原子搬走，并**回读校验**搬走的正是观察到的死 PID。
+   *  - rename 失败（别人已处理）→ 什么都不做，下一轮重试；
+   *  - 搬走的文件里 PID 不是观察值（抢到了别人刚建的活锁）→ 尽力原子放回并拒绝，不 unlink；
+   *  - 校验通过 → 删除私有副本，下一轮重新 `wx` 创建。
+   */
+  private takeOverStaleLock(lockPath: string, stalePid: number): void {
+    const stash = `${lockPath}.stale-${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
+    try {
+      renameSync(lockPath, stash)
+    } catch {
+      return // 另一进程已接管或新的持有者已创建锁
+    }
+    const stolen = this.readOwnerPid(stash)
+    if (stolen !== stalePid) {
+      // 抢到的是别人刚创建的活锁 → 放回（若目标已被占用则丢弃自己的副本，绝不覆盖）
+      try {
+        renameSync(stash, lockPath)
+      } catch {
+        try {
+          rmSync(stash, { force: true })
+        } catch {
+          // 忽略
+        }
+      }
+      log().warn('queue.owner_takeover_aborted', '检测到并发接管：已放弃本次残留锁清理（不删除他人在用锁）', {
+        component: 'queue',
+        errorCode: 'QUEUE_OWNER_CONFLICT',
+        path: this.path,
+        stalePid,
+      })
+      return
+    }
+    try {
+      rmSync(stash, { force: true })
+    } catch {
+      // 忽略：私有副本清理失败不影响正确性
+    }
   }
 
   private readOwnerPid(lockPath: string): number | null {
@@ -184,7 +254,7 @@ export class PersistentEventQueue {
     return this.lockPath != null
   }
 
-  /** 释放所有权（进程正常退出时调用；只删除属于本进程的锁） */
+  /** 释放所有权（进程正常退出时调用；只删除属于本进程的锁）；释放后立即变为只读 */
   releaseOwnership(): void {
     if (!this.lockPath) return
     try {
@@ -193,6 +263,7 @@ export class PersistentEventQueue {
       // 忽略：残留锁会被 pid 存活检测识别
     }
     this.lockPath = null
+    this.writable = false
   }
 
   /** 只读模式原因（未获得所有权时为 `QUEUE_OWNER_CONFLICT`/`QUEUE_OWNER_LOCK_FAILED`） */
@@ -274,11 +345,22 @@ export class PersistentEventQueue {
     return { events: this.salvageUnsafe(source), source }
   }
 
-  /** 人工恢复：把可解析的事件重新入队（幂等，不会重复计算容量上限之外的数据） */
+  /**
+   * 人工恢复：把可解析的事件重新入队（幂等，不会重复计算容量上限之外的数据）。
+   * **只有持有所有权的实例才能恢复**：非持有者恢复会让"只读实例"重新开始写盘并覆盖他人在用队列。
+   */
   restore(events: EquipmentEvent[]): { accepted: number; dropped: number; rejected: number } {
+    if (!this.ownsQueue() || !this.persist) {
+      log().error('queue.restore_refused', '未持有队列所有权：拒绝恢复（不写盘、不覆盖队列）', {
+        component: 'queue',
+        errorCode: this.persist ? 'QUEUE_OWNER_CONFLICT' : 'QUEUE_PERSIST_FAILED',
+        path: this.path,
+      })
+      return { accepted: 0, dropped: 0, rejected: events.length }
+    }
     const result = this.push(events)
     this.corruption = null
-    this.writable = this.persist
+    this.writable = true
     return result
   }
 
@@ -314,7 +396,8 @@ export class PersistentEventQueue {
   /* ---------------- 写盘 ---------------- */
 
   private flush(): void {
-    if (!this.persist || !this.writable) return
+    // 写盘必须同时满足：持久化开启 + 当前持有所有权（释放所有权/未获得时一律不写）
+    if (!this.persist || !this.writable || !this.ownsQueue()) return
     const tmp = `${this.path}.tmp`
     const payload: PersistedShape = { version: 1, events: this.events }
     try {
@@ -385,6 +468,7 @@ export class PersistentEventQueue {
    * 返回实际移除条数。
    */
   ackKeys(keys: Iterable<string>): number {
+    if (!this.ownsQueue()) return 0
     const set = new Set(keys)
     if (set.size === 0) return 0
     const before = this.events.length

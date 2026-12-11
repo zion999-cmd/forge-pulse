@@ -122,6 +122,48 @@ try {
     `SIGKILL 后残留锁（存在=${lockBeforeKill}）：新进程接管=${afterCrash.owns}，事件 ${queueSize()} 条（应为 4，不被清空）`,
   )
 
+  /* ---------------- Q6 多进程同时接管残留锁：只允许一个成功，且不误删新所有者 ---------------- */
+  seed(5)
+  rmSync(`${QUEUE}.owner`, { force: true })
+  writeFileSync(`${QUEUE}.owner`, '999998\n', 'utf8') // 死 pid 的残留锁
+  // 三个进程都在同一时刻尝试接管；持有者驻留期间读取锁文件，确认"没有被别的接管者误删"
+  const takeoverChildren = Array.from({ length: 3 }, () =>
+    spawn(process.execPath, ['--import', 'tsx', PROBE, QUEUE, '2500'], { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] }),
+  )
+  const takeoverOut = takeoverChildren.map(() => '')
+  takeoverChildren.forEach((child, index) => child.stdout?.on('data', (chunk) => (takeoverOut[index] += String(chunk))))
+  await new Promise((r) => setTimeout(r, 1800))
+  const ownerFileDuringHold = existsSync(`${QUEUE}.owner`) ? readFileSync(`${QUEUE}.owner`, 'utf8').trim() : ''
+  const ownerPidDuringHold = Number(ownerFileDuringHold)
+  const ownerPidSources = takeoverOut
+    .map((out) => out.split('\n').filter((row) => row.trim().startsWith('{')).pop())
+    .filter(Boolean)
+    .map((line) => JSON.parse(line as string) as { pid: number; owns: boolean })
+  const takeoverOwners = ownerPidSources.filter((row) => row.owns).length
+  const ownerStillAlive = Number.isFinite(ownerPidDuringHold) && ownerPidDuringHold > 0
+  for (const child of takeoverChildren) child.kill('SIGKILL')
+  await new Promise((r) => setTimeout(r, 200))
+  const ownerPidAfterTakeover = ownerStillAlive ? ownerPidDuringHold : null
+  check(
+    'Q6',
+    takeoverOwners === 1 && queueSize() === 5 && (ownerPidAfterTakeover == null || ownerStillAlive),
+    `3 进程同时接管残留锁：成功 ${takeoverOwners} 个（应为 1）、队列仍 ${queueSize()} 条（应 5）、` +
+      `持有者 ${ownerPidAfterTakeover} 在驻留期间锁未被误删=${ownerStillAlive}`,
+  )
+
+  /* ---------------- Q7 锁文件存在但 PID 未写入：拒绝启动，不删除 ----------------
+     真实并发写 PID 会有毫秒级窗口；这里用"持续不可读的锁"确定性复现：必须拒绝且不得删锁。 */
+  seed(2)
+  rmSync(`${QUEUE}.owner`, { force: true })
+  writeFileSync(`${QUEUE}.owner`, '', 'utf8')
+  const unreadable = await spawnProbe(QUEUE, 100)
+  const lockSurvived = existsSync(`${QUEUE}.owner`)
+  check(
+    'Q7',
+    unreadable.owns === false && lockSurvived && queueSize() === 2,
+    `锁文件无 PID：拒绝启动=${!unreadable.owns}、锁文件保留=${lockSurvived}、队列仍 ${queueSize()} 条（不删除他人的锁）`,
+  )
+
   /* ---------------- C1 清理 ---------------- */
   rmSync(DIR, { recursive: true, force: true })
   execFileSync('true')

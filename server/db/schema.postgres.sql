@@ -1155,6 +1155,8 @@ CREATE TABLE IF NOT EXISTS derivation_task (
   full_recompute BOOLEAN NOT NULL DEFAULT FALSE,
   -- 每次登记自增：Worker 只删除"本轮读到的那一代"任务，绝不误删并发新登记的任务
   generation BIGINT NOT NULL DEFAULT 0,
+  -- TRUE = dirty_from 为"含首条"的登记下界；FALSE = 已推进的严格游标（迟到分页续跑）
+  dirty_from_inclusive BOOLEAN NOT NULL DEFAULT TRUE,
   created_at_ms BIGINT NOT NULL,
   updated_at_ms BIGINT NOT NULL
 );
@@ -1196,6 +1198,8 @@ CREATE INDEX IF NOT EXISTS idx_stat_bucket_start ON stat_bucket (bucket_start_ms
 CREATE INDEX IF NOT EXISTS idx_cycle_record_equipment_end ON cycle_record (equipment_id, ended_at_ms);
 -- 统计桶按"区间相交"筛选阶段：需要 (equipment_id, exited_at_ms) 才能与 entered_at_ms 组合成范围扫描
 CREATE INDEX IF NOT EXISTS idx_process_phase_equipment_exit ON process_phase (equipment_id, exited_at_ms);
+-- 未闭合阶段数量极少，用部分索引避免"找开放阶段"时全表扫描
+CREATE INDEX IF NOT EXISTS idx_process_phase_open ON process_phase (equipment_id, entered_at_ms) WHERE exited_at_ms IS NULL;
 CREATE INDEX IF NOT EXISTS idx_business_fact_equipment_effective ON business_fact (equipment_id, effective_from_ms);
 COMMENT ON TABLE derivation_task IS '待派生任务（事实事务内登记；进程退出不丢；同设备以 advisory lock 互斥）';
 COMMENT ON TABLE derivation_checkpoint IS '每设备派生检查点：水位 + 未闭合上下文 + 规则版本；与派生结果同事务提交';

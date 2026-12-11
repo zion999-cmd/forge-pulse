@@ -112,14 +112,54 @@ check(
 )
 check('D3', acked === events.length, `逐批确认出队：${acked}/${events.length} 条获得服务端确认（${Math.ceil(events.length / batchSize)} 批 × ${batchSize}）`)
 
-const dropped = readFileSync(resolve(ROOT, '.run/logs/collector.log'), 'utf8')
-  .match(/"droppedTotal":(\d+)/g)
-  ?.map((token) => Number(token.split(':')[1]) ?? 0) ?? []
-const droppedMax = dropped.length > 0 ? Math.max(...dropped) : 0
+
+/* ---------------- D4 已恢复与不可恢复：分别记录、不重复计损 ---------------- */
 check(
   'D4',
-  droppedMax >= 568,
-  `历史溢出丢弃记录保留：droppedTotal 峰值 ${droppedMax}（≥568），如实记录为数据完整性缺口，未伪造恢复`,
+  duplicates === events.length && inserted === 0,
+  `已恢复事件保持已持久化状态：证据队列 ${events.length} 条重放全部按 duplicate 确认（inserted=${inserted}）；` +
+    `不可恢复的 drop-oldest 丢弃另计（见 D5），两项互不重复`,
+)
+
+/* ---------------- D5 事故溢出数字对账（2,087 / 1,519 / 568） ---------------- */
+const overflowLines = readFileSync(resolve(ROOT, '.run/logs/collector.log'), 'utf8')
+  .split('\n')
+  .filter((line) => line.includes('"queue.overflow"'))
+  .map((line) => {
+    const parsed = JSON.parse(line) as { time: string; droppedTotal?: number }
+    return { time: parsed.time, dropped: Number(parsed.droppedTotal ?? 0) }
+  })
+// droppedTotal 是**进程级累计值**：进程重启后从 1 重新开始 → 按"回退点"切分实例
+const instances: { start: string; end: string; peak: number; lines: number }[] = []
+let currentStart = overflowLines[0]?.time ?? ''
+let currentEnd = currentStart
+let peak = 0
+let lines = 0
+for (const entry of overflowLines) {
+  if (lines > 0 && entry.dropped <= peak) {
+    instances.push({ start: currentStart, end: currentEnd, peak, lines })
+    currentStart = entry.time
+    peak = 0
+    lines = 0
+  }
+  peak = Math.max(peak, entry.dropped)
+  currentEnd = entry.time
+  lines += 1
+}
+if (lines > 0) instances.push({ start: currentStart, end: currentEnd, peak, lines })
+const peakSum = instances.reduce((sum, item) => sum + item.peak, 0)
+const lineSum = instances.reduce((sum, item) => sum + item.lines, 0)
+// 2026-12-10 首次事故的两个进程实例（08:37Z 起的 1,519 与 10:40Z 起的 568）
+const firstIncident = instances.filter((item) => item.start.startsWith('2026-12-10'))
+const firstIncidentSum = firstIncident.reduce((sum, item) => sum + item.lines, 0)
+const peak1519 = firstIncident.find((item) => item.peak === 1519)?.peak ?? 0
+const peak568 = firstIncident.find((item) => item.peak === 568)?.peak ?? 0
+check(
+  'D5',
+  lineSum === peakSum && lineSum === overflowLines.length && firstIncidentSum === 2087 && peak1519 + peak568 === 2087,
+  `溢出对账：日志共 ${overflowLines.length} 条（每条 = 1 个被丢弃事件，累计 ${lineSum}）；进程实例 ${instances.length} 个，` +
+    `各实例 droppedTotal 峰值之和 ${peakSum}（= 丢弃条数，说明该计数是**进程级累计**、重启后归零）；` +
+    `2026-12-10 首次事故两个实例 ${peak1519}+${peak568}=${peak1519 + peak568}（= 当时的日志条数 2,087，差额 568 是另一实例的计数，不是额外丢失）`,
 )
 
 await db.close()
